@@ -378,10 +378,12 @@ impl ListState {
                 .and_then(|ak| view.rows.iter().position(|r| r.key == ak))
                 .unwrap_or(cur_idx);
             let mut next_marks = self.range_base_marks.clone().unwrap_or_default();
-            let lo = anchor_idx.min(next_idx);
-            let hi = anchor_idx.max(next_idx);
-            for r in &view.rows[lo..=hi] {
-                next_marks.insert(r.key.clone());
+            if next_idx != anchor_idx {
+                let lo = anchor_idx.min(next_idx);
+                let hi = anchor_idx.max(next_idx);
+                for r in &view.rows[lo..=hi] {
+                    next_marks.insert(r.key.clone());
+                }
             }
             self.marks = next_marks;
         } else {
@@ -411,18 +413,33 @@ impl ListState {
         if cmd_toggle {
             self.toggle_mark_key(key);
         } else if shift_range {
+            if self.range_base_marks.is_none() {
+                if self.range_anchor_key.is_none() {
+                    self.range_anchor_key = view
+                        .rows
+                        .iter()
+                        .find(|r| r.is_cursor)
+                        .map(|r| r.key.clone())
+                        .or_else(|| Some(key.to_string()));
+                }
+                self.range_base_marks = Some(self.marks.clone());
+            }
             let anchor_idx = self
                 .range_anchor_key
                 .as_deref()
                 .and_then(|ak| view.rows.iter().position(|r| r.key == ak))
                 .or_else(|| view.rows.iter().position(|r| r.is_cursor))
                 .unwrap_or(target_idx);
+            let mut next_marks = self.range_base_marks.clone().unwrap_or_default();
             let lo = anchor_idx.min(target_idx);
             let hi = anchor_idx.max(target_idx);
             for r in &view.rows[lo..=hi] {
-                self.marks.insert(r.key.clone());
+                next_marks.insert(r.key.clone());
             }
+            self.marks = next_marks;
         } else {
+            // Plain click selects only the clicked row and clears prior multi-selection marks.
+            self.marks.clear();
             self.range_anchor_key = Some(key.to_string());
             self.range_base_marks = None;
         }
@@ -894,6 +911,47 @@ mod tests {
         assert!(all_on && count == 3);
         let (all_on_2, count_2) = ls.toggle_mark_all_matching(&rows, &tags);
         assert!(!all_on_2 && count_2 == 0);
+    }
+
+    #[test]
+    fn shift_arrow_back_to_anchor_clears_to_zero_marks() {
+        let tags = sample_tags();
+        let rows = sample_rows();
+        let mut ls = ListState::new("test", "Filter...");
+
+        // Starting from 0 marks: Shift+Down marks r1 & r2, Shift+Up returns to 0 marks!
+        ls.step_cursor(1, true, &rows, &tags);
+        assert_eq!(ls.marks.len(), 2);
+        ls.step_cursor(-1, true, &rows, &tags);
+        assert_eq!(ls.marks.len(), 0);
+        assert_eq!(ls.cursor_key.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn plain_click_clears_marks_and_moves_cursor_cleanly() {
+        let tags = sample_tags();
+        let rows = sample_rows();
+        let mut ls = ListState::new("test", "Filter...");
+
+        // Cmd+Click marks r1 and r2
+        ls.select_by_key("r1", false, true, &rows, &tags);
+        ls.select_by_key("r2", false, true, &rows, &tags);
+        assert_eq!(ls.marks.len(), 2);
+
+        // Plain click on r3 clears prior multi-selection marks and leaves only r3 as cursor!
+        ls.select_by_key("r3", false, false, &rows, &tags);
+        assert_eq!(ls.marks.len(), 0);
+        let vm = ls.project(&rows, &tags);
+        assert_eq!(vm.rows.iter().filter(|r| r.is_cursor).count(), 1);
+        assert!(vm.rows.iter().find(|r| r.key == "r3").unwrap().is_cursor);
+        assert!(!vm.rows.iter().find(|r| r.key == "r1").unwrap().is_marked);
+
+        // Shift+Click extends from anchor r3 to r1, then shrinks cleanly to r2..=r3
+        ls.select_by_key("r1", true, false, &rows, &tags);
+        assert_eq!(ls.marks.len(), 3);
+        ls.select_by_key("r2", true, false, &rows, &tags);
+        assert_eq!(ls.marks.len(), 2);
+        assert!(!ls.marks.contains("r1"));
     }
 
     #[test]

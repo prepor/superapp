@@ -862,9 +862,10 @@ where
                                     &[
                                         ("/", "Filter list (@tag @not:tag search)"),
                                         ("↑ ↓ / j k", "Move cursor & update Preview"),
-                                        ("Space", "Toggle mark on row"),
-                                        ("⇧↑ / ⇧↓", "Range select / deselect"),
-                                        ("⌘A / Esc", "Toggle mark all / clear marks"),
+                                        ("Space", "Toggle mark on row (mark / unmark)"),
+                                        ("⇧↑ / ⇧↓", "Range select / shrink back"),
+                                        ("Esc / ⌘D", "Deselect all marks"),
+                                        ("⌘A / ⇧⌘A", "Toggle mark all / clear marks"),
                                         ("Enter", "Open focused / edit text"),
                                         ("⌘Z / ⌘⇧Z", "Panel-local undo / redo"),
                                         ("⌘I / ⌘⇧I", "Copy / inspect Panel Context"),

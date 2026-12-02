@@ -13,8 +13,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, Point,
-    ScrollWheelEvent, SharedString, Window, div, prelude::*, px, size,
+    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    MouseMoveEvent, Pixels, Point, ScrollWheelEvent, SharedString, Window, div, prelude::*, px,
+    size,
 };
 use superapp_core::{
     DropDestination, Effect, FooterSnapshot, OverlayMode, PanelAction, PanelId, PanelView,
@@ -142,6 +143,9 @@ pub struct SuperappShell {
     view_cache: RefCell<HashMap<PanelId, Rc<PanelView>>>,
     footer_cache: RefCell<Option<Rc<FooterSnapshot>>>,
     state_dirty: bool,
+    /// Suppresses stale row hover styling while navigating by keyboard until the pointer actually moves.
+    pointer_hover_enabled: bool,
+    last_pointer_pos: Option<Point<Pixels>>,
 }
 
 impl SuperappShell {
@@ -218,6 +222,8 @@ impl SuperappShell {
             view_cache: RefCell::new(HashMap::new()),
             footer_cache: RefCell::new(None),
             state_dirty: true,
+            pointer_hover_enabled: true,
+            last_pointer_pos: None,
         }
     }
 
@@ -597,7 +603,7 @@ impl SuperappShell {
                     if self.state.overlay == OverlayMode::None
                         && !self.state.overview_open
                         && !self.state.is_focused_filter_active()
-                        && self.editing_panel.is_none()
+                        && self.editing_panel != self.state.focused_panel_id()
                     {
                         if shift {
                             self.state.clear_marks_in_focused_list();
@@ -607,6 +613,19 @@ impl SuperappShell {
                         }
                     }
                     return true;
+                }
+                "d" => {
+                    if self.state.overlay == OverlayMode::None
+                        && !self.state.overview_open
+                        && !self.state.is_focused_filter_active()
+                        && self.editing_panel != self.state.focused_panel_id()
+                    {
+                        if !self.state.clear_marks_in_focused_list() {
+                            self.selection.borrow_mut().clear();
+                        }
+                        return true;
+                    }
+                    return false;
                 }
                 "z" => {
                     if shift {
@@ -723,7 +742,9 @@ impl SuperappShell {
                 self.state.overview_open = false;
                 self.overview_spring.set_target(0.0);
             } else if self.state.blur_focused_list_filter() {
-            } else if self.editing_panel.is_some() {
+            } else if self.editing_panel.is_some()
+                && self.editing_panel == self.state.focused_panel_id()
+            {
                 self.editing_panel = None;
             } else if self.state.clear_marks_in_focused_list() {
             } else {
@@ -963,10 +984,35 @@ impl SuperappShell {
         cx: &mut Context<Self>,
     ) {
         if self.process_key_down(event, cx) {
+            // Suppress stale hover tint on rows left under the stationary mouse pointer.
+            self.pointer_hover_enabled = false;
             // Stops AppKit from falling through to NSBeep!
             cx.stop_propagation();
             self.flush_effects(cx);
             self.notify_state_changed(cx);
+        }
+    }
+
+    fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let moved = match self.last_pointer_pos {
+            Some(prev) => {
+                let dx: f32 = (event.position.x - prev.x).into();
+                let dy: f32 = (event.position.y - prev.y).into();
+                dx * dx + dy * dy > 4.0
+            }
+            None => true,
+        };
+        if moved {
+            self.last_pointer_pos = Some(event.position);
+            if !self.pointer_hover_enabled {
+                self.pointer_hover_enabled = true;
+                cx.notify();
+            }
         }
     }
 
@@ -1180,6 +1226,7 @@ impl SuperappShell {
                     has_preview_child,
                     self.editing_panel,
                     panel_interactive,
+                    panel_interactive && self.pointer_hover_enabled,
                     theme,
                     &self.selection,
                     move |ev, window, cx| {
@@ -1552,6 +1599,7 @@ impl SuperappShell {
                     false,
                     self.editing_panel,
                     interactive,
+                    interactive && self.pointer_hover_enabled,
                     theme,
                     &self.selection,
                     move |ev, window, cx| {
@@ -2068,7 +2116,7 @@ impl SuperappShell {
                             .text_size(px(11.0))
                             .text_color(theme.ink_secondary)
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover_bg).text_color(theme.ink))
+                            .hover(|s| s.bg(theme.cursor_bg).text_color(theme.ink))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 window.focus(&this.focus_handle);
                                 this.state.overview_open = false;
@@ -2165,6 +2213,7 @@ impl Render for SuperappShell {
             .text_color(theme.ink)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             // ZERO top bar — full continuous spatial workspace straight from y=0!
             .child(self.render_workspace(&theme, cx))
             // Unified Shared Footer
@@ -2241,7 +2290,7 @@ fn render_footer_chip(
         .gap(px(5.0))
         .when(act.enabled, |d| {
             d.cursor_pointer()
-                .hover(|s| s.bg(theme.hover_bg))
+                .hover(|s| s.bg(theme.cursor_bg))
                 .on_click(on_click)
         })
         .when_some(key_hint.cloned(), |d, sc| {

@@ -111,17 +111,38 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         h.assert_layout_invariants()?;
         h.assert_focus_and_preview_visible()?;
 
+        // Starting from 0 marks: Shift+Down selects 2, Shift+Up shrinks back cleanly to 0 marks!
+        h.state.move_focused_selection(1, true);
+        let inbox_id = h.state.focused_panel_id().unwrap();
+        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 2);
+        h.state.move_focused_selection(-1, true);
+        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 0);
+
         // Mark row 0 with Space, extend down with Shift+Down, reverse with Shift+Up to deselect row 1!
         h.state.trigger_space_action();
         h.state.move_focused_selection(1, true);
         h.state.move_focused_selection(-1, true);
         // Toggle row 0 off with Space -> 0 marks left!
         h.state.trigger_space_action();
-        let inbox_id = h.state.focused_panel_id().unwrap();
         let marks = h.state.panels[&inbox_id].list_state().unwrap().marked_count();
         if marks != 0 {
             return Err(format!("Expected 0 marks after keyboard deselect, got {}", marks));
         }
+
+        // Plain clicking another row clears prior marks and moves cursor cleanly (only 1 cursor row!)
+        h.state.trigger_space_action();
+        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 1);
+        h.state.click_listview_row(inbox_id, "thr-102", false, false, false);
+        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 0);
+        assert_eq!(
+            h.state.panels[&inbox_id]
+                .list_state()
+                .unwrap()
+                .cursor_key
+                .as_deref(),
+            Some("thr-102")
+        );
+        h.state.click_listview_row(inbox_id, "thr-101", false, false, false);
 
         // Cmd+A marks all, second Cmd+A deselects all
         h.state.toggle_mark_all_in_focused_list();

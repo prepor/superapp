@@ -50,6 +50,7 @@ pub fn render_list_view<F>(
     is_panel_focused: bool,
     has_preview_child: bool,
     interactive: bool,
+    allow_hover: bool,
     theme: &Theme,
     on_event: F,
 ) -> AnyElement
@@ -172,7 +173,7 @@ where
                                                     );
                                                 })
                                             })
-                                            .child(format!("{} marked ×", vm.marked_count)),
+                                            .child(format!("{} marked · Esc ×", vm.marked_count)),
                                     )
                                 })
                                 .child(
@@ -271,7 +272,7 @@ where
                                         gpui::transparent_black()
                                     })
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme.hover_bg))
+                                    .when(!is_sel, |d| d.hover(|s| s.bg(theme.hover_bg)))
                                     .on_click(move |_, window, cx| {
                                         cb(
                                             ListWidgetEvent::AcceptAutocomplete {
@@ -419,6 +420,7 @@ where
                             row,
                             is_panel_focused,
                             interactive,
+                            allow_hover,
                             theme,
                             on_event.clone(),
                         )
@@ -431,6 +433,7 @@ where
                             is_panel_focused,
                             has_preview_child,
                             interactive,
+                            allow_hover,
                             theme,
                             on_event.clone(),
                         )
@@ -459,6 +462,7 @@ fn render_standard_row<F>(
     is_panel_focused: bool,
     has_preview_child: bool,
     interactive: bool,
+    allow_hover: bool,
     theme: &Theme,
     on_event: F,
 ) -> AnyElement
@@ -475,6 +479,11 @@ where
     } else {
         gpui::transparent_black()
     };
+    let row_border = if row.is_marked && row.is_cursor && is_panel_focused {
+        theme.ink.opacity(0.30)
+    } else {
+        gpui::transparent_black()
+    };
 
     div()
         .id(SharedString::from(format!("{}-r-{}", bid, row_idx)))
@@ -482,29 +491,33 @@ where
         .flex_row()
         .items_center()
         .rounded(px(8.0))
+        .border_1()
+        .border_color(row_border)
         .bg(row_bg)
         .when(interactive, |d| {
-            d.hover(|s| s.bg(theme.hover_bg))
-                .cursor_pointer()
-                .on_click(move |ev, window, cx| {
-                    let (shift, cmd) = match ev {
-                        gpui::ClickEvent::Mouse(m) => {
-                            (m.down.modifiers.shift, m.down.modifiers.platform)
-                        }
-                        gpui::ClickEvent::Keyboard(_) => (false, false),
-                    };
-                    on_event(
-                        ListWidgetEvent::ClickRow {
-                            panel_id,
-                            row_key: row_key.clone(),
-                            shift_range: shift,
-                            cmd_toggle: cmd,
-                            open_focused: ev.click_count() >= 2,
-                        },
-                        window,
-                        cx,
-                    );
-                })
+            d.when(allow_hover && !row.is_cursor && !row.is_marked, |d| {
+                d.hover(|s| s.bg(theme.hover_bg))
+            })
+            .cursor_pointer()
+            .on_click(move |ev, window, cx| {
+                let (shift, cmd) = match ev {
+                    gpui::ClickEvent::Mouse(m) => {
+                        (m.down.modifiers.shift, m.down.modifiers.platform)
+                    }
+                    gpui::ClickEvent::Keyboard(_) => (false, false),
+                };
+                on_event(
+                    ListWidgetEvent::ClickRow {
+                        panel_id,
+                        row_key: row_key.clone(),
+                        shift_range: shift,
+                        cmd_toggle: cmd,
+                        open_focused: ev.click_count() >= 2,
+                    },
+                    window,
+                    cx,
+                );
+            })
         })
         // Crisp 3px monochrome mark rail inside left margin (zero text shift, zero checkbox!)
         .child(
@@ -677,6 +690,7 @@ fn render_tabular_row<F>(
     row: &ProjectedRow,
     is_panel_focused: bool,
     interactive: bool,
+    allow_hover: bool,
     theme: &Theme,
     on_event: F,
 ) -> AnyElement
@@ -688,6 +702,13 @@ where
         theme.marked_bg
     } else if row.is_cursor && is_panel_focused {
         theme.cursor_bg
+    } else if row.is_cursor {
+        theme.inset_bg
+    } else {
+        gpui::transparent_black()
+    };
+    let row_border = if row.is_marked && row.is_cursor && is_panel_focused {
+        theme.ink.opacity(0.30)
     } else {
         gpui::transparent_black()
     };
@@ -700,29 +721,33 @@ where
         .py(px(7.5))
         .pr(px(10.0))
         .rounded(px(6.0))
+        .border_1()
+        .border_color(row_border)
         .bg(row_bg)
         .when(interactive, |d| {
-            d.hover(|s| s.bg(theme.hover_bg))
-                .cursor_pointer()
-                .on_click(move |ev, window, cx| {
-                    let (shift, cmd) = match ev {
-                        gpui::ClickEvent::Mouse(m) => {
-                            (m.down.modifiers.shift, m.down.modifiers.platform)
-                        }
-                        gpui::ClickEvent::Keyboard(_) => (false, false),
-                    };
-                    on_event(
-                        ListWidgetEvent::ClickRow {
-                            panel_id,
-                            row_key: row_key.clone(),
-                            shift_range: shift,
-                            cmd_toggle: cmd,
-                            open_focused: ev.click_count() >= 2,
-                        },
-                        window,
-                        cx,
-                    );
-                })
+            d.when(allow_hover && !row.is_cursor && !row.is_marked, |d| {
+                d.hover(|s| s.bg(theme.hover_bg))
+            })
+            .cursor_pointer()
+            .on_click(move |ev, window, cx| {
+                let (shift, cmd) = match ev {
+                    gpui::ClickEvent::Mouse(m) => {
+                        (m.down.modifiers.shift, m.down.modifiers.platform)
+                    }
+                    gpui::ClickEvent::Keyboard(_) => (false, false),
+                };
+                on_event(
+                    ListWidgetEvent::ClickRow {
+                        panel_id,
+                        row_key: row_key.clone(),
+                        shift_range: shift,
+                        cmd_toggle: cmd,
+                        open_focused: ev.click_count() >= 2,
+                    },
+                    window,
+                    cx,
+                );
+            })
         })
         .child(
             div()

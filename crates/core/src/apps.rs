@@ -2000,7 +2000,7 @@ impl PanelInstance {
     }
 
     pub fn render_view(&self, store: &DemoStore, effects: &EffectLog) -> PanelView {
-        match &self.state {
+        let mut view = match &self.state {
             PanelState::MailInbox { list } => {
                 let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
@@ -3073,7 +3073,21 @@ impl PanelInstance {
                     is_editable: false,
                 }
             }
+        };
+
+        // Ensure every ListView panel exposes `Clear (N)` (`Esc`) in the action bar whenever rows are marked.
+        if let Some(marked) = view.document.bricks.iter().find_map(|b| match b {
+            Brick::ListView(vm) => Some(vm.marked_count),
+            _ => None,
+        }) && marked > 0
+            && !view.actions.iter().any(|a| a.id == "list.clear_marks")
+        {
+            view.actions.push(
+                PanelAction::new("list.clear_marks", format!("Clear ({})", marked)).shortcut("Esc"),
+            );
         }
+
+        view
     }
 }
 
