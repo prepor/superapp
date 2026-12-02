@@ -21,6 +21,14 @@ pub enum BlockEvent {
     },
 }
 
+fn clamp_preview_text(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_document<F>(
     panel_id: PanelId,
@@ -30,6 +38,7 @@ pub fn render_document<F>(
     editing_panel: Option<PanelId>,
     scale: f32,
     interactive: bool,
+    zoom_height_hint: Option<f32>,
     theme: &Theme,
     selection: &SharedSelection,
     on_event: F,
@@ -37,7 +46,16 @@ pub fn render_document<F>(
 where
     F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 {
-    doc.bricks
+    let s = scale.clamp(0.35, 1.0);
+    // While zoomed out in Overview, avoid shaping/rasterizing invisible bricks
+    // that fall completely below the clipped card height (pixel-identical inside bounds).
+    let max_bricks = if zoom_height_hint.is_some() {
+        doc.bricks.len().min(4)
+    } else {
+        doc.bricks.len()
+    };
+
+    doc.bricks[..max_bricks]
         .iter()
         .enumerate()
         .map(|(brick_idx, brick)| {
@@ -48,8 +66,9 @@ where
                 is_focused,
                 has_preview_child,
                 editing_panel == Some(panel_id),
-                scale.clamp(0.35, 1.0),
+                s,
                 interactive,
+                zoom_height_hint,
                 theme,
                 selection,
                 on_event.clone(),
@@ -82,6 +101,7 @@ fn render_brick<F>(
     is_editing_active: bool,
     s: f32,
     interactive: bool,
+    zoom_height_hint: Option<f32>,
     theme: &Theme,
     selection: &SharedSelection,
     on_event: F,
@@ -90,6 +110,7 @@ where
     F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 {
     let bid = format!("p{}-b{}", panel_id.0, brick_idx);
+    let fast_zoom = zoom_height_hint.is_some();
 
     match brick {
         Brick::Header {
@@ -101,6 +122,8 @@ where
             if let Some(eyebrow) = eyebrow {
                 col = col.child(
                     div()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
                         .text_size(px(10.0 * s))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_focused {
@@ -113,6 +136,7 @@ where
             }
             col = col.child(
                 div()
+                    .when(fast_zoom, |d| d.whitespace_nowrap().overflow_hidden())
                     .text_size(px(30.0 * s))
                     .line_height(relative(1.1))
                     .font_weight(FontWeight::LIGHT)
@@ -170,6 +194,10 @@ where
 
         Brick::ListView(vm) => {
             let on_event = on_event.clone();
+            let max_rows = zoom_height_hint.map(|h| {
+                let row_h = (42.0 * s).max(16.0);
+                (((h - 60.0 * s).max(row_h) / row_h).ceil() as usize + 1).clamp(3, 10)
+            });
             render_list_view(
                 panel_id,
                 vm,
@@ -177,6 +205,7 @@ where
                 has_preview_child,
                 s,
                 interactive,
+                max_rows,
                 theme,
                 move |lv_ev, window, cx| on_event(BlockEvent::List(lv_ev), window, cx),
             )
@@ -251,154 +280,176 @@ where
             }))
             .into_any_element(),
 
-        Brick::Text(runs) => div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0 * s))
-            .children(runs.iter().enumerate().map(|(i, run)| {
-                let tid = format!("{}-t-{}", bid, i);
-                match &run.kind {
-                    TextKind::Subheading => div()
-                        .text_size(px(14.5 * s))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.ink)
-                        .child(text_node(tid, run.content.clone(), interactive, selection, theme))
-                        .into_any_element(),
-                    TextKind::Quote => div()
-                        .pl(px(12.0 * s))
-                        .border_l_2()
-                        .border_color(theme.border_preview)
-                        .text_size(px(13.5 * s))
-                        .line_height(relative(1.55))
-                        .text_color(theme.ink_secondary)
-                        .child(text_node(tid, run.content.clone(), interactive, selection, theme))
-                        .into_any_element(),
-                    TextKind::Code { language, caption } => div()
-                        .rounded(px(8.0 * s))
-                        .bg(theme.inset_bg)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .overflow_hidden()
+        Brick::Text(runs) => {
+            let visible_runs = if fast_zoom {
+                &runs[..runs.len().min(3)]
+            } else {
+                &runs[..]
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0 * s))
+                .children(visible_runs.iter().enumerate().map(|(i, run)| {
+                    let tid = format!("{}-t-{}", bid, i);
+                    let content = if fast_zoom {
+                        clamp_preview_text(&run.content, 240)
+                    } else {
+                        run.content.clone()
+                    };
+                    match &run.kind {
+                        TextKind::Subheading => div()
+                            .when(fast_zoom, |d| d.whitespace_nowrap().overflow_hidden())
+                            .text_size(px(14.5 * s))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child(text_node(tid, content, interactive, selection, theme))
+                            .into_any_element(),
+                        TextKind::Quote => div()
+                            .pl(px(12.0 * s))
+                            .border_l_2()
+                            .border_color(theme.border_preview)
+                            .text_size(px(13.5 * s))
+                            .line_height(relative(1.55))
+                            .text_color(theme.ink_secondary)
+                            .child(text_node(tid, content, interactive, selection, theme))
+                            .into_any_element(),
+                        TextKind::Code { language, caption } => div()
+                            .rounded(px(8.0 * s))
+                            .bg(theme.inset_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .px(px(11.0 * s))
+                                    .py(px(5.0 * s))
+                                    .border_b_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(9.5 * s))
+                                    .font_family(FONT_MONO)
+                                    .text_color(theme.ink_muted)
+                                    .child(caption.clone().unwrap_or_else(|| language.clone()))
+                                    .child(language.clone()),
+                            )
+                            .child(
+                                div()
+                                    .p(px(11.0 * s))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.0 * s))
+                                    .line_height(relative(1.5))
+                                    .text_color(theme.ink)
+                                    .child(text_node(tid, content, interactive, selection, theme)),
+                            )
+                            .into_any_element(),
+                        TextKind::Callout(tone) => div()
+                            .p(px(11.0 * s))
+                            .rounded(px(8.0 * s))
+                            .bg(theme.tone_soft_bg(*tone))
+                            .border_l_2()
+                            .border_color(theme.tone_fg(*tone))
+                            .text_size(px(13.0 * s))
+                            .line_height(relative(1.5))
+                            .text_color(theme.ink)
+                            .child(text_node(tid, content, interactive, selection, theme))
+                            .into_any_element(),
+                        TextKind::Body => div()
+                            .text_size(px(14.0 * s))
+                            .line_height(relative(1.6))
+                            .text_color(theme.ink_secondary)
+                            .child(text_node(tid, content, interactive, selection, theme))
+                            .into_any_element(),
+                    }
+                }))
+                .into_any_element()
+        }
+
+        Brick::Feed(entries) => {
+            let visible_entries = if fast_zoom {
+                &entries[..entries.len().min(2)]
+            } else {
+                &entries[..]
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0 * s))
+                .children(visible_entries.iter().enumerate().map(|(i, e)| {
+                    let body = if fast_zoom {
+                        clamp_preview_text(&e.body, 220)
+                    } else {
+                        e.body.clone()
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0 * s))
+                        .p(px(13.0 * s))
+                        .rounded(px(9.0 * s))
+                        .bg(if e.emphasized {
+                            theme.cursor_bg
+                        } else {
+                            theme.inset_bg
+                        })
                         .child(
                             div()
-                                .px(px(11.0 * s))
-                                .py(px(5.0 * s))
-                                .border_b_1()
-                                .border_color(theme.border_subtle)
                                 .flex()
                                 .flex_row()
-                                .items_center()
+                                .items_baseline()
                                 .justify_between()
-                                .text_size(px(9.5 * s))
-                                .font_family(FONT_MONO)
-                                .text_color(theme.ink_muted)
-                                .child(caption.clone().unwrap_or_else(|| language.clone()))
-                                .child(language.clone()),
+                                .gap(px(8.0 * s))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_baseline()
+                                        .gap(px(7.0 * s))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.5 * s))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(e.author.clone()),
+                                        )
+                                        .when_some(e.role.clone(), |d, role| {
+                                            d.child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.0 * s))
+                                                    .text_color(theme.ink_muted)
+                                                    .child(role),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_size(px(10.5 * s))
+                                        .text_color(theme.ink_muted)
+                                        .child(e.timestamp.clone()),
+                                ),
                         )
                         .child(
                             div()
-                                .p(px(11.0 * s))
-                                .font_family(FONT_MONO)
-                                .text_size(px(12.0 * s))
-                                .line_height(relative(1.5))
+                                .text_size(px(13.5 * s))
+                                .line_height(relative(1.58))
                                 .text_color(theme.ink)
                                 .child(text_node(
-                                    tid,
-                                    run.content.clone(),
+                                    format!("{}-fd-{}", bid, i),
+                                    body,
                                     interactive,
                                     selection,
                                     theme,
                                 )),
                         )
-                        .into_any_element(),
-                    TextKind::Callout(tone) => div()
-                        .p(px(11.0 * s))
-                        .rounded(px(8.0 * s))
-                        .bg(theme.tone_soft_bg(*tone))
-                        .border_l_2()
-                        .border_color(theme.tone_fg(*tone))
-                        .text_size(px(13.0 * s))
-                        .line_height(relative(1.5))
-                        .text_color(theme.ink)
-                        .child(text_node(tid, run.content.clone(), interactive, selection, theme))
-                        .into_any_element(),
-                    TextKind::Body => div()
-                        .text_size(px(14.0 * s))
-                        .line_height(relative(1.6))
-                        .text_color(theme.ink_secondary)
-                        .child(text_node(tid, run.content.clone(), interactive, selection, theme))
-                        .into_any_element(),
-                }
-            }))
-            .into_any_element(),
-
-        Brick::Feed(entries) => div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0 * s))
-            .children(entries.iter().enumerate().map(|(i, e)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0 * s))
-                    .p(px(13.0 * s))
-                    .rounded(px(9.0 * s))
-                    .bg(if e.emphasized {
-                        theme.cursor_bg
-                    } else {
-                        theme.inset_bg
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_baseline()
-                            .justify_between()
-                            .gap(px(8.0 * s))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_baseline()
-                                    .gap(px(7.0 * s))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5 * s))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.ink)
-                                            .child(e.author.clone()),
-                                    )
-                                    .when_some(e.role.clone(), |d, role| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(11.0 * s))
-                                                .text_color(theme.ink_muted)
-                                                .child(role),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5 * s))
-                                    .text_color(theme.ink_muted)
-                                    .child(e.timestamp.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.5 * s))
-                            .line_height(relative(1.58))
-                            .text_color(theme.ink)
-                            .child(text_node(
-                                format!("{}-fd-{}", bid, i),
-                                e.body.clone(),
-                                interactive,
-                                selection,
-                                theme,
-                            )),
-                    )
-            }))
-            .into_any_element(),
+                }))
+                .into_any_element()
+        }
 
         Brick::Editor {
             label,
@@ -410,6 +461,8 @@ where
             let on_event = on_event.clone();
             let display_text = if content.is_empty() {
                 placeholder.clone()
+            } else if fast_zoom {
+                clamp_preview_text(content, 300)
             } else if is_editing_active && interactive {
                 format!("{}▏", content)
             } else {

@@ -49,6 +49,7 @@ pub fn render_list_view<F>(
     has_preview_child: bool,
     scale: f32,
     interactive: bool,
+    zoom_max_rows: Option<usize>,
     theme: &Theme,
     on_event: F,
 ) -> AnyElement
@@ -56,11 +57,16 @@ where
     F: Fn(ListWidgetEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let s = scale.clamp(0.35, 1.0);
+    let fast_zoom = zoom_max_rows.is_some();
     let bid = format!("lv-p{}-{}", panel_id.0, vm.id);
     let focus_cb = on_event.clone();
     let clear_cb = on_event.clone();
     let clear_marks_cb = on_event.clone();
     let is_tabular = !vm.columns.is_empty();
+    let visible_rows = match zoom_max_rows {
+        Some(limit) => &vm.rows[..vm.rows.len().min(limit)],
+        None => &vm.rows[..],
+    };
 
     div()
         .flex()
@@ -120,7 +126,8 @@ where
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .when(!fast_zoom, |d| d.truncate())
+                                        .when(fast_zoom, |d| d.whitespace_nowrap().overflow_hidden())
                                         .text_size(px(12.5 * s))
                                         .font_family(if vm.filter_text.contains('@') {
                                             FONT_MONO
@@ -407,7 +414,7 @@ where
                 .flex()
                 .flex_col()
                 .gap(px(2.0 * s))
-                .children(vm.rows.iter().enumerate().map(|(r_idx, row)| {
+                .children(visible_rows.iter().enumerate().map(|(r_idx, row)| {
                     if is_tabular {
                         render_tabular_row(
                             panel_id,
@@ -417,6 +424,7 @@ where
                             is_panel_focused,
                             s,
                             interactive,
+                            fast_zoom,
                             theme,
                             on_event.clone(),
                         )
@@ -430,6 +438,7 @@ where
                             has_preview_child,
                             s,
                             interactive,
+                            fast_zoom,
                             theme,
                             on_event.clone(),
                         )
@@ -459,6 +468,7 @@ fn render_standard_row<F>(
     has_preview_child: bool,
     s: f32,
     interactive: bool,
+    fast_zoom: bool,
     theme: &Theme,
     on_event: F,
 ) -> AnyElement
@@ -582,7 +592,8 @@ where
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .when(!fast_zoom, |d| d.truncate())
+                                        .when(fast_zoom, |d| d.whitespace_nowrap().overflow_hidden())
                                         .text_size(px(13.5 * s))
                                         .font_weight(if row.unread || row.is_cursor {
                                             FontWeight::SEMIBOLD
@@ -623,6 +634,7 @@ where
                                 })
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(px(11.0 * s))
                                         .text_color(theme.ink_muted)
                                         .child(row.meta.clone()),
@@ -641,7 +653,8 @@ where
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .when(!fast_zoom, |d| d.truncate())
+                                    .when(fast_zoom, |d| d.whitespace_nowrap().overflow_hidden())
                                     .text_size(px(12.0 * s))
                                     .text_color(theme.ink_secondary)
                                     .child(row.subtitle.clone()),
@@ -675,6 +688,7 @@ fn render_tabular_row<F>(
     is_panel_focused: bool,
     s: f32,
     interactive: bool,
+    fast_zoom: bool,
     theme: &Theme,
     on_event: F,
 ) -> AnyElement
@@ -747,7 +761,8 @@ where
                     div()
                         .when(c_idx == 2, |c| c.flex_1().min_w_0())
                         .when(c_idx != 2, |c| c.w(px(96.0 * s)).flex_none())
-                        .truncate()
+                        .when(!fast_zoom, |d| d.truncate())
+                        .when(fast_zoom, |d| d.whitespace_nowrap().overflow_hidden())
                         .font_family(if c_idx == 0 { FONT_MONO } else { FONT_SANS })
                         .text_size(px(12.0 * s))
                         .text_color(if c_idx == 0 {

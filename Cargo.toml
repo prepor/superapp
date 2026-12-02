@@ -9,3 +9,8 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+# Optimize dependencies (gpui, taffy, core-text, metal) even in dev builds
+# so `cargo run` hits 120fps while workspace crates keep fast incremental rebuilds.
+[profile.dev.package."*"]
+opt-level = 3

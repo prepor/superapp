@@ -76,3 +76,16 @@ A **Locus** is an anonymous, numbered spatial workspace (Loci have no user-assig
   - **Isolated Effects** (`superapp_core::effects`): All OS/external side effects (`CopyToClipboard`, `SendMail`, `SaveNote`, `ArchiveThreads`, `DeleteFiles`) are emitted as data into an inspectable `EffectLog`.
   - **Deterministic Clock & Springs** (`FakeClock`, `Spring`).
   - **Headless E2E Harness** (`superapp_core::headless` and `cargo run -p superapp-desktop -- --headless`): Exercises layout invariants, ListView multi-select/deselect, live sidebar navigation, manual horizontal scroll, zoom-out Overview DnD, and isolated effects without a GUI window.
+
+---
+
+## 7. First-Class Performance Principle: 60 FPS Hard Budget
+
+Responsiveness is treated as a **first-class design invariant**, not an afterthought:
+
+- **Hard 60 FPS Target (`≤ 16.67ms` frame budget, zero dropped frames)**: Every interaction, horizontal pan, and continuous live-panel Overview zoom-out/zoom-in must hold at least **60 FPS** with zero dropped frames (`p95 < 16.67ms`), with comfortable headroom for 120Hz ProMotion displays.
+- **Zero Per-Frame Data Rebuilding**: `PanelView` documents and `FooterSnapshot`s are cached per state revision and reused across animation frames; animations never re-scan stores or re-project `ListView`s.
+- **Zero Glyph-Atlas & Text-Layout Thrashing**: Continuous zoom animations quantize typography into a small bounded set of scale buckets synchronized with inner layout width and use GPU-clipped `whitespace_nowrap` for single-line items so `LineLayoutCache` and `MetalAtlas` stay hot instead of re-shaping/rasterizing thousands of throwaway fractional-size glyphs per transition.
+- **Viewport & Vertical Culling**: Offscreen Loci, offscreen Main panels, and clipped below-the-fold bricks/rows inside miniature panels are culled before layout and text shaping.
+- **Optimized Dependencies Always**: `[profile.dev.package."*"] opt-level = 3` keeps GPUI, Taffy, and rendering dependencies fast even during rapid dev iteration.
+- **Repeatable Live Perf Benchmark**: `superapp-desktop --bench-overview` (or `SUPERAPP_PERF=1`) measures real end-to-end frame intervals, `render_cpu_ms`, `avg_fps`, `min_fps`, `p95`, and dropped frames @ 60Hz / 120Hz so performance regressions are caught immediately.

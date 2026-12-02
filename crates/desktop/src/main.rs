@@ -35,7 +35,10 @@ fn main() {
         }
     }
 
-    Application::new().run(|cx: &mut App| {
+    let bench_overview = std::env::args().any(|a| a == "--bench-overview");
+    let perf_log = bench_overview || std::env::var("SUPERAPP_PERF").is_ok();
+
+    Application::new().run(move |cx: &mut App| {
         macos::install_app_icon();
 
         let initial_bounds = cx
@@ -53,7 +56,7 @@ fn main() {
                 window_decorations: Some(WindowDecorations::Client),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| SuperappShell::new(window, cx)),
+            |window, cx| cx.new(|cx| SuperappShell::new_with_options(window, cx, bench_overview, perf_log)),
         )
         .expect("failed to open superapp v2 window");
 

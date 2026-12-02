@@ -13,6 +13,9 @@ cargo run -p superapp-desktop
 # Run full headless E2E verification suite (no window required)
 cargo run -p superapp-desktop -- --headless
 
+# Benchmark live Overview zoom FPS (target: 60 FPS / <= 16.67ms frame budget)
+cargo run --release -p superapp-desktop -- --bench-overview
+
 # Run unit tests & strict lints
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings

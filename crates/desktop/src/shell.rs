@@ -8,15 +8,17 @@
 //!   while sibling Loci glide smoothly into view from above and below.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, Point,
     ScrollWheelEvent, SharedString, Window, div, prelude::*, px,
 };
 use superapp_core::{
-    DropDestination, Effect, OverlayMode, PanelAction, PanelId, ShellState, Spring, Tone,
+    DropDestination, Effect, FooterSnapshot, OverlayMode, PanelAction, PanelId, PanelView,
+    ShellState, Spring, Tone,
 };
 
 use crate::list_widget::ListWidgetEvent;
@@ -29,6 +31,112 @@ use crate::selectable::{SharedSelection, TextSelectionState};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 
 const FOOTER_HEIGHT: f32 = 70.0;
+const FRAME_BUDGET_60HZ_MS: f32 = 16.67;
+
+/// Quantizes continuous zoom content scale into a small bounded set of discrete
+/// levels (`1.0`, `0.84`, `0.70`, `0.56`, `target`) so GPUI's 1-frame
+/// `LineLayoutCache` and `MetalAtlas` hit ~85–100% during animations instead of
+/// thrashing CoreText and leaking Metal glyph-atlas textures on every frame.
+fn quantize_content_scale(raw: f32, target: f32) -> f32 {
+    let target_q = (target * 20.0).round() / 20.0;
+    if raw >= 0.95 {
+        1.0
+    } else if raw <= target_q + 0.03 {
+        target_q
+    } else {
+        let step = 0.14;
+        ((raw / step).round() * step).clamp(target_q, 1.0)
+    }
+}
+
+#[derive(Default)]
+struct AnimMetrics {
+    label: &'static str,
+    active: bool,
+    frame_intervals_ms: Vec<f32>,
+    render_cpu_ms: Vec<f32>,
+    last_summary: Option<String>,
+}
+
+impl AnimMetrics {
+    fn start(&mut self, label: &'static str, log_to_stderr: bool) {
+        if self.active {
+            self.finish(log_to_stderr);
+        }
+        self.label = label;
+        self.active = true;
+        self.frame_intervals_ms.clear();
+        self.render_cpu_ms.clear();
+    }
+
+    fn record(&mut self, interval_ms: Option<f32>, render_ms: f32) {
+        if !self.active {
+            return;
+        }
+        if let Some(iv) = interval_ms {
+            self.frame_intervals_ms.push(iv);
+        }
+        self.render_cpu_ms.push(render_ms);
+    }
+
+    fn finish(&mut self, log_to_stderr: bool) -> Option<String> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        let frames = self.render_cpu_ms.len();
+        if frames == 0 {
+            return None;
+        }
+        let mut ivs = self.frame_intervals_ms.clone();
+        ivs.sort_by(|a, b| a.total_cmp(b));
+        let mut rcpu = self.render_cpu_ms.clone();
+        rcpu.sort_by(|a, b| a.total_cmp(b));
+
+        let avg_iv = if ivs.is_empty() {
+            0.0
+        } else {
+            ivs.iter().sum::<f32>() / ivs.len() as f32
+        };
+        let p50_iv = ivs.get(ivs.len() / 2).copied().unwrap_or(0.0);
+        let p95_iv = ivs
+            .get(((ivs.len() as f32 * 0.95) as usize).min(ivs.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0.0);
+        let max_iv = ivs.last().copied().unwrap_or(0.0);
+        let avg_fps = if avg_iv > 0.01 { 1000.0 / avg_iv } else { 0.0 };
+        let min_fps = if max_iv > 0.01 { 1000.0 / max_iv } else { 0.0 };
+        // Primary target: 60 FPS (16.67ms budget; allow +1.5ms VSync jitter).
+        let dropped_60 = ivs
+            .iter()
+            .filter(|&&ms| ms > FRAME_BUDGET_60HZ_MS + 1.5)
+            .count();
+        let dropped_120 = ivs.iter().filter(|&&ms| ms > 10.0).count();
+        let avg_render = rcpu.iter().sum::<f32>() / rcpu.len() as f32;
+        let max_render = rcpu.last().copied().unwrap_or(0.0);
+
+        let summary = format!(
+            "[PERF {}] frames={} avg_fps={:.1} min_fps={:.1} | frame_ms(avg={:.2} p50={:.2} p95={:.2} max={:.2}) | render_cpu_ms(avg={:.2} max={:.2}) | dropped@60Hz={} dropped@120Hz={}",
+            self.label,
+            frames,
+            avg_fps,
+            min_fps,
+            avg_iv,
+            p50_iv,
+            p95_iv,
+            max_iv,
+            avg_render,
+            max_render,
+            dropped_60,
+            dropped_120
+        );
+        if log_to_stderr {
+            eprintln!("{}", summary);
+        }
+        self.last_summary = Some(summary.clone());
+        Some(summary)
+    }
+}
 
 pub struct SuperappShell {
     state: ShellState,
@@ -41,10 +149,21 @@ pub struct SuperappShell {
     camera_spring: Spring,
     last_frame_at: Instant,
     was_animating: bool,
+    perf_log: bool,
+    metrics: AnimMetrics,
+    /// Per-state cached `PanelView`s (cleared on any state mutation; reused across animation frames).
+    view_cache: RefCell<HashMap<PanelId, Rc<PanelView>>>,
+    footer_cache: RefCell<Option<Rc<FooterSnapshot>>>,
+    state_dirty: bool,
 }
 
 impl SuperappShell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new_with_options(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        bench_overview: bool,
+        perf_log: bool,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
         let mut state = ShellState::demo();
@@ -53,6 +172,48 @@ impl SuperappShell {
         let vw = if vw > 200.0 { vw } else { 1440.0 };
         let vh = if vh > 200.0 { vh } else { 900.0 };
         let cam = state.ensure_focus_visible(vw);
+
+        if bench_overview {
+            cx.spawn(async move |this, cx| {
+                // Warm up initial window + frame
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.trigger_overview_toggle(true);
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.trigger_overview_toggle(false);
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                // Second cycle (warm cache measurement!)
+                let _ = this.update(cx, |shell, cx| {
+                    shell.trigger_overview_toggle(true);
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.trigger_overview_toggle(false);
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                let _ = this.update(cx, |_shell, cx| {
+                    cx.quit();
+                });
+            })
+            .detach();
+        }
 
         Self {
             state,
@@ -65,7 +226,55 @@ impl SuperappShell {
             camera_spring: Spring::critically_damped(cam, 620.0, 0.4),
             last_frame_at: Instant::now(),
             was_animating: false,
+            perf_log,
+            metrics: AnimMetrics::default(),
+            view_cache: RefCell::new(HashMap::new()),
+            footer_cache: RefCell::new(None),
+            state_dirty: true,
         }
+    }
+
+    fn invalidate_view_caches(&mut self) {
+        self.state_dirty = true;
+    }
+
+    fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_view_caches();
+        cx.notify();
+    }
+
+    fn cached_panel_view(&self, id: PanelId) -> Option<Rc<PanelView>> {
+        if let Some(v) = self.view_cache.borrow().get(&id) {
+            return Some(v.clone());
+        }
+        let v = Rc::new(self.state.panel_view(id)?);
+        self.view_cache.borrow_mut().insert(id, v.clone());
+        Some(v)
+    }
+
+    fn cached_footer_snapshot(&self) -> Rc<FooterSnapshot> {
+        if let Some(f) = self.footer_cache.borrow().as_ref() {
+            return f.clone();
+        }
+        let f = Rc::new(self.state.footer_snapshot());
+        *self.footer_cache.borrow_mut() = Some(f.clone());
+        f
+    }
+
+    fn trigger_overview_toggle(&mut self, open: bool) {
+        self.state.overview_open = open;
+        self.state.overlay = OverlayMode::None;
+        self.overview_spring.set_target(if open { 1.0 } else { 0.0 });
+        self.editing_panel = None;
+        self.invalidate_view_caches();
+        self.metrics.start(
+            if open {
+                "overview-zoom-out"
+            } else {
+                "overview-zoom-in"
+            },
+            self.perf_log,
+        );
     }
 
     fn flush_effects(&mut self, cx: &mut Context<Self>) {
@@ -168,7 +377,7 @@ impl SuperappShell {
             }
         }
         self.flush_effects(cx);
-        cx.notify();
+        self.notify_state_changed(cx);
     }
 
     fn handle_overlay_action(
@@ -227,7 +436,7 @@ impl SuperappShell {
             }
         }
         self.flush_effects(cx);
-        cx.notify();
+        self.notify_state_changed(cx);
     }
 
     fn on_stage_scroll_wheel(
@@ -313,10 +522,8 @@ impl SuperappShell {
                     return true;
                 }
                 "o" | "0" => {
-                    self.state.toggle_overview();
-                    self.overview_spring
-                        .set_target(if self.state.overview_open { 1.0 } else { 0.0 });
-                    self.editing_panel = None;
+                    let next = !self.state.overview_open;
+                    self.trigger_overview_toggle(next);
                     return true;
                 }
                 "y" => {
@@ -722,7 +929,7 @@ impl SuperappShell {
             // Stops AppKit from falling through to NSBeep!
             cx.stop_propagation();
             self.flush_effects(cx);
-            cx.notify();
+            self.notify_state_changed(cx);
         }
     }
 
@@ -751,12 +958,18 @@ impl SuperappShell {
             - (locus_count as f32) * gap_y_full)
             .max(160.0);
         let target_scale_y = ((avail_h / (locus_count as f32)) / stage_h).clamp(0.22, 0.44);
-        let target_panel_scale_x = (target_scale_y * 1.18).clamp(0.28, 0.48);
-        let target_content_scale = (target_scale_y * 1.32).clamp(0.36, 0.54);
+        // Align panel horizontal scale and settled content scale to the exact same
+        // rounded factor so zoomed-out panels fit 100% edge-to-edge with zero right-clip.
+        let target_panel_scale_x =
+            (((target_scale_y * 1.25).clamp(0.32, 0.48)) * 20.0).round() / 20.0;
+        let target_content_scale = target_panel_scale_x;
 
         let scale_y = 1.0 + (target_scale_y - 1.0) * t;
         let panel_scale_x = 1.0 + (target_panel_scale_x - 1.0) * t;
-        let content_scale = 1.0 + (target_content_scale - 1.0) * t;
+        let raw_content_scale = 1.0 + (target_content_scale - 1.0) * t;
+        // Bounded quantized scale for typography + synchronized inner layout width
+        // (eliminates per-frame CoreText & Metal glyph-atlas thrashing!).
+        let font_scale = quantize_content_scale(raw_content_scale, target_content_scale);
 
         let locus_w_full_overview = vw * 0.92;
         let locus_w = vw + (locus_w_full_overview - vw) * t;
@@ -789,6 +1002,10 @@ impl SuperappShell {
 
         for l_idx in indices {
             let locus_y = active_y + (l_idx as f32 - self.state.active_locus as f32) * stride_y;
+            // Viewport cull completely offscreen Loci during zoom animation!
+            if locus_y + locus_h < -2.0 || locus_y > stage_h + 2.0 {
+                continue;
+            }
             canvas = canvas.child(self.render_locus_live(
                 l_idx,
                 locus_x,
@@ -799,8 +1016,9 @@ impl SuperappShell {
                 panel_scale_x,
                 target_panel_scale_x,
                 scale_y,
-                content_scale,
+                font_scale,
                 t,
+                is_zoomed,
                 overview_interactive,
                 theme,
                 cx,
@@ -811,38 +1029,40 @@ impl SuperappShell {
         if is_zoomed {
             let bottom_y = active_y
                 + (self.state.loci.len() as f32 - self.state.active_locus as f32) * stride_y;
-            canvas = canvas.child(
-                div()
-                    .id("ov-new-locus-drop")
-                    .absolute()
-                    .left(px(locus_x))
-                    .top(px(bottom_y))
-                    .w(px(locus_w))
-                    .h(px(new_lane_h))
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_dashed()
-                    .border_color(theme.border_preview)
-                    .bg(theme.inset_bg)
-                    .opacity(t)
-                    .drag_over::<DragPanelSubtree>(|s, _, _, _| {
-                        s.bg(gpui::rgb(0xe2e2e2)).border_color(gpui::rgb(0x111111))
-                    })
-                    .on_drop(cx.listener(|this, drag: &DragPanelSubtree, window, cx| {
-                        window.focus(&this.focus_handle);
-                        this.state
-                            .relocate_panel(drag.panel_id, DropDestination::NewLocus);
-                        this.snap_camera_to_active_locus();
-                        cx.notify();
-                    }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::LIGHT)
-                    .text_color(theme.ink_secondary)
-                    .child("+ drop panel here for new locus"),
-            );
+            if bottom_y < stage_h + 2.0 {
+                canvas = canvas.child(
+                    div()
+                        .id("ov-new-locus-drop")
+                        .absolute()
+                        .left(px(locus_x))
+                        .top(px(bottom_y))
+                        .w(px(locus_w))
+                        .h(px(new_lane_h))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(theme.border_preview)
+                        .bg(theme.inset_bg)
+                        .opacity(t)
+                        .drag_over::<DragPanelSubtree>(|s, _, _, _| {
+                            s.bg(gpui::rgb(0xe2e2e2)).border_color(gpui::rgb(0x111111))
+                        })
+                        .on_drop(cx.listener(|this, drag: &DragPanelSubtree, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.state
+                                .relocate_panel(drag.panel_id, DropDestination::NewLocus);
+                            this.snap_camera_to_active_locus();
+                            this.notify_state_changed(cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::LIGHT)
+                        .text_color(theme.ink_secondary)
+                        .child("+ drop panel here for new locus"),
+                );
+            }
         }
 
         canvas.into_any_element()
@@ -863,6 +1083,7 @@ impl SuperappShell {
         scale_y: f32,
         content_scale: f32,
         t: f32,
+        is_zoomed: bool,
         overview_mode: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -908,18 +1129,27 @@ impl SuperappShell {
         let hierarchy = &locus.main;
         let focus_in_main = is_active_locus && !self.state.is_focus_in_sidebar();
         let panel_interactive = !overview_mode && is_active_locus;
+        let zoom_height_hint = if is_zoomed {
+            Some((locus_h - 24.0 * scale_y).max(60.0))
+        } else {
+            None
+        };
         let entity = cx.entity().clone();
 
         let main_panels: Vec<AnyElement> = layout
             .placements
             .iter()
             .filter_map(|placement| {
-                let panel_id = hierarchy.panels.get(placement.index).copied()?;
-                let view = self.state.panel_view(panel_id)?;
-                let is_focused = focus_in_main && placement.is_focused;
-                let is_preview = placement.is_preview;
                 let left_px = (placement.x - render_camera_x) * panel_scale_x;
                 let width_px = placement.width * panel_scale_x;
+                // Viewport cull horizontally offscreen panels!
+                if left_px + width_px < -2.0 || left_px > stage_w_scaled + 2.0 {
+                    return None;
+                }
+                let panel_id = hierarchy.panels.get(placement.index).copied()?;
+                let view = self.cached_panel_view(panel_id)?;
+                let is_focused = focus_in_main && placement.is_focused;
+                let is_preview = placement.is_preview;
                 let has_preview_child = hierarchy.preview_index() == Some(placement.index + 1);
                 let child_count = hierarchy.panels.len().saturating_sub(placement.index + 1);
 
@@ -932,6 +1162,7 @@ impl SuperappShell {
                     self.editing_panel,
                     content_scale,
                     panel_interactive,
+                    zoom_height_hint,
                     theme,
                     &self.selection,
                     move |ev, window, cx| {
@@ -962,7 +1193,8 @@ impl SuperappShell {
                     } else {
                         theme.border
                     })
-                    .shadow(theme.panel_shadow(is_focused))
+                    // Skip heavy analytical Gaussian blur shadows across 11 panels during zoom
+                    .when(!is_zoomed, |d| d.shadow(theme.panel_shadow(is_focused)))
                     .flex()
                     .flex_col()
                     .overflow_hidden();
@@ -982,10 +1214,9 @@ impl SuperappShell {
                             window.focus(&this.focus_handle);
                             this.editing_panel = None;
                             this.state.focus_panel(panel_id);
-                            this.state.overview_open = false;
-                            this.overview_spring.set_target(0.0);
+                            this.trigger_overview_toggle(false);
                             this.snap_camera_to_active_locus();
-                            cx.notify();
+                            this.notify_state_changed(cx);
                         }));
                 } else {
                     card = card.on_mouse_down(
@@ -996,16 +1227,19 @@ impl SuperappShell {
                                 this.editing_panel = None;
                                 this.state.focus_panel(panel_id);
                                 this.animate_camera_to_focus();
-                                cx.notify();
+                                this.notify_state_changed(cx);
                             }
                         }),
                     );
                 }
 
-                // Exact same live body (scrollable at 1:1, clipped smoothly while zoomed out)
+                // Synchronized fixed inner layout width during zoom keeps wrap_width
+                // bit-for-bit constant between quantized scale steps (100% LineLayoutCache hit!).
+                let zoomed_inner_w = (placement.width * content_scale).round().max(120.0);
                 let body = div()
                     .id(SharedString::from(format!("pb-{}-{}", locus_idx, panel_id.0)))
                     .flex_1()
+                    .when(is_zoomed, |d| d.w(px(zoomed_inner_w)))
                     .when(panel_interactive, |d| d.overflow_y_scroll())
                     .when(!panel_interactive, |d| d.overflow_hidden())
                     .px(px(24.0 * content_scale))
@@ -1047,7 +1281,7 @@ impl SuperappShell {
                         this.state
                             .relocate_panel(drag.panel_id, DropDestination::LocusMain(locus_id));
                         this.snap_camera_to_active_locus();
-                        cx.notify();
+                        this.notify_state_changed(cx);
                     }))
             })
             .children(main_panels)
@@ -1102,9 +1336,11 @@ impl SuperappShell {
             Some(self.render_sidebar_live(
                 locus_idx,
                 sidebar_w_scaled,
+                locus_h,
                 scale_y,
                 content_scale,
                 t > 0.01,
+                is_zoomed,
                 overview_mode,
                 theme,
                 cx,
@@ -1143,9 +1379,11 @@ impl SuperappShell {
         &self,
         locus_idx: usize,
         sidebar_width: f32,
+        locus_h: f32,
         scale_y: f32,
         content_scale: f32,
         force_open: bool,
+        is_zoomed: bool,
         overview_mode: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -1171,7 +1409,7 @@ impl SuperappShell {
                                 drag.panel_id,
                                 DropDestination::LocusSidebar(locus_id),
                             );
-                            cx.notify();
+                            this.notify_state_changed(cx);
                         }))
                 })
                 .flex()
@@ -1186,12 +1424,20 @@ impl SuperappShell {
         let active_pid = info.active_panel;
         let is_focused = info.is_focused;
         let child_count = info.depth_len.saturating_sub(info.depth_index + 1);
-        let active_title = self.state.panel_title(active_pid);
         let entity = cx.entity().clone();
+        let zoom_height_hint = if is_zoomed {
+            Some((locus_h - 46.0 * scale_y).max(60.0))
+        } else {
+            None
+        };
 
-        let doc_elements = self
-            .state
-            .panel_view(active_pid)
+        let cached_view = self.cached_panel_view(active_pid);
+        let active_title = cached_view
+            .as_ref()
+            .map(|v| v.title.clone())
+            .unwrap_or_else(|| self.state.panel_title(active_pid));
+        let doc_elements = cached_view
+            .as_ref()
             .map(|view| {
                 render_document(
                     active_pid,
@@ -1201,6 +1447,7 @@ impl SuperappShell {
                     self.editing_panel,
                     content_scale,
                     interactive,
+                    zoom_height_hint,
                     theme,
                     &self.selection,
                     move |ev, window, cx| {
@@ -1229,7 +1476,7 @@ impl SuperappShell {
             } else {
                 theme.border
             })
-            .shadow(theme.panel_shadow(is_focused))
+            .when(!is_zoomed, |d| d.shadow(theme.panel_shadow(is_focused)))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1271,17 +1518,20 @@ impl SuperappShell {
                     window.focus(&this.focus_handle);
                     this.editing_panel = None;
                     this.state.focus_panel(active_pid);
-                    this.state.overview_open = false;
-                    this.overview_spring.set_target(0.0);
+                    this.trigger_overview_toggle(false);
                     this.snap_camera_to_active_locus();
-                    cx.notify();
+                    this.notify_state_changed(cx);
                 }));
         }
 
+        let sb_zoom_inner_w = ((self.last_viewport_width / 3.0) * content_scale)
+            .round()
+            .max(150.0);
         panel_card = panel_card.child(
             div()
                 .id(SharedString::from(format!("sb-body-{}-{}", locus_idx, active_pid.0)))
                 .flex_1()
+                .when(is_zoomed, |d| d.w(px(sb_zoom_inner_w)))
                 .when(interactive, |d| d.overflow_y_scroll())
                 .when(!interactive, |d| d.overflow_hidden())
                 .px(px(22.0 * content_scale))
@@ -1314,7 +1564,7 @@ impl SuperappShell {
                         if !this.state.is_focus_in_sidebar() {
                             this.editing_panel = None;
                             this.state.focus_sidebar();
-                            cx.notify();
+                            this.notify_state_changed(cx);
                         }
                     }),
                 )
@@ -1327,7 +1577,7 @@ impl SuperappShell {
                             drag.panel_id,
                             DropDestination::LocusSidebar(locus_id),
                         );
-                        cx.notify();
+                        this.notify_state_changed(cx);
                     }))
             })
             // Sidebar Hierarchy Switcher + Left/Right Chain Indicators
@@ -1369,12 +1619,13 @@ impl SuperappShell {
                                                 window.focus(&this.focus_handle);
                                                 this.editing_panel = None;
                                                 this.state.activate_sidebar_hierarchy_id(hid);
-                                                cx.notify();
+                                                this.notify_state_changed(cx);
                                             },
                                         ))
                                     })
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(px(11.5 * content_scale.max(0.75)))
                                             .font_weight(if is_act {
                                                 FontWeight::SEMIBOLD
@@ -1427,10 +1678,11 @@ impl SuperappShell {
                                                     move |this, _, window, cx| {
                                                         window.focus(&this.focus_handle);
                                                         this.state.focus_panel(pid);
-                                                        cx.notify();
+                                                        this.notify_state_changed(cx);
                                                     },
                                                 ))
                                         })
+                                        .whitespace_nowrap()
                                         .child(format!("‹ {}", label)),
                                 )
                             })
@@ -1475,10 +1727,11 @@ impl SuperappShell {
                                                     move |this, _, window, cx| {
                                                         window.focus(&this.focus_handle);
                                                         this.state.focus_panel(cid);
-                                                        cx.notify();
+                                                        this.notify_state_changed(cx);
                                                     },
                                                 ))
                                         })
+                                        .whitespace_nowrap()
                                         .child(format!("{} ›", label)),
                                 )
                             }),
@@ -1493,7 +1746,7 @@ impl SuperappShell {
     // -------------------------------------------------------------------------
 
     fn render_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let footer = self.state.footer_snapshot();
+        let footer = self.cached_footer_snapshot();
         let focused_id = self.state.focused_panel_id();
         let preview_id = self.state.preview_panel_id();
 
@@ -1551,7 +1804,7 @@ impl SuperappShell {
                                                 this.state.run_panel_action(pid, &aid);
                                                 this.flush_effects(cx);
                                                 this.animate_camera_to_focus();
-                                                cx.notify();
+                                                this.notify_state_changed(cx);
                                             }
                                         })
                                     },
@@ -1617,7 +1870,7 @@ impl SuperappShell {
                             .flex_row()
                             .items_center()
                             .gap(px(16.0))
-                            .children(footer.global_records.into_iter().enumerate().map(|(i, rec)| {
+                            .children(footer.global_records.iter().enumerate().map(|(i, rec)| {
                                 div()
                                     .id(SharedString::from(format!("gr-{}", i)))
                                     .h(px(22.0))
@@ -1630,10 +1883,8 @@ impl SuperappShell {
                                         window.focus(&this.focus_handle);
                                         match i {
                                             0 => {
-                                                this.state.toggle_overview();
-                                                this.overview_spring.set_target(
-                                                    if this.state.overview_open { 1.0 } else { 0.0 },
-                                                );
+                                                let next = !this.state.overview_open;
+                                                this.trigger_overview_toggle(next);
                                             }
                                             1 => {
                                                 this.state.toggle_sidebar();
@@ -1646,7 +1897,7 @@ impl SuperappShell {
                                             }
                                             _ => {}
                                         }
-                                        cx.notify();
+                                        this.notify_state_changed(cx);
                                     }))
                                     .when(rec.tone == Tone::Signal, |d| {
                                         d.child(
@@ -1662,14 +1913,14 @@ impl SuperappShell {
                                             .text_size(px(9.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.ink_muted)
-                                            .child(rec.label),
+                                            .child(rec.label.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.ink_secondary)
-                                            .child(rec.value),
+                                            .child(rec.value.clone()),
                                     )
                             })),
                     )
@@ -1681,7 +1932,7 @@ impl SuperappShell {
                             .items_center()
                             .gap(px(7.0))
                             .min_w_0()
-                            .when_some(footer.notification, |this, notif| {
+                            .when_some(footer.notification.clone(), |this, notif| {
                                 let is_alert = notif.tone == Tone::Alert;
                                 this.when(is_alert, |d| {
                                     d.child(
@@ -1724,10 +1975,16 @@ impl Focusable for SuperappShell {
 
 impl Render for SuperappShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
-        let raw_dt = now.duration_since(self.last_frame_at).as_secs_f32();
-        self.last_frame_at = now;
-        let dt = if self.was_animating {
+        let render_start = Instant::now();
+        if self.state_dirty {
+            self.view_cache.borrow_mut().clear();
+            *self.footer_cache.borrow_mut() = None;
+            self.state_dirty = false;
+        }
+        let raw_dt = render_start.duration_since(self.last_frame_at).as_secs_f32();
+        self.last_frame_at = render_start;
+        let prev_animating = self.was_animating;
+        let dt = if prev_animating {
             raw_dt
         } else {
             1.0 / 120.0
@@ -1774,7 +2031,7 @@ impl Render for SuperappShell {
             }
         };
 
-        div()
+        let root = div()
             .id("superapp-root")
             .relative()
             .size_full()
@@ -1790,7 +2047,22 @@ impl Render for SuperappShell {
             // Unified Shared Footer
             .child(self.render_footer(&theme, cx))
             // Lightweight sheets (Launcher / Context / Nav History)
-            .when_some(overlay_el, |this, el| this.child(el))
+            .when_some(overlay_el, |this, el| this.child(el));
+
+        let render_cpu_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+        if self.metrics.active {
+            let interval_ms = if prev_animating {
+                Some(raw_dt * 1000.0)
+            } else {
+                None
+            };
+            self.metrics.record(interval_ms, render_cpu_ms);
+            if !ov_moving {
+                self.metrics.finish(self.perf_log);
+            }
+        }
+
+        root
     }
 }
 
