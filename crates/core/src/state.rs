@@ -526,6 +526,28 @@ impl ShellState {
         false
     }
 
+    /// Highlights a specific Locus inside the open `Ctrl+Tab` switcher (for hover or `1`–`9` jump).
+    pub fn select_locus_switcher_id(&mut self, id: LocusId) -> bool {
+        let Some(sw) = &mut self.locus_switcher else {
+            return false;
+        };
+        if let Some(pos) = sw.order.iter().position(|&lid| lid == id)
+            && sw.selected != pos
+        {
+            sw.selected = pos;
+            return true;
+        }
+        false
+    }
+
+    /// Highlights the Locus at 0-based `locus_idx` (`1`–`9`) inside the open `Ctrl+Tab` switcher.
+    pub fn select_locus_switcher_by_locus_index(&mut self, locus_idx: usize) -> bool {
+        let Some(lid) = self.loci.get(locus_idx).map(|l| l.id) else {
+            return false;
+        };
+        self.select_locus_switcher_id(lid)
+    }
+
     /// Commits a specific Locus clicked directly inside the `Ctrl+Tab` switcher HUD.
     pub fn commit_locus_switcher_id(&mut self, id: LocusId) -> bool {
         if self.locus_switcher.take().is_none() {

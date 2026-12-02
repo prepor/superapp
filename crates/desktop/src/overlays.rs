@@ -28,6 +28,7 @@ pub enum OverlayAction {
     },
     OpenHistory,
     OpenContextInspector,
+    HoverLocusSwitcher(LocusId),
     CommitLocusSwitcher(LocusId),
     CancelLocusSwitcher,
 }
@@ -1276,7 +1277,7 @@ fn system_panel_card(
 }
 
 /// macOS `Cmd+Tab`-style floating MRU Locus switcher HUD (`Ctrl+Tab` / `Ctrl+Shift+Tab`).
-/// - Quick single `Ctrl+Tab` (< 140ms) switches instantly with ZERO HUD flash.
+/// - Quick single `Ctrl+Tab` (< 180ms) switches instantly with ZERO HUD flash.
 /// - Holding `Ctrl` (or pressing a 2nd `Tab`) reveals this pure-typographic main-title strip
 ///   with a full-ratio live GPU-scaled preview of the currently highlighted Locus below it.
 pub fn render_locus_switcher<F>(
@@ -1299,6 +1300,7 @@ where
             let summary = state.locus_summary(lid)?;
             let is_sel = i == sw.selected;
             let click_cb = on_action.clone();
+            let hover_cb = on_action.clone();
             let meta_right = match (summary.main_panel_units.len(), summary.sidebar_count) {
                 (m, 0) => format!("{}p", m),
                 (m, sb) => format!("{}p·{}sb", m, sb),
@@ -1322,6 +1324,9 @@ where
                     .cursor_pointer()
                     .when(!is_sel, |d| {
                         d.hover(|s| s.bg(theme.cursor_bg).border_color(theme.border))
+                            .on_mouse_move(move |_, window, cx| {
+                                hover_cb(OverlayAction::HoverLocusSwitcher(lid), window, cx);
+                            })
                     })
                     .on_click(move |_, window, cx| {
                         click_cb(OverlayAction::CommitLocusSwitcher(lid), window, cx);
@@ -1468,7 +1473,7 @@ where
                             .font_family(FONT_MONO)
                             .text_size(px(10.0))
                             .text_color(theme.ink_muted)
-                            .child("Release ⌃ to switch · Tab / ⇧Tab cycle · ← → · Esc cancel"),
+                            .child("Release ⌃ to switch · Tab / ` / ⇧Tab · H / L · 1–9 · Esc cancel"),
                     ),
             )
             .into_any_element(),

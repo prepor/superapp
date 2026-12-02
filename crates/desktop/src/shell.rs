@@ -559,6 +559,12 @@ impl SuperappShell {
                 self.overview_spring.set_target(0.0);
                 self.state.overlay = OverlayMode::ContextInspector;
             }
+            OverlayAction::HoverLocusSwitcher(lid) => {
+                if self.pointer_hover_enabled && self.state.select_locus_switcher_id(lid) {
+                    cx.notify();
+                }
+                return;
+            }
             OverlayAction::CommitLocusSwitcher(lid) => {
                 self.editing_panel = None;
                 self.switcher_generation = self.switcher_generation.wrapping_add(1);
@@ -692,13 +698,20 @@ impl SuperappShell {
                     self.switcher_hud_visible = true;
                     self.state.step_locus_switcher(shift);
                 }
-                "right" | "l" | "down" | "j" => {
+                "right" | "l" | "down" | "j" | "d" => {
                     self.switcher_hud_visible = true;
                     self.state.step_locus_switcher(false);
                 }
-                "left" | "h" | "up" | "k" => {
+                "left" | "h" | "up" | "k" | "a" | "`" | "~" => {
                     self.switcher_hud_visible = true;
                     self.state.step_locus_switcher(true);
+                }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                    if let Ok(n) = key.parse::<usize>()
+                        && self.state.select_locus_switcher_by_locus_index(n - 1)
+                    {
+                        self.switcher_hud_visible = true;
+                    }
                 }
                 "enter" => {
                     self.switcher_generation = self.switcher_generation.wrapping_add(1);
