@@ -8,6 +8,7 @@ use crate::locus::LocusId;
 use crate::panel::{PanelId, PanelKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NavEventKind {
     Boot,
     OpenedPanel,
@@ -39,6 +40,7 @@ impl NavEventKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NavEntry {
     pub seq: u64,
     pub kind: NavEventKind,

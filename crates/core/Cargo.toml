@@ -3,4 +3,9 @@ name = "superapp-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }

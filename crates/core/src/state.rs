@@ -23,6 +23,7 @@ use crate::panel::{
 use crate::ui::{NavTarget, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OverlayMode {
     None,
     Launcher,
@@ -33,6 +34,7 @@ pub enum OverlayMode {
 
 /// Action attached to a global error or actionable global notification in the footer bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GlobalAlertAction {
     OpenEffects { focus_effect_id: Option<u64> },
     OpenPanel(NavTarget),
@@ -42,6 +44,7 @@ pub enum GlobalAlertAction {
 /// Purely informational outcomes (sent email, saved note, copied text, etc.) NEVER create alerts—
 /// they live permanently in the dedicated Effects system panel (`system.effects`).
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GlobalAlert {
     pub id: u64,
     pub message: String,
@@ -52,6 +55,7 @@ pub struct GlobalAlert {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FooterSnapshot {
     pub focused_actions: Vec<PanelAction>,
     pub has_preview: bool,
@@ -60,6 +64,7 @@ pub struct FooterSnapshot {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SidebarHierarchyTab {
     pub id: HierarchyId,
     pub index: usize,
@@ -71,6 +76,7 @@ pub struct SidebarHierarchyTab {
 /// Complete state needed to render the live right 1/3 Sidebar:
 /// the active panel itself, left/right parent-child indicators, and hierarchy switcher.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SidebarViewInfo {
     pub active_panel: PanelId,
     pub active_hierarchy_id: HierarchyId,
@@ -83,6 +89,7 @@ pub struct SidebarViewInfo {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExistingMatch {
     pub panel_id: PanelId,
     pub locus_id: LocusId,
@@ -93,6 +100,7 @@ pub struct ExistingMatch {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LauncherItem {
     pub template: LaunchTemplate,
     pub existing: Option<ExistingMatch>,
@@ -100,6 +108,7 @@ pub struct LauncherItem {
 
 /// Target for zoom-out Overview drag-and-drop and structural panel moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DropDestination {
     /// Move panel (+ children, losing parent) into this Locus's right 1/3 Sidebar.
     LocusSidebar(LocusId),
@@ -113,6 +122,7 @@ pub enum DropDestination {
 /// Active macOS Cmd+Tab-style `Ctrl+Tab` MRU Locus switcher state.
 /// Held open while `Ctrl` remains pressed; commits on `Ctrl` release or click.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LocusSwitcherState {
     pub order: Vec<LocusId>,
     pub selected: usize,
@@ -120,6 +130,7 @@ pub struct LocusSwitcherState {
 
 /// Summary card data for rendering a Locus inside the `Ctrl+Tab` switcher or Overview title overlay.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LocusSummary {
     pub id: LocusId,
     pub index: usize,
@@ -704,6 +715,32 @@ impl ShellState {
         }
     }
 
+    /// Instantly toggles to the most recently used sibling Locus (`locus_mru[1]`),
+    /// matching single-tap `Ctrl+Tab` / mobile bottom-bar quick switch.
+    pub fn switch_to_recent_locus(&mut self) -> bool {
+        self.touch_active_locus_mru();
+        if let Some(&recent_id) = self.locus_mru.get(1) {
+            self.switch_locus_by_id(recent_id);
+            return true;
+        }
+        false
+    }
+
+    /// Cycles active Locus forward or backward by 1 slot (e.g., mobile bottom-bar swipe).
+    pub fn step_active_locus(&mut self, forward: bool) -> bool {
+        let len = self.loci.len();
+        if len <= 1 {
+            return false;
+        }
+        let next = if forward {
+            (self.active_locus + 1) % len
+        } else {
+            (self.active_locus + len - 1) % len
+        };
+        self.switch_locus_index(next);
+        true
+    }
+
     pub fn toggle_overview(&mut self) {
         self.overview_open = !self.overview_open;
         if self.overview_open {
@@ -712,8 +749,13 @@ impl ShellState {
     }
 
     pub fn toggle_sidebar(&mut self) {
+        let next = !self.current_locus().sidebar_open;
+        self.set_sidebar_open(next);
+    }
+
+    pub fn set_sidebar_open(&mut self, open: bool) {
         let l = self.current_locus_mut();
-        l.sidebar_open = !l.sidebar_open;
+        l.sidebar_open = open;
         if !l.sidebar_open {
             l.focus_region = FocusRegion::Main;
         } else if l.main.is_empty() && !l.sidebar.is_empty() {
@@ -1033,6 +1075,16 @@ impl ShellState {
         }
     }
 
+    pub fn set_list_filter_text(&mut self, panel_id: PanelId, text: String) {
+        if let Some(p) = self.panels.get_mut(&panel_id)
+            && let Some(ls) = p.list_state_mut()
+        {
+            ls.filter_text = text;
+            ls.filter_focused = true;
+            ls.autocomplete_selected = 0;
+        }
+    }
+
     pub fn list_filter_clear(&mut self, panel_id: PanelId) {
         if let Some(p) = self.panels.get_mut(&panel_id)
             && let Some(ls) = p.list_state_mut()
@@ -1175,6 +1227,19 @@ impl ShellState {
             && let Some(ls) = self.panels.get_mut(&pid).and_then(|p| p.list_state_mut())
         {
             ls.toggle_mark_all_matching(&rows, &tags);
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_marks_in_list(&mut self, panel_id: PanelId) -> bool {
+        if let Some(ls) = self
+            .panels
+            .get_mut(&panel_id)
+            .and_then(|p| p.list_state_mut())
+            && ls.has_marks()
+        {
+            ls.clear_marks();
             return true;
         }
         false

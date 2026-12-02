@@ -9,6 +9,7 @@
 //! - Tests and headless runs verify effects deterministically.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Effect {
     CopyToClipboard {
         label: String,
@@ -126,6 +127,7 @@ impl Effect {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EffectStatus {
     Applied,
     Failed(String),
@@ -145,6 +147,7 @@ impl EffectStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EffectRecord {
     pub id: u64,
     pub kind: String,

@@ -14,6 +14,7 @@ use crate::listview::ListViewModel;
 /// Semantic priority tone. True monochrome is used everywhere by default;
 /// `Alert` and `Signal` are reserved strictly for genuinely important markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Tone {
     /// Pure neutral monochrome (default for 95%+ of the UI).
     Neutral,
@@ -26,6 +27,7 @@ pub enum Tone {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NavTarget {
     pub kind: String,
     pub arg: String,
@@ -43,6 +45,7 @@ impl NavTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InlineStat {
     pub label: String,
     pub value: String,
@@ -50,6 +53,7 @@ pub struct InlineStat {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MetaEntry {
     pub key: String,
     pub value: String,
@@ -57,6 +61,7 @@ pub struct MetaEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TextKind {
     Body,
     Subheading,
@@ -69,12 +74,14 @@ pub enum TextKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TextRunBlock {
     pub kind: TextKind,
     pub content: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FeedEntry {
     pub id: String,
     pub author: String,
@@ -86,6 +93,7 @@ pub struct FeedEntry {
 
 /// The 6 minimal, composable bricks of the Superapp v2 Universal UI Language.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Brick {
     /// 1. Typography-led panel title (eyebrow + Windows Phone light display title + optional inline stats).
     Header {
@@ -113,6 +121,7 @@ pub enum Brick {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UiDocument {
     pub bricks: Vec<Brick>,
 }

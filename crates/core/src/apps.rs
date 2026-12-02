@@ -618,6 +618,7 @@ impl DemoStore {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LaunchTemplate {
     pub key: PanelKey,
     pub title: String,

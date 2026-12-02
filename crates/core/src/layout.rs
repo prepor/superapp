@@ -170,9 +170,152 @@ pub fn compute_stage_layout(
     }
 }
 
+/// Galaxy Fold 8 display posture in 4-unit (`1/3` desktop) grid slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FoldPosture {
+    /// Outer cover display: 1 × 4-unit minimal panel slot.
+    CoverSingleSlot,
+    /// Inner unfolded display: 2 × 4-unit panel slots straddling the center hinge.
+    InnerDualSlot,
+}
+
+/// Computed foldable stage geometry for Galaxy Fold 8 (Cover 1×4u vs Inner 2×4u).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldStageLayout {
+    pub posture: FoldPosture,
+    pub slot_width: f32,
+    pub visible_slots: usize,
+    pub sidebar_width: f32,
+    /// True on Cover (full-width right slide-in sheet); false on Inner (right 4u split slot).
+    pub sidebar_overlays_main: bool,
+    /// First Main panel index aligned to the left edge of the visible stage.
+    pub leading_main_index: usize,
+}
+
+/// Computes exact Galaxy Fold 8 slot geometry for Cover (`1×4u`) and Inner (`2×4u`) screens.
+///
+/// - **Cover (`CoverSingleSlot`)**: 1 × 4u panel fills the viewport; Sidebar slides in from the
+///   right edge as a full-width 4u sheet (`sidebar_overlays_main = true`).
+/// - **Inner (`InnerDualSlot`)**: 2 × 4u slots (`(viewport - 2*padding - hinge_gap) / 2`) sit
+///   cleanly on either side of the fold crease. When Sidebar is open, it occupies the right 4u
+///   slot (`4u Main | 4u Sidebar`), pushing Main right-to-left; when closed, Focused + Preview
+///   occupy the 2 × 4u slots cleanly (`4u Focused | 4u Preview`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_fold_stage_layout(
+    viewport_width: f32,
+    posture: FoldPosture,
+    sidebar_open: bool,
+    main_panel_count: usize,
+    focused_index: usize,
+    preview_index: Option<usize>,
+    hinge_gap: f32,
+    padding_x: f32,
+) -> FoldStageLayout {
+    let vw = viewport_width.max(320.0);
+    let inner_w = (vw - padding_x * 2.0).max(280.0);
+    match posture {
+        FoldPosture::CoverSingleSlot => {
+            let leading = if main_panel_count == 0 {
+                0
+            } else {
+                focused_index.min(main_panel_count - 1)
+            };
+            FoldStageLayout {
+                posture,
+                slot_width: inner_w,
+                visible_slots: 1,
+                sidebar_width: if sidebar_open { vw } else { 0.0 },
+                sidebar_overlays_main: true,
+                leading_main_index: leading,
+            }
+        }
+        FoldPosture::InnerDualSlot => {
+            let gap = hinge_gap.max(8.0);
+            let slot_w = ((inner_w - gap) / 2.0).max(200.0);
+            let visible_main_slots = if sidebar_open { 1 } else { 2 };
+            let leading = if main_panel_count == 0 {
+                0
+            } else if visible_main_slots == 1 {
+                focused_index.min(main_panel_count - 1)
+            } else if let Some(prev) = preview_index
+                && prev < main_panel_count
+                && prev == focused_index + 1
+            {
+                focused_index
+            } else {
+                // Keep focused panel visible; if it's the rightmost panel of >=2, show parent on left + focused on right.
+                focused_index
+                    .saturating_sub(1)
+                    .min(main_panel_count.saturating_sub(2))
+            };
+            FoldStageLayout {
+                posture,
+                slot_width: slot_w,
+                visible_slots: visible_main_slots,
+                sidebar_width: if sidebar_open { slot_w + gap + padding_x } else { 0.0 },
+                sidebar_overlays_main: false,
+                leading_main_index: leading,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fold_cover_is_single_4u_slot_and_overlay_sidebar() {
+        let lay = compute_fold_stage_layout(
+            412.0,
+            FoldPosture::CoverSingleSlot,
+            true,
+            3,
+            1,
+            Some(2),
+            12.0,
+            12.0,
+        );
+        assert_eq!(lay.visible_slots, 1);
+        assert!(lay.sidebar_overlays_main);
+        assert_eq!(lay.leading_main_index, 1);
+        assert!((lay.slot_width - 388.0).abs() < 0.01);
+        assert!((lay.sidebar_width - 412.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn fold_inner_is_dual_4u_slots_and_sidebar_takes_right_slot() {
+        let closed = compute_fold_stage_layout(
+            852.0,
+            FoldPosture::InnerDualSlot,
+            false,
+            3,
+            0,
+            Some(1),
+            12.0,
+            12.0,
+        );
+        assert_eq!(closed.visible_slots, 2);
+        assert!(!closed.sidebar_overlays_main);
+        assert_eq!(closed.leading_main_index, 0);
+        assert!((closed.slot_width - 408.0).abs() < 0.01);
+
+        let open = compute_fold_stage_layout(
+            852.0,
+            FoldPosture::InnerDualSlot,
+            true,
+            3,
+            1,
+            Some(2),
+            12.0,
+            12.0,
+        );
+        assert_eq!(open.visible_slots, 1);
+        assert!(!open.sidebar_overlays_main);
+        assert_eq!(open.leading_main_index, 1);
+        assert!((open.slot_width - 408.0).abs() < 0.01);
+    }
 
     #[test]
     fn panel_width_enforces_4_to_12_bounds() {

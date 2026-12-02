@@ -7,6 +7,7 @@
 use crate::panel::PanelId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HierarchyId(pub u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]

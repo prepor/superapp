@@ -3,10 +3,12 @@
 use crate::ui::{Tone, UiDocument};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PanelId(pub u64);
 
 /// Canonical panel identity (`kind` + `arg`), e.g. `mail.thread / thr-101`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PanelKey {
     pub kind: String,
     pub arg: String,
@@ -32,6 +34,7 @@ impl PanelKey {
 /// Panel maximum width in 12-unit screen space. Always clamped to `4..=12`
 /// (minimum 1/3 screen, maximum full screen).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PanelWidth(u8);
 
 impl PanelWidth {
@@ -48,6 +51,7 @@ impl PanelWidth {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PanelAction {
     pub id: String,
     pub label: String,
@@ -98,6 +102,7 @@ impl PanelAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SqlQuery {
     pub name: String,
     pub sql: String,
@@ -105,6 +110,7 @@ pub struct SqlQuery {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PanelRef {
     pub id: PanelId,
     pub key: PanelKey,
@@ -112,6 +118,7 @@ pub struct PanelRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChildRef {
     pub id: PanelId,
     pub key: PanelKey,
@@ -121,6 +128,7 @@ pub struct ChildRef {
 
 /// Complete provenance and introspection record for a Panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PanelContext {
     pub panel_id: PanelId,
     pub key: PanelKey,
@@ -261,6 +269,7 @@ impl<T: Clone + PartialEq> LocalUndoStack<T> {
 
 /// Snapshot of a panel's rendered presentation and metadata.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PanelView {
     pub id: PanelId,
     pub key: PanelKey,

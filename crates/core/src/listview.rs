@@ -21,12 +21,14 @@ use std::collections::{BTreeSet, HashMap};
 use crate::ui::{NavTarget, Tone};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TagKind {
     Bool,
     Valued { suggestions: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FilterTagDef {
     pub name: String,
     pub description: String,
@@ -157,6 +159,7 @@ impl ListRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AutocompleteItem {
     pub display: String,
     pub detail: String,
@@ -165,6 +168,7 @@ pub struct AutocompleteItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProjectedRow {
     pub key: String,
     pub title: String,
@@ -182,6 +186,7 @@ pub struct ProjectedRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ListViewModel {
     pub id: String,
     pub placeholder: String,

@@ -6,9 +6,11 @@ use crate::hierarchy::{Hierarchy, HierarchyId};
 use crate::panel::PanelId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LocusId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FocusRegion {
     Main,
     Sidebar,

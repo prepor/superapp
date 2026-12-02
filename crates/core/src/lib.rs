@@ -19,7 +19,10 @@ pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeCloc
 pub use headless::{HeadlessSession, run_builtin_headless_suite};
 pub use hierarchy::{Hierarchy, HierarchyId};
 pub use history::{NavEntry, NavEventKind, NavHistory};
-pub use layout::{LayoutConfig, PanelPlacement, StageLayout, compute_stage_layout};
+pub use layout::{
+    FoldPosture, FoldStageLayout, LayoutConfig, PanelPlacement, StageLayout,
+    compute_fold_stage_layout, compute_stage_layout,
+};
 pub use listview::{
     AutocompleteItem, FilterTagDef, ListRow, ListState, ListViewModel, ProjectedRow, TagKind,
 };
