@@ -42,7 +42,7 @@ pub fn install_app_icon() {
 #[cfg(target_os = "macos")]
 pub fn configure_borderless_fullscreen() {
     use cocoa::appkit::{NSApp, NSScreen, NSWindowStyleMask};
-    use cocoa::base::{NO, YES, id, nil};
+    use cocoa::base::{BOOL, NO, YES, id, nil};
     use cocoa::foundation::{NSArray, NSRect};
     use objc::{msg_send, sel, sel_impl};
 
@@ -59,6 +59,26 @@ pub fn configure_borderless_fullscreen() {
         if win == nil {
             return;
         }
+
+        // Preserve GPUIView as firstResponder across `setStyleMask:`!
+        // AppKit's `-[NSWindow setStyleMask:NSBorderlessWindowMask]` rebuilds the
+        // window frame and silently resets `firstResponder` back to the NSWindow,
+        // which prevents `flagsChanged:` (Ctrl press/release) and `keyUp:` from
+        // reaching GPUIView.
+        let prev_fr: id = msg_send![win, firstResponder];
+        let content_view: id = msg_send![win, contentView];
+        let target_responder: id = if prev_fr != nil && prev_fr != win {
+            prev_fr
+        } else if content_view != nil {
+            let subviews: id = msg_send![content_view, subviews];
+            if subviews != nil && NSArray::count(subviews) > 0 {
+                NSArray::objectAtIndex(subviews, 0)
+            } else {
+                nil
+            }
+        } else {
+            nil
+        };
 
         // Remove all titlebar / border decorations (borderless style mask = 0).
         let _: () = msg_send![win, setStyleMask: NSWindowStyleMask::NSBorderlessWindowMask];
@@ -77,6 +97,25 @@ pub fn configure_borderless_fullscreen() {
             let _: () = msg_send![win, setFrame: visible display: YES];
         }
         let _: () = msg_send![win, makeKeyAndOrderFront: nil];
+        if target_responder != nil {
+            let _: BOOL = msg_send![win, makeFirstResponder: target_responder];
+        }
+    }
+}
+
+/// Queries live macOS modifier flags (`+[NSEvent modifierFlags]`) to check whether
+/// the Control key is physically held down right now.
+#[cfg(target_os = "macos")]
+pub fn is_control_key_currently_pressed() -> Option<bool> {
+    use cocoa::appkit::NSEventModifierFlags;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    unsafe {
+        let raw_flags: u64 = msg_send![class!(NSEvent), modifierFlags];
+        Some(
+            NSEventModifierFlags::from_bits_truncate(raw_flags)
+                .contains(NSEventModifierFlags::NSControlKeyMask),
+        )
     }
 }
 
@@ -85,3 +124,8 @@ pub fn install_app_icon() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn configure_borderless_fullscreen() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_control_key_currently_pressed() -> Option<bool> {
+    None
+}

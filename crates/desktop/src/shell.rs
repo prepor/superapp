@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
     ModifiersChangedEvent, MouseMoveEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent,
-    SharedString, Window, div, point, prelude::*, px, rgba, size,
+    SharedString, Subscription, Window, div, point, prelude::*, px, rgba, size,
 };
 use superapp_core::{
     DropDestination, Effect, FooterSnapshot, LocusId, OverlayMode, PanelAction, PanelId,
@@ -39,7 +39,7 @@ const FRAME_BUDGET_60HZ_MS: f32 = 16.67;
 
 /// Hold delay before revealing the `Ctrl+Tab` selector HUD (matches macOS `Cmd+Tab`:
 /// a quick single `Ctrl+Tab` + release switches instantly with ZERO HUD flash!).
-const SWITCHER_HUD_DELAY_MS: u64 = 140;
+const SWITCHER_HUD_DELAY_MS: u64 = 180;
 
 #[derive(Default)]
 struct AnimMetrics {
@@ -156,6 +156,7 @@ pub struct SuperappShell {
     /// Delayed HUD reveal so a quick `Ctrl+Tab` tap switches instantly with zero popup flash.
     switcher_hud_visible: bool,
     switcher_generation: u64,
+    _window_activation_sub: Subscription,
 }
 
 impl SuperappShell {
@@ -275,6 +276,17 @@ impl SuperappShell {
             .detach();
         }
 
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                window.focus(&this.focus_handle);
+            } else if this.state.locus_switcher.is_some() {
+                this.switcher_generation = this.switcher_generation.wrapping_add(1);
+                this.switcher_hud_visible = false;
+                this.state.cancel_locus_switcher();
+                this.notify_state_changed(cx);
+            }
+        });
+
         Self {
             state,
             focus_handle,
@@ -298,6 +310,7 @@ impl SuperappShell {
             help_scroll: ScrollHandle::new(),
             switcher_hud_visible: false,
             switcher_generation: 0,
+            _window_activation_sub: window_activation_sub,
         }
     }
 
@@ -548,10 +561,10 @@ impl SuperappShell {
             }
             OverlayAction::CommitLocusSwitcher(lid) => {
                 self.editing_panel = None;
-                self.overview_spring.set_target(0.0);
                 self.switcher_generation = self.switcher_generation.wrapping_add(1);
                 self.switcher_hud_visible = false;
                 if self.state.commit_locus_switcher_id(lid) {
+                    self.overview_spring.snap(0.0);
                     self.snap_camera_to_active_locus();
                 }
             }
@@ -632,8 +645,8 @@ impl SuperappShell {
         let key = ks.key.as_str();
 
         // macOS Cmd+Tab-style Ctrl+Tab MRU Locus switcher:
-        // - Single quick Ctrl+Tab (< 140ms) + release switches instantly with ZERO UI flash!
-        // - Holding Ctrl (>= 140ms) or pressing a 2nd Tab reveals the typographic strip + live preview.
+        // - Single quick Ctrl+Tab (< 180ms) + release switches instantly with ZERO UI flash!
+        // - Holding Ctrl (>= 180ms) or pressing a 2nd Tab reveals the typographic strip + live preview.
         if ctrl && !cmd && key == "tab" {
             self.editing_panel = None;
             self.overview_spring.set_target(0.0);
@@ -643,7 +656,7 @@ impl SuperappShell {
                 // Second Tab while holding Ctrl -> reveal HUD immediately!
                 self.switcher_hud_visible = true;
             } else {
-                // First Ctrl+Tab -> stay invisible for 140ms so quick taps never flash the HUD!
+                // First Ctrl+Tab -> stay invisible for 180ms so quick taps never flash the HUD!
                 self.switcher_hud_visible = false;
                 self.switcher_generation = self.switcher_generation.wrapping_add(1);
                 let token = self.switcher_generation;
@@ -654,8 +667,13 @@ impl SuperappShell {
                     let _ = this.update(cx, |shell, cx| {
                         if shell.switcher_generation == token && shell.state.locus_switcher.is_some()
                         {
-                            shell.switcher_hud_visible = true;
-                            cx.notify();
+                            if crate::macos::is_control_key_currently_pressed().unwrap_or(true) {
+                                shell.switcher_hud_visible = true;
+                                cx.notify();
+                            } else {
+                                // Failsafe: Ctrl was already released -> commit immediately without HUD.
+                                shell.commit_switcher_now(cx);
+                            }
                         }
                     });
                 })
@@ -686,6 +704,7 @@ impl SuperappShell {
                     self.switcher_generation = self.switcher_generation.wrapping_add(1);
                     self.switcher_hud_visible = false;
                     if self.state.commit_locus_switcher() {
+                        self.overview_spring.snap(0.0);
                         self.snap_camera_to_active_locus();
                     }
                 }
@@ -1237,6 +1256,16 @@ impl SuperappShell {
         self.help_scroll.set_offset(point(px(0.0), px(next)));
     }
 
+    fn commit_switcher_now(&mut self, cx: &mut Context<Self>) {
+        self.switcher_generation = self.switcher_generation.wrapping_add(1);
+        self.switcher_hud_visible = false;
+        if self.state.commit_locus_switcher() {
+            self.overview_spring.snap(0.0);
+            self.snap_camera_to_active_locus();
+        }
+        self.notify_state_changed(cx);
+    }
+
     fn on_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
@@ -1244,12 +1273,7 @@ impl SuperappShell {
         cx: &mut Context<Self>,
     ) {
         if self.state.locus_switcher.is_some() && !event.modifiers.control {
-            self.switcher_generation = self.switcher_generation.wrapping_add(1);
-            self.switcher_hud_visible = false;
-            if self.state.commit_locus_switcher() {
-                self.snap_camera_to_active_locus();
-            }
-            self.notify_state_changed(cx);
+            self.commit_switcher_now(cx);
         }
     }
 

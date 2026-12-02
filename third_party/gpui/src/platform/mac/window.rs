@@ -112,6 +112,10 @@ unsafe fn build_classes() {
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
             unsafe {
                 decl.add_method(sel!(dealloc), dealloc_view as extern "C" fn(&Object, Sel));
+                decl.add_method(
+                    sel!(acceptsFirstResponder),
+                    yes as extern "C" fn(&Object, Sel) -> BOOL,
+                );
 
                 decl.add_method(
                     sel!(performKeyEquivalent:),
@@ -290,6 +294,10 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
         decl.add_method(
             sel!(canBecomeKeyWindow),
             yes as extern "C" fn(&Object, Sel) -> BOOL,
+        );
+        decl.add_method(
+            sel!(flagsChanged:),
+            handle_view_event as extern "C" fn(&Object, Sel, id),
         );
         decl.add_method(
             sel!(windowDidResize:),
@@ -1691,6 +1699,18 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
                 return NO;
             }
 
+            // If modifier state changed before the window became key (or without a
+            // preceding flagsChanged), clear the dedup cache so releasing the modifier
+            // after this keystroke is never dropped as a duplicate.
+            if let Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers: prev_modifiers,
+                ..
+            })) = &lock.previous_modifiers_changed_event
+                && *prev_modifiers != key_down_event.keystroke.modifiers
+            {
+                lock.previous_modifiers_changed_event = None;
+            }
+
             drop(lock);
 
             let is_composing =
@@ -1994,6 +2014,7 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
         }
     }
 
+    lock.previous_modifiers_changed_event = None;
     let executor = lock.executor.clone();
     drop(lock);
 
