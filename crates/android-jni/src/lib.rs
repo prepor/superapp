@@ -954,7 +954,7 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             if focused {
                 state.focus_list_filter(PanelId(panel_id));
             } else {
-                state.blur_focused_list_filter();
+                state.blur_list_filter(PanelId(panel_id));
             }
         }
         CoreCommand::ClearListFilter { panel_id } => {
@@ -973,6 +973,9 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             panel_id,
             action_id,
         } => {
+            if action_id != "list.filter" {
+                state.blur_all_list_filters(None);
+            }
             state.run_panel_action(PanelId(panel_id), &action_id);
         }
         CoreCommand::OpenNavTarget {
@@ -1004,6 +1007,7 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             state.toggle_sidebar();
         }
         CoreCommand::SetSidebarOpen { open } => {
+            state.blur_all_list_filters(None);
             state.set_sidebar_open(open);
         }
         CoreCommand::SelectSidebarHierarchy { index } => {
@@ -1066,6 +1070,7 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             state.toggle_overview();
         }
         CoreCommand::SetOverviewOpen { open } => {
+            state.blur_all_list_filters(None);
             state.overview_open = open;
             if open {
                 state.overlay = OverlayMode::None;
@@ -1273,5 +1278,49 @@ mod tests {
         );
         let serialized = serde_json::to_string(&build_snapshot(&mut rt)).unwrap();
         assert!(serialized.contains("thr-101"));
+
+        // Clearing filter must clear text AND blur filter_focused so tags UI closes immediately.
+        apply_command(
+            &mut rt.state,
+            CoreCommand::ClearListFilter { panel_id: inbox_id },
+        );
+        let cleared = build_snapshot(&mut rt);
+        let inbox_bricks = &cleared.panels[&inbox_id.to_string()].bricks;
+        let lv = inbox_bricks
+            .iter()
+            .find_map(|b| match b {
+                BrickDto::ListView { model } => Some(model),
+                _ => None,
+            })
+            .unwrap();
+        assert!(lv.filter_text.is_empty());
+        assert!(!lv.filter_focused);
+        assert!(lv.autocomplete.is_empty());
+
+        // Focusing filter then moving focus to another panel must also blur filter_focused.
+        apply_command(
+            &mut rt.state,
+            CoreCommand::FocusListFilter {
+                panel_id: inbox_id,
+                focused: true,
+            },
+        );
+        let thread_id = cleared.loci[0].main_panel_ids[1];
+        apply_command(
+            &mut rt.state,
+            CoreCommand::FocusPanel {
+                panel_id: thread_id,
+            },
+        );
+        let moved = build_snapshot(&mut rt);
+        let lv2 = moved.panels[&inbox_id.to_string()]
+            .bricks
+            .iter()
+            .find_map(|b| match b {
+                BrickDto::ListView { model } => Some(model),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!lv2.filter_focused);
     }
 }

@@ -20,23 +20,38 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,7 +81,9 @@ fun PanelCard(
     }
     val borderWidth = if (isFocused) 1.5.dp else 1.dp
     val shape = RoundedCornerShape(SuperappDimens.CardCorner)
-    val scrollState = rememberScrollState()
+    val scrollState: ScrollState? = if (interactive) rememberScrollState() else null
+    val focusManager = if (interactive) LocalFocusManager.current else null
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
 
     Box(
         modifier = modifier
@@ -75,7 +92,11 @@ fun PanelCard(
             .border(borderWidth, borderColor, shape)
             .then(
                 if (interactive && !isFocused && onActivatePanel != null) {
-                    Modifier.clickable { onActivatePanel() }
+                    Modifier.clickable {
+                        focusManager?.clearFocus()
+                        keyboardController?.hide()
+                        onActivatePanel()
+                    }
                 } else {
                     Modifier
                 }
@@ -84,19 +105,21 @@ fun PanelCard(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .then(if (interactive) Modifier.verticalScroll(scrollState) else Modifier)
+                .then(if (scrollState != null) Modifier.verticalScroll(scrollState) else Modifier)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             for (brick in panel.bricks) {
                 when (brick) {
-                    is BrickDto.Header -> HeaderBrick(brick)
+                    is BrickDto.Header -> HeaderBrick(brick, interactive = interactive)
                     is BrickDto.ListView -> ListViewBrick(
                         panelId = panel.id,
                         model = brick.model,
+                        isPanelFocused = isFocused,
                         isCoverMode = isCoverMode,
                         inSidebar = inSidebar,
                         interactive = interactive,
+                        panelScrollState = scrollState,
                         store = store,
                     )
                     is BrickDto.Meta -> MetaBrick(
@@ -127,7 +150,7 @@ fun PanelCard(
 // =============================================================================
 
 @Composable
-private fun HeaderBrick(header: BrickDto.Header) {
+private fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -156,7 +179,7 @@ private fun HeaderBrick(header: BrickDto.Header) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp)
-                    .horizontalScroll(rememberScrollState()),
+                    .then(if (interactive) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -202,16 +225,104 @@ private fun HeaderBrick(header: BrickDto.Header) {
 private fun ListViewBrick(
     panelId: Long,
     model: ListViewModelDto,
+    isPanelFocused: Boolean,
     isCoverMode: Boolean,
     inSidebar: Boolean,
     interactive: Boolean,
+    panelScrollState: ScrollState?,
     store: CoreStore,
 ) {
-    val haptics = LocalHapticFeedback.current
     val filterShape = RoundedCornerShape(10.dp)
+    val filterActive = interactive && isPanelFocused && model.filterFocused
+
+    // Fast miniature path for Overview / MRU Switcher thumbnails (minimal Compose nodes -> instant open!)
+    if (!interactive) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 42.dp)
+                    .clip(filterShape)
+                    .background(SuperappColors.InsetBg)
+                    .border(1.dp, SuperappColors.BorderSubtle, filterShape)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "/",
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SuperappColors.InkMuted,
+                )
+                Text(
+                    text = model.filterText.ifEmpty { model.placeholder },
+                    color = if (model.filterText.isEmpty()) SuperappColors.InkMuted else SuperappColors.Ink,
+                    fontSize = 13.sp,
+                    fontFamily = if (model.filterText.isEmpty()) SuperappColors.Sans else SuperappColors.Mono,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${model.matchedCount}/${model.totalCount}",
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 11.sp,
+                    color = SuperappColors.InkMuted,
+                )
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                for (row in model.rows.take(5)) {
+                    ListRowItem(
+                        row = row,
+                        hasColumns = model.columns.isNotEmpty(),
+                        interactive = false,
+                        onTap = {},
+                        onLongPress = {},
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val haptics = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusRequester = remember(panelId) { FocusRequester() }
+    var textFieldValue by remember(panelId) {
+        mutableStateOf(TextFieldValue(model.filterText, TextRange(model.filterText.length)))
+    }
+    var hasLocalFocus by remember(panelId) { mutableStateOf(false) }
+
+    // Keep cursor at end whenever Rust updates filterText externally (e.g. tapping @tag chip or Clear).
+    if (textFieldValue.text != model.filterText) {
+        textFieldValue = TextFieldValue(model.filterText, TextRange(model.filterText.length))
+    }
+
+    // Bridge Rust `filterFocused` -> Compose FocusRequester + Android soft keyboard!
+    // Tapping the "Filter" action in the bottom bar focuses the field, scrolls to top, and opens IME.
+    LaunchedEffect(panelId, filterActive) {
+        if (filterActive) {
+            panelScrollState?.animateScrollTo(0)
+            runCatching { focusRequester.requestFocus() }
+            keyboardController?.show()
+        } else if (hasLocalFocus) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+        }
+    }
+
     val filterBorder = when {
         model.filterErrors.isNotEmpty() -> SuperappColors.Alert
-        model.filterFocused -> SuperappColors.BorderFocused
+        filterActive -> SuperappColors.BorderFocused
         else -> SuperappColors.BorderSubtle
     }
 
@@ -227,6 +338,11 @@ private fun ListViewBrick(
                 .clip(filterShape)
                 .background(SuperappColors.InsetBg)
                 .border(1.dp, filterBorder, filterShape)
+                .clickable {
+                    store.focusListFilter(panelId, true)
+                    runCatching { focusRequester.requestFocus() }
+                    keyboardController?.show()
+                }
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -236,7 +352,7 @@ private fun ListViewBrick(
                 fontFamily = SuperappColors.Mono,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (model.filterFocused) SuperappColors.Ink else SuperappColors.InkMuted,
+                color = if (filterActive) SuperappColors.Ink else SuperappColors.InkMuted,
             )
             Box(modifier = Modifier.weight(1f)) {
                 if (model.filterText.isEmpty()) {
@@ -248,41 +364,53 @@ private fun ListViewBrick(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (interactive) {
-                    BasicTextField(
-                        value = model.filterText,
-                        onValueChange = { store.setListFilter(panelId, it) },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = SuperappColors.Ink,
-                            fontSize = 13.sp,
-                            fontFamily = SuperappColors.Mono,
-                        ),
-                        cursorBrush = SolidColor(SuperappColors.Ink),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { fs ->
-                                if (fs.isFocused != model.filterFocused) {
-                                    store.focusListFilter(panelId, fs.isFocused)
-                                }
-                            },
-                    )
-                } else {
-                    Text(
-                        text = model.filterText,
+                BasicTextField(
+                    value = textFieldValue,
+                    onValueChange = { next ->
+                        textFieldValue = next
+                        if (next.text != model.filterText) {
+                            store.setListFilter(panelId, next.text)
+                        }
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(
                         color = SuperappColors.Ink,
                         fontSize = 13.sp,
                         fontFamily = SuperappColors.Mono,
-                        maxLines = 1,
-                    )
-                }
+                    ),
+                    cursorBrush = SolidColor(SuperappColors.Ink),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            store.focusListFilter(panelId, false)
+                        },
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { fs ->
+                            val prev = hasLocalFocus
+                            hasLocalFocus = fs.isFocused
+                            if (fs.isFocused && !model.filterFocused) {
+                                store.focusListFilter(panelId, true)
+                            } else if (!fs.isFocused && prev && model.filterFocused) {
+                                store.focusListFilter(panelId, false)
+                            }
+                        },
+                )
             }
-            if (interactive && model.filterText.isNotEmpty()) {
+            if (model.filterText.isNotEmpty() || filterActive) {
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
                         .background(SuperappColors.CursorBg)
-                        .clickable { store.clearListFilter(panelId) }
+                        .clickable {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            store.clearListFilter(panelId)
+                        }
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                 ) {
                     Text(
@@ -301,8 +429,8 @@ private fun ListViewBrick(
             )
         }
 
-        // Quick-insert @tag chips when filter is focused (touch-friendly alternative to typing @)
-        if (interactive && model.filterFocused && model.availableTags.isNotEmpty() && model.autocomplete.isEmpty()) {
+        // Quick-insert @tag chips ONLY while this panel's filter is actively focused!
+        if (filterActive && model.availableTags.isNotEmpty() && model.autocomplete.isEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -329,8 +457,8 @@ private fun ListViewBrick(
             }
         }
 
-        // Live @tag autocomplete dropdown
-        if (interactive && model.autocomplete.isNotEmpty()) {
+        // Live @tag autocomplete dropdown ONLY while this panel's filter is actively focused!
+        if (filterActive && model.autocomplete.isNotEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -537,6 +665,10 @@ private fun ListViewBrick(
                         hasColumns = model.columns.isNotEmpty(),
                         interactive = interactive,
                         onTap = {
+                            if (filterActive || hasLocalFocus) {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                            }
                             if (model.markedCount > 0) {
                                 store.toggleListMark(panelId, row.key)
                             } else {
@@ -547,6 +679,11 @@ private fun ListViewBrick(
                             }
                         },
                         onLongPress = {
+                            if (filterActive || hasLocalFocus) {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                store.focusListFilter(panelId, false)
+                            }
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             store.toggleListMark(panelId, row.key)
                         },
@@ -945,12 +1082,13 @@ private fun TextBrick(blocks: List<TextBlockDto>, interactive: Boolean) {
 
 @Composable
 private fun FeedBrick(entries: List<FeedEntryDto>, interactive: Boolean) {
+    val visibleEntries = if (interactive) entries else entries.take(3)
     val content: @Composable () -> Unit = {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            for (entry in entries) {
+            for (entry in visibleEntries) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()

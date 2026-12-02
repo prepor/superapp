@@ -23,12 +23,15 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 
 class MainActivity : ComponentActivity() {
     private lateinit var store: CoreStore
@@ -60,11 +63,16 @@ private fun SuperappFoldShell(
     fold: FoldGeometry,
 ) {
     val snapshot by store.snapshot
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var showMruSwitcher by remember { mutableStateOf(false) }
     var relocateLocusId by remember { mutableStateOf<Long?>(null) }
 
     val activeLocus = snapshot.currentLocus()
     val focusedPanel = snapshot.panel(snapshot.focusedPanelId)
+    val focusedFilterActive = focusedPanel?.bricks?.any {
+        it is BrickDto.ListView && it.model.filterFocused
+    } == true
     val focusedHasMarks = focusedPanel?.bricks?.any {
         it is BrickDto.ListView && it.model.markedCount > 0
     } == true
@@ -74,6 +82,7 @@ private fun SuperappFoldShell(
         relocateLocusId != null ||
         snapshot.overlay != "None" ||
         snapshot.overviewOpen ||
+        focusedFilterActive ||
         focusedHasMarks ||
         (fold.isCover && activeLocus?.sidebarOpen == true) ||
         (fold.isCover && (activeLocus?.mainFocusedIndex ?: 0) > 0) ||
@@ -85,6 +94,11 @@ private fun SuperappFoldShell(
             relocateLocusId != null -> relocateLocusId = null
             snapshot.overlay != "None" -> store.setOverlay("None")
             snapshot.overviewOpen -> store.setOverviewOpen(false)
+            focusedFilterActive -> {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+                store.focusListFilter(focusedPanel.id, false)
+            }
             focusedHasMarks -> store.clearListMarks(focusedPanel.id)
             fold.isCover && activeLocus?.sidebarOpen == true -> store.setSidebarOpen(false)
             fold.isCover && activeLocus != null && activeLocus.mainFocusedIndex > 0 ->
@@ -93,14 +107,21 @@ private fun SuperappFoldShell(
         }
     }
 
-    val overviewAlpha by animateFloatAsState(
+    // Isolate animation state reads strictly inside graphicsLayer lambdas (zero per-frame recomposition!)
+    val overviewAlphaState = animateFloatAsState(
         targetValue = if (snapshot.overviewOpen) 1f else 0f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = 380f,
+            stiffness = 640f,
         ),
         label = "overviewZoom",
     )
+    val showLiveStage by remember(snapshot.overviewOpen) {
+        derivedStateOf { !snapshot.overviewOpen || overviewAlphaState.value < 0.99f }
+    }
+    val showOverview by remember(snapshot.overviewOpen) {
+        derivedStateOf { snapshot.overviewOpen || overviewAlphaState.value > 0.01f }
+    }
 
     Box(
         modifier = Modifier
@@ -121,15 +142,16 @@ private fun SuperappFoldShell(
                 val stageH = maxHeight
 
                 // 1:1 Live Active Locus Stage (gently zooms out during Overview transition)
-                if (activeLocus != null && overviewAlpha < 0.99f) {
-                    val liveScale = 1f - 0.08f * overviewAlpha
+                if (activeLocus != null && showLiveStage) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
+                                val a = overviewAlphaState.value
+                                val liveScale = 1f - 0.07f * a
                                 scaleX = liveScale
                                 scaleY = liveScale
-                                alpha = 1f - overviewAlpha
+                                alpha = 1f - a
                             },
                     ) {
                         LocusLiveStage(
@@ -144,13 +166,14 @@ private fun SuperappFoldShell(
                 }
 
                 // Aspect-Preserving Multi-Column Live Overview Grid
-                if (overviewAlpha > 0.01f) {
+                if (showOverview) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                alpha = overviewAlpha
-                                val ovScale = 0.94f + 0.06f * overviewAlpha
+                                val a = overviewAlphaState.value
+                                alpha = a
+                                val ovScale = 0.94f + 0.06f * a
                                 scaleX = ovScale
                                 scaleY = ovScale
                             },

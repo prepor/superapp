@@ -5,7 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,11 +29,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 
 /**
  * Single-Row Thumb-Friendly Bottom Action Bar (the ONLY persistent chrome in Superapp v2).
@@ -60,19 +63,32 @@ fun BottomActionBar(
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val locus = snapshot.currentLocus()
     val footer = snapshot.footer
     val focusedId = snapshot.focusedPanelId
     val previewId = snapshot.previewPanelId
 
-    // Hide width.narrow / width.widen desktop-only actions on mobile (Galaxy Fold 8 uses exact 4u / 2×4u grid!)
+    // Omit desktop-only actions on touch mobile:
+    // - `list.open` ("Open" / "Query" / "Inspect") is redundant with tapping any list row.
+    // - `width.narrow` / `width.widen` are superseded by the Galaxy Fold 8 4u / 2×4u grid.
     val focusedActions = remember(footer.focusedActions) {
-        footer.focusedActions.filter { it.id != "width.narrow" && it.id != "width.widen" }
+        footer.focusedActions.filter {
+            it.id != "list.open" && it.id != "width.narrow" && it.id != "width.widen"
+        }
     }
     val previewActions = remember(footer.previewActions) {
-        footer.previewActions.filter { it.id != "width.narrow" && it.id != "width.widen" }
+        footer.previewActions.filter {
+            it.id != "list.open" && it.id != "width.narrow" && it.id != "width.widen"
+        }
     }
     val showPreviewActions = fold.isInner && footer.hasPreview && previewActions.isNotEmpty() && locus?.sidebarOpen != true
+
+    fun dismissSoftInput() {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
 
     Box(
         modifier = modifier
@@ -124,6 +140,11 @@ fun BottomActionBar(
                             tone = act.tone,
                             enabled = act.enabled,
                             onClick = {
+                                if (act.id == "list.filter") {
+                                    keyboardController?.show()
+                                } else {
+                                    dismissSoftInput()
+                                }
                                 if (focusedId != null) {
                                     store.runPanelAction(focusedId, act.id)
                                 }
@@ -150,6 +171,11 @@ fun BottomActionBar(
                                 tone = act.tone,
                                 enabled = act.enabled,
                                 onClick = {
+                                    if (act.id == "list.filter") {
+                                        keyboardController?.show()
+                                    } else {
+                                        dismissSoftInput()
+                                    }
                                     if (previewId != null) {
                                         store.runPanelAction(previewId, act.id)
                                     }
@@ -168,22 +194,38 @@ fun BottomActionBar(
                     .background(SuperappColors.Border),
             )
 
-            // Right thumb cluster (also supports horizontal swipe to cycle Loci!)
-            var dockDrag by remember { mutableFloatStateOf(0f) }
+            // Right thumb cluster:
+            // - Swipe left/right -> instant sibling Locus cycle (0ms!)
+            // - Swipe up -> instant recent Locus MRU ping-pong (touch twin of single Ctrl+Tab, 0ms!)
+            var dockDragX by remember { mutableFloatStateOf(0f) }
+            var dockDragY by remember { mutableFloatStateOf(0f) }
             Row(
                 modifier = Modifier.pointerInput(snapshot.activeLocus, snapshot.loci.size) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { dockDrag = 0f },
-                        onHorizontalDrag = { _, delta -> dockDrag += delta },
+                    detectDragGestures(
+                        onDragStart = {
+                            dockDragX = 0f
+                            dockDragY = 0f
+                        },
+                        onDrag = { _, dragAmount ->
+                            dockDragX += dragAmount.x
+                            dockDragY += dragAmount.y
+                        },
                         onDragEnd = {
-                            if (dockDrag < -36f) {
+                            if (dockDragY < -36f && abs(dockDragY) > abs(dockDragX)) {
+                                dismissSoftInput()
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                store.switchToRecentLocus()
+                            } else if (dockDragX < -36f) {
+                                dismissSoftInput()
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 store.stepActiveLocus(forward = true)
-                            } else if (dockDrag > 36f) {
+                            } else if (dockDragX > 36f) {
+                                dismissSoftInput()
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 store.stepActiveLocus(forward = false)
                             }
-                            dockDrag = 0f
+                            dockDragX = 0f
+                            dockDragY = 0f
                         },
                     )
                 },
@@ -246,6 +288,7 @@ fun BottomActionBar(
                                 sbShape,
                             )
                             .clickable {
+                            dismissSoftInput()
                             if (sbOpen) {
                                 store.setSidebarOpen(false)
                             } else {
@@ -279,6 +322,7 @@ fun BottomActionBar(
                 }
 
                 // 3. `1/3` Locus / Overview / MRU Switcher Pill
+                // NO onDoubleClick — eliminates Android's 300ms double-tap wait so Overview opens at 0ms!
                 val ovShape = RoundedCornerShape(8.dp)
                 val locusBadge = "${snapshot.activeLocus + 1}/${snapshot.loci.size.coerceAtLeast(1)}"
                 Box(
@@ -292,12 +336,12 @@ fun BottomActionBar(
                             ovShape,
                         )
                         .combinedClickable(
-                            onClick = { store.toggleOverview() },
-                            onDoubleClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                store.switchToRecentLocus()
+                            onClick = {
+                                dismissSoftInput()
+                                store.toggleOverview()
                             },
                             onLongClick = {
+                                dismissSoftInput()
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 onOpenMruSwitcher()
                             },
@@ -329,9 +373,11 @@ fun BottomActionBar(
                         )
                         .combinedClickable(
                             onClick = {
+                                dismissSoftInput()
                                 store.setOverlay(if (snapshot.overlay == "Launcher") "None" else "Launcher")
                             },
                             onLongClick = {
+                                dismissSoftInput()
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 store.setOverlay(if (snapshot.overlay == "Help") "None" else "Help")
                             },

@@ -32,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -217,7 +218,7 @@ private fun OverviewLocusTile(
                 onLongClick = onRelocate,
             ),
     ) {
-        // Live GPU-scaled Locus stage pinned strictly to top-left (zero reflow, zero centering offset!)
+        // Live GPU-scaled Locus stage pinned strictly to top-left (zero reflow, cached offscreen layer!)
         Box(
             modifier = Modifier
                 .wrapContentSize(align = Alignment.TopStart, unbounded = true)
@@ -226,6 +227,7 @@ private fun OverviewLocusTile(
                     scaleX = scale
                     scaleY = scale
                     transformOrigin = TransformOrigin(0f, 0f)
+                    compositingStrategy = CompositingStrategy.Offscreen
                 },
         ) {
             LocusLiveStage(

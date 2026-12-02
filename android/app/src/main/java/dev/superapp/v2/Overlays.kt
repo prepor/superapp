@@ -459,10 +459,10 @@ private fun SystemHelpSheet(
                     "Cover (1×4u)" to "Swipe left/right between parent & child panels; tap row to open",
                     "Inner (2×4u)" to "Focused + Preview sit 4u | 4u across the fold; Sidebar pushes right-to-left",
                     "Multi-select" to "Long-press any row (3dp ink rail, no checkboxes); tap rows to toggle",
-                    "Quick Locus" to "Double-tap 1/3 for instant recent Locus; swipe right dock for siblings",
+                    "Quick Locus" to "Swipe up on 1/3 for instant recent Locus; swipe right dock for siblings",
                     "MRU Preview" to "Long-press 1/3 for live-preview Locus switcher (Ctrl+Tab twin)",
                     "Sidebar" to "Tap right-edge ‹ pill or bottom sidebar chip; tap vertical dots to switch chains",
-                    "Overview" to "Tap 1/3 for live-panel grid; hold any Locus tile to relocate panels",
+                    "Overview" to "Tap 1/3 (instant) for live-panel grid; hold any Locus tile to relocate panels",
                 )
                 Column(
                     modifier = Modifier

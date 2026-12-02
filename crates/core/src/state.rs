@@ -700,6 +700,7 @@ impl ShellState {
     // -------------------------------------------------------------------------
 
     pub fn switch_locus_index(&mut self, index: usize) {
+        self.blur_all_list_filters(None);
         if index < self.loci.len() && index != self.active_locus {
             self.active_locus = index;
             self.touch_active_locus_mru();
@@ -742,6 +743,7 @@ impl ShellState {
     }
 
     pub fn toggle_overview(&mut self) {
+        self.blur_all_list_filters(None);
         self.overview_open = !self.overview_open;
         if self.overview_open {
             self.overlay = OverlayMode::None;
@@ -828,10 +830,33 @@ impl ShellState {
         }
     }
 
+    pub fn blur_all_list_filters(&mut self, except: Option<PanelId>) {
+        for (&pid, panel) in &mut self.panels {
+            if Some(pid) != except
+                && let Some(ls) = panel.list_state_mut()
+                && ls.filter_focused
+            {
+                ls.blur_filter();
+            }
+        }
+    }
+
+    pub fn blur_list_filter(&mut self, panel_id: PanelId) -> bool {
+        if let Some(p) = self.panels.get_mut(&panel_id)
+            && let Some(ls) = p.list_state_mut()
+            && ls.filter_focused
+        {
+            ls.blur_filter();
+            return true;
+        }
+        false
+    }
+
     pub fn focus_panel(&mut self, panel_id: PanelId) {
         let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
             return;
         };
+        self.blur_all_list_filters(Some(panel_id));
         self.active_locus = l_idx;
         let locus = &mut self.loci[l_idx];
         match side {
@@ -1076,12 +1101,12 @@ impl ShellState {
     }
 
     pub fn set_list_filter_text(&mut self, panel_id: PanelId, text: String) {
+        self.blur_all_list_filters(Some(panel_id));
         if let Some(p) = self.panels.get_mut(&panel_id)
             && let Some(ls) = p.list_state_mut()
         {
-            ls.filter_text = text;
+            ls.set_filter(text);
             ls.filter_focused = true;
-            ls.autocomplete_selected = 0;
         }
     }
 
@@ -1090,6 +1115,7 @@ impl ShellState {
             && let Some(ls) = p.list_state_mut()
         {
             ls.clear_filter();
+            ls.blur_filter();
         }
     }
 
@@ -1166,6 +1192,7 @@ impl ShellState {
         cmd_toggle: bool,
         open_focused: bool,
     ) {
+        self.blur_all_list_filters(None);
         self.focus_panel(panel_id);
         let in_sidebar = self.is_focus_in_sidebar();
         let target = {
