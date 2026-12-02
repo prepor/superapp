@@ -1,17 +1,22 @@
 //! Top-level Superapp v2 Shell State.
 //!
-//! Coordinates Loci, linear Hierarchies, Sidebar shelf, Preview, Shared Footer
-//! actions, Notifications, Global Records, Launcher (including move-existing-to-sidebar),
-//! Overview drag-and-drop operations, Panel Context provenance, Local Undo dispatch,
-//! and Dedicated Navigational History.
+//! Coordinates:
+//! - Loci (Main linear hierarchy + right 1/3 Sidebar list of live linear hierarchies)
+//! - Sidebar in-place child opening, left/right indicators, and hierarchy switcher
+//! - Non-fighting horizontal scroll + focus/preview visibility guarantees
+//! - Smooth zoom-out Overview state + Drag-and-Drop relocation
+//! - Shared Footer (Focused Actions + Preview Actions + Global Records + Notifications)
+//! - Isolated Effects log (zero direct OS side effects in core!)
+//! - Dedicated Navigational History & Panel-Local Undo dispatch
 
 use std::collections::HashMap;
 
 use crate::apps::{ActionEffect, DemoStore, LaunchTemplate, PanelInstance, launch_catalog};
+use crate::effects::{Effect, EffectLog};
 use crate::hierarchy::{Hierarchy, HierarchyId};
 use crate::history::{NavEventKind, NavHistory};
 use crate::layout::{LayoutConfig, StageLayout, compute_stage_layout};
-use crate::locus::{Locus, LocusId};
+use crate::locus::{FocusRegion, Locus, LocusId};
 use crate::panel::{
     ChildRef, PanelAction, PanelContext, PanelId, PanelKey, PanelRef, PanelView, PanelWidth,
 };
@@ -21,7 +26,6 @@ use crate::ui::{NavTarget, Tone};
 pub enum OverlayMode {
     None,
     Launcher,
-    Overview,
     History,
     ContextInspector,
 }
@@ -43,6 +47,7 @@ pub struct GlobalRecord {
 #[derive(Clone, Debug)]
 pub struct FooterSnapshot {
     pub focused_title: String,
+    pub focused_in_sidebar: bool,
     pub focused_actions: Vec<PanelAction>,
     pub preview_title: Option<String>,
     pub preview_actions: Vec<PanelAction>,
@@ -50,15 +55,36 @@ pub struct FooterSnapshot {
     pub notification: Option<Notification>,
 }
 
-/// Information about an existing open panel matched in the Launcher.
+#[derive(Clone, Debug)]
+pub struct SidebarHierarchyTab {
+    pub id: HierarchyId,
+    pub index: usize,
+    pub label: String,
+    pub depth: usize,
+    pub is_active: bool,
+}
+
+/// Complete state needed to render the live right 1/3 Sidebar:
+/// the active panel itself, left/right parent-child indicators, and hierarchy switcher.
+#[derive(Clone, Debug)]
+pub struct SidebarViewInfo {
+    pub active_panel: PanelId,
+    pub active_hierarchy_id: HierarchyId,
+    pub is_focused: bool,
+    pub left_parent: Option<(PanelId, String)>,
+    pub right_child: Option<(PanelId, String)>,
+    pub depth_index: usize,
+    pub depth_len: usize,
+    pub tabs: Vec<SidebarHierarchyTab>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExistingMatch {
     pub panel_id: PanelId,
     pub locus_id: LocusId,
     pub locus_name: String,
     pub hierarchy_id: HierarchyId,
-    pub is_in_current_locus: bool,
-    pub is_active_hierarchy: bool,
+    pub in_sidebar: bool,
     pub descendant_count: usize,
 }
 
@@ -68,16 +94,20 @@ pub struct LauncherItem {
     pub existing: Option<ExistingMatch>,
 }
 
-/// Target for Overview drag-and-drop operations.
+/// Target for zoom-out Overview drag-and-drop and structural panel moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropDestination {
-    /// Move panel (+ child chain) into this Locus's sidebar as a new hierarchy.
+    /// Move panel (+ children, losing parent) into this Locus's right 1/3 Sidebar.
     LocusSidebar(LocusId),
-    /// Move panel (+ child chain) into this Locus and activate it immediately.
-    LocusActive(LocusId),
-    /// Extract panel (+ child chain) into a brand-new Locus.
+    /// Move panel (+ children, losing parent) to become this Locus's Main hierarchy
+    /// (shelving the prior Main hierarchy into its Sidebar).
+    LocusMain(LocusId),
+    /// Extract panel (+ children, losing parent) into a brand-new Locus.
     NewLocus,
 }
+
+/// Where a panel lives: `(locus_idx, sidebar_idx_or_none_for_main, panel_idx)`.
+pub type PanelLocation = (usize, Option<usize>, usize);
 
 pub struct ShellState {
     pub store: DemoStore,
@@ -85,11 +115,13 @@ pub struct ShellState {
     pub loci: Vec<Locus>,
     pub active_locus: usize,
     pub history: NavHistory,
+    /// Zoom-out Overview mode (rendered via smooth spring zoom, NOT a popup modal).
+    pub overview_open: bool,
     pub overlay: OverlayMode,
     pub launcher_query: String,
     pub launcher_selected: usize,
     pub notifications: Vec<Notification>,
-    pub dark_mode: bool,
+    pub effects: EffectLog,
     next_panel_id: u64,
     next_hierarchy_id: u64,
     next_locus_id: u64,
@@ -103,7 +135,6 @@ impl Default for ShellState {
 }
 
 impl ShellState {
-    /// Boots the prototype with 3 well-structured Loci demonstrating every v2 concept.
     pub fn demo() -> Self {
         let mut s = Self {
             store: DemoStore::seeded(),
@@ -111,53 +142,60 @@ impl ShellState {
             loci: Vec::new(),
             active_locus: 0,
             history: NavHistory::new(),
+            overview_open: false,
             overlay: OverlayMode::None,
             launcher_query: String::new(),
             launcher_selected: 0,
             notifications: Vec::new(),
-            dark_mode: false,
+            effects: EffectLog::default(),
             next_panel_id: 1,
             next_hierarchy_id: 1,
             next_locus_id: 1,
             next_notif_id: 1,
         };
 
-        // --- Locus 1: Comms (active on boot, Inbox + Preview Thread + 2 sidebar chains) ---
+        // --- Locus 1: comms ---
+        // Main: Inbox (5u) -> Thread (6u, preview)
+        // Sidebar: [Contacts -> Elena (shows left/right indicator!), Draft]
         let p_inbox = s.spawn_panel(PanelKey::new("mail.inbox", "primary"));
         let p_thr1 = s.spawn_panel(PanelKey::new("mail.thread", "thr-101"));
         let mut h_inbox = Hierarchy::new(s.alloc_hierarchy_id(), p_inbox);
-        h_inbox.open_child(p_inbox, p_thr1, true); // Thread open in Preview!
+        h_inbox.open_child(p_inbox, p_thr1, true);
 
         let p_contacts = s.spawn_panel(PanelKey::new("contacts.list", "all"));
         let p_elena = s.spawn_panel(PanelKey::new("contacts.card", "ct-elena"));
         let mut h_contacts = Hierarchy::new(s.alloc_hierarchy_id(), p_contacts);
-        h_contacts.open_child(p_contacts, p_elena, false);
+        h_contacts.open_child(p_contacts, p_elena, false); // Focused on Elena so left indicator shows Contacts!
 
         let p_draft = s.spawn_panel(PanelKey::new("mail.draft", "thr-101"));
         let h_draft = Hierarchy::new(s.alloc_hierarchy_id(), p_draft);
 
-        let mut l_comms = Locus::new(s.alloc_locus_id(), "Comms", Tone::Primary, h_inbox);
-        l_comms.push_sidebar_hierarchy(h_contacts, false);
+        let mut l_comms = Locus::new(s.alloc_locus_id(), "comms", h_inbox);
+        l_comms.push_sidebar_hierarchy(h_contacts, true);
         l_comms.push_sidebar_hierarchy(h_draft, false);
         l_comms.sidebar_open = false;
 
-        // --- Locus 2: Notes & Spec (Notes Index -> Manifesto Editor -> Backlinks + Roadmap in sidebar) ---
+        // --- Locus 2: notes & spec ---
+        // Main: Notes Index (4u) -> Manifesto Editor (7u) -> Backlinks (4u, preview) [3 panels -> horizontal scroll!]
+        // Sidebar: [Roadmap -> Milestone]
         let p_notes = s.spawn_panel(PanelKey::new("notes.index", "all"));
         let p_manifesto = s.spawn_panel(PanelKey::new("notes.doc", "note-manifesto"));
         let p_backlinks = s.spawn_panel(PanelKey::new("notes.backlinks", "note-manifesto"));
         let mut h_notes = Hierarchy::new(s.alloc_hierarchy_id(), p_notes);
         h_notes.open_child(p_notes, p_manifesto, false);
-        h_notes.open_child(p_manifesto, p_backlinks, true); // Manifesto focused, Backlinks in preview
+        h_notes.open_child(p_manifesto, p_backlinks, true);
 
         let p_roadmap = s.spawn_panel(PanelKey::new("tasks.roadmap", "v2"));
         let p_ms = s.spawn_panel(PanelKey::new("tasks.milestone", "ms-proto"));
         let mut h_roadmap = Hierarchy::new(s.alloc_hierarchy_id(), p_roadmap);
         h_roadmap.open_child(p_roadmap, p_ms, false);
 
-        let mut l_notes = Locus::new(s.alloc_locus_id(), "Notes & Spec", Tone::Positive, h_notes);
-        l_notes.push_sidebar_hierarchy(h_roadmap, false);
+        let mut l_notes = Locus::new(s.alloc_locus_id(), "notes & spec", h_notes);
+        l_notes.push_sidebar_hierarchy(h_roadmap, true);
 
-        // --- Locus 3: Workspace & Data (Files Browser -> Crates Dir + SQL & Agents in sidebar) ---
+        // --- Locus 3: files & data ---
+        // Main: Files (/superapp) (5u) -> crates/ (5u, preview)
+        // Sidebar: [SQL Tables -> mail_threads, Agents -> Layout Audit]
         let p_files = s.spawn_panel(PanelKey::new("files.dir", "/superapp"));
         let p_crates = s.spawn_panel(PanelKey::new("files.dir", "/superapp/crates"));
         let mut h_files = Hierarchy::new(s.alloc_hierarchy_id(), p_files);
@@ -165,18 +203,16 @@ impl ShellState {
 
         let p_tables = s.spawn_panel(PanelKey::new("sql.tables", "local"));
         let p_query = s.spawn_panel(PanelKey::new("sql.query", "mail_threads"));
-        let p_row = s.spawn_panel(PanelKey::new("sql.row", "mail_threads:0"));
         let mut h_sql = Hierarchy::new(s.alloc_hierarchy_id(), p_tables);
         h_sql.open_child(p_tables, p_query, false);
-        h_sql.open_child(p_query, p_row, true);
 
         let p_agents = s.spawn_panel(PanelKey::new("agent.sessions", "all"));
         let p_ag1 = s.spawn_panel(PanelKey::new("agent.session", "ag-layout"));
         let mut h_agents = Hierarchy::new(s.alloc_hierarchy_id(), p_agents);
         h_agents.open_child(p_agents, p_ag1, false);
 
-        let mut l_data = Locus::new(s.alloc_locus_id(), "Files & Data", Tone::Preview, h_files);
-        l_data.push_sidebar_hierarchy(h_sql, false);
+        let mut l_data = Locus::new(s.alloc_locus_id(), "files & data", h_files);
+        l_data.push_sidebar_hierarchy(h_sql, true);
         l_data.push_sidebar_hierarchy(h_agents, false);
 
         s.loci = vec![l_comms, l_notes, l_data];
@@ -184,8 +220,8 @@ impl ShellState {
 
         s.record_current_nav(NavEventKind::Boot);
         s.push_notification(
-            "Superapp v2 ready · Cmd+K launch · Cmd+O overview · Cmd+\\ sidebar",
-            Tone::Primary,
+            "⌘K launch · ⌘O overview · ⌘\\ sidebar · / filter · Space mark",
+            Tone::Neutral,
         );
         s
     }
@@ -223,7 +259,7 @@ impl ShellState {
             message: message.into(),
             tone,
         });
-        if self.notifications.len() > 20 {
+        if self.notifications.len() > 24 {
             self.notifications.remove(0);
         }
     }
@@ -240,16 +276,30 @@ impl ShellState {
         &mut self.loci[self.active_locus]
     }
 
-    pub fn active_hierarchy(&self) -> Option<&Hierarchy> {
-        self.current_locus().active()
+    pub fn main_hierarchy(&self) -> &Hierarchy {
+        &self.current_locus().main
+    }
+
+    pub fn focused_hierarchy(&self) -> &Hierarchy {
+        self.current_locus().focused_hierarchy()
+    }
+
+    pub fn is_focus_in_sidebar(&self) -> bool {
+        let l = self.current_locus();
+        l.focus_region == FocusRegion::Sidebar && l.sidebar_open && !l.sidebar.is_empty()
     }
 
     pub fn focused_panel_id(&self) -> Option<PanelId> {
-        self.active_hierarchy().and_then(|h| h.focused_panel())
+        self.focused_hierarchy().focused_panel()
     }
 
+    /// Preview panel only exists in the Main Stage (sidebar displays 1 panel at a time).
     pub fn preview_panel_id(&self) -> Option<PanelId> {
-        self.active_hierarchy().and_then(|h| h.preview_panel())
+        if self.is_focus_in_sidebar() {
+            None
+        } else {
+            self.main_hierarchy().preview_panel()
+        }
     }
 
     pub fn panel_view(&self, id: PanelId) -> Option<PanelView> {
@@ -262,19 +312,51 @@ impl ShellState {
             .unwrap_or_else(|| format!("Panel #{}", id.0))
     }
 
-    pub fn compute_layout(&self, viewport_width: f32) -> StageLayout {
+    /// Information needed to render the live right 1/3 Sidebar.
+    pub fn sidebar_view_info(&self) -> Option<SidebarViewInfo> {
         let locus = self.current_locus();
-        let Some(h) = locus.active() else {
-            return compute_stage_layout(
-                viewport_width,
-                locus.sidebar_open,
-                &[],
-                0,
-                None,
-                locus.camera_x,
-                LayoutConfig::default(),
-            );
-        };
+        if !locus.sidebar_open || locus.sidebar.is_empty() {
+            return None;
+        }
+        let h = locus.active_sidebar_hierarchy()?;
+        let active_panel = h.focused_panel()?;
+        let left_parent = h
+            .parent_of(active_panel)
+            .map(|pid| (pid, self.panel_title(pid)));
+        let right_child = h
+            .child_of(active_panel)
+            .map(|(cid, _)| (cid, self.panel_title(cid)));
+
+        let tabs = locus
+            .sidebar
+            .iter()
+            .enumerate()
+            .map(|(idx, sh)| SidebarHierarchyTab {
+                id: sh.id,
+                index: idx,
+                label: self.panel_title(sh.root()),
+                depth: sh.len(),
+                is_active: idx == locus.active_sidebar,
+            })
+            .collect();
+
+        Some(SidebarViewInfo {
+            active_panel,
+            active_hierarchy_id: h.id,
+            is_focused: locus.focus_region == FocusRegion::Sidebar,
+            left_parent,
+            right_child,
+            depth_index: h.focused_index,
+            depth_len: h.len(),
+            tabs,
+        })
+    }
+
+    /// Computes stage geometry. Pass `ensure_focus_visible = false` during render so
+    /// manual trackpad horizontal scrolling is NEVER snapped back!
+    pub fn compute_layout(&self, viewport_width: f32, ensure_focus_visible: bool) -> StageLayout {
+        let locus = self.current_locus();
+        let h = &locus.main;
         let widths: Vec<PanelWidth> = h
             .panels
             .iter()
@@ -293,27 +375,33 @@ impl ShellState {
             h.focused_index,
             h.preview_index(),
             locus.camera_x,
+            ensure_focus_visible,
             LayoutConfig::default(),
         )
     }
 
-    pub fn sync_camera(&mut self, viewport_width: f32) {
-        let layout = self.compute_layout(viewport_width);
+    /// Snaps / updates `camera_x` minimally so the focused Main panel (and preview)
+    /// are 100% visible on screen. Called ONLY on focus/open/resize/sidebar-toggle.
+    pub fn ensure_focus_visible(&mut self, viewport_width: f32) -> f32 {
+        let layout = self.compute_layout(viewport_width, true);
         self.current_locus_mut().camera_x = layout.camera_x;
+        layout.camera_x
     }
 
-    pub fn scroll_stage_by(&mut self, delta_x: f32, viewport_width: f32) {
-        let layout = self.compute_layout(viewport_width);
+    /// Manual horizontal scroll in Main area — pans freely across `0..=max_scroll`.
+    pub fn scroll_stage_by(&mut self, delta_x: f32, viewport_width: f32) -> f32 {
+        let layout = self.compute_layout(viewport_width, false);
         let next = (self.current_locus().camera_x + delta_x).clamp(0.0, layout.max_scroll);
         self.current_locus_mut().camera_x = next;
+        next
     }
 
     fn record_current_nav(&mut self, kind: NavEventKind) {
         let locus = self.current_locus();
         let locus_id = locus.id;
         let locus_name = locus.name.clone();
-        if let Some(h) = locus.active()
-            && let Some(pid) = h.focused_panel()
+        let h = locus.focused_hierarchy();
+        if let Some(pid) = h.focused_panel()
             && let Some(view) = self.panel_view(pid)
         {
             self.history.record(
@@ -329,7 +417,7 @@ impl ShellState {
     }
 
     // -------------------------------------------------------------------------
-    // Navigation & Focus
+    // Navigation, Sidebar In-Place Hierarchy & Focus
     // -------------------------------------------------------------------------
 
     pub fn switch_locus_index(&mut self, index: usize) {
@@ -337,7 +425,7 @@ impl ShellState {
             self.active_locus = index;
             self.record_current_nav(NavEventKind::SwitchedLocus);
             let name = self.current_locus().name.clone();
-            self.push_notification(format!("Switched to Locus \"{}\"", name), Tone::Primary);
+            self.push_notification(format!("Locus: {}", name), Tone::Neutral);
         }
     }
 
@@ -347,115 +435,229 @@ impl ShellState {
         }
     }
 
+    pub fn toggle_overview(&mut self) {
+        self.overview_open = !self.overview_open;
+        if self.overview_open {
+            self.overlay = OverlayMode::None;
+        }
+    }
+
     pub fn toggle_sidebar(&mut self) {
         let open = {
             let l = self.current_locus_mut();
             l.sidebar_open = !l.sidebar_open;
+            if !l.sidebar_open {
+                l.focus_region = FocusRegion::Main;
+            }
             l.sidebar_open
         };
         self.push_notification(
             if open {
-                "Sidebar opened (right 1/3 · panels adapted)"
+                "Sidebar opened"
             } else {
-                "Sidebar closed (full 12-unit stage)"
+                "Sidebar closed"
             },
             Tone::Neutral,
         );
     }
 
-    pub fn activate_sidebar_hierarchy(&mut self, hierarchy_id: HierarchyId) {
-        if self.current_locus_mut().activate_hierarchy(hierarchy_id) {
-            self.record_current_nav(NavEventKind::SwitchedHierarchy);
-            if let Some(pid) = self.focused_panel_id() {
-                let title = self.panel_title(pid);
-                self.push_notification(format!("Activated chain \"{}\"", title), Tone::Primary);
-            }
+    pub fn toggle_sidebar_focus(&mut self) {
+        let l = self.current_locus_mut();
+        if !l.sidebar_open || l.sidebar.is_empty() {
+            l.focus_region = FocusRegion::Main;
+            return;
         }
+        l.focus_region = match l.focus_region {
+            FocusRegion::Main => FocusRegion::Sidebar,
+            FocusRegion::Sidebar => FocusRegion::Main,
+        };
+        self.record_current_nav(NavEventKind::FocusedPanel);
     }
 
-    pub fn focus_panel(&mut self, panel_id: PanelId) {
-        if let Some(h) = self.current_locus_mut().active_mut()
-            && h.focus_panel(panel_id)
-        {
+    pub fn focus_sidebar(&mut self) {
+        let can = self.current_locus().sidebar_open && !self.current_locus().sidebar.is_empty();
+        if can {
+            self.current_locus_mut().focus_region = FocusRegion::Sidebar;
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
     }
 
+    pub fn activate_sidebar_hierarchy_id(&mut self, id: HierarchyId) {
+        let activated = {
+            let l = self.current_locus_mut();
+            l.sidebar_open = true;
+            if l.activate_sidebar_id(id) {
+                l.focus_region = FocusRegion::Sidebar;
+                true
+            } else {
+                false
+            }
+        };
+        if activated {
+            self.record_current_nav(NavEventKind::SwitchedHierarchy);
+        }
+    }
+
+    pub fn activate_sidebar_index(&mut self, idx: usize) {
+        let activated = {
+            let l = self.current_locus_mut();
+            l.sidebar_open = true;
+            if l.activate_sidebar_index(idx) {
+                l.focus_region = FocusRegion::Sidebar;
+                true
+            } else {
+                false
+            }
+        };
+        if activated {
+            self.record_current_nav(NavEventKind::SwitchedHierarchy);
+        }
+    }
+
+    pub fn cycle_sidebar_hierarchy(&mut self, delta: isize) {
+        if self.current_locus_mut().cycle_sidebar_hierarchy(delta) {
+            self.current_locus_mut().sidebar_open = true;
+            self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.record_current_nav(NavEventKind::SwitchedHierarchy);
+        }
+    }
+
+    pub fn focus_panel(&mut self, panel_id: PanelId) {
+        let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
+            return;
+        };
+        self.active_locus = l_idx;
+        let locus = &mut self.loci[l_idx];
+        match side {
+            None => {
+                locus.focus_region = FocusRegion::Main;
+                locus.main.focus_panel(panel_id);
+            }
+            Some(s_idx) => {
+                locus.sidebar_open = true;
+                locus.active_sidebar = s_idx;
+                locus.focus_region = FocusRegion::Sidebar;
+                locus.sidebar[s_idx].focus_panel(panel_id);
+            }
+        }
+        self.record_current_nav(NavEventKind::FocusedPanel);
+    }
+
     pub fn focus_left(&mut self) {
-        if let Some(h) = self.current_locus_mut().active_mut()
-            && h.focus_left().is_some()
-        {
+        if self.is_focus_in_sidebar() {
+            let stepped = self
+                .current_locus_mut()
+                .active_sidebar_hierarchy_mut()
+                .and_then(|h| h.focus_left())
+                .is_some();
+            if stepped {
+                self.record_current_nav(NavEventKind::FocusedPanel);
+            } else {
+                // At leftmost root of sidebar -> cross back into Main Stage!
+                self.current_locus_mut().focus_region = FocusRegion::Main;
+                self.record_current_nav(NavEventKind::FocusedPanel);
+            }
+            return;
+        }
+        if self.current_locus_mut().main.focus_left().is_some() {
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
     }
 
     pub fn focus_right(&mut self) {
-        let was_preview = self
-            .active_hierarchy()
-            .map(|h| h.preview_active)
-            .unwrap_or(false);
-        if let Some(h) = self.current_locus_mut().active_mut()
-            && h.focus_right().is_some()
-        {
+        if self.is_focus_in_sidebar() {
+            if self
+                .current_locus_mut()
+                .active_sidebar_hierarchy_mut()
+                .and_then(|h| h.focus_right())
+                .is_some()
+            {
+                self.record_current_nav(NavEventKind::FocusedPanel);
+            }
+            return;
+        }
+
+        let was_preview = self.main_hierarchy().preview_active;
+        if self.current_locus_mut().main.focus_right().is_some() {
             self.record_current_nav(if was_preview {
                 NavEventKind::PromotedPreview
             } else {
                 NavEventKind::FocusedPanel
             });
+        } else if self.current_locus().sidebar_open && !self.current_locus().sidebar.is_empty() {
+            // Past rightmost panel of Main -> enter Sidebar!
+            self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.record_current_nav(NavEventKind::FocusedPanel);
         }
     }
 
     pub fn promote_preview(&mut self) -> bool {
-        if let Some(h) = self.current_locus_mut().active_mut()
-            && let Some(pid) = h.promote_preview()
-        {
+        if self.is_focus_in_sidebar() {
+            return false;
+        }
+        if self.current_locus_mut().main.promote_preview().is_some() {
             self.record_current_nav(NavEventKind::PromotedPreview);
-            let title = self.panel_title(pid);
-            self.push_notification(format!("Focused \"{}\"", title), Tone::Primary);
             return true;
         }
         false
     }
 
+    /// Opens a child panel from `parent_id`.
+    /// - If `parent_id` lives in **Main**, opens beside it (either Preview or Focused).
+    /// - If `parent_id` lives in **Sidebar**, opens RIGHT INSIDE THE SAME SIDEBAR
+    ///   (moving focus immediately into the child since Sidebar shows 1 panel at a time!).
     pub fn open_child_from(&mut self, parent_id: PanelId, target: NavTarget, as_preview: bool) {
-        // Avoid respawning if the exact same child key is already open directly to the right.
-        if let Some(h) = self.active_hierarchy()
-            && let Some((existing_child, is_preview)) = h.child_of(parent_id)
-            && let Some(inst) = self.panels.get(&existing_child)
-            && inst.key.kind == target.kind
-            && inst.key.arg == target.arg
-        {
-            if !as_preview && is_preview {
+        let Some((l_idx, side, _)) = self.locate_panel(parent_id) else {
+            return;
+        };
+        let in_sidebar = side.is_some();
+        // Sidebar displays 1 panel at a time -> opening a child inside Sidebar always navigates in-place!
+        let effective_preview = if in_sidebar { false } else { as_preview };
+
+        // Avoid respawning if identical child is already immediately linked.
+        let existing_match = {
+            let h = match side {
+                None => &self.loci[l_idx].main,
+                Some(s_idx) => &self.loci[l_idx].sidebar[s_idx],
+            };
+            h.child_of(parent_id).and_then(|(cid, is_prev)| {
+                let inst = self.panels.get(&cid)?;
+                (inst.key.kind == target.kind && inst.key.arg == target.arg)
+                    .then_some((cid, is_prev))
+            })
+        };
+
+        if let Some((cid, is_prev)) = existing_match {
+            if !effective_preview && is_prev {
                 self.promote_preview();
-            } else if !as_preview {
-                self.focus_panel(existing_child);
+            } else if !effective_preview {
+                self.focus_panel(cid);
             }
             return;
         }
 
         let child_id = self.spawn_panel(PanelKey::new(target.kind, target.arg));
-        let replaced = self
-            .current_locus_mut()
-            .active_mut()
-            .map(|h| h.open_child(parent_id, child_id, as_preview))
-            .unwrap_or_default();
+        let replaced = match side {
+            None => self.loci[l_idx].main.open_child(parent_id, child_id, effective_preview),
+            Some(s_idx) => {
+                self.loci[l_idx].active_sidebar = s_idx;
+                self.loci[l_idx].focus_region = FocusRegion::Sidebar;
+                self.loci[l_idx].sidebar[s_idx].open_child(parent_id, child_id, false)
+            }
+        };
 
         for dead in replaced {
             self.panels.remove(&dead);
         }
 
-        if as_preview {
-            let locus = self.current_locus();
-            let locus_id = locus.id;
-            let locus_name = locus.name.clone();
-            if let Some(h) = locus.active()
-                && let Some(view) = self.panel_view(child_id)
-            {
+        if effective_preview {
+            let locus = &self.loci[l_idx];
+            if let Some(view) = self.panel_view(child_id) {
                 self.history.record(
                     NavEventKind::PreviewedPanel,
-                    locus_id,
-                    locus_name,
-                    h.id,
+                    locus.id,
+                    locus.name.clone(),
+                    locus.main.id,
                     child_id,
                     view.key,
                     view.title,
@@ -467,41 +669,57 @@ impl ShellState {
     }
 
     pub fn close_panel(&mut self, panel_id: PanelId) {
-        let closed_title = self.panel_title(panel_id);
-        let mut closed_ids = Vec::new();
-        let mut removed_hierarchy = false;
-
-        if let Some(h) = self.current_locus_mut().active_mut()
-            && let Some((detached, survives)) = h.close_panel(panel_id)
-        {
-            closed_ids = detached;
-            if !survives {
-                removed_hierarchy = true;
-            }
-        }
-
-        if closed_ids.is_empty() {
+        let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
             return;
-        }
+        };
+        let closed_title = self.panel_title(panel_id);
 
-        for id in closed_ids {
-            self.panels.remove(&id);
-        }
-
-        if removed_hierarchy {
-            let h_id = self.current_locus().active_hierarchy_id();
-            if let Some(h_id) = h_id {
-                self.current_locus_mut().remove_hierarchy(h_id);
+        match side {
+            Some(s_idx) => {
+                let (detached, survives) = match self.loci[l_idx].sidebar[s_idx].close_panel(panel_id) {
+                    Some(pair) => pair,
+                    None => return,
+                };
+                for id in detached {
+                    self.panels.remove(&id);
+                }
+                if !survives {
+                    let hid = self.loci[l_idx].sidebar[s_idx].id;
+                    self.loci[l_idx].remove_sidebar_hierarchy(hid);
+                    if self.loci[l_idx].sidebar.is_empty() {
+                        self.loci[l_idx].sidebar_open = false;
+                        self.loci[l_idx].focus_region = FocusRegion::Main;
+                    }
+                }
             }
-            // If Locus now has no hierarchies, spawn a fresh Inbox or switch Locus.
-            if self.current_locus().hierarchies.is_empty() {
-                if self.loci.len() > 1 {
-                    self.loci.remove(self.active_locus);
-                    self.active_locus = self.active_locus.min(self.loci.len() - 1);
-                } else {
-                    let root = self.spawn_panel(PanelKey::new("mail.inbox", "primary"));
-                    let h = Hierarchy::new(self.alloc_hierarchy_id(), root);
-                    self.current_locus_mut().push_sidebar_hierarchy(h, true);
+            None => {
+                let (detached, survives) = match self.loci[l_idx].main.close_panel(panel_id) {
+                    Some(pair) => pair,
+                    None => return,
+                };
+                for id in detached {
+                    self.panels.remove(&id);
+                }
+                if !survives {
+                    // Promote first sidebar hierarchy if one exists, else switch Locus or respawn root.
+                    if !self.loci[l_idx].sidebar.is_empty() {
+                        let promoted = self.loci[l_idx].sidebar.remove(0);
+                        self.loci[l_idx].main = promoted;
+                        if self.loci[l_idx].active_sidebar >= self.loci[l_idx].sidebar.len() {
+                            self.loci[l_idx].active_sidebar = self.loci[l_idx].sidebar.len().saturating_sub(1);
+                        }
+                        if self.loci[l_idx].sidebar.is_empty() {
+                            self.loci[l_idx].sidebar_open = false;
+                            self.loci[l_idx].focus_region = FocusRegion::Main;
+                        }
+                    } else if self.loci.len() > 1 {
+                        self.loci.remove(l_idx);
+                        self.active_locus = self.active_locus.min(self.loci.len() - 1);
+                    } else {
+                        let root = self.spawn_panel(PanelKey::new("mail.inbox", "primary"));
+                        let hid = self.alloc_hierarchy_id();
+                        self.loci[l_idx].main = Hierarchy::new(hid, root);
+                    }
                 }
             }
         }
@@ -517,7 +735,7 @@ impl ShellState {
     }
 
     // -------------------------------------------------------------------------
-    // Reusable ListView & Item Interaction (Search, Marks, Live Preview)
+    // Reusable ListView & Actions
     // -------------------------------------------------------------------------
 
     pub fn is_focused_filter_active(&self) -> bool {
@@ -620,52 +838,57 @@ impl ShellState {
             .is_some_and(|ls| ls.accept_autocomplete(index, &tags))
     }
 
-    /// Walks cursor up/down (with optional Shift range marking). For any ListView,
-    /// walking rows automatically previews the landing item without leaving focus!
     pub fn move_focused_selection(&mut self, delta: isize, extend_marks: bool) {
         let Some(pid) = self.focused_panel_id() else {
             return;
         };
-        let is_list = self.panels.get(&pid).is_some_and(|p| p.list_state().is_some());
+        let in_sidebar = self.is_focus_in_sidebar();
         let target = {
             let store = &self.store;
             self.panels
                 .get_mut(&pid)
                 .and_then(|p| p.move_selection(delta, extend_marks, store))
         };
-        let has_preview = self
-            .active_hierarchy()
-            .map(|h| h.preview_active)
-            .unwrap_or(false);
-        if let Some(target) = target
-            && (is_list || has_preview)
-        {
+        // In Main stage, walking a list automatically previews the selected item!
+        // In Sidebar (1 panel at a time), walking moves cursor without replacing the list;
+        // pressing Enter or clicking opens the child in-place inside the sidebar.
+        if !in_sidebar && let Some(target) = target {
             self.open_child_from(pid, target, true);
         }
     }
 
-    /// Click/tap on a reusable ListView row: selects cursor and previews (single click)
-    /// or opens focused (double click); Shift+click extends multi-selection marks.
     pub fn click_listview_row(
         &mut self,
         panel_id: PanelId,
         row_key: &str,
         shift_range: bool,
+        cmd_toggle: bool,
         open_focused: bool,
     ) {
         self.focus_panel(panel_id);
+        let in_sidebar = self.is_focus_in_sidebar();
         let target = {
             let store = &self.store;
             self.panels
                 .get_mut(&panel_id)
-                .and_then(|p| p.select_list_key(row_key, shift_range, store))
+                .and_then(|p| p.select_list_key(row_key, shift_range, cmd_toggle, store))
         };
+        if cmd_toggle || shift_range {
+            return;
+        }
         if let Some(target) = target {
-            self.open_child_from(panel_id, target, !open_focused);
+            if in_sidebar {
+                // Inside sidebar: clicking a row opens child directly in the same sidebar!
+                self.open_child_from(panel_id, target, false);
+            } else {
+                self.open_child_from(panel_id, target, !open_focused);
+            }
+        } else if open_focused {
+            // Checkable task list: double click toggles task
+            self.run_panel_action(panel_id, "milestone.toggle_task");
         }
     }
 
-    /// Toggle multi-selection mark on a specific ListView row (gutter tap / checkbox click).
     pub fn toggle_listview_mark_key(&mut self, panel_id: PanelId, row_key: &str) {
         self.focus_panel(panel_id);
         if let Some(p) = self.panels.get_mut(&panel_id)
@@ -675,59 +898,54 @@ impl ShellState {
             let total = ls.marked_count();
             self.push_notification(
                 if added {
-                    format!("Marked item ({} selected)", total)
+                    format!("Marked ({})", total)
                 } else {
-                    format!("Unmarked item ({} selected)", total)
+                    format!("Unmarked ({})", total)
                 },
-                Tone::Positive,
+                Tone::Neutral,
             );
         }
     }
 
-    /// Spacebar in a ListView toggles multi-selection mark on the cursor row.
-    /// In a Checklist panel, Space toggles task completion.
+    /// Spacebar: toggles mark on cursor row (marks if unmarked, UNMARKS if already marked!).
     pub fn trigger_space_action(&mut self) {
         let Some(pid) = self.focused_panel_id() else {
             return;
         };
-        if let Some((rows, tags)) = self.panels.get(&pid).and_then(|p| p.list_source(&self.store)) {
-            let outcome = self
-                .panels
-                .get_mut(&pid)
-                .and_then(|p| p.list_state_mut())
-                .and_then(|ls| {
-                    let (_, added) = ls.toggle_mark_cursor(&rows, &tags)?;
-                    Some((added, ls.marked_count()))
-                });
-            if let Some((added, total)) = outcome {
-                self.push_notification(
-                    if added {
-                        format!("Marked row ({} selected · batch actions in footer)", total)
-                    } else if total > 0 {
-                        format!("Unmarked row ({} remaining)", total)
-                    } else {
-                        "Cleared last mark".into()
-                    },
-                    Tone::Positive,
-                );
-            }
-            return;
+        if let Some((rows, tags)) = self.panels.get(&pid).and_then(|p| p.list_source(&self.store))
+            && let Some(ls) = self.panels.get_mut(&pid).and_then(|p| p.list_state_mut())
+            && let Some((_, added)) = ls.toggle_mark_cursor(&rows, &tags)
+        {
+            let total = ls.marked_count();
+            self.push_notification(
+                if added {
+                    format!("Marked ({})", total)
+                } else if total > 0 {
+                    format!("Unmarked ({} left)", total)
+                } else {
+                    "Cleared marks".into()
+                },
+                Tone::Neutral,
+            );
         }
-        // Fallback for Checklist / non-ListView panels
-        self.run_panel_action(pid, "milestone.toggle_task");
     }
 
-    pub fn mark_all_in_focused_list(&mut self) -> bool {
+    /// `Cmd+A` in a ListView: toggles mark-all / deselect-all on matching rows!
+    pub fn toggle_mark_all_in_focused_list(&mut self) -> bool {
         let Some(pid) = self.focused_panel_id() else {
             return false;
         };
         if let Some((rows, tags)) = self.panels.get(&pid).and_then(|p| p.list_source(&self.store))
             && let Some(ls) = self.panels.get_mut(&pid).and_then(|p| p.list_state_mut())
         {
-            let count = ls.mark_all_matching(&rows, &tags);
+            let (all_on, count) = ls.toggle_mark_all_matching(&rows, &tags);
             self.push_notification(
-                format!("Marked all {} matching row(s)", count),
-                Tone::Positive,
+                if all_on {
+                    format!("Marked all ({})", count)
+                } else {
+                    "Deselected all".into()
+                },
+                Tone::Neutral,
             );
             return true;
         }
@@ -748,19 +966,6 @@ impl ShellState {
         false
     }
 
-    pub fn click_list_row(&mut self, panel_id: PanelId, row_index: usize, open_focused: bool) {
-        self.focus_panel(panel_id);
-        let target = {
-            let store = &self.store;
-            self.panels
-                .get_mut(&panel_id)
-                .and_then(|p| p.select_non_list_row(row_index, store))
-        };
-        if let Some(target) = target {
-            self.open_child_from(panel_id, target, !open_focused);
-        }
-    }
-
     pub fn trigger_primary_open(&mut self) {
         if self.promote_preview() {
             return;
@@ -774,17 +979,24 @@ impl ShellState {
             .and_then(|p| p.current_selection_target(&self.store));
         if let Some(target) = target {
             self.open_child_from(pid, target, false);
+        } else {
+            // Checkable task list: Enter toggles completion
+            self.run_panel_action(pid, "milestone.toggle_task");
         }
     }
 
     pub fn run_panel_action(&mut self, panel_id: PanelId, action_id: &str) {
-        let effect = if let Some(panel) = self.panels.get_mut(&panel_id) {
+        let outcome = if let Some(panel) = self.panels.get_mut(&panel_id) {
             panel.execute_action(action_id, &mut self.store)
         } else {
-            ActionEffect::None
+            return;
         };
 
-        match effect {
+        for eff in outcome.emitted {
+            self.effects.push(eff);
+        }
+
+        match outcome.effect_action {
             ActionEffect::None => {}
             ActionEffect::Notify(msg, tone) => self.push_notification(msg, tone),
             ActionEffect::OpenChild { target, preview } => {
@@ -828,17 +1040,16 @@ impl ShellState {
     }
 
     // -------------------------------------------------------------------------
-    // Panel-Local Undo / Redo (Cmd+Z / Cmd+Shift+Z)
+    // Local Panel Undo / Redo & Isolated Clipboard Effects
     // -------------------------------------------------------------------------
 
     pub fn dispatch_local_undo(&mut self) {
         let Some(fid) = self.focused_panel_id() else {
             return;
         };
-        let res = self.panels.get_mut(&fid).map(|p| p.local_undo());
-        match res {
-            Some(Ok(msg)) => self.push_notification(msg, Tone::Primary),
-            Some(Err(msg)) => self.push_notification(msg, Tone::Warning),
+        match self.panels.get_mut(&fid).map(|p| p.local_undo()) {
+            Some(Ok(msg)) => self.push_notification(msg, Tone::Neutral),
+            Some(Err(msg)) => self.push_notification(msg, Tone::Alert),
             None => {}
         }
     }
@@ -847,10 +1058,9 @@ impl ShellState {
         let Some(fid) = self.focused_panel_id() else {
             return;
         };
-        let res = self.panels.get_mut(&fid).map(|p| p.local_redo());
-        match res {
-            Some(Ok(msg)) => self.push_notification(msg, Tone::Primary),
-            Some(Err(msg)) => self.push_notification(msg, Tone::Warning),
+        match self.panels.get_mut(&fid).map(|p| p.local_redo()) {
+            Some(Ok(msg)) => self.push_notification(msg, Tone::Neutral),
+            Some(Err(msg)) => self.push_notification(msg, Tone::Alert),
             None => {}
         }
     }
@@ -863,43 +1073,77 @@ impl ShellState {
         }
     }
 
+    pub fn copy_focused_context_effect(&mut self) {
+        if let Some(ctx) = self.focused_context() {
+            let md = ctx.to_markdown();
+            self.effects.push(Effect::CopyToClipboard {
+                label: format!("Context: {}", ctx.title),
+                text: md,
+            });
+            self.push_notification(format!("Copied Context: {}", ctx.title), Tone::Neutral);
+        }
+    }
+
+    pub fn emit_copy_text(&mut self, text: String) {
+        let len = text.chars().count();
+        self.effects.push(Effect::CopyToClipboard {
+            label: format!("{} chars", len),
+            text,
+        });
+        self.push_notification(format!("Copied {} chars", len), Tone::Neutral);
+    }
+
     // -------------------------------------------------------------------------
-    // Extract & Move Operations (Sidebar, New Locus, Overview DnD)
+    // Structural Moves (Sidebar, Main, New Locus, Overview DnD)
     // -------------------------------------------------------------------------
 
-    /// Locates a panel across all Loci and hierarchies.
-    pub fn locate_panel(&self, panel_id: PanelId) -> Option<(usize, usize, usize)> {
+    pub fn locate_panel(&self, panel_id: PanelId) -> Option<PanelLocation> {
         for (l_idx, locus) in self.loci.iter().enumerate() {
-            if let Some((h_idx, p_idx)) = locus.find_panel(panel_id) {
-                return Some((l_idx, h_idx, p_idx));
+            if let Some((side, p_idx)) = locus.find_panel(panel_id) {
+                return Some((l_idx, side, p_idx));
             }
         }
         None
     }
 
-    /// Detaches `panel_id` along with its entire child chain from wherever it lives,
-    /// severing its parent link cleanly.
     fn detach_panel_subtree(&mut self, panel_id: PanelId) -> Option<Vec<PanelId>> {
-        let (l_idx, h_idx, _) = self.locate_panel(panel_id)?;
-        let (chain, survives) = self.loci[l_idx].hierarchies[h_idx].detach_subtree(panel_id)?;
-        if !survives {
-            let h_id = self.loci[l_idx].hierarchies[h_idx].id;
-            self.loci[l_idx].remove_hierarchy(h_id);
-        }
-        // Clean up an empty non-only Locus if we moved its very last hierarchy away.
-        if self.loci[l_idx].hierarchies.is_empty() && self.loci.len() > 1 {
-            self.loci.remove(l_idx);
-            if self.active_locus >= self.loci.len() {
-                self.active_locus = self.loci.len() - 1;
-            } else if l_idx < self.active_locus {
-                self.active_locus -= 1;
+        let (l_idx, side, _) = self.locate_panel(panel_id)?;
+        match side {
+            Some(s_idx) => {
+                let (chain, survives) = self.loci[l_idx].sidebar[s_idx].detach_subtree(panel_id)?;
+                if !survives {
+                    let hid = self.loci[l_idx].sidebar[s_idx].id;
+                    self.loci[l_idx].remove_sidebar_hierarchy(hid);
+                }
+                Some(chain)
+            }
+            None => {
+                let (chain, survives) = self.loci[l_idx].main.detach_subtree(panel_id)?;
+                if !survives {
+                    if !self.loci[l_idx].sidebar.is_empty() {
+                        let promoted = self.loci[l_idx].sidebar.remove(0);
+                        self.loci[l_idx].main = promoted;
+                        if self.loci[l_idx].active_sidebar >= self.loci[l_idx].sidebar.len() {
+                            self.loci[l_idx].active_sidebar = self.loci[l_idx].sidebar.len().saturating_sub(1);
+                        }
+                    } else if self.loci.len() > 1 {
+                        self.loci.remove(l_idx);
+                        if self.active_locus >= self.loci.len() {
+                            self.active_locus = self.loci.len() - 1;
+                        } else if l_idx < self.active_locus {
+                            self.active_locus -= 1;
+                        }
+                    } else {
+                        let root = self.spawn_panel(PanelKey::new("mail.inbox", "primary"));
+                        let hid = self.alloc_hierarchy_id();
+                        self.loci[l_idx].main = Hierarchy::new(hid, root);
+                    }
+                }
+                Some(chain)
             }
         }
-        Some(chain)
     }
 
-    /// Moves any existing panel (+ its child hierarchy, losing its parent link) to a
-    /// target Locus's sidebar, active stage, or extracts it into a brand-new Locus.
     pub fn relocate_panel(&mut self, panel_id: PanelId, dest: DropDestination) -> bool {
         let title = self.panel_title(panel_id);
         let Some(chain) = self.detach_panel_subtree(panel_id) else {
@@ -910,9 +1154,8 @@ impl ShellState {
         let Some(new_hierarchy) = Hierarchy::from_chain(new_h_id, chain) else {
             return false;
         };
-
         let suffix = if child_count > 0 {
-            format!(" (+{} child{})", child_count, if child_count == 1 { "" } else { "ren" })
+            format!(" (+{})", child_count)
         } else {
             String::new()
         };
@@ -920,29 +1163,30 @@ impl ShellState {
         match dest {
             DropDestination::LocusSidebar(target_locus_id) => {
                 if let Some(l_idx) = self.loci.iter().position(|l| l.id == target_locus_id) {
-                    let make_active = self.loci[l_idx].hierarchies.is_empty();
-                    self.loci[l_idx].push_sidebar_hierarchy(new_hierarchy, make_active);
+                    self.loci[l_idx].push_sidebar_hierarchy(new_hierarchy, true);
                     self.loci[l_idx].sidebar_open = true;
                     let lname = self.loci[l_idx].name.clone();
                     self.record_current_nav(NavEventKind::MovedToSidebar);
                     self.push_notification(
                         format!("Moved \"{}\"{} to {} sidebar", title, suffix, lname),
-                        Tone::Preview,
+                        Tone::Neutral,
                     );
                     true
                 } else {
                     false
                 }
             }
-            DropDestination::LocusActive(target_locus_id) => {
+            DropDestination::LocusMain(target_locus_id) => {
                 if let Some(l_idx) = self.loci.iter().position(|l| l.id == target_locus_id) {
-                    self.loci[l_idx].push_sidebar_hierarchy(new_hierarchy, true);
+                    let old_main = std::mem::replace(&mut self.loci[l_idx].main, new_hierarchy);
+                    self.loci[l_idx].push_sidebar_hierarchy(old_main, false);
+                    self.loci[l_idx].focus_region = FocusRegion::Main;
                     self.active_locus = l_idx;
                     let lname = self.loci[l_idx].name.clone();
                     self.record_current_nav(NavEventKind::SwitchedHierarchy);
                     self.push_notification(
-                        format!("Activated \"{}\"{} in {}", title, suffix, lname),
-                        Tone::Primary,
+                        format!("Moved \"{}\"{} to {} main", title, suffix, lname),
+                        Tone::Neutral,
                     );
                     true
                 } else {
@@ -951,16 +1195,14 @@ impl ShellState {
             }
             DropDestination::NewLocus => {
                 let lid = self.alloc_locus_id();
-                let tones = [Tone::Primary, Tone::Positive, Tone::Preview];
-                let accent = tones[self.loci.len() % tones.len()];
-                let locus_name = title.clone();
-                let locus = Locus::new(lid, locus_name.clone(), accent, new_hierarchy);
+                let locus_name = title.to_lowercase();
+                let locus = Locus::new(lid, locus_name.clone(), new_hierarchy);
                 self.loci.push(locus);
                 self.active_locus = self.loci.len() - 1;
                 self.record_current_nav(NavEventKind::ExtractedToLocus);
                 self.push_notification(
-                    format!("Extracted \"{}\"{} into new Locus", locus_name, suffix),
-                    Tone::Positive,
+                    format!("Extracted \"{}\"{} to new Locus", locus_name, suffix),
+                    Tone::Neutral,
                 );
                 true
             }
@@ -982,8 +1224,6 @@ impl ShellState {
 
     pub fn launcher_results(&self) -> Vec<LauncherItem> {
         let q = self.launcher_query.trim().to_lowercase();
-        let current_locus_id = self.current_locus().id;
-
         launch_catalog(&self.store)
             .into_iter()
             .filter(|tpl| {
@@ -996,15 +1236,15 @@ impl ShellState {
                     || tpl.key.display().to_lowercase().contains(&q)
             })
             .map(|template| {
-                let existing = self.find_existing_by_key(&template.key, current_locus_id);
+                let existing = self.find_existing_by_key(&template.key);
                 LauncherItem { template, existing }
             })
             .collect()
     }
 
-    fn find_existing_by_key(&self, key: &PanelKey, current_locus_id: LocusId) -> Option<ExistingMatch> {
+    fn find_existing_by_key(&self, key: &PanelKey) -> Option<ExistingMatch> {
         for locus in &self.loci {
-            for (h_idx, h) in locus.hierarchies.iter().enumerate() {
+            for (is_main, h) in locus.all_hierarchies() {
                 for (p_idx, &pid) in h.panels.iter().enumerate() {
                     if let Some(inst) = self.panels.get(&pid)
                         && inst.key == *key
@@ -1014,8 +1254,7 @@ impl ShellState {
                             locus_id: locus.id,
                             locus_name: locus.name.clone(),
                             hierarchy_id: h.id,
-                            is_in_current_locus: locus.id == current_locus_id,
-                            is_active_hierarchy: h_idx == locus.active_hierarchy,
+                            in_sidebar: !is_main,
                             descendant_count: h.panels.len().saturating_sub(p_idx + 1),
                         });
                     }
@@ -1025,61 +1264,45 @@ impl ShellState {
         None
     }
 
-    /// Launches a panel into the current Locus's sidebar (optionally activating it).
-    pub fn launch_into_sidebar(&mut self, key: PanelKey, activate: bool) {
+    pub fn launch_into_sidebar(&mut self, key: PanelKey, focus_sidebar: bool) {
         let pid = self.spawn_panel(key);
         let title = self.panel_title(pid);
         let h_id = self.alloc_hierarchy_id();
         let h = Hierarchy::new(h_id, pid);
         let locus = self.current_locus_mut();
-        locus.push_sidebar_hierarchy(h, activate);
+        locus.push_sidebar_hierarchy(h, true);
         locus.sidebar_open = true;
+        if focus_sidebar {
+            locus.focus_region = FocusRegion::Sidebar;
+        }
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.record_current_nav(NavEventKind::OpenedPanel);
-        self.push_notification(
-            if activate {
-                format!("Opened \"{}\" in current Locus", title)
-            } else {
-                format!("Opened \"{}\" in sidebar", title)
-            },
-            Tone::Primary,
-        );
+        self.push_notification(format!("Opened \"{}\" in sidebar", title), Tone::Neutral);
     }
 
-    /// Launches a panel into a brand-new Locus.
     pub fn launch_into_new_locus(&mut self, key: PanelKey) {
         let pid = self.spawn_panel(key);
         let title = self.panel_title(pid);
         let h_id = self.alloc_hierarchy_id();
         let l_id = self.alloc_locus_id();
-        let tones = [Tone::Primary, Tone::Positive, Tone::Preview];
-        let accent = tones[self.loci.len() % tones.len()];
-        let locus = Locus::new(l_id, title.clone(), accent, Hierarchy::new(h_id, pid));
+        let locus = Locus::new(l_id, title.to_lowercase(), Hierarchy::new(h_id, pid));
         self.loci.push(locus);
         self.active_locus = self.loci.len() - 1;
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.record_current_nav(NavEventKind::ExtractedToLocus);
-        self.push_notification(format!("Opened \"{}\" in new Locus", title), Tone::Positive);
+        self.push_notification(format!("Opened \"{}\" in new Locus", title), Tone::Neutral);
     }
 
-    /// Switches directly to an already existing panel wherever it lives.
     pub fn switch_to_existing_panel(&mut self, panel_id: PanelId) {
-        if let Some((l_idx, h_idx, _)) = self.locate_panel(panel_id) {
-            self.active_locus = l_idx;
-            self.loci[l_idx].active_hierarchy = h_idx;
-            self.loci[l_idx].hierarchies[h_idx].focus_panel(panel_id);
-            self.overlay = OverlayMode::None;
-            self.launcher_query.clear();
-            let title = self.panel_title(panel_id);
-            self.record_current_nav(NavEventKind::FocusedPanel);
-            self.push_notification(format!("Switched to \"{}\"", title), Tone::Primary);
-        }
+        self.overlay = OverlayMode::None;
+        self.launcher_query.clear();
+        let title = self.panel_title(panel_id);
+        self.focus_panel(panel_id);
+        self.push_notification(format!("Switched to \"{}\"", title), Tone::Neutral);
     }
 
-    /// Launcher option: do NOT switch to an existing panel; move it (+ children)
-    /// into the current Locus's sidebar instead.
     pub fn launcher_move_existing_to_sidebar(&mut self, panel_id: PanelId) {
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
@@ -1087,14 +1310,14 @@ impl ShellState {
     }
 
     // -------------------------------------------------------------------------
-    // Dedicated Navigational History (Back / Forward / Jump)
+    // Dedicated Navigational History
     // -------------------------------------------------------------------------
 
     pub fn nav_back(&mut self) {
         if let Some(entry) = self.history.back() {
             self.restore_nav_entry(entry);
         } else {
-            self.push_notification("At start of navigational history", Tone::Neutral);
+            self.push_notification("Start of nav history", Tone::Neutral);
         }
     }
 
@@ -1102,7 +1325,7 @@ impl ShellState {
         if let Some(entry) = self.history.forward() {
             self.restore_nav_entry(entry);
         } else {
-            self.push_notification("At latest navigational history entry", Tone::Neutral);
+            self.push_notification("Latest nav history", Tone::Neutral);
         }
     }
 
@@ -1114,37 +1337,34 @@ impl ShellState {
     }
 
     fn restore_nav_entry(&mut self, entry: crate::history::NavEntry) {
-        // 1. If the exact panel instance is still alive anywhere, jump right to it.
-        if let Some((l_idx, h_idx, _)) = self.locate_panel(entry.panel_id) {
-            self.active_locus = l_idx;
-            self.loci[l_idx].active_hierarchy = h_idx;
-            self.loci[l_idx].hierarchies[h_idx].focus_panel(entry.panel_id);
-            self.push_notification(
-                format!("History -> {} ({})", entry.title, entry.locus_name),
-                Tone::Neutral,
-            );
+        if self.locate_panel(entry.panel_id).is_some() {
+            self.focus_panel(entry.panel_id);
+            self.push_notification(format!("History → {}", entry.title), Tone::Neutral);
             return;
         }
-        // 2. Otherwise switch to its Locus if present and reopen by key in sidebar.
         if let Some(l_idx) = self.loci.iter().position(|l| l.id == entry.locus_id) {
             self.active_locus = l_idx;
         }
         let pid = self.spawn_panel(entry.panel_key);
-        let h_id = self.alloc_hierarchy_id();
+        let hid = self.alloc_hierarchy_id();
         self.current_locus_mut()
-            .push_sidebar_hierarchy(Hierarchy::new(h_id, pid), true);
-        self.push_notification(format!("History reopened \"{}\"", entry.title), Tone::Primary);
+            .push_sidebar_hierarchy(Hierarchy::new(hid, pid), true);
+        self.current_locus_mut().sidebar_open = true;
+        self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+        self.push_notification(format!("Reopened \"{}\"", entry.title), Tone::Neutral);
     }
 
     // -------------------------------------------------------------------------
-    // Panel Context & Shared Footer Snapshot
+    // Context & Shared Footer
     // -------------------------------------------------------------------------
 
     pub fn build_panel_context(&self, panel_id: PanelId) -> Option<PanelContext> {
         let view = self.panel_view(panel_id)?;
-        let (l_idx, h_idx, _) = self.locate_panel(panel_id)?;
-        let h = &self.loci[l_idx].hierarchies[h_idx];
-
+        let (l_idx, side, _) = self.locate_panel(panel_id)?;
+        let h = match side {
+            None => &self.loci[l_idx].main,
+            Some(s_idx) => &self.loci[l_idx].sidebar[s_idx],
+        };
         let parent = h.parent_of(panel_id).and_then(|pid| {
             let pv = self.panel_view(pid)?;
             Some(PanelRef {
@@ -1194,23 +1414,25 @@ impl ShellState {
             .count();
 
         let locus = self.current_locus();
-        let chain_len = locus.active().map(|h| h.len()).unwrap_or(0);
-
         let global_records = vec![
             GlobalRecord {
                 label: "LOCUS".into(),
-                value: format!("{} ({}/{})", locus.name, self.active_locus + 1, self.loci.len()),
-                tone: locus.accent,
+                value: format!("{} {}/{}", locus.name, self.active_locus + 1, self.loci.len()),
+                tone: Tone::Strong,
             },
             GlobalRecord {
-                label: "CHAIN".into(),
-                value: format!("{} · {} in shelf", chain_len, locus.hierarchies.len()),
+                label: "SIDEBAR".into(),
+                value: if locus.sidebar_open {
+                    format!("{}/{}", locus.active_sidebar + 1, locus.sidebar.len().max(1))
+                } else {
+                    format!("{} closed", locus.sidebar.len())
+                },
                 tone: Tone::Neutral,
             },
             GlobalRecord {
                 label: "UNREAD".into(),
                 value: unread.to_string(),
-                tone: if unread > 0 { Tone::Primary } else { Tone::Neutral },
+                tone: if unread > 0 { Tone::Signal } else { Tone::Neutral },
             },
             GlobalRecord {
                 label: "NAV".into(),
@@ -1228,6 +1450,7 @@ impl ShellState {
                 .as_ref()
                 .map(|v| v.title.clone())
                 .unwrap_or_else(|| "None".into()),
+            focused_in_sidebar: self.is_focus_in_sidebar(),
             focused_actions: focused_view.map(|v| v.actions).unwrap_or_default(),
             preview_title: preview_view.as_ref().map(|v| v.title.clone()),
             preview_actions: preview_view.map(|v| v.actions).unwrap_or_default(),

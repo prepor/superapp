@@ -1,17 +1,15 @@
-//! The single reusable GPUI ListView widget for Superapp v2.
+//! The single reusable GPUI ListView brick renderer.
 //!
-//! Renders `ListViewModel` identically across every collection in the OS:
-//! - Inline search / `@tag` filter bar (`/` to focus) + clickable quick-tag pills
-//! - Live `@` tag & value autocomplete dropdown
-//! - Non-destructive filter error diagnostics
+//! - True monochrome design (no checkbox column clutter!)
+//! - Multi-selection marks show as a crisp 3px solid ink bar inside left padding
+//! - Unifies standard lists, checkable task lists, and multi-column SQL tables
+//! - Inline `/` filter bar with `@` autocomplete and non-blocking diagnostics
 //! - Dedicated "MARKED · HIDDEN BY FILTER" band
-//! - Rows with non-shifting left mark rail (touch/click/Space/Shift+Arrow/Cmd+A),
-//!   cursor wash, retained-row pill, and automatic live Preview!
 
 use gpui::{AnyElement, FontWeight, SharedString, Window, div, prelude::*, px};
 use superapp_core::{ListViewModel, PanelId, ProjectedRow};
 
-use crate::theme::{FONT_MONO, Theme};
+use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 
 #[derive(Clone, Debug)]
 pub enum ListWidgetEvent {
@@ -33,6 +31,7 @@ pub enum ListWidgetEvent {
         panel_id: PanelId,
         row_key: String,
         shift_range: bool,
+        cmd_toggle: bool,
         open_focused: bool,
     },
     ToggleMark {
@@ -59,12 +58,13 @@ where
     let focus_cb = on_event.clone();
     let clear_cb = on_event.clone();
     let clear_marks_cb = on_event.clone();
+    let is_tabular = !vm.columns.is_empty();
 
     div()
         .flex()
         .flex_col()
         .gap(px(8.0))
-        // 1. Search / Filter Input Bar
+        // 1. Minimal Monochrome Filter Bar
         .child(
             div()
                 .flex()
@@ -72,18 +72,18 @@ where
                 .gap(px(5.0))
                 .child(
                     div()
-                        .id(SharedString::from(format!("{}-filter-box", bid)))
-                        .px(px(11.0))
-                        .py(px(7.5))
-                        .rounded(px(10.0))
+                        .id(SharedString::from(format!("{}-filter", bid)))
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
                         .bg(theme.inset_bg)
                         .border_1()
-                        .border_color(if vm.filter_focused && is_panel_focused {
-                            theme.accent_primary
-                        } else if !vm.filter_errors.is_empty() {
-                            theme.accent_danger.opacity(0.6)
+                        .border_color(if !vm.filter_errors.is_empty() {
+                            theme.alert
+                        } else if vm.filter_focused && is_panel_focused {
+                            theme.border_focused
                         } else {
-                            theme.border
+                            theme.border_subtle
                         })
                         .cursor_text()
                         .on_click(move |_, window, cx| {
@@ -104,16 +104,10 @@ where
                                 .flex_1()
                                 .child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme.keycap_bg)
-                                        .border_1()
-                                        .border_color(theme.keycap_border)
+                                        .text_size(px(11.0))
                                         .font_family(FONT_MONO)
-                                        .text_size(px(10.0))
                                         .text_color(if vm.filter_focused {
-                                            theme.accent_primary
+                                            theme.ink
                                         } else {
                                             theme.ink_muted
                                         })
@@ -128,7 +122,7 @@ where
                                         .font_family(if vm.filter_text.contains('@') {
                                             FONT_MONO
                                         } else {
-                                            crate::theme::FONT_SANS
+                                            FONT_SANS
                                         })
                                         .text_color(if vm.filter_text.is_empty() {
                                             theme.ink_muted
@@ -155,6 +149,28 @@ where
                                 .items_center()
                                 .gap(px(6.0))
                                 .flex_none()
+                                .when(vm.marked_count > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .id(SharedString::from(format!("{}-mk-cnt", bid)))
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.ink)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink_inverse)
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                clear_marks_cb(
+                                                    ListWidgetEvent::ClearMarks { panel_id },
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .child(format!("{} marked ×", vm.marked_count)),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_size(px(10.5))
@@ -165,14 +181,12 @@ where
                                 .when(!vm.filter_text.is_empty(), |this| {
                                     this.child(
                                         div()
-                                            .id(SharedString::from(format!("{}-flt-clear", bid)))
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(5.0))
-                                            .bg(theme.card_hover_bg)
-                                            .text_size(px(10.5))
+                                            .id(SharedString::from(format!("{}-flt-clr", bid)))
+                                            .px(px(4.0))
+                                            .text_size(px(11.0))
                                             .text_color(theme.ink_secondary)
                                             .cursor_pointer()
+                                            .hover(|s| s.text_color(theme.ink))
                                             .on_click(move |_, window, cx| {
                                                 clear_cb(
                                                     ListWidgetEvent::ClearFilter { panel_id },
@@ -185,79 +199,56 @@ where
                                 }),
                         ),
                 )
-                // Quick-insert tag chips (tap-friendly on mobile, discoverable on desktop)
-                .when(!vm.available_tags.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(5.0))
-                            .children(vm.available_tags.iter().enumerate().map(|(ti, tag)| {
-                                let cb = on_event.clone();
-                                let tag_clone = tag.clone();
-                                div()
-                                    .id(SharedString::from(format!("{}-qtag-{}", bid, ti)))
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(theme.inset_bg)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .text_color(theme.ink_secondary)
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(theme.accent_primary_soft)
-                                            .text_color(theme.accent_primary)
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        cb(
-                                            ListWidgetEvent::InsertTag {
-                                                panel_id,
-                                                tag: tag_clone.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                                    .child(tag.clone())
-                            }))
-                            .when(vm.marked_count > 0, |row| {
-                                row.child(
+                // Tag chips (visible when filter is focused or active, keeping resting state ultra-clean)
+                .when(
+                    !vm.available_tags.is_empty()
+                        && (vm.filter_focused || !vm.filter_text.is_empty()),
+                    |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(vm.available_tags.iter().enumerate().map(|(ti, tag)| {
+                                    let cb = on_event.clone();
+                                    let tag_clone = tag.clone();
                                     div()
-                                        .id(SharedString::from(format!("{}-marks-pill", bid)))
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(theme.accent_positive_soft)
+                                        .id(SharedString::from(format!("{}-qt-{}", bid, ti)))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(theme.inset_bg)
+                                        .font_family(FONT_MONO)
                                         .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.accent_positive)
+                                        .text_color(theme.ink_secondary)
                                         .cursor_pointer()
+                                        .hover(|s| s.bg(theme.cursor_bg).text_color(theme.ink))
                                         .on_click(move |_, window, cx| {
-                                            clear_marks_cb(
-                                                ListWidgetEvent::ClearMarks { panel_id },
+                                            cb(
+                                                ListWidgetEvent::InsertTag {
+                                                    panel_id,
+                                                    tag: tag_clone.clone(),
+                                                },
                                                 window,
                                                 cx,
                                             );
                                         })
-                                        .child(format!("{} marked ×", vm.marked_count)),
-                                )
-                            }),
-                    )
-                })
-                // Inline autocomplete popover when typing `@`
+                                        .child(tag.clone())
+                                })),
+                        )
+                    },
+                )
+                // Inline `@` autocomplete box
                 .when(!vm.autocomplete.is_empty() && vm.filter_focused, |this| {
                     this.child(
                         div()
-                            .rounded(px(10.0))
-                            .bg(theme.overlay_bg)
+                            .rounded(px(8.0))
+                            .bg(theme.panel_focused_bg)
                             .border_1()
-                            .border_color(theme.accent_primary.opacity(0.4))
-                            .p(px(5.0))
+                            .border_color(theme.border_focused)
+                            .p(px(4.0))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -266,16 +257,16 @@ where
                                 let cb = on_event.clone();
                                 div()
                                     .id(SharedString::from(format!("{}-ac-{}", bid, ai)))
-                                    .px(px(9.0))
-                                    .py(px(5.5))
-                                    .rounded(px(7.0))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
                                     .bg(if is_sel {
-                                        theme.accent_primary_soft
+                                        theme.cursor_bg
                                     } else {
                                         gpui::transparent_black()
                                     })
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme.card_hover_bg))
+                                    .hover(|s| s.bg(theme.hover_bg))
                                     .on_click(move |_, window, cx| {
                                         cb(
                                             ListWidgetEvent::AcceptAutocomplete {
@@ -295,8 +286,8 @@ where
                                         div()
                                             .font_family(FONT_MONO)
                                             .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_primary)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
                                             .child(item.display.clone()),
                                     )
                                     .child(
@@ -309,64 +300,44 @@ where
                             })),
                     )
                 })
-                // Inline filter diagnostics (non-blocking)
+                // Filter syntax diagnostics (surgical Vermilion alert)
                 .when(!vm.filter_errors.is_empty(), |this| {
                     this.child(
                         div()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(theme.accent_danger_soft)
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(theme.alert_soft)
                             .text_size(px(11.0))
-                            .text_color(theme.accent_danger)
+                            .text_color(theme.alert)
                             .child(vm.filter_errors.join(" · ")),
                     )
                 }),
         )
-        // 2. Hidden Marked Rows Band (marked items excluded by active filter still participate in batch verbs!)
+        // 2. Hidden Marked Rows Band (pure monochrome, high clarity)
         .when(!vm.hidden_marked.is_empty(), |this| {
             this.child(
                 div()
-                    .p(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(theme.accent_positive_soft)
-                    .border_1()
-                    .border_color(theme.accent_positive.opacity(0.32))
+                    .p(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(theme.inset_bg)
+                    .border_l_2()
+                    .border_color(theme.ink)
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.accent_positive)
-                                    .child(format!(
-                                        "MARKED · HIDDEN BY FILTER ({})",
-                                        vm.hidden_marked.len()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(theme.ink_secondary)
-                                    .child("Included in batch actions"),
-                            ),
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink_secondary)
+                            .child(format!("MARKED · HIDDEN ({})", vm.hidden_marked.len())),
                     )
                     .children(vm.hidden_marked.iter().enumerate().map(|(hi, row)| {
                         let cb = on_event.clone();
                         let rk = row.key.clone();
                         div()
                             .id(SharedString::from(format!("{}-hm-{}", bid, hi)))
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(theme.panel_focused_bg.opacity(0.75))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -378,17 +349,13 @@ where
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.ink)
                                     .child(row.title.clone()),
                             )
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("{}-hm-unmark-{}", bid, hi)))
-                                    .px(px(6.0))
-                                    .py(px(1.5))
-                                    .rounded(px(5.0))
-                                    .text_size(px(10.0))
+                                    .id(SharedString::from(format!("{}-hmu-{}", bid, hi)))
+                                    .text_size(px(10.5))
                                     .text_color(theme.ink_muted)
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(theme.ink))
@@ -402,53 +369,72 @@ where
                                             cx,
                                         );
                                     })
-                                    .child("unmark"),
+                                    .child("×"),
                             )
                     })),
             )
         })
-        // 3. Visible Rows
+        // 3. Optional Tabular Column Header (when used as a SQL/Data Table)
+        .when(is_tabular, |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .gap(px(10.0))
+                    .children(vm.columns.iter().enumerate().map(|(c_idx, col)| {
+                        div()
+                            .when(c_idx == 2, |c| c.flex_1().min_w_0())
+                            .when(c_idx != 2, |c| c.w(px(96.0)).flex_none())
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink_muted)
+                            .child(col.to_uppercase())
+                    })),
+            )
+        })
+        // 4. Rows (NO checkboxes — 3px solid monochrome left mark rail!)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(2.0))
                 .children(vm.rows.iter().enumerate().map(|(r_idx, row)| {
-                    render_list_row(
-                        panel_id,
-                        &bid,
-                        r_idx,
-                        row,
-                        is_panel_focused,
-                        has_preview_child,
-                        theme,
-                        on_event.clone(),
-                    )
+                    if is_tabular {
+                        render_tabular_row(
+                            panel_id,
+                            &bid,
+                            r_idx,
+                            row,
+                            is_panel_focused,
+                            theme,
+                            on_event.clone(),
+                        )
+                    } else {
+                        render_standard_row(
+                            panel_id,
+                            &bid,
+                            r_idx,
+                            row,
+                            is_panel_focused,
+                            has_preview_child,
+                            theme,
+                            on_event.clone(),
+                        )
+                    }
                 }))
                 .when(vm.rows.is_empty(), |this| {
                     this.child(
                         div()
-                            .py(px(28.0))
-                            .px(px(14.0))
-                            .rounded(px(10.0))
-                            .bg(theme.inset_bg)
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.ink_secondary)
-                                    .child("No matching items"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.ink_muted)
-                                    .child("Clear or relax the filter above to show all entries."),
-                            ),
+                            .py(px(22.0))
+                            .text_size(px(12.5))
+                            .text_color(theme.ink_muted)
+                            .text_center()
+                            .child("No matching items"),
                     )
                 }),
         )
@@ -456,7 +442,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_list_row<F>(
+fn render_standard_row<F>(
     panel_id: PanelId,
     bid: &str,
     row_idx: usize,
@@ -470,115 +456,67 @@ where
     F: Fn(ListWidgetEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let row_key = row.key.clone();
-    let mark_key = row.key.clone();
-    let click_cb = on_event.clone();
-    let mark_cb = on_event;
-
-    let row_bg = if row.is_cursor && is_panel_focused {
-        theme.accent_primary_soft
-    } else if row.is_marked {
-        theme.accent_positive_soft.opacity(0.65)
+    let row_bg = if row.is_marked {
+        theme.marked_bg
+    } else if row.is_cursor && is_panel_focused {
+        theme.cursor_bg
     } else if row.is_cursor {
-        theme.row_selected_bg
+        theme.inset_bg
     } else {
         gpui::transparent_black()
     };
 
     div()
         .id(SharedString::from(format!("{}-r-{}", bid, row_idx)))
-        .relative()
         .flex()
         .flex_row()
-        .rounded(px(10.0))
+        .items_center()
+        .rounded(px(8.0))
         .bg(row_bg)
-        .border_1()
-        .border_color(if row.is_cursor && is_panel_focused {
-            theme.accent_primary.opacity(0.35)
-        } else if row.is_marked {
-            theme.accent_positive.opacity(0.35)
-        } else {
-            gpui::transparent_black()
+        .hover(|s| s.bg(theme.hover_bg))
+        .cursor_pointer()
+        .on_click(move |ev, window, cx| {
+            let (shift, cmd) = match ev {
+                gpui::ClickEvent::Mouse(m) => (m.down.modifiers.shift, m.down.modifiers.platform),
+                gpui::ClickEvent::Keyboard(_) => (false, false),
+            };
+            on_event(
+                ListWidgetEvent::ClickRow {
+                    panel_id,
+                    row_key: row_key.clone(),
+                    shift_range: shift,
+                    cmd_toggle: cmd,
+                    open_focused: ev.click_count() >= 2,
+                },
+                window,
+                cx,
+            );
         })
-        .hover(|s| s.bg(theme.card_hover_bg))
-        // Non-shifting left mark rail + clickable/tappable checkbox circle
+        // Crisp 3px monochrome mark rail inside left margin (zero text shift, zero checkbox!)
         .child(
             div()
-                .id(SharedString::from(format!("{}-mk-{}", bid, row_idx)))
-                .w(px(30.0))
+                .w(px(3.0))
+                .h(px(28.0))
+                .ml(px(4.0))
+                .mr(px(8.0))
+                .rounded_full()
                 .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .border_l_2()
-                .border_color(if row.is_marked {
-                    theme.accent_positive
+                .bg(if row.is_marked {
+                    theme.ink
                 } else {
                     gpui::transparent_black()
-                })
-                .on_click(move |_, window, cx| {
-                    mark_cb(
-                        ListWidgetEvent::ToggleMark {
-                            panel_id,
-                            row_key: mark_key.clone(),
-                        },
-                        window,
-                        cx,
-                    );
-                })
-                .child(
-                    div()
-                        .w(px(15.0))
-                        .h(px(15.0))
-                        .rounded(px(4.5))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(if row.is_marked {
-                            theme.accent_positive
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .border_1()
-                        .border_color(if row.is_marked {
-                            theme.accent_positive
-                        } else {
-                            theme.border_strong.opacity(0.6)
-                        })
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.ink_on_accent)
-                        .child(if row.is_marked { "✓" } else { "" }),
-                ),
+                }),
         )
-        // Main clickable row content (click = select & live preview; double-click = open focused)
+        // Row content
         .child(
             div()
-                .id(SharedString::from(format!("{}-rc-{}", bid, row_idx)))
                 .flex_1()
                 .min_w_0()
-                .pr(px(12.0))
-                .py(px(9.0))
-                .cursor_pointer()
-                .on_click(move |ev, window, cx| {
-                    let shift = match ev {
-                        gpui::ClickEvent::Mouse(m) => m.down.modifiers.shift,
-                        gpui::ClickEvent::Keyboard(_) => false,
-                    };
-                    click_cb(
-                        ListWidgetEvent::ClickRow {
-                            panel_id,
-                            row_key: row_key.clone(),
-                            shift_range: shift,
-                            open_focused: ev.click_count() >= 2,
-                        },
-                        window,
-                        cx,
-                    );
-                })
+                .pr(px(10.0))
+                .py(px(8.5))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(2.5))
                 .child(
                     div()
                         .flex()
@@ -594,21 +532,38 @@ where
                                 .gap(px(6.0))
                                 .min_w_0()
                                 .flex_1()
+                                // Optional task completion glyph (for Milestone checklist items)
+                                .when_some(row.checked, |this, done| {
+                                    this.child(
+                                        div()
+                                            .flex_none()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.0))
+                                            .text_color(if done {
+                                                theme.ink
+                                            } else {
+                                                theme.ink_muted
+                                            })
+                                            .child(if done { "✓" } else { "○" }),
+                                    )
+                                })
+                                // Surgical Signal dot ONLY for unread items
                                 .when(row.unread, |this| {
                                     this.child(
                                         div()
-                                            .w(px(6.5))
-                                            .h(px(6.5))
+                                            .w(px(5.5))
+                                            .h(px(5.5))
                                             .flex_none()
                                             .rounded_full()
-                                            .bg(theme.accent_primary),
+                                            .bg(theme.signal),
                                     )
                                 })
                                 .when(row.starred, |this| {
                                     this.child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.accent_preview)
+                                            .flex_none()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.ink)
                                             .child("★"),
                                     )
                                 })
@@ -621,9 +576,14 @@ where
                                         .font_weight(if row.unread || row.is_cursor {
                                             FontWeight::SEMIBOLD
                                         } else {
-                                            FontWeight::MEDIUM
+                                            FontWeight::NORMAL
                                         })
-                                        .text_color(theme.ink)
+                                        .text_color(if row.checked == Some(true) {
+                                            theme.ink_muted
+                                        } else {
+                                            theme.ink
+                                        })
+                                        .when(row.checked == Some(true), |t| t.line_through())
                                         .child(row.title.clone()),
                                 ),
                         )
@@ -632,31 +592,22 @@ where
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(6.0))
                                 .flex_none()
                                 .when(row.is_retained, |this| {
                                     this.child(
                                         div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(theme.accent_warning_soft)
-                                            .text_size(px(9.0))
-                                            .text_color(theme.accent_warning)
+                                            .text_size(px(9.5))
+                                            .text_color(theme.ink_muted)
                                             .child("retained"),
                                     )
                                 })
                                 .when(row.is_cursor && has_preview_child && is_panel_focused, |this| {
                                     this.child(
                                         div()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(theme.accent_preview_soft)
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_preview)
-                                            .child("PRV"),
+                                            .text_size(px(10.0))
+                                            .text_color(theme.ink_muted)
+                                            .child("›"),
                                     )
                                 })
                                 .child(
@@ -667,37 +618,127 @@ where
                                 ),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(theme.ink_secondary)
-                                .child(row.subtitle.clone()),
-                        )
-                        .when_some(row.badge.clone(), |this, (label, tone)| {
-                            this.child(
+                .when(!row.subtitle.is_empty() || row.badge.is_some(), |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
                                 div()
-                                    .flex_none()
-                                    .px(px(7.0))
-                                    .py(px(1.5))
-                                    .rounded_full()
-                                    .bg(theme.tone_soft_bg(tone))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.tone_fg(tone))
-                                    .child(label),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.ink_secondary)
+                                    .child(row.subtitle.clone()),
                             )
-                        }),
-                ),
+                            .when_some(row.badge.clone(), |r, (label, _tone)| {
+                                r.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.inset_bg)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink_muted)
+                                        .child(label),
+                                )
+                            }),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_tabular_row<F>(
+    panel_id: PanelId,
+    bid: &str,
+    row_idx: usize,
+    row: &ProjectedRow,
+    is_panel_focused: bool,
+    theme: &Theme,
+    on_event: F,
+) -> AnyElement
+where
+    F: Fn(ListWidgetEvent, &mut Window, &mut gpui::App) + Clone + 'static,
+{
+    let row_key = row.key.clone();
+    let row_bg = if row.is_marked {
+        theme.marked_bg
+    } else if row.is_cursor && is_panel_focused {
+        theme.cursor_bg
+    } else {
+        gpui::transparent_black()
+    };
+
+    div()
+        .id(SharedString::from(format!("{}-tr-{}", bid, row_idx)))
+        .flex()
+        .flex_row()
+        .items_center()
+        .py(px(7.5))
+        .pr(px(10.0))
+        .rounded(px(6.0))
+        .bg(row_bg)
+        .hover(|s| s.bg(theme.hover_bg))
+        .cursor_pointer()
+        .on_click(move |ev, window, cx| {
+            let (shift, cmd) = match ev {
+                gpui::ClickEvent::Mouse(m) => (m.down.modifiers.shift, m.down.modifiers.platform),
+                gpui::ClickEvent::Keyboard(_) => (false, false),
+            };
+            on_event(
+                ListWidgetEvent::ClickRow {
+                    panel_id,
+                    row_key: row_key.clone(),
+                    shift_range: shift,
+                    cmd_toggle: cmd,
+                    open_focused: ev.click_count() >= 2,
+                },
+                window,
+                cx,
+            );
+        })
+        .child(
+            div()
+                .w(px(3.0))
+                .h(px(16.0))
+                .ml(px(4.0))
+                .mr(px(8.0))
+                .rounded_full()
+                .flex_none()
+                .bg(if row.is_marked {
+                    theme.ink
+                } else {
+                    gpui::transparent_black()
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .children(row.cells.iter().enumerate().map(|(c_idx, cell)| {
+                    div()
+                        .when(c_idx == 2, |c| c.flex_1().min_w_0())
+                        .when(c_idx != 2, |c| c.w(px(96.0)).flex_none())
+                        .truncate()
+                        .font_family(if c_idx == 0 { FONT_MONO } else { FONT_SANS })
+                        .text_size(px(12.0))
+                        .text_color(if c_idx == 0 {
+                            theme.ink
+                        } else {
+                            theme.ink_secondary
+                        })
+                        .child(cell.clone())
+                })),
         )
         .into_any_element()
 }

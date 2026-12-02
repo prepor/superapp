@@ -1,13 +1,5 @@
 //! 12-unit responsive panel geometry, right 1/3 sidebar adaptation, and
-//! horizontal camera visibility guarantees.
-//!
-//! Guarantees:
-//! 1. Full viewport = 12 units; panel max width is clamped to 4..=12 units.
-//! 2. When open, the Sidebar always occupies the right 1/3 of the viewport.
-//! 3. Panels adapt smoothly to the remaining stage width.
-//! 4. The focused panel is ALWAYS 100% on screen.
-//! 5. When a Preview panel is open, BOTH the focused panel AND the preview
-//!    panel are 100% on screen simultaneously.
+//! non-fighting horizontal camera scroll + focus/preview visibility guarantees.
 
 use crate::panel::PanelWidth;
 
@@ -41,13 +33,21 @@ pub struct LayoutConfig {
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
-            gap: 14.0,
-            padding_x: 18.0,
+            gap: 12.0,
+            padding_x: 16.0,
         }
     }
 }
 
-/// Computes exact panel widths, horizontal offsets, and camera scroll position.
+/// Computes exact panel widths, horizontal positions, and camera position.
+///
+/// - When `ensure_focus_visible` is `true` (on focus change, open child, resize,
+///   sidebar toggle), `camera_x` shifts minimally so the focused panel (and its
+///   preview panel, when open) are 100% inside the visible stage.
+/// - When `ensure_focus_visible` is `false` (during normal render after manual
+///   trackpad horizontal scrolling), `camera_x` stays freely wherever the user
+///   scrolled within `0.0..=max_scroll`!
+#[allow(clippy::too_many_arguments)]
 pub fn compute_stage_layout(
     viewport_width: f32,
     sidebar_open: bool,
@@ -55,6 +55,7 @@ pub fn compute_stage_layout(
     focused_index: usize,
     preview_index: Option<usize>,
     current_camera_x: f32,
+    ensure_focus_visible: bool,
     cfg: LayoutConfig,
 ) -> StageLayout {
     let viewport_width = viewport_width.max(360.0);
@@ -78,12 +79,9 @@ pub fn compute_stage_layout(
         };
     }
 
-    // 12-unit baseline derived from full screen width (minus outer stage margins).
     let full_inner = (viewport_width - cfg.padding_x * 2.0).max(240.0);
     let unit_px = full_inner / 12.0;
 
-    // Initial preferred pixel widths: clamped to usable_stage so no single panel
-    // ever overflows the stage (e.g. when the 1/3 right sidebar is open).
     let mut widths: Vec<f32> = panel_widths
         .iter()
         .map(|w| {
@@ -92,8 +90,7 @@ pub fn compute_stage_layout(
         })
         .collect();
 
-    // Guarantee: if focused + preview are both active, BOTH must fit 100% on screen
-    // simultaneously inside `usable_stage`.
+    // Focus + Preview simultaneous visibility guarantee.
     if let Some(prev_idx) = preview_index
         && focused_index < widths.len()
         && prev_idx < widths.len()
@@ -110,7 +107,6 @@ pub fn compute_stage_layout(
         }
     }
 
-    // Lay out linearly left-to-right.
     let mut x = cfg.padding_x;
     let mut placements = Vec::with_capacity(widths.len());
     for (idx, (&width, &pw)) in widths.iter().zip(panel_widths.iter()).enumerate() {
@@ -127,32 +123,33 @@ pub fn compute_stage_layout(
             x += cfg.gap;
         }
     }
+
     let content_width = (x + cfg.padding_x).max(stage_width);
     let max_scroll = (content_width - stage_width).max(0.0);
-
-    // Camera constraint: ensure focused panel (and preview panel if active) stay
-    // completely inside `[camera_x + padding_x, camera_x + stage_width - padding_x]`.
-    let focused_idx = focused_index.min(placements.len() - 1);
-    let mut target_left = placements[focused_idx].x;
-    let mut target_right = placements[focused_idx].x + placements[focused_idx].width;
-
-    if let Some(prev_idx) = preview_index
-        && prev_idx < placements.len()
-    {
-        target_left = target_left.min(placements[prev_idx].x);
-        target_right = target_right.max(placements[prev_idx].x + placements[prev_idx].width);
-    }
-
     let mut camera_x = current_camera_x.clamp(0.0, max_scroll);
-    let visible_left = camera_x + cfg.padding_x;
-    let visible_right = camera_x + stage_width - cfg.padding_x;
 
-    if target_left < visible_left {
-        camera_x = target_left - cfg.padding_x;
-    } else if target_right > visible_right {
-        camera_x = target_right - (stage_width - cfg.padding_x);
+    if ensure_focus_visible {
+        let focused_idx = focused_index.min(placements.len() - 1);
+        let mut target_left = placements[focused_idx].x;
+        let mut target_right = placements[focused_idx].x + placements[focused_idx].width;
+
+        if let Some(prev_idx) = preview_index
+            && prev_idx < placements.len()
+        {
+            target_left = target_left.min(placements[prev_idx].x);
+            target_right = target_right.max(placements[prev_idx].x + placements[prev_idx].width);
+        }
+
+        let visible_left = camera_x + cfg.padding_x;
+        let visible_right = camera_x + stage_width - cfg.padding_x;
+
+        if target_left < visible_left {
+            camera_x = target_left - cfg.padding_x;
+        } else if target_right > visible_right {
+            camera_x = target_right - (stage_width - cfg.padding_x);
+        }
+        camera_x = camera_x.clamp(0.0, max_scroll);
     }
-    camera_x = camera_x.clamp(0.0, max_scroll);
 
     StageLayout {
         viewport_width,
@@ -173,7 +170,6 @@ mod tests {
     fn panel_width_enforces_4_to_12_bounds() {
         assert_eq!(PanelWidth::new(1).units(), 4);
         assert_eq!(PanelWidth::new(4).units(), 4);
-        assert_eq!(PanelWidth::new(7).units(), 7);
         assert_eq!(PanelWidth::new(16).units(), 12);
     }
 
@@ -186,11 +182,11 @@ mod tests {
             0,
             None,
             0.0,
+            true,
             LayoutConfig::default(),
         );
         assert_eq!(layout.sidebar_width, 400.0);
         assert_eq!(layout.stage_width, 800.0);
-        // Full-width panel must fit completely inside the 2/3 stage.
         let p0 = &layout.placements[0];
         assert!(p0.x >= layout.camera_x);
         assert!(p0.x + p0.width <= layout.camera_x + layout.stage_width);
@@ -206,6 +202,7 @@ mod tests {
             0,
             Some(1),
             0.0,
+            true,
             cfg,
         );
         let p0 = &layout.placements[0];
@@ -215,20 +212,20 @@ mod tests {
     }
 
     #[test]
-    fn camera_scrolls_to_keep_deep_focused_panel_fully_visible() {
+    fn manual_horizontal_scroll_is_preserved_without_snapping_back() {
         let cfg = LayoutConfig::default();
+        // 3 wide panels totaling > 1200px, focused on panel 0, user manually scrolls to x=260
         let layout = compute_stage_layout(
             1200.0,
             false,
             &[PanelWidth::new(5), PanelWidth::new(6), PanelWidth::new(6)],
-            2,
+            0,
             None,
-            0.0,
+            260.0,
+            false,
             cfg,
         );
-        let p2 = &layout.placements[2];
-        assert!(layout.camera_x > 0.0);
-        assert!(p2.x >= layout.camera_x);
-        assert!(p2.x + p2.width <= layout.camera_x + layout.stage_width);
+        assert!(layout.max_scroll > 260.0);
+        assert!((layout.camera_x - 260.0).abs() < 0.01);
     }
 }

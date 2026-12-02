@@ -1,25 +1,18 @@
-//! Renderer for the Superapp v2 Universal UI Language.
+//! Renderer for the 6 minimal, composable bricks of Superapp v2.
 //!
-//! Translates `UiDocument` blocks into sleek, typography-driven GPUI elements
-//! with default text selection across every readable surface and zero per-panel
-//! action buttons (all panel verbs live in the shared footer).
+//! Bricks: `Header`, `ListView`, `Meta`, `Text`, `Feed`, `Editor`.
+//! True monochrome palette + default multi-line text selection everywhere.
 
 use gpui::{AnyElement, FontWeight, SharedString, div, prelude::*, px, relative};
-use superapp_core::{Block, NavTarget, PanelId, ProseKind, Tone, UiDocument};
+use superapp_core::{Brick, NavTarget, PanelId, TextKind, Tone, UiDocument};
 
 use crate::list_widget::{ListWidgetEvent, render_list_view};
 use crate::selectable::{SelectableText, SharedSelection};
-use crate::theme::{FONT_MONO, FONT_SANS, Theme};
+use crate::theme::{FONT_MONO, Theme};
 
-/// Events emitted by interactive blocks inside a panel's universal UI document.
 #[derive(Clone, Debug)]
 pub enum BlockEvent {
     List(ListWidgetEvent),
-    ClickRow {
-        panel_id: PanelId,
-        row_index: usize,
-        open_focused: bool,
-    },
     OpenLink {
         panel_id: PanelId,
         target: NavTarget,
@@ -43,14 +36,14 @@ pub fn render_document<F>(
 where
     F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 {
-    doc.blocks
+    doc.bricks
         .iter()
         .enumerate()
-        .map(|(block_idx, block)| {
-            render_block(
+        .map(|(brick_idx, brick)| {
+            render_brick(
                 panel_id,
-                block_idx,
-                block,
+                brick_idx,
+                brick,
                 is_focused,
                 has_preview_child,
                 editing_panel == Some(panel_id),
@@ -63,10 +56,10 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_block<F>(
+fn render_brick<F>(
     panel_id: PanelId,
-    block_idx: usize,
-    block: &Block,
+    brick_idx: usize,
+    brick: &Brick,
     is_focused: bool,
     has_preview_child: bool,
     is_editing_active: bool,
@@ -77,108 +70,106 @@ fn render_block<F>(
 where
     F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 {
-    let bid = format!("p{}-b{}", panel_id.0, block_idx);
+    let bid = format!("p{}-b{}", panel_id.0, brick_idx);
 
-    match block {
-        Block::Hero {
+    match brick {
+        // 1. Header: Windows Phone display typography + optional inline minimal stats
+        Brick::Header {
             eyebrow,
             title,
-            subtitle,
+            stats,
         } => {
-            let mut col = div().flex().flex_col().gap(px(4.0)).mb(px(6.0));
+            let mut col = div().flex().flex_col().gap(px(3.0)).mb(px(4.0));
             if let Some(eyebrow) = eyebrow {
                 col = col.child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_focused {
-                            theme.accent_primary
+                            theme.ink_secondary
                         } else {
                             theme.ink_muted
                         })
                         .child(eyebrow.clone()),
                 );
             }
-            // Windows Phone / Metro signature display heading: oversized, light, airy.
             col = col.child(
                 div()
                     .text_size(px(30.0))
-                    .line_height(relative(1.12))
+                    .line_height(relative(1.1))
                     .font_weight(FontWeight::LIGHT)
                     .text_color(theme.ink)
                     .child(SelectableText::new(
-                        format!("{}-title", bid),
+                        format!("{}-h", bid),
                         title.clone(),
                         selection.clone(),
-                        theme.selection_bg,
+                        theme.text_selection_bg,
                     )),
             );
-            if let Some(sub) = subtitle {
+            if !stats.is_empty() {
                 col = col.child(
                     div()
-                        .mt(px(3.0))
-                        .text_size(px(13.0))
-                        .line_height(relative(1.45))
-                        .text_color(theme.ink_secondary)
-                        .child(SelectableText::new(
-                            format!("{}-sub", bid),
-                            sub.clone(),
-                            selection.clone(),
-                            theme.selection_bg,
-                        )),
+                        .mt(px(4.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(14.0))
+                        .children(stats.iter().map(|s| {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .when(s.tone == Tone::Signal, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(5.5))
+                                            .h(px(5.5))
+                                            .rounded_full()
+                                            .bg(theme.signal),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(s.value.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.ink_muted)
+                                        .child(s.label.clone()),
+                                )
+                        })),
                 );
             }
             col.into_any_element()
         }
 
-        Block::StatStrip(items) => div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(18.0))
-            .py(px(6.0))
-            .children(items.iter().enumerate().map(|(i, item)| {
-                let value_color = if item.tone == Tone::Neutral {
-                    theme.ink
-                } else {
-                    theme.tone_fg(item.tone)
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .child(
-                        div()
-                            .text_size(px(26.0))
-                            .line_height(relative(1.08))
-                            .font_weight(FontWeight::LIGHT)
-                            .text_color(value_color)
-                            .child(SelectableText::new(
-                                format!("{}-stat-{}", bid, i),
-                                item.value.clone(),
-                                selection.clone(),
-                                theme.selection_bg,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.ink_muted)
-                            .child(item.label.clone()),
-                    )
-            }))
-            .into_any_element(),
+        // 2. Universal ListView brick
+        Brick::ListView(vm) => {
+            let on_event = on_event.clone();
+            render_list_view(
+                panel_id,
+                vm,
+                is_focused,
+                has_preview_child,
+                theme,
+                move |lv_ev, window, cx| on_event(BlockEvent::List(lv_ev), window, cx),
+            )
+        }
 
-        Block::MetaGrid(entries) => div()
+        // 3. Meta key-value strip
+        Brick::Meta(entries) => div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .p(px(12.0))
-            .rounded(px(10.0))
+            .rounded(px(8.0))
             .bg(theme.inset_bg)
-            .border_1()
-            .border_color(theme.border_subtle)
             .children(entries.iter().enumerate().map(|(i, entry)| {
                 let mut row = div()
                     .flex()
@@ -187,7 +178,7 @@ where
                     .gap(px(12.0))
                     .child(
                         div()
-                            .w(px(78.0))
+                            .w(px(68.0))
                             .flex_none()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -200,13 +191,14 @@ where
                     let on_event = on_event.clone();
                     row = row.child(
                         div()
-                            .id(SharedString::from(format!("{}-meta-link-{}", bid, i)))
+                            .id(SharedString::from(format!("{}-ml-{}", bid, i)))
                             .flex_1()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.accent_primary)
+                            .text_color(theme.ink)
+                            .underline()
                             .cursor_pointer()
-                            .hover(|s| s.underline())
+                            .hover(|s| s.opacity(0.7))
                             .on_click(move |_, window, cx| {
                                 on_event(
                                     BlockEvent::OpenLink {
@@ -226,10 +218,10 @@ where
                             .text_size(px(13.0))
                             .text_color(theme.ink)
                             .child(SelectableText::new(
-                                format!("{}-meta-val-{}", bid, i),
+                                format!("{}-mv-{}", bid, i),
                                 entry.value.clone(),
                                 selection.clone(),
-                                theme.selection_bg,
+                                theme.text_selection_bg,
                             )),
                     );
                 }
@@ -237,351 +229,177 @@ where
             }))
             .into_any_element(),
 
-        Block::Prose(paragraphs) => div()
+        // 4. Unified Selectable Text brick (Body, Subheading, Quote, Code, Callout)
+        Brick::Text(runs) => div()
             .flex()
             .flex_col()
-            .gap(px(11.0))
-            .children(paragraphs.iter().enumerate().map(|(i, p)| {
-                let pid = format!("{}-p-{}", bid, i);
-                match p.kind {
-                    ProseKind::Lead => div()
-                        .text_size(px(16.0))
-                        .line_height(relative(1.5))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(theme.ink)
-                        .child(SelectableText::new(
-                            pid,
-                            p.text.clone(),
-                            selection.clone(),
-                            theme.selection_bg,
-                        ))
-                        .into_any_element(),
-                    ProseKind::Subheading => div()
-                        .mt(px(4.0))
-                        .text_size(px(15.0))
+            .gap(px(10.0))
+            .children(runs.iter().enumerate().map(|(i, run)| {
+                let tid = format!("{}-t-{}", bid, i);
+                match &run.kind {
+                    TextKind::Subheading => div()
+                        .text_size(px(14.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.ink)
                         .child(SelectableText::new(
-                            pid,
-                            p.text.clone(),
+                            tid,
+                            run.content.clone(),
                             selection.clone(),
-                            theme.selection_bg,
+                            theme.text_selection_bg,
                         ))
                         .into_any_element(),
-                    ProseKind::Quote => div()
+                    TextKind::Quote => div()
                         .pl(px(12.0))
-                        .py(px(2.0))
                         .border_l_2()
-                        .border_color(theme.border_strong)
+                        .border_color(theme.border_preview)
                         .text_size(px(13.5))
                         .line_height(relative(1.55))
                         .text_color(theme.ink_secondary)
                         .child(SelectableText::new(
-                            pid,
-                            p.text.clone(),
+                            tid,
+                            run.content.clone(),
                             selection.clone(),
-                            theme.selection_bg,
+                            theme.text_selection_bg,
                         ))
                         .into_any_element(),
-                    ProseKind::Callout(tone) => div()
-                        .p(px(12.0))
-                        .rounded(px(10.0))
-                        .bg(theme.tone_soft_bg(tone))
+                    TextKind::Code { language, caption } => div()
+                        .rounded(px(8.0))
+                        .bg(theme.inset_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px(px(11.0))
+                                .py(px(5.0))
+                                .border_b_1()
+                                .border_color(theme.border_subtle)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(9.5))
+                                .font_family(FONT_MONO)
+                                .text_color(theme.ink_muted)
+                                .child(caption.clone().unwrap_or_else(|| language.clone()))
+                                .child(language.clone()),
+                        )
+                        .child(
+                            div()
+                                .p(px(11.0))
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.0))
+                                .line_height(relative(1.5))
+                                .text_color(theme.ink)
+                                .child(SelectableText::new(
+                                    tid,
+                                    run.content.clone(),
+                                    selection.clone(),
+                                    theme.text_selection_bg,
+                                )),
+                        )
+                        .into_any_element(),
+                    TextKind::Callout(tone) => div()
+                        .p(px(11.0))
+                        .rounded(px(8.0))
+                        .bg(theme.tone_soft_bg(*tone))
                         .border_l_2()
-                        .border_color(theme.tone_fg(tone))
+                        .border_color(theme.tone_fg(*tone))
                         .text_size(px(13.0))
                         .line_height(relative(1.5))
                         .text_color(theme.ink)
                         .child(SelectableText::new(
-                            pid,
-                            p.text.clone(),
+                            tid,
+                            run.content.clone(),
                             selection.clone(),
-                            theme.selection_bg,
+                            theme.text_selection_bg,
                         ))
                         .into_any_element(),
-                    ProseKind::Body => div()
+                    TextKind::Body => div()
                         .text_size(px(14.0))
                         .line_height(relative(1.6))
                         .text_color(theme.ink_secondary)
                         .child(SelectableText::new(
-                            pid,
-                            p.text.clone(),
+                            tid,
+                            run.content.clone(),
                             selection.clone(),
-                            theme.selection_bg,
+                            theme.text_selection_bg,
                         ))
                         .into_any_element(),
                 }
             }))
             .into_any_element(),
 
-        Block::ListView(vm) => {
-            let on_event = on_event.clone();
-            render_list_view(
-                panel_id,
-                vm,
-                is_focused,
-                has_preview_child,
-                theme,
-                move |lv_ev, window, cx| on_event(BlockEvent::List(lv_ev), window, cx),
-            )
-        }
-
-        Block::Checklist { items, selected, .. } => div()
+        // 5. Feed (chronological attributed entries, selectable by default)
+        Brick::Feed(entries) => div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .children(items.iter().enumerate().map(|(row_idx, item)| {
-                let is_sel = row_idx == *selected;
-                let on_event = on_event.clone();
+            .gap(px(10.0))
+            .children(entries.iter().enumerate().map(|(i, e)| {
                 div()
-                    .id(SharedString::from(format!("{}-chk-{}", bid, row_idx)))
                     .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(10.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(if is_sel && is_focused {
-                        theme.accent_primary_soft
+                    .flex_col()
+                    .gap(px(5.0))
+                    .p(px(13.0))
+                    .rounded(px(9.0))
+                    .bg(if e.emphasized {
+                        theme.cursor_bg
                     } else {
                         theme.inset_bg
                     })
-                    .border_1()
-                    .border_color(if is_sel && is_focused {
-                        theme.accent_primary.opacity(0.35)
-                    } else {
-                        theme.border_subtle
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.card_hover_bg))
-                    .on_click(move |_, window, cx| {
-                        on_event(
-                            BlockEvent::ClickRow {
-                                panel_id,
-                                row_index: row_idx,
-                                open_focused: false,
-                            },
-                            window,
-                            cx,
-                        );
-                    })
                     .child(
                         div()
-                            .mt(px(2.0))
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .flex_none()
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.0))
-                            .bg(if item.checked {
-                                theme.accent_positive
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .border_1()
-                            .border_color(if item.checked {
-                                theme.accent_positive
-                            } else {
-                                theme.border_strong
-                            })
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.ink_on_accent)
-                            .child(if item.checked { "✓" } else { "" }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .flex_row()
+                            .items_baseline()
+                            .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
+                                    .items_baseline()
+                                    .gap(px(7.0))
                                     .child(
                                         div()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if item.checked {
-                                                theme.ink_muted
-                                            } else {
-                                                theme.ink
-                                            })
-                                            .when(item.checked, |this| this.line_through())
-                                            .child(item.label.clone()),
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink)
+                                            .child(e.author.clone()),
                                     )
-                                    .when_some(item.tag.clone(), |this, (tag, tone)| {
-                                        this.child(
+                                    .when_some(e.role.clone(), |d, role| {
+                                        d.child(
                                             div()
-                                                .px(px(7.0))
-                                                .py(px(1.5))
-                                                .rounded_full()
-                                                .bg(theme.tone_soft_bg(tone))
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.tone_fg(tone))
-                                                .child(tag),
+                                                .text_size(px(11.0))
+                                                .text_color(theme.ink_muted)
+                                                .child(role),
                                         )
                                     }),
                             )
-                            .when_some(item.detail.clone(), |this, detail| {
-                                this.child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(theme.ink_secondary)
-                                        .child(detail),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.ink_muted)
+                                    .child(e.timestamp.clone()),
+                            ),
                     )
-            }))
-            .into_any_element(),
-
-        Block::Table {
-            columns,
-            rows,
-            selected,
-            ..
-        } => div()
-            .flex()
-            .flex_col()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(theme.border_subtle)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .bg(theme.inset_bg)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .gap(px(10.0))
-                    .children(columns.iter().enumerate().map(|(c_idx, col)| {
+                    .child(
                         div()
-                            .when(c_idx == 2, |this| this.flex_1())
-                            .when(c_idx != 2, |this| this.w(px(105.0)).flex_none())
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.ink_muted)
-                            .child(col.to_uppercase())
-                    })),
-            )
-            .children(rows.iter().enumerate().map(|(r_idx, row)| {
-                let is_sel = r_idx == *selected;
-                let on_event = on_event.clone();
-                div()
-                    .id(SharedString::from(format!("{}-tr-{}", bid, r_idx)))
-                    .flex()
-                    .flex_row()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .gap(px(10.0))
-                    .bg(if is_sel && is_focused {
-                        theme.accent_primary_soft
-                    } else if is_sel {
-                        theme.row_selected_bg
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.card_hover_bg))
-                    .on_click(move |ev, window, cx| {
-                        on_event(
-                            BlockEvent::ClickRow {
-                                panel_id,
-                                row_index: r_idx,
-                                open_focused: ev.click_count() >= 2,
-                            },
-                            window,
-                            cx,
-                        );
-                    })
-                    .children(row.cells.iter().enumerate().map(|(c_idx, cell)| {
-                        div()
-                            .when(c_idx == 2, |this| this.flex_1().min_w_0())
-                            .when(c_idx != 2, |this| this.w(px(105.0)).flex_none())
-                            .text_size(px(12.5))
-                            .font_family(if c_idx == 0 { FONT_MONO } else { FONT_SANS })
-                            .text_color(if c_idx == 0 {
-                                theme.accent_primary
-                            } else {
-                                theme.ink
-                            })
+                            .text_size(px(13.5))
+                            .line_height(relative(1.58))
+                            .text_color(theme.ink)
                             .child(SelectableText::new(
-                                format!("{}-cell-{}-{}", bid, r_idx, c_idx),
-                                cell.clone(),
+                                format!("{}-fd-{}", bid, i),
+                                e.body.clone(),
                                 selection.clone(),
-                                theme.selection_bg,
-                            ))
-                    }))
+                                theme.text_selection_bg,
+                            )),
+                    )
             }))
             .into_any_element(),
 
-        Block::Code {
-            language,
-            caption,
-            content,
-        } => div()
-            .flex()
-            .flex_col()
-            .rounded(px(10.0))
-            .bg(theme.inset_bg)
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.ink_muted)
-                            .child(caption.clone().unwrap_or_else(|| language.clone())),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .font_family(FONT_MONO)
-                            .text_color(theme.ink_muted)
-                            .child(language.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .font_family(FONT_MONO)
-                    .text_size(px(12.0))
-                    .line_height(relative(1.55))
-                    .text_color(theme.ink)
-                    .child(SelectableText::new(
-                        format!("{}-code", bid),
-                        content.clone(),
-                        selection.clone(),
-                        theme.selection_bg,
-                    )),
-            )
-            .into_any_element(),
-
-        Block::Editor {
+        // 6. Editor (live editable surface with local Cmd+Z / Cmd+Shift+Z)
+        Brick::Editor {
             label,
             content,
             placeholder,
@@ -596,17 +414,18 @@ where
             } else {
                 content.clone()
             };
+
             div()
-                .id(SharedString::from(format!("{}-editor", bid)))
+                .id(SharedString::from(format!("{}-ed", bid)))
                 .flex()
                 .flex_col()
-                .rounded(px(12.0))
+                .rounded(px(9.0))
                 .bg(theme.inset_bg)
                 .border_1()
                 .border_color(if is_editing_active {
-                    theme.accent_primary
+                    theme.border_focused
                 } else {
-                    theme.border
+                    theme.border_subtle
                 })
                 .cursor_text()
                 .on_click(move |_, window, cx| {
@@ -614,163 +433,56 @@ where
                 })
                 .child(
                     div()
+                        .px(px(13.0))
+                        .py(px(7.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .px(px(14.0))
-                        .py(px(8.0))
-                        .border_b_1()
-                        .border_color(theme.border_subtle)
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if is_editing_active {
-                                            theme.accent_primary
-                                        } else {
-                                            theme.ink_muted
-                                        })
-                                        .child(label.clone()),
-                                )
-                                .when(is_editing_active, |this| {
-                                    this.child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded_full()
-                                            .bg(theme.accent_primary_soft)
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.accent_primary)
-                                            .child("TYPING · ESC TO NAV"),
-                                    )
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_editing_active {
+                                    theme.ink
+                                } else {
+                                    theme.ink_muted
+                                })
+                                .child(if is_editing_active {
+                                    format!("{} · TYPING", label)
+                                } else {
+                                    label.clone()
                                 }),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
+                                .font_family(FONT_MONO)
                                 .text_color(theme.ink_muted)
                                 .child(status.clone()),
                         ),
                 )
                 .child(
                     div()
-                        .p(px(16.0))
-                        .min_h(px(210.0))
-                        .text_size(px(14.5))
-                        .line_height(relative(1.65))
+                        .p(px(14.0))
+                        .min_h(px(220.0))
+                        .text_size(px(14.0))
+                        .line_height(relative(1.62))
                         .text_color(if content.is_empty() {
                             theme.ink_muted
                         } else {
                             theme.ink
                         })
                         .child(SelectableText::new(
-                            format!("{}-ed-text", bid),
+                            format!("{}-ed-txt", bid),
                             display_text,
                             selection.clone(),
-                            theme.selection_bg,
+                            theme.text_selection_bg,
                         )),
                 )
                 .into_any_element()
         }
-
-        Block::Timeline(entries) => div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .children(entries.iter().enumerate().map(|(i, e)| {
-                let is_accent = e.tone != Tone::Neutral;
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(if is_accent {
-                        theme.tone_soft_bg(e.tone)
-                    } else {
-                        theme.inset_bg
-                    })
-                    .border_1()
-                    .border_color(if is_accent {
-                        theme.tone_fg(e.tone).opacity(0.28)
-                    } else {
-                        theme.border_subtle
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_baseline()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_baseline()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.ink)
-                                            .child(e.author.clone()),
-                                    )
-                                    .when_some(e.role.clone(), |this, role| {
-                                        this.child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(theme.ink_muted)
-                                                .child(role),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.ink_muted)
-                                    .child(e.timestamp.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .line_height(relative(1.6))
-                            .text_color(theme.ink)
-                            .child(SelectableText::new(
-                                format!("{}-tl-{}", bid, i),
-                                e.body.clone(),
-                                selection.clone(),
-                                theme.selection_bg,
-                            )),
-                    )
-            }))
-            .into_any_element(),
-
-        Block::Divider { label } => div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .my(px(4.0))
-            .when_some(label.clone(), |this, text| {
-                this.child(
-                    div()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.ink_muted)
-                        .child(text),
-                )
-            })
-            .child(div().flex_1().h(px(1.0)).bg(theme.border_subtle))
-            .into_any_element(),
     }
 }

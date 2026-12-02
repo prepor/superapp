@@ -1,19 +1,28 @@
-//! Universal UI Language IR for Superapp v2.
+//! Minimal Universal UI Language for Superapp v2 — 6 Composable UI Bricks.
 //!
-//! Apps express their interfaces exclusively through this small, composable
-//! vocabulary of semantic blocks. The shell owns typography, spacing, default
-//! text selection, focus presentation, and footer action rendering.
+//! Every application in Superapp v2 is expressed strictly by combining these
+//! six reusable bricks:
+//! 1. `Header`   — Windows Phone light display heading + eyebrow + optional inline stats
+//! 2. `ListView` — The universal collection brick (lists, tables, checklists, search, marks, preview)
+//! 3. `Meta`     — Structured key/value attributes with optional navigable child links
+//! 4. `Text`     — Unified selectable text brick (prose, subheadings, quotes, code/SQL, callouts)
+//! 5. `Feed`     — Chronological attributed entries (messages, transcripts, activity)
+//! 6. `Editor`   — Live editable surface backed by panel-local Cmd+Z / Cmd+Shift+Z undo
 
 use crate::listview::ListViewModel;
 
+/// Semantic priority tone. True monochrome is used everywhere by default;
+/// `Alert` and `Signal` are reserved strictly for genuinely important markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
+    /// Pure neutral monochrome (default for 95%+ of the UI).
     Neutral,
-    Primary,
-    Preview,
-    Positive,
-    Warning,
-    Danger,
+    /// Emphasized monochrome ink (stronger contrast, still monochrome).
+    Strong,
+    /// Subtle signal accent (reserved ONLY for unread / live-attention dot).
+    Signal,
+    /// Surgical Vermilion accent (reserved ONLY for errors, destructive verbs, urgent alerts).
+    Alert,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,10 +43,9 @@ impl NavTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatItem {
+pub struct InlineStat {
     pub label: String,
     pub value: String,
-    pub detail: Option<String>,
     pub tone: Tone,
 }
 
@@ -49,96 +57,51 @@ pub struct MetaEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProseKind {
-    Lead,
+pub enum TextKind {
     Body,
-    Quote,
     Subheading,
+    Quote,
+    Code {
+        language: String,
+        caption: Option<String>,
+    },
     Callout(Tone),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProseParagraph {
-    pub kind: ProseKind,
-    pub text: String,
+pub struct TextRunBlock {
+    pub kind: TextKind,
+    pub content: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ListItem {
-    pub id: String,
-    pub title: String,
-    pub subtitle: String,
-    pub meta: String,
-    pub badge: Option<(String, Tone)>,
-    pub unread: bool,
-    pub starred: bool,
-    pub target: Option<NavTarget>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckItem {
-    pub id: String,
-    pub label: String,
-    pub detail: Option<String>,
-    pub checked: bool,
-    pub tag: Option<(String, Tone)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableRow {
-    pub id: String,
-    pub cells: Vec<String>,
-    pub target: Option<NavTarget>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TimelineEntry {
+pub struct FeedEntry {
     pub id: String,
     pub author: String,
     pub role: Option<String>,
     pub timestamp: String,
     pub body: String,
-    pub tone: Tone,
+    pub emphasized: bool,
 }
 
-/// Core semantic blocks of the Superapp v2 Universal UI Language.
+/// The 6 minimal, composable bricks of the Superapp v2 Universal UI Language.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Block {
-    /// Windows Phone-inspired typographic header: eyebrow + display title + optional subtitle.
-    Hero {
+pub enum Brick {
+    /// 1. Typography-led panel title (eyebrow + Windows Phone light display title + optional inline stats).
+    Header {
         eyebrow: Option<String>,
         title: String,
-        subtitle: Option<String>,
+        stats: Vec<InlineStat>,
     },
-    /// Large light numerals paired with tracked micro-labels.
-    StatStrip(Vec<StatItem>),
-    /// Structured metadata strip (key/value pairs, optionally opening a child panel).
-    MetaGrid(Vec<MetaEntry>),
-    /// Selectable reading paragraphs (lead, prose, quotes, callouts).
-    Prose(Vec<ProseParagraph>),
-    /// Universal reusable ListView: search, `@tag` filtering + autocomplete,
-    /// multi-selection marks, hidden-marks band, and live preview.
+    /// 2. Universal collection brick (standard lists, multi-column tables, and checkable lists).
     ListView(ListViewModel),
-    /// Interactive checklist (supports local undo/redo when owned by a mutable panel).
-    Checklist {
-        id: String,
-        items: Vec<CheckItem>,
-        selected: usize,
-    },
-    /// Structured data table with row navigation.
-    Table {
-        id: String,
-        columns: Vec<String>,
-        rows: Vec<TableRow>,
-        selected: usize,
-    },
-    /// Monospace selectable code / SQL / structured payload block.
-    Code {
-        language: String,
-        caption: Option<String>,
-        content: String,
-    },
-    /// Editable text surface wired to the panel's local undo/redo stack.
+    /// 3. Key-value structured metadata strip with optional child links.
+    Meta(Vec<MetaEntry>),
+    /// 4. Unified selectable text brick (prose, quotes, subheadings, code/SQL blocks, callouts).
+    Text(Vec<TextRunBlock>),
+    /// 5. Chronological message / event feed with selectable content.
+    Feed(Vec<FeedEntry>),
+    /// 6. Live editable text surface wired to panel-local undo/redo.
     Editor {
         label: String,
         content: String,
@@ -147,20 +110,15 @@ pub enum Block {
         can_undo: bool,
         can_redo: bool,
     },
-    /// Chronological conversation / event stream.
-    Timeline(Vec<TimelineEntry>),
-    /// Subtle structural divider with optional tracked section label.
-    Divider { label: Option<String> },
 }
 
-/// A rendered document emitted by any Panel in the universal UI language.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiDocument {
-    pub blocks: Vec<Block>,
+    pub bricks: Vec<Brick>,
 }
 
 impl UiDocument {
-    pub fn new(blocks: Vec<Block>) -> Self {
-        Self { blocks }
+    pub fn new(bricks: Vec<Brick>) -> Self {
+        Self { bricks }
     }
 }

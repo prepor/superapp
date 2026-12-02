@@ -1,90 +1,148 @@
-//! Locus: structured workspace holding a list of linear hierarchies with
-//! strictly one active hierarchy at any time and an optional right-side Sidebar.
+//! Locus: structured workspace with a single linear Main hierarchy (horizontally
+//! scrollable) and an optional right 1/3 Sidebar holding its own list of linear
+//! hierarchies (strictly one active at a time, navigating children in-place).
 
 use crate::hierarchy::{Hierarchy, HierarchyId};
 use crate::panel::PanelId;
-use crate::ui::Tone;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LocusId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusRegion {
+    Main,
+    Sidebar,
+}
 
 #[derive(Clone, Debug)]
 pub struct Locus {
     pub id: LocusId,
     pub name: String,
-    pub accent: Tone,
-    /// All hierarchies belonging to this Locus (rendered in the Sidebar).
-    pub hierarchies: Vec<Hierarchy>,
-    /// Index into `hierarchies` for the single active hierarchy.
-    pub active_hierarchy: usize,
-    /// Whether the right-side 1/3 Sidebar is currently open.
+    /// Single linear parent -> child hierarchy on the horizontally scrollable Main Stage.
+    pub main: Hierarchy,
+    /// List of linear hierarchies housed inside the optional right 1/3 Sidebar.
+    pub sidebar: Vec<Hierarchy>,
+    /// Index into `sidebar` for the single active sidebar hierarchy.
+    pub active_sidebar: usize,
+    /// Whether the right 1/3 Sidebar is currently open.
     pub sidebar_open: bool,
-    /// Current horizontal scroll offset of the main stage.
+    /// Which side of the Locus currently holds keyboard focus.
+    pub focus_region: FocusRegion,
+    /// Current horizontal scroll offset of the Main Stage.
     pub camera_x: f32,
 }
 
 impl Locus {
-    pub fn new(id: LocusId, name: impl Into<String>, accent: Tone, root_hierarchy: Hierarchy) -> Self {
+    pub fn new(id: LocusId, name: impl Into<String>, main: Hierarchy) -> Self {
         Self {
             id,
             name: name.into(),
-            accent,
-            hierarchies: vec![root_hierarchy],
-            active_hierarchy: 0,
+            main,
+            sidebar: Vec::new(),
+            active_sidebar: 0,
             sidebar_open: false,
+            focus_region: FocusRegion::Main,
             camera_x: 0.0,
         }
     }
 
-    pub fn active(&self) -> Option<&Hierarchy> {
-        self.hierarchies.get(self.active_hierarchy)
+    pub fn active_sidebar_hierarchy(&self) -> Option<&Hierarchy> {
+        self.sidebar.get(self.active_sidebar)
     }
 
-    pub fn active_mut(&mut self) -> Option<&mut Hierarchy> {
-        self.hierarchies.get_mut(self.active_hierarchy)
+    pub fn active_sidebar_hierarchy_mut(&mut self) -> Option<&mut Hierarchy> {
+        self.sidebar.get_mut(self.active_sidebar)
     }
 
-    pub fn active_hierarchy_id(&self) -> Option<HierarchyId> {
-        self.active().map(|h| h.id)
+    /// Returns the currently focused hierarchy (either Main or active Sidebar hierarchy).
+    pub fn focused_hierarchy(&self) -> &Hierarchy {
+        match self.focus_region {
+            FocusRegion::Main => &self.main,
+            FocusRegion::Sidebar => {
+                if self.sidebar_open {
+                    self.active_sidebar_hierarchy().unwrap_or(&self.main)
+                } else {
+                    &self.main
+                }
+            }
+        }
     }
 
-    pub fn activate_hierarchy(&mut self, id: HierarchyId) -> bool {
-        if let Some(idx) = self.hierarchies.iter().position(|h| h.id == id) {
-            self.active_hierarchy = idx;
-            self.camera_x = 0.0;
+    pub fn focused_hierarchy_mut(&mut self) -> &mut Hierarchy {
+        let in_sidebar = self.focus_region == FocusRegion::Sidebar
+            && self.sidebar_open
+            && !self.sidebar.is_empty();
+        if in_sidebar {
+            &mut self.sidebar[self.active_sidebar]
+        } else {
+            self.focus_region = FocusRegion::Main;
+            &mut self.main
+        }
+    }
+
+    pub fn push_sidebar_hierarchy(&mut self, hierarchy: Hierarchy, make_active: bool) {
+        self.sidebar.push(hierarchy);
+        if make_active || self.sidebar.len() == 1 {
+            self.active_sidebar = self.sidebar.len() - 1;
+        }
+    }
+
+    pub fn activate_sidebar_index(&mut self, idx: usize) -> bool {
+        if idx < self.sidebar.len() {
+            self.active_sidebar = idx;
             true
         } else {
             false
         }
     }
 
-    pub fn push_sidebar_hierarchy(&mut self, hierarchy: Hierarchy, make_active: bool) {
-        self.hierarchies.push(hierarchy);
-        if make_active {
-            self.active_hierarchy = self.hierarchies.len() - 1;
-            self.camera_x = 0.0;
+    pub fn activate_sidebar_id(&mut self, id: HierarchyId) -> bool {
+        if let Some(idx) = self.sidebar.iter().position(|h| h.id == id) {
+            self.active_sidebar = idx;
+            true
+        } else {
+            false
         }
     }
 
-    pub fn find_panel(&self, panel: PanelId) -> Option<(usize, usize)> {
-        for (h_idx, h) in self.hierarchies.iter().enumerate() {
+    pub fn cycle_sidebar_hierarchy(&mut self, delta: isize) -> bool {
+        if self.sidebar.len() <= 1 {
+            return false;
+        }
+        let len = self.sidebar.len() as isize;
+        let next = (self.active_sidebar as isize + delta).rem_euclid(len) as usize;
+        self.active_sidebar = next;
+        true
+    }
+
+    pub fn remove_sidebar_hierarchy(&mut self, id: HierarchyId) -> Option<Hierarchy> {
+        let idx = self.sidebar.iter().position(|h| h.id == id)?;
+        let removed = self.sidebar.remove(idx);
+        if self.sidebar.is_empty() {
+            self.active_sidebar = 0;
+            self.focus_region = FocusRegion::Main;
+        } else if self.active_sidebar >= self.sidebar.len() {
+            self.active_sidebar = self.sidebar.len() - 1;
+        } else if idx < self.active_sidebar {
+            self.active_sidebar -= 1;
+        }
+        Some(removed)
+    }
+
+    /// Locates `panel` in either Main (`None`) or a specific Sidebar hierarchy (`Some(idx)`).
+    pub fn find_panel(&self, panel: PanelId) -> Option<(Option<usize>, usize)> {
+        if let Some(p_idx) = self.main.index_of(panel) {
+            return Some((None, p_idx));
+        }
+        for (s_idx, h) in self.sidebar.iter().enumerate() {
             if let Some(p_idx) = h.index_of(panel) {
-                return Some((h_idx, p_idx));
+                return Some((Some(s_idx), p_idx));
             }
         }
         None
     }
 
-    pub fn remove_hierarchy(&mut self, id: HierarchyId) -> Option<Hierarchy> {
-        let idx = self.hierarchies.iter().position(|h| h.id == id)?;
-        let removed = self.hierarchies.remove(idx);
-        if self.hierarchies.is_empty() {
-            self.active_hierarchy = 0;
-        } else if self.active_hierarchy >= self.hierarchies.len() {
-            self.active_hierarchy = self.hierarchies.len() - 1;
-        } else if idx < self.active_hierarchy {
-            self.active_hierarchy -= 1;
-        }
-        Some(removed)
+    pub fn all_hierarchies(&self) -> impl Iterator<Item = (bool, &Hierarchy)> {
+        std::iter::once((true, &self.main)).chain(self.sidebar.iter().map(|h| (false, h)))
     }
 }
