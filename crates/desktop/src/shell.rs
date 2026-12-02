@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, Point,
-    ScrollWheelEvent, SharedString, Window, div, prelude::*, px,
+    ScrollWheelEvent, SharedString, Window, div, prelude::*, px, size,
 };
 use superapp_core::{
     DropDestination, Effect, FooterSnapshot, OverlayMode, PanelAction, PanelId, PanelView,
@@ -27,27 +27,12 @@ use crate::overlays::{
 };
 use crate::overview::DragPanelSubtree;
 use crate::render_ui::{BlockEvent, render_document};
+use crate::scaled::ScaledSubtree;
 use crate::selectable::{SharedSelection, TextSelectionState};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 
 const FOOTER_HEIGHT: f32 = 70.0;
 const FRAME_BUDGET_60HZ_MS: f32 = 16.67;
-
-/// Quantizes continuous zoom content scale into a small bounded set of discrete
-/// levels (`1.0`, `0.84`, `0.70`, `0.56`, `target`) so GPUI's 1-frame
-/// `LineLayoutCache` and `MetalAtlas` hit ~85–100% during animations instead of
-/// thrashing CoreText and leaking Metal glyph-atlas textures on every frame.
-fn quantize_content_scale(raw: f32, target: f32) -> f32 {
-    let target_q = (target * 20.0).round() / 20.0;
-    if raw >= 0.95 {
-        1.0
-    } else if raw <= target_q + 0.03 {
-        target_q
-    } else {
-        let step = 0.14;
-        ((raw / step).round() * step).clamp(target_q, 1.0)
-    }
-}
 
 #[derive(Default)]
 struct AnimMetrics {
@@ -945,10 +930,9 @@ impl SuperappShell {
         let overview_interactive = t > 0.25;
         let locus_count = self.state.loci.len().max(1);
 
-        // True isotropic live-panel camera zoom:
-        // Every panel shrinks proportionally in BOTH width and height (preserving its
-        // exact upright silhouette) while the wide Locus lane reveals the entire
-        // Parent -> Child chain and sibling Loci glide smoothly from above/below.
+        // True continuous isotropic GPU camera zoom (ZERO reflow, ZERO stepped font scaling):
+        // Every panel renders at its exact native 1:1 layout and is scaled smoothly on the
+        // Metal GPU via `ScaledSubtree` + `TransformationMatrix` + 4-tap RGSS fragment filter.
         let top_pad_full = 16.0;
         let gap_y_full = 14.0;
         let new_lane_h = 46.0;
@@ -957,23 +941,12 @@ impl SuperappShell {
             - new_lane_h
             - (locus_count as f32) * gap_y_full)
             .max(160.0);
-        let target_scale_y = ((avail_h / (locus_count as f32)) / stage_h).clamp(0.22, 0.44);
-        // Align panel horizontal scale and settled content scale to the exact same
-        // rounded factor so zoomed-out panels fit 100% edge-to-edge with zero right-clip.
-        let target_panel_scale_x =
-            (((target_scale_y * 1.25).clamp(0.32, 0.48)) * 20.0).round() / 20.0;
-        let target_content_scale = target_panel_scale_x;
-
-        let scale_y = 1.0 + (target_scale_y - 1.0) * t;
-        let panel_scale_x = 1.0 + (target_panel_scale_x - 1.0) * t;
-        let raw_content_scale = 1.0 + (target_content_scale - 1.0) * t;
-        // Bounded quantized scale for typography + synchronized inner layout width
-        // (eliminates per-frame CoreText & Metal glyph-atlas thrashing!).
-        let font_scale = quantize_content_scale(raw_content_scale, target_content_scale);
+        let target_scale = ((avail_h / (locus_count as f32)) / stage_h).clamp(0.24, 0.44);
+        let scale = 1.0 + (target_scale - 1.0) * t;
 
         let locus_w_full_overview = vw * 0.92;
         let locus_w = vw + (locus_w_full_overview - vw) * t;
-        let locus_h = stage_h * scale_y;
+        let locus_h = stage_h * scale;
         let locus_x = (vw - locus_w) * 0.5;
         let gap_y = gap_y_full * t;
         let stride_y = locus_h + gap_y;
@@ -1013,10 +986,9 @@ impl SuperappShell {
                 locus_w,
                 locus_w_full_overview,
                 locus_h,
-                panel_scale_x,
-                target_panel_scale_x,
-                scale_y,
-                font_scale,
+                stage_h,
+                scale,
+                target_scale,
                 t,
                 is_zoomed,
                 overview_interactive,
@@ -1068,7 +1040,8 @@ impl SuperappShell {
         canvas.into_any_element()
     }
 
-    /// Renders a single Locus using THE EXACT SAME live panels at any zoom `t` (`0.0..=1.0`).
+    /// Renders a single Locus using THE EXACT SAME 1:1 live panels, GPU-scaled smoothly
+    /// by isotropic `scale` (`1.0 -> target_scale`) via `ScaledSubtree`.
     #[allow(clippy::too_many_arguments)]
     fn render_locus_live(
         &self,
@@ -1078,10 +1051,9 @@ impl SuperappShell {
         locus_w: f32,
         locus_w_full_overview: f32,
         locus_h: f32,
-        panel_scale_x: f32,
-        target_panel_scale_x: f32,
-        scale_y: f32,
-        content_scale: f32,
+        stage_h: f32,
+        scale: f32,
+        target_scale: f32,
         t: f32,
         is_zoomed: bool,
         overview_mode: bool,
@@ -1101,14 +1073,13 @@ impl SuperappShell {
             false,
         );
 
-        // Smoothly interpolate sidebar width from its true 1:1 width (1/3 if open, 0 if closed)
-        // to its zoomed-out right drop-lane width so closed sidebars glide open without popping.
+        let native_sidebar_w = (self.last_viewport_width / 3.0).round();
         let start_sidebar_w = if locus.sidebar_open {
-            (self.last_viewport_width / 3.0).round()
+            native_sidebar_w
         } else {
             0.0
         };
-        let target_sidebar_w = (locus_w_full_overview * 0.22).clamp(210.0, 320.0);
+        let target_sidebar_w = (native_sidebar_w * target_scale).max(168.0);
         let sidebar_w_scaled = start_sidebar_w + (target_sidebar_w - start_sidebar_w) * t;
         let stage_w_scaled = (locus_w - sidebar_w_scaled).max(80.0);
 
@@ -1122,26 +1093,22 @@ impl SuperappShell {
         };
         let overview_stage_w = (locus_w_full_overview - target_sidebar_w).max(120.0);
         let overview_max_cam =
-            (layout.content_width - overview_stage_w / target_panel_scale_x).max(0.0);
+            (layout.content_width - overview_stage_w / target_scale).max(0.0);
         let target_overview_cam = base_camera_x.min(overview_max_cam);
         let render_camera_x = base_camera_x + (target_overview_cam - base_camera_x) * t;
 
         let hierarchy = &locus.main;
         let focus_in_main = is_active_locus && !self.state.is_focus_in_sidebar();
-        let panel_interactive = !overview_mode && is_active_locus;
-        let zoom_height_hint = if is_zoomed {
-            Some((locus_h - 24.0 * scale_y).max(60.0))
-        } else {
-            None
-        };
+        let panel_interactive = !is_zoomed && is_active_locus;
+        let card_1x1_h = (stage_h - 24.0).max(120.0);
         let entity = cx.entity().clone();
 
         let main_panels: Vec<AnyElement> = layout
             .placements
             .iter()
             .filter_map(|placement| {
-                let left_px = (placement.x - render_camera_x) * panel_scale_x;
-                let width_px = placement.width * panel_scale_x;
+                let left_px = (placement.x - render_camera_x) * scale;
+                let width_px = placement.width * scale;
                 // Viewport cull horizontally offscreen panels!
                 if left_px + width_px < -2.0 || left_px > stage_w_scaled + 2.0 {
                     return None;
@@ -1160,9 +1127,7 @@ impl SuperappShell {
                     is_focused,
                     has_preview_child,
                     self.editing_panel,
-                    content_scale,
                     panel_interactive,
-                    zoom_height_hint,
                     theme,
                     &self.selection,
                     move |ev, window, cx| {
@@ -1172,14 +1137,23 @@ impl SuperappShell {
                     },
                 );
 
-                let mut card = div()
-                    .id(SharedString::from(format!("sp-{}-{}", locus_idx, panel_id.0)))
-                    .absolute()
-                    .top(px(12.0 * scale_y))
-                    .bottom(px(12.0 * scale_y))
-                    .left(px(left_px))
-                    .w(px(width_px))
-                    .rounded(px((12.0 * content_scale).max(6.0)))
+                // Exact native 1:1 live panel body (NEVER reflows during zoom!)
+                let body = div()
+                    .id(SharedString::from(format!("pb-{}-{}", locus_idx, panel_id.0)))
+                    .flex_1()
+                    .when(panel_interactive, |d| d.overflow_y_scroll())
+                    .when(!panel_interactive, |d| d.overflow_hidden())
+                    .px(px(24.0))
+                    .py(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .children(doc_elements);
+
+                let card_1x1 = div()
+                    .w(px(placement.width))
+                    .h(px(card_1x1_h))
+                    .rounded(px(12.0))
                     .bg(if is_focused || is_preview {
                         theme.panel_focused_bg
                     } else {
@@ -1193,68 +1167,80 @@ impl SuperappShell {
                     } else {
                         theme.border
                     })
-                    // Skip heavy analytical Gaussian blur shadows across 11 panels during zoom
-                    .when(!is_zoomed, |d| d.shadow(theme.panel_shadow(is_focused)))
+                    .when(is_focused || !is_zoomed, |d| {
+                        d.shadow(theme.panel_shadow(is_focused))
+                    })
                     .flex()
                     .flex_col()
-                    .overflow_hidden();
+                    .overflow_hidden()
+                    .child(body);
 
-                if overview_mode {
-                    let drag = DragPanelSubtree {
-                        panel_id,
-                        title: view.title.clone(),
-                        child_count,
-                        position: Point::default(),
-                    };
-                    card = card
-                        .cursor_grab()
-                        .hover(|s| s.border_color(theme.border_focused))
-                        .on_drag(drag, |info, pos, _, cx| cx.new(|_| info.clone().at(pos)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            this.editing_panel = None;
-                            this.state.focus_panel(panel_id);
-                            this.trigger_overview_toggle(false);
-                            this.snap_camera_to_active_locus();
-                            this.notify_state_changed(cx);
-                        }));
-                } else {
-                    card = card.on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            if this.state.focused_panel_id() != Some(panel_id) {
+                if is_zoomed {
+                    // Continuous isotropic GPU-scaled wrapper (ZERO reflow, ZERO stepped font pops!)
+                    let height_px = card_1x1_h * scale;
+                    let mut hit = div()
+                        .id(SharedString::from(format!("sp-{}-{}", locus_idx, panel_id.0)))
+                        .absolute()
+                        .top(px(12.0 * scale))
+                        .left(px(left_px))
+                        .w(px(width_px))
+                        .h(px(height_px))
+                        .child(ScaledSubtree::new(
+                            card_1x1,
+                            size(px(placement.width), px(card_1x1_h)),
+                            scale,
+                            scale,
+                        ));
+
+                    if overview_mode {
+                        let drag = DragPanelSubtree {
+                            panel_id,
+                            title: view.title.clone(),
+                            child_count,
+                            position: Point::default(),
+                        };
+                        hit = hit
+                            .cursor_grab()
+                            .rounded(px((12.0 * scale).max(4.0)))
+                            .hover(|s| s.border_1().border_color(theme.border_focused))
+                            .on_drag(drag, |info, pos, _, cx| cx.new(|_| info.clone().at(pos)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle);
                                 this.editing_panel = None;
                                 this.state.focus_panel(panel_id);
-                                this.animate_camera_to_focus();
+                                this.trigger_overview_toggle(false);
+                                this.snap_camera_to_active_locus();
                                 this.notify_state_changed(cx);
-                            }
-                        }),
-                    );
+                            }));
+                    }
+                    Some(hit.into_any_element())
+                } else {
+                    Some(
+                        card_1x1
+                            .id(SharedString::from(format!("sp-{}-{}", locus_idx, panel_id.0)))
+                            .absolute()
+                            .top(px(12.0))
+                            .left(px(left_px))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    window.focus(&this.focus_handle);
+                                    if this.state.focused_panel_id() != Some(panel_id) {
+                                        this.editing_panel = None;
+                                        this.state.focus_panel(panel_id);
+                                        this.animate_camera_to_focus();
+                                        this.notify_state_changed(cx);
+                                    }
+                                }),
+                            )
+                            .into_any_element(),
+                    )
                 }
-
-                // Synchronized fixed inner layout width during zoom keeps wrap_width
-                // bit-for-bit constant between quantized scale steps (100% LineLayoutCache hit!).
-                let zoomed_inner_w = (placement.width * content_scale).round().max(120.0);
-                let body = div()
-                    .id(SharedString::from(format!("pb-{}-{}", locus_idx, panel_id.0)))
-                    .flex_1()
-                    .when(is_zoomed, |d| d.w(px(zoomed_inner_w)))
-                    .when(panel_interactive, |d| d.overflow_y_scroll())
-                    .when(!panel_interactive, |d| d.overflow_hidden())
-                    .px(px(24.0 * content_scale))
-                    .py(px(20.0 * content_scale))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0 * content_scale))
-                    .children(doc_elements);
-
-                Some(card.child(body).into_any_element())
             })
             .collect();
 
         // Main stage horizontal scrollbar indicator (only at 1:1 when scrollable)
-        let show_scroll_bar = !overview_mode && is_active_locus && layout.max_scroll > 2.0;
+        let show_scroll_bar = !is_zoomed && is_active_locus && layout.max_scroll > 2.0;
         let thumb_ratio = (layout.stage_width / layout.content_width.max(1.0)).clamp(0.12, 1.0);
         let progress = if layout.max_scroll > 0.0 {
             (render_camera_x / layout.max_scroll).clamp(0.0, 1.0)
@@ -1336,9 +1322,9 @@ impl SuperappShell {
             Some(self.render_sidebar_live(
                 locus_idx,
                 sidebar_w_scaled,
-                locus_h,
-                scale_y,
-                content_scale,
+                native_sidebar_w,
+                stage_h,
+                scale,
                 t > 0.01,
                 is_zoomed,
                 overview_mode,
@@ -1373,15 +1359,16 @@ impl SuperappShell {
             .into_any_element()
     }
 
-    /// Renders the live right 1/3 Sidebar for a Locus (at both 1:1 and scaled Overview zoom!).
+    /// Renders the live right 1/3 Sidebar for a Locus at native 1:1 layout,
+    /// smoothly GPU-scaled via `ScaledSubtree` during Overview zoom.
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_live(
         &self,
         locus_idx: usize,
-        sidebar_width: f32,
-        locus_h: f32,
-        scale_y: f32,
-        content_scale: f32,
+        sidebar_col_width: f32,
+        native_sidebar_w: f32,
+        stage_h: f32,
+        scale: f32,
         force_open: bool,
         is_zoomed: bool,
         overview_mode: bool,
@@ -1391,11 +1378,11 @@ impl SuperappShell {
         let locus = &self.state.loci[locus_idx];
         let locus_id = locus.id;
         let is_active_locus = locus_idx == self.state.active_locus;
-        let interactive = !overview_mode && is_active_locus;
+        let interactive = !is_zoomed && is_active_locus;
         let Some(info) = self.state.sidebar_view_info_for_locus(locus_idx, force_open) else {
             return div()
                 .id(SharedString::from(format!("sb-empty-{}", locus_idx)))
-                .w(px(sidebar_width))
+                .w(px(sidebar_col_width))
                 .h_full()
                 .flex_none()
                 .bg(theme.sidebar_bg)
@@ -1415,7 +1402,7 @@ impl SuperappShell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0 * content_scale))
+                .text_size(px(11.0))
                 .text_color(theme.ink_muted)
                 .child("sidebar")
                 .into_any_element();
@@ -1425,11 +1412,6 @@ impl SuperappShell {
         let is_focused = info.is_focused;
         let child_count = info.depth_len.saturating_sub(info.depth_index + 1);
         let entity = cx.entity().clone();
-        let zoom_height_hint = if is_zoomed {
-            Some((locus_h - 46.0 * scale_y).max(60.0))
-        } else {
-            None
-        };
 
         let cached_view = self.cached_panel_view(active_pid);
         let active_title = cached_view
@@ -1445,9 +1427,7 @@ impl SuperappShell {
                     is_focused,
                     false,
                     self.editing_panel,
-                    content_scale,
                     interactive,
-                    zoom_height_hint,
                     theme,
                     &self.selection,
                     move |ev, window, cx| {
@@ -1459,12 +1439,13 @@ impl SuperappShell {
             })
             .unwrap_or_default();
 
-        let mut panel_card = div()
+        // Exact native 1:1 sidebar card (ZERO reflow during zoom!)
+        let panel_card = div()
             .id(SharedString::from(format!("sb-card-{}-{}", locus_idx, active_pid.0)))
             .relative()
             .flex_1()
             .min_h_0()
-            .rounded(px((12.0 * content_scale).max(6.0)))
+            .rounded(px(12.0))
             .bg(if is_focused {
                 theme.panel_focused_bg
             } else {
@@ -1476,7 +1457,9 @@ impl SuperappShell {
             } else {
                 theme.border
             })
-            .when(!is_zoomed, |d| d.shadow(theme.panel_shadow(is_focused)))
+            .when(is_focused || !is_zoomed, |d| {
+                d.shadow(theme.panel_shadow(is_focused))
+            })
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1485,8 +1468,8 @@ impl SuperappShell {
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(36.0 * scale_y))
-                        .bottom(px(36.0 * scale_y))
+                        .top(px(36.0))
+                        .bottom(px(36.0))
                         .w(px(2.5))
                         .bg(theme.ink.opacity(0.28)),
                 )
@@ -1496,94 +1479,41 @@ impl SuperappShell {
                     div()
                         .absolute()
                         .right_0()
-                        .top(px(36.0 * scale_y))
-                        .bottom(px(36.0 * scale_y))
+                        .top(px(36.0))
+                        .bottom(px(36.0))
                         .w(px(2.5))
                         .bg(theme.ink.opacity(0.28)),
                 )
-            });
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("sb-body-{}-{}", locus_idx, active_pid.0)))
+                    .flex_1()
+                    .when(interactive, |d| d.overflow_y_scroll())
+                    .when(!interactive, |d| d.overflow_hidden())
+                    .px(px(22.0))
+                    .py(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .children(doc_elements),
+            );
 
-        if overview_mode {
-            let drag = DragPanelSubtree {
-                panel_id: active_pid,
-                title: active_title,
-                child_count,
-                position: Point::default(),
-            };
-            panel_card = panel_card
-                .cursor_grab()
-                .hover(|s| s.border_color(theme.border_focused))
-                .on_drag(drag, |info, pos, _, cx| cx.new(|_| info.clone().at(pos)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    window.focus(&this.focus_handle);
-                    this.editing_panel = None;
-                    this.state.focus_panel(active_pid);
-                    this.trigger_overview_toggle(false);
-                    this.snap_camera_to_active_locus();
-                    this.notify_state_changed(cx);
-                }));
-        }
-
-        let sb_zoom_inner_w = ((self.last_viewport_width / 3.0) * content_scale)
-            .round()
-            .max(150.0);
-        panel_card = panel_card.child(
-            div()
-                .id(SharedString::from(format!("sb-body-{}-{}", locus_idx, active_pid.0)))
-                .flex_1()
-                .when(is_zoomed, |d| d.w(px(sb_zoom_inner_w)))
-                .when(interactive, |d| d.overflow_y_scroll())
-                .when(!interactive, |d| d.overflow_hidden())
-                .px(px(22.0 * content_scale))
-                .py(px(18.0 * content_scale))
-                .flex()
-                .flex_col()
-                .gap(px(14.0 * content_scale))
-                .children(doc_elements),
-        );
-
-        div()
-            .id(SharedString::from(format!("rsb-{}", locus_idx)))
-            .w(px(sidebar_width))
-            .h_full()
-            .flex_none()
+        // Exact native 1:1 sidebar chrome + panel
+        let sidebar_1x1 = div()
+            .w(px(native_sidebar_w))
+            .h(px(stage_h))
             .bg(theme.sidebar_bg)
-            .border_l_1()
-            .border_color(theme.border)
-            .px(px(12.0 * content_scale))
-            .pt(px(10.0 * scale_y))
-            .pb(px(12.0 * scale_y))
+            .px(px(12.0))
+            .pt(px(10.0))
+            .pb(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(8.0 * scale_y))
-            .when(interactive, |d| {
-                d.on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus_handle);
-                        if !this.state.is_focus_in_sidebar() {
-                            this.editing_panel = None;
-                            this.state.focus_sidebar();
-                            this.notify_state_changed(cx);
-                        }
-                    }),
-                )
-            })
-            .when(overview_mode, |d| {
-                d.drag_over::<DragPanelSubtree>(|s, _, _, _| s.bg(gpui::rgb(0xdddddd)))
-                    .on_drop(cx.listener(move |this, drag: &DragPanelSubtree, window, cx| {
-                        window.focus(&this.focus_handle);
-                        this.state.relocate_panel(
-                            drag.panel_id,
-                            DropDestination::LocusSidebar(locus_id),
-                        );
-                        this.notify_state_changed(cx);
-                    }))
-            })
+            .gap(px(8.0))
             // Sidebar Hierarchy Switcher + Left/Right Chain Indicators
             .child(
                 div()
-                    .h(px(24.0 * content_scale.max(0.65)))
+                    .h(px(24.0))
                     .flex_none()
                     .flex()
                     .flex_row()
@@ -1595,14 +1525,14 @@ impl SuperappShell {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.0 * content_scale))
+                            .gap(px(10.0))
                             .overflow_hidden()
                             .children(info.tabs.iter().map(|tab| {
                                 let hid = tab.id;
                                 let is_act = tab.is_active;
                                 div()
                                     .id(SharedString::from(format!("sbt-{}-{}", locus_idx, hid.0)))
-                                    .h(px(22.0 * content_scale.max(0.65)))
+                                    .h(px(22.0))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -1626,7 +1556,7 @@ impl SuperappShell {
                                     .child(
                                         div()
                                             .whitespace_nowrap()
-                                            .text_size(px(11.5 * content_scale.max(0.75)))
+                                            .text_size(px(11.5))
                                             .font_weight(if is_act {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -1642,7 +1572,7 @@ impl SuperappShell {
                                     .when(tab.depth > 1, |d| {
                                         d.child(
                                             div()
-                                                .text_size(px(9.5 * content_scale.max(0.75)))
+                                                .text_size(px(9.5))
                                                 .font_family(FONT_MONO)
                                                 .text_color(theme.ink_muted)
                                                 .child(format!("{}", tab.depth)),
@@ -1662,14 +1592,14 @@ impl SuperappShell {
                                     div()
                                         .id(SharedString::from(format!("sbl-{}", locus_idx)))
                                         .px(px(5.0))
-                                        .h(px(19.0 * content_scale.max(0.7)))
+                                        .h(px(19.0))
                                         .rounded(px(4.0))
                                         .bg(theme.panel_focused_bg)
                                         .border_1()
                                         .border_color(theme.border)
                                         .flex()
                                         .items_center()
-                                        .text_size(px(9.5 * content_scale.max(0.8)))
+                                        .text_size(px(9.5))
                                         .text_color(theme.ink)
                                         .when(interactive, |b| {
                                             b.cursor_pointer()
@@ -1711,14 +1641,14 @@ impl SuperappShell {
                                     div()
                                         .id(SharedString::from(format!("sbr-{}", locus_idx)))
                                         .px(px(5.0))
-                                        .h(px(19.0 * content_scale.max(0.7)))
+                                        .h(px(19.0))
                                         .rounded(px(4.0))
                                         .bg(theme.panel_focused_bg)
                                         .border_1()
                                         .border_color(theme.border)
                                         .flex()
                                         .items_center()
-                                        .text_size(px(9.5 * content_scale.max(0.8)))
+                                        .text_size(px(9.5))
                                         .text_color(theme.ink)
                                         .when(interactive, |b| {
                                             b.cursor_pointer()
@@ -1737,8 +1667,77 @@ impl SuperappShell {
                             }),
                     ),
             )
-            .child(panel_card)
-            .into_any_element()
+            .child(panel_card);
+
+        if is_zoomed {
+            let scaled_sb = ScaledSubtree::new(
+                sidebar_1x1,
+                size(px(native_sidebar_w), px(stage_h)),
+                scale,
+                scale,
+            );
+            let mut wrapper = div()
+                .id(SharedString::from(format!("rsb-{}", locus_idx)))
+                .w(px(sidebar_col_width))
+                .h_full()
+                .flex_none()
+                .bg(theme.sidebar_bg)
+                .border_l_1()
+                .border_color(theme.border)
+                .overflow_hidden()
+                .flex()
+                .items_start()
+                .justify_center()
+                .child(scaled_sb);
+
+            if overview_mode {
+                let drag = DragPanelSubtree {
+                    panel_id: active_pid,
+                    title: active_title,
+                    child_count,
+                    position: Point::default(),
+                };
+                wrapper = wrapper
+                    .cursor_grab()
+                    .drag_over::<DragPanelSubtree>(|s, _, _, _| s.bg(gpui::rgb(0xdddddd)))
+                    .on_drop(cx.listener(move |this, drag: &DragPanelSubtree, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.state.relocate_panel(
+                            drag.panel_id,
+                            DropDestination::LocusSidebar(locus_id),
+                        );
+                        this.notify_state_changed(cx);
+                    }))
+                    .on_drag(drag, |info, pos, _, cx| cx.new(|_| info.clone().at(pos)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.editing_panel = None;
+                        this.state.focus_panel(active_pid);
+                        this.trigger_overview_toggle(false);
+                        this.snap_camera_to_active_locus();
+                        this.notify_state_changed(cx);
+                    }));
+            }
+            wrapper.into_any_element()
+        } else {
+            sidebar_1x1
+                .id(SharedString::from(format!("rsb-{}", locus_idx)))
+                .flex_none()
+                .border_l_1()
+                .border_color(theme.border)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle);
+                        if !this.state.is_focus_in_sidebar() {
+                            this.editing_panel = None;
+                            this.state.focus_sidebar();
+                            this.notify_state_changed(cx);
+                        }
+                    }),
+                )
+                .into_any_element()
+        }
     }
 
     // -------------------------------------------------------------------------

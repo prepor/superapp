@@ -9,6 +9,7 @@ mod macos;
 mod overlays;
 mod overview;
 mod render_ui;
+mod scaled;
 mod selectable;
 mod shell;
 mod theme;
