@@ -18,8 +18,8 @@ use gpui::{
     point, prelude::*, px, size,
 };
 use superapp_core::{
-    DropDestination, Effect, FooterSnapshot, OverlayMode, PanelAction, PanelId, PanelView,
-    ShellState, Spring, Tone,
+    DropDestination, Effect, FooterSnapshot, LocusId, OverlayMode, PanelAction, PanelId,
+    PanelPlacement, PanelView, ShellState, Spring, StageLayout, Tone,
 };
 
 use crate::list_widget::ListWidgetEvent;
@@ -134,7 +134,9 @@ pub struct SuperappShell {
     last_viewport_width: f32,
     last_viewport_height: f32,
     overview_spring: Spring,
+    sidebar_spring: Spring,
     camera_spring: Spring,
+    last_active_locus_id: LocusId,
     last_frame_at: Instant,
     was_animating: bool,
     perf_log: bool,
@@ -154,6 +156,7 @@ impl SuperappShell {
         window: &mut Window,
         cx: &mut Context<Self>,
         bench_overview: bool,
+        bench_sidebar: bool,
         perf_log: bool,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -164,6 +167,12 @@ impl SuperappShell {
         let vw = if vw > 200.0 { vw } else { 1440.0 };
         let vh = if vh > 200.0 { vh } else { 900.0 };
         let cam = state.ensure_focus_visible(vw);
+        let initial_locus_id = state.current_locus().id;
+        let initial_sidebar = if state.current_locus().sidebar_open {
+            1.0
+        } else {
+            0.0
+        };
 
         if bench_overview {
             cx.spawn(async move |this, cx| {
@@ -205,6 +214,58 @@ impl SuperappShell {
                 });
             })
             .detach();
+        } else if bench_sidebar {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                // Cycle 1: Locus 1 (Inbox + Thread preview)
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.toggle_sidebar();
+                    shell.animate_camera_to_focus();
+                    shell.notify_state_changed(cx);
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.toggle_sidebar();
+                    shell.animate_camera_to_focus();
+                    shell.notify_state_changed(cx);
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                // Cycle 2: Locus 2 (3 panels scrolling + adapting!)
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.switch_locus_index(1);
+                    shell.snap_camera_to_active_locus();
+                    shell.notify_state_changed(cx);
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.toggle_sidebar();
+                    shell.animate_camera_to_focus();
+                    shell.notify_state_changed(cx);
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.toggle_sidebar();
+                    shell.animate_camera_to_focus();
+                    shell.notify_state_changed(cx);
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                let _ = this.update(cx, |_shell, cx| {
+                    cx.quit();
+                });
+            })
+            .detach();
         }
 
         Self {
@@ -215,7 +276,9 @@ impl SuperappShell {
             last_viewport_width: vw,
             last_viewport_height: vh,
             overview_spring: Spring::critically_damped(0.0, 280.0, 0.0015),
-            camera_spring: Spring::critically_damped(cam, 620.0, 0.4),
+            sidebar_spring: Spring::critically_damped(initial_sidebar, 780.0, 0.002),
+            camera_spring: Spring::critically_damped(cam, 780.0, 0.4),
+            last_active_locus_id: initial_locus_id,
             last_frame_at: Instant::now(),
             was_animating: false,
             perf_log,
@@ -233,7 +296,30 @@ impl SuperappShell {
         self.state_dirty = true;
     }
 
+    fn sync_sidebar_spring(&mut self) {
+        let cur_locus = self.state.current_locus();
+        let target = if cur_locus.sidebar_open { 1.0 } else { 0.0 };
+        if cur_locus.id != self.last_active_locus_id {
+            // Switched to a different Locus -> snap sidebar spring immediately (no cross-locus slide).
+            self.last_active_locus_id = cur_locus.id;
+            self.sidebar_spring.snap(target);
+        } else if (self.sidebar_spring.target - target).abs() > 0.001 {
+            self.sidebar_spring.set_target(target);
+            if !self.state.overview_open && self.overview_spring.value < 0.01 {
+                self.metrics.start(
+                    if target > 0.5 {
+                        "sidebar-open"
+                    } else {
+                        "sidebar-close"
+                    },
+                    self.perf_log,
+                );
+            }
+        }
+    }
+
     fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_sidebar_spring();
         self.invalidate_view_caches();
         cx.notify();
     }
@@ -600,10 +686,12 @@ impl SuperappShell {
                 }
                 "up" if alt => {
                     self.state.cycle_sidebar_hierarchy(-1);
+                    self.animate_camera_to_focus();
                     return true;
                 }
                 "down" if alt => {
                     self.state.cycle_sidebar_hierarchy(1);
+                    self.animate_camera_to_focus();
                     return true;
                 }
                 "c" => {
@@ -735,6 +823,7 @@ impl SuperappShell {
                     if let Ok(n) = key.parse::<usize>() {
                         if alt {
                             self.state.activate_sidebar_index(n - 1);
+                            self.animate_camera_to_focus();
                         } else {
                             self.editing_panel = None;
                             self.state.overlay = OverlayMode::None;
@@ -1214,24 +1303,50 @@ impl SuperappShell {
         let locus_id = locus.id;
         let is_active_locus = locus_idx == self.state.active_locus;
 
-        // Keep each Locus's 1:1 panel placement geometry stable across the entire zoom
-        // animation (zero sudden sidebar-toggle snap mid-zoom!).
-        let layout = self.state.compute_layout_for_locus(
-            locus_idx,
-            self.last_viewport_width,
-            Some(locus.sidebar_open),
-            false,
-        );
-
         let native_sidebar_w = (self.last_viewport_width / 3.0).round();
-        let start_sidebar_w = if locus.sidebar_open {
-            native_sidebar_w
+        let s = if is_active_locus {
+            self.sidebar_spring.value.clamp(0.0, 1.0)
+        } else if locus.sidebar_open {
+            1.0
         } else {
             0.0
         };
+        let start_sidebar_w = native_sidebar_w * s;
         let target_sidebar_w = (native_sidebar_w * target_scale).max(168.0);
         let sidebar_w_scaled = start_sidebar_w + (target_sidebar_w - start_sidebar_w) * t;
         let stage_w_scaled = (locus_w - sidebar_w_scaled).max(80.0);
+
+        // Smoothly move and adapt everything in Main in 1:1 lockstep with the right-to-left
+        // sidebar slide (`s: 0.0 -> 1.0`), while keeping Overview zoom 100% reflow-free!
+        let layout = if s <= 0.001 {
+            self.state.compute_layout_for_locus(
+                locus_idx,
+                self.last_viewport_width,
+                Some(false),
+                false,
+            )
+        } else if s >= 0.999 {
+            self.state.compute_layout_for_locus(
+                locus_idx,
+                self.last_viewport_width,
+                Some(true),
+                false,
+            )
+        } else {
+            let closed = self.state.compute_layout_for_locus(
+                locus_idx,
+                self.last_viewport_width,
+                Some(false),
+                false,
+            );
+            let open = self.state.compute_layout_for_locus(
+                locus_idx,
+                self.last_viewport_width,
+                Some(true),
+                false,
+            );
+            interpolate_stage_layout(&closed, &open, s)
+        };
 
         // Smooth horizontal camera interpolation:
         // - at t = 0: exact live camera_x
@@ -1545,8 +1660,9 @@ impl SuperappShell {
             }
         }
 
-        // Quiet right-edge indicator when the Sidebar is closed but holds live hierarchies
-        if !is_zoomed && is_active_locus && !locus.sidebar_open && !locus.sidebar.is_empty() {
+        // Quiet right-edge indicator when the Sidebar is closed (pushed left & fades out smoothly as sidebar slides in)
+        if !is_zoomed && is_active_locus && !locus.sidebar.is_empty() && s < 0.35 {
+            let cue_opacity = ((0.35 - s) / 0.35).clamp(0.0, 1.0);
             let sb_count = locus.sidebar.len();
             let dot_count = sb_count.min(4);
             let tab_h = 56.0 + (dot_count as f32) * 7.0;
@@ -1565,6 +1681,7 @@ impl SuperappShell {
                     .border_b_1()
                     .border_l_1()
                     .border_color(theme.border_preview)
+                    .opacity(cue_opacity)
                     .cursor_pointer()
                     .hover(|s| {
                         s.bg(theme.panel_focused_bg)
@@ -1641,14 +1758,14 @@ impl SuperappShell {
             );
         }
 
-        let sidebar_el = if sidebar_w_scaled > 4.0 {
+        let sidebar_el = if sidebar_w_scaled > 0.5 {
             Some(self.render_sidebar_live(
                 locus_idx,
                 sidebar_w_scaled,
                 native_sidebar_w,
                 stage_h,
                 scale,
-                t > 0.01,
+                s > 0.005 || t > 0.01,
                 is_zoomed,
                 overview_mode,
                 theme,
@@ -1705,9 +1822,11 @@ impl SuperappShell {
         let Some(info) = self.state.sidebar_view_info_for_locus(locus_idx, force_open) else {
             return div()
                 .id(SharedString::from(format!("sb-empty-{}", locus_idx)))
+                .relative()
                 .w(px(sidebar_col_width))
                 .h_full()
                 .flex_none()
+                .overflow_hidden()
                 .bg(theme.sidebar_bg)
                 .border_l_1()
                 .border_color(theme.border)
@@ -1722,12 +1841,20 @@ impl SuperappShell {
                             this.notify_state_changed(cx);
                         }))
                 })
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.0))
-                .text_color(theme.ink_muted)
-                .child("sidebar")
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .w(px(if is_zoomed { sidebar_col_width } else { native_sidebar_w }))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .text_color(theme.ink_muted)
+                        .child("sidebar"),
+                )
                 .into_any_element();
         };
 
@@ -2045,21 +2172,34 @@ impl SuperappShell {
             }
             wrapper.into_any_element()
         } else {
-            sidebar_1x1
+            // Pure right-to-left sliding drawer: outer clip grows `0 -> native_sidebar_w`
+            // while inner `sidebar_1x1` stays fixed at `native_sidebar_w` anchored at `left_0()`
+            // (zero internal reflow during slide!).
+            div()
                 .id(SharedString::from(format!("rsb-{}", locus_idx)))
+                .relative()
+                .w(px(sidebar_col_width))
+                .h_full()
                 .flex_none()
-                .border_l_1()
-                .border_color(theme.border)
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus_handle);
-                        if !this.state.is_focus_in_sidebar() {
-                            this.editing_panel = None;
-                            this.state.focus_sidebar();
-                            this.notify_state_changed(cx);
-                        }
-                    }),
+                .overflow_hidden()
+                .child(
+                    sidebar_1x1
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                if !this.state.is_focus_in_sidebar() {
+                                    this.editing_panel = None;
+                                    this.state.focus_sidebar();
+                                    this.notify_state_changed(cx);
+                                }
+                            }),
+                        ),
                 )
                 .into_any_element()
         }
@@ -2313,8 +2453,9 @@ impl Render for SuperappShell {
         };
 
         let ov_moving = self.overview_spring.step(dt);
+        let sb_moving = self.sidebar_spring.step(dt);
         let cam_moving = self.camera_spring.step(dt);
-        self.was_animating = ov_moving || cam_moving;
+        self.was_animating = ov_moving || sb_moving || cam_moving;
         if self.was_animating {
             window.request_animation_frame();
         }
@@ -2388,12 +2529,39 @@ impl Render for SuperappShell {
                 None
             };
             self.metrics.record(interval_ms, render_cpu_ms);
-            if !ov_moving {
+            if !ov_moving && !sb_moving {
                 self.metrics.finish(self.perf_log);
             }
         }
 
         root
+    }
+}
+
+fn interpolate_stage_layout(closed: &StageLayout, open: &StageLayout, s: f32) -> StageLayout {
+    let lerp = |a: f32, b: f32| a + (b - a) * s;
+    let placements = closed
+        .placements
+        .iter()
+        .zip(open.placements.iter())
+        .map(|(c, o)| PanelPlacement {
+            index: o.index,
+            x: lerp(c.x, o.x),
+            width: lerp(c.width, o.width),
+            requested_units: o.requested_units,
+            is_focused: o.is_focused,
+            is_preview: o.is_preview,
+        })
+        .collect();
+
+    StageLayout {
+        viewport_width: closed.viewport_width,
+        sidebar_width: lerp(closed.sidebar_width, open.sidebar_width),
+        stage_width: lerp(closed.stage_width, open.stage_width),
+        content_width: lerp(closed.content_width, open.content_width),
+        camera_x: lerp(closed.camera_x, open.camera_x),
+        max_scroll: lerp(closed.max_scroll, open.max_scroll),
+        placements,
     }
 }
 
