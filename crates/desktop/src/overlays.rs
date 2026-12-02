@@ -2,7 +2,7 @@
 //! (Overview is no longer a modal — it lives in `overview.rs` as a smooth zoom-out canvas.)
 
 use gpui::{AnyElement, FontWeight, ScrollHandle, SharedString, Window, div, prelude::*, px, relative};
-use superapp_core::{PanelId, PanelKey, ShellState, Tone};
+use superapp_core::{LocusId, PanelId, PanelKey, ShellState, Tone};
 
 use crate::selectable::{SelectableText, SharedSelection};
 use crate::theme::{FONT_MONO, Theme};
@@ -28,6 +28,8 @@ pub enum OverlayAction {
     },
     OpenHistory,
     OpenContextInspector,
+    CommitLocusSwitcher(LocusId),
+    CancelLocusSwitcher,
 }
 
 pub fn render_launcher<F>(state: &ShellState, theme: &Theme, on_action: F) -> AnyElement
@@ -898,7 +900,8 @@ where
                                 .child(help_section(
                                     "WORKSPACE & NAVIGATION",
                                     &[
-                                        ("⌘O / ⌘0", "Continuous Overview zoom & DnD"),
+                                        ("⌘O / ⌘0", "Overview grid zoom & DnD"),
+                                        ("⌃Tab / ⌃⇧Tab", "Switch recent Locus (hold ⌃)"),
                                         ("⌘K", "Launcher (new locus or sidebar)"),
                                         ("⌘1 .. ⌘9", "Switch active Locus"),
                                         ("← → / h l", "Move focus Parent ↔ Child"),
@@ -1270,4 +1273,224 @@ fn system_panel_card(
                 .children(buttons),
         )
         .into_any_element()
+}
+
+/// macOS `Cmd+Tab`-style floating MRU Locus switcher HUD (`Ctrl+Tab` / `Ctrl+Shift+Tab`).
+/// Stays visible while `Ctrl` is held; releasing `Ctrl` commits the highlighted Locus.
+pub fn render_locus_switcher<F>(state: &ShellState, theme: &Theme, on_action: F) -> Option<AnyElement>
+where
+    F: Fn(OverlayAction, &mut Window, &mut gpui::App) + Clone + 'static,
+{
+    let sw = state.locus_switcher.as_ref()?;
+    let cancel_cb = on_action.clone();
+
+    let cards: Vec<AnyElement> = sw
+        .order
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &lid)| {
+            let summary = state.locus_summary(lid)?;
+            let is_sel = i == sw.selected;
+            let click_cb = on_action.clone();
+            let meta_right = match (summary.main_panel_units.len(), summary.sidebar_count) {
+                (m, 0) => format!("{}p", m),
+                (m, sb) => format!("{}p · {}sb", m, sb),
+            };
+
+            Some(
+                div()
+                    .id(SharedString::from(format!("lsw-card-{}", lid.0)))
+                    .w(px(164.0))
+                    .flex_none()
+                    .p(px(11.0))
+                    .rounded(px(11.0))
+                    .bg(if is_sel {
+                        theme.cursor_bg
+                    } else {
+                        theme.inset_bg
+                    })
+                    .border_2()
+                    .border_color(if is_sel {
+                        theme.border_focused
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .when(!is_sel, |d| d.hover(|s| s.bg(theme.hover_bg)))
+                    .on_click(move |_, window, cx| {
+                        click_cb(OverlayAction::CommitLocusSwitcher(lid), window, cx);
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    // Mini spatial schematic of the Locus (Main panels + optional Sidebar)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(64.0))
+                            .p(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(theme.canvas)
+                            .border_1()
+                            .border_color(if is_sel {
+                                theme.border_preview
+                            } else {
+                                theme.border_subtle
+                            })
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(3.0))
+                                    .children(summary.main_panel_units.iter().take(4).map(|&(u, focused)| {
+                                        let weight = (u as f32).clamp(4.0, 12.0);
+                                        div()
+                                            .flex_grow()
+                                            .flex_basis(px(weight * 4.0))
+                                            .min_w(px(10.0))
+                                            .h_full()
+                                            .rounded(px(3.5))
+                                            .bg(theme.panel_focused_bg)
+                                            .border_1()
+                                            .border_color(if focused {
+                                                theme.border_focused
+                                            } else {
+                                                theme.border
+                                            })
+                                    })),
+                            )
+                            .when(summary.sidebar_open || summary.sidebar_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .w(px(if summary.sidebar_open { 38.0 } else { 8.0 }))
+                                        .flex_none()
+                                        .h_full()
+                                        .rounded(px(3.5))
+                                        .bg(theme.sidebar_bg)
+                                        .border_1()
+                                        .border_color(theme.border_preview),
+                                )
+                            }),
+                    )
+                    // Main panel title
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .font_weight(if is_sel {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(theme.ink)
+                            .child(summary.main_title),
+                    )
+                    // Locus number + counts
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(if is_sel { theme.ink } else { theme.keycap_bg })
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_sel {
+                                        theme.ink_inverse
+                                    } else {
+                                        theme.ink_secondary
+                                    })
+                                    .child(format!("⌘{}", summary.index + 1)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.5))
+                                    .text_color(theme.ink_muted)
+                                    .child(meta_right),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        })
+        .collect();
+
+    Some(
+        div()
+            .id("locus-switcher-scrim")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x11111122))
+            .p(px(28.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, window, cx| {
+                cancel_cb(OverlayAction::CancelLocusSwitcher, window, cx);
+            })
+            .child(
+                div()
+                    .id("locus-switcher-hud")
+                    .max_w_full()
+                    .rounded(px(16.0))
+                    .bg(theme.overlay_bg)
+                    .border_1()
+                    .border_color(theme.border_focused)
+                    .shadow(theme.overlay_shadow())
+                    .overflow_hidden()
+                    .on_click(|_, _, _| {})
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .p(px(14.0))
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.0))
+                            .children(cards),
+                    )
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(7.0))
+                            .bg(theme.inset_bg)
+                            .border_t_1()
+                            .border_color(theme.border_subtle)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(12.0))
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.0))
+                            .text_color(theme.ink_muted)
+                            .child("Release ⌃ to switch · Tab / ⇧Tab cycle · ← → · Esc cancel"),
+                    ),
+            )
+            .into_any_element(),
+    )
 }

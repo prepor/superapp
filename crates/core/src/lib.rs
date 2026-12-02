@@ -31,7 +31,8 @@ pub use panel::{
 pub use spring::Spring;
 pub use state::{
     DropDestination, ExistingMatch, FooterSnapshot, GlobalAlert, GlobalAlertAction, LauncherItem,
-    OverlayMode, ShellState, SidebarHierarchyTab, SidebarViewInfo,
+    LocusSummary, LocusSwitcherState, OverlayMode, ShellState, SidebarHierarchyTab,
+    SidebarViewInfo,
 };
 pub use ui::{
     Brick, FeedEntry, InlineStat, MetaEntry, NavTarget, TextKind, TextRunBlock, Tone, UiDocument,

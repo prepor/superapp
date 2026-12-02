@@ -341,6 +341,36 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         {
             return Err("Retry did not clear failed effect or global error alert".into());
         }
+        // Verify Ctrl+Tab MRU Locus switcher semantics (exact macOS Cmd+Tab behavior)
+        {
+            let mut h2 = HeadlessSession::new(1440.0);
+            let l1 = h2.state.loci[0].id;
+            let l2 = h2.state.loci[1].id;
+            let l3 = h2.state.loci[2].id;
+            // Visit Locus 3 so MRU becomes [L3, L1, L2]
+            h2.state.switch_locus_index(2);
+            assert_eq!(h2.state.locus_mru, vec![l3, l1, l2]);
+            // First Ctrl+Tab highlights L1 (most recent) WITHOUT switching yet!
+            h2.state.step_locus_switcher(false);
+            assert_eq!(h2.state.current_locus().id, l3);
+            assert_eq!(h2.state.locus_switcher.as_ref().unwrap().selected, 1);
+            // Release Ctrl -> commits switch to L1, MRU becomes [L1, L3, L2]
+            assert!(h2.state.commit_locus_switcher());
+            assert_eq!(h2.state.current_locus().id, l1);
+            assert_eq!(h2.state.locus_mru, vec![l1, l3, l2]);
+            // Quick Ctrl+Tab -> Ctrl+Tab cycles to L2; Shift+Tab steps back to L3; Esc cancels!
+            h2.state.step_locus_switcher(false);
+            h2.state.step_locus_switcher(false);
+            assert_eq!(h2.state.locus_switcher.as_ref().unwrap().selected, 2);
+            h2.state.step_locus_switcher(true);
+            assert_eq!(h2.state.locus_switcher.as_ref().unwrap().selected, 1);
+            assert!(h2.state.cancel_locus_switcher());
+            assert_eq!(h2.state.current_locus().id, l1);
+            // Locus main titles are populated for Overview overlays
+            assert_eq!(h2.state.locus_main_title(0), "inbox");
+            assert_eq!(h2.state.locus_main_title(1), "notes");
+        }
+
         report.push("PASS effects_system_panel_and_actionable_global_alerts".into());
     }
 

@@ -110,6 +110,26 @@ pub enum DropDestination {
     NewLocus,
 }
 
+/// Active macOS Cmd+Tab-style `Ctrl+Tab` MRU Locus switcher state.
+/// Held open while `Ctrl` remains pressed; commits on `Ctrl` release or click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocusSwitcherState {
+    pub order: Vec<LocusId>,
+    pub selected: usize,
+}
+
+/// Summary card data for rendering a Locus inside the `Ctrl+Tab` switcher or Overview title overlay.
+#[derive(Clone, Debug)]
+pub struct LocusSummary {
+    pub id: LocusId,
+    pub index: usize,
+    pub main_title: String,
+    pub main_panel_units: Vec<(u8, bool)>,
+    pub sidebar_count: usize,
+    pub sidebar_open: bool,
+    pub is_active: bool,
+}
+
 /// Where a panel lives: `(locus_idx, sidebar_idx_or_none_for_main, panel_idx)`.
 pub type PanelLocation = (usize, Option<usize>, usize);
 
@@ -118,6 +138,10 @@ pub struct ShellState {
     pub panels: HashMap<PanelId, PanelInstance>,
     pub loci: Vec<Locus>,
     pub active_locus: usize,
+    /// Most-Recently-Used Locus ordering (`locus_mru[0]` is always the active Locus).
+    pub locus_mru: Vec<LocusId>,
+    /// Active `Ctrl+Tab` switcher HUD (kept open while `Ctrl` is held).
+    pub locus_switcher: Option<LocusSwitcherState>,
     pub history: NavHistory,
     /// Zoom-out Overview mode (rendered via smooth spring zoom, NOT a popup modal).
     pub overview_open: bool,
@@ -146,6 +170,8 @@ impl ShellState {
             panels: HashMap::new(),
             loci: Vec::new(),
             active_locus: 0,
+            locus_mru: Vec::new(),
+            locus_switcher: None,
             history: NavHistory::new(),
             overview_open: false,
             overlay: OverlayMode::None,
@@ -222,6 +248,7 @@ impl ShellState {
 
         s.loci = vec![l_comms, l_notes, l_data];
         s.active_locus = 0;
+        s.locus_mru = s.loci.iter().map(|l| l.id).collect();
 
         s.record_current_nav(NavEventKind::Boot);
         s
@@ -397,6 +424,122 @@ impl ShellState {
             .unwrap_or_else(|| format!("Panel #{}", id.0))
     }
 
+    /// Title of the Locus's main anchor panel (for Overview overlays & `Ctrl+Tab` switcher).
+    pub fn locus_main_title(&self, locus_idx: usize) -> String {
+        let Some(locus) = self.loci.get(locus_idx) else {
+            return String::new();
+        };
+        if let Some(&root_pid) = locus.main.panels.first() {
+            self.panel_title(root_pid)
+        } else if let Some(&sb_pid) = locus
+            .active_sidebar_hierarchy()
+            .and_then(|h| h.panels.first())
+        {
+            self.panel_title(sb_pid)
+        } else {
+            "empty".into()
+        }
+    }
+
+    /// Structured summary for a Locus by ID (used by `Ctrl+Tab` switcher cards).
+    pub fn locus_summary(&self, id: LocusId) -> Option<LocusSummary> {
+        let index = self.loci.iter().position(|l| l.id == id)?;
+        let locus = &self.loci[index];
+        let main_panel_units = locus
+            .main
+            .panels
+            .iter()
+            .enumerate()
+            .map(|(i, pid)| {
+                let u = self
+                    .panels
+                    .get(pid)
+                    .map(|p| p.max_width.units())
+                    .unwrap_or(5);
+                (u, i == locus.main.focused_index && !locus.main.is_empty())
+            })
+            .collect();
+        Some(LocusSummary {
+            id,
+            index,
+            main_title: self.locus_main_title(index),
+            main_panel_units,
+            sidebar_count: locus.sidebar.len(),
+            sidebar_open: locus.sidebar_open,
+            is_active: index == self.active_locus,
+        })
+    }
+
+    /// Keeps `locus_mru` synced with existing Loci, placing the currently active Locus at index 0.
+    fn touch_active_locus_mru(&mut self) {
+        let live_ids: Vec<LocusId> = self.loci.iter().map(|l| l.id).collect();
+        self.locus_mru.retain(|id| live_ids.contains(id));
+        for &id in &live_ids {
+            if !self.locus_mru.contains(&id) {
+                self.locus_mru.push(id);
+            }
+        }
+        if let Some(active_id) = self.loci.get(self.active_locus).map(|l| l.id) {
+            self.locus_mru.retain(|&id| id != active_id);
+            self.locus_mru.insert(0, active_id);
+        }
+    }
+
+    /// `Ctrl+Tab` / `Ctrl+Shift+Tab`: opens the MRU Locus switcher (highlighting the most recent
+    /// Locus) or steps selection forward/backward while `Ctrl` stays held.
+    pub fn step_locus_switcher(&mut self, reverse: bool) {
+        self.touch_active_locus_mru();
+        if let Some(sw) = &mut self.locus_switcher {
+            let len = sw.order.len().max(1);
+            sw.selected = if reverse {
+                (sw.selected + len - 1) % len
+            } else {
+                (sw.selected + 1) % len
+            };
+        } else {
+            let order = self.locus_mru.clone();
+            if order.is_empty() {
+                return;
+            }
+            let selected = if order.len() <= 1 {
+                0
+            } else if reverse {
+                order.len() - 1
+            } else {
+                1
+            };
+            self.overlay = OverlayMode::None;
+            self.overview_open = false;
+            self.locus_switcher = Some(LocusSwitcherState { order, selected });
+        }
+    }
+
+    /// Commits the highlighted Locus when `Ctrl` is released (or clicked).
+    pub fn commit_locus_switcher(&mut self) -> bool {
+        let Some(sw) = self.locus_switcher.take() else {
+            return false;
+        };
+        if let Some(&target_id) = sw.order.get(sw.selected) {
+            self.switch_locus_by_id(target_id);
+            return true;
+        }
+        false
+    }
+
+    /// Commits a specific Locus clicked directly inside the `Ctrl+Tab` switcher HUD.
+    pub fn commit_locus_switcher_id(&mut self, id: LocusId) -> bool {
+        if self.locus_switcher.take().is_none() {
+            return false;
+        }
+        self.switch_locus_by_id(id);
+        true
+    }
+
+    /// Cancels `Ctrl+Tab` switching (`Esc`) without changing the active Locus.
+    pub fn cancel_locus_switcher(&mut self) -> bool {
+        self.locus_switcher.take().is_some()
+    }
+
     /// Information needed to render the live right 1/3 Sidebar for any Locus.
     pub fn sidebar_view_info_for_locus(
         &self,
@@ -526,7 +669,10 @@ impl ShellState {
     pub fn switch_locus_index(&mut self, index: usize) {
         if index < self.loci.len() && index != self.active_locus {
             self.active_locus = index;
+            self.touch_active_locus_mru();
             self.record_current_nav(NavEventKind::SwitchedLocus);
+        } else {
+            self.touch_active_locus_mru();
         }
     }
 
@@ -636,6 +782,7 @@ impl ShellState {
                 locus.sidebar[s_idx].focus_panel(panel_id);
             }
         }
+        self.touch_active_locus_mru();
         self.record_current_nav(NavEventKind::FocusedPanel);
     }
 
@@ -1211,6 +1358,7 @@ impl ShellState {
                 } else if l_idx < self.active_locus {
                     self.active_locus -= 1;
                 }
+                self.touch_active_locus_mru();
             } else {
                 let root = self.spawn_panel(PanelKey::new("mail.inbox", "primary"));
                 let hid = self.alloc_hierarchy_id();
@@ -1306,6 +1454,7 @@ impl ShellState {
 
         if placed {
             self.cleanup_locus_after_detach(src_locus_id);
+            self.touch_active_locus_mru();
         }
         placed
     }
@@ -1407,6 +1556,7 @@ impl ShellState {
         let locus = Locus::new(l_id, Hierarchy::new(h_id, pid));
         self.loci.push(locus);
         self.active_locus = self.loci.len() - 1;
+        self.touch_active_locus_mru();
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.record_current_nav(NavEventKind::ExtractedToLocus);
@@ -1454,6 +1604,7 @@ impl ShellState {
         }
         if let Some(l_idx) = self.loci.iter().position(|l| l.id == entry.locus_id) {
             self.active_locus = l_idx;
+            self.touch_active_locus_mru();
         }
         let pid = self.spawn_panel(entry.panel_key);
         let hid = self.alloc_hierarchy_id();
