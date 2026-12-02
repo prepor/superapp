@@ -1,0 +1,277 @@
+//! Panel primitives: identity, width bounds, actions, context provenance, and local undo.
+
+use crate::ui::{Tone, UiDocument};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PanelId(pub u64);
+
+/// Canonical panel identity (`kind` + `arg`), e.g. `mail.thread / thr-101`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PanelKey {
+    pub kind: String,
+    pub arg: String,
+}
+
+impl PanelKey {
+    pub fn new(kind: impl Into<String>, arg: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            arg: arg.into(),
+        }
+    }
+
+    pub fn display(&self) -> String {
+        if self.arg.is_empty() {
+            self.kind.clone()
+        } else {
+            format!("{}({})", self.kind, self.arg)
+        }
+    }
+}
+
+/// Panel maximum width in 12-unit screen space. Always clamped to `4..=12`
+/// (minimum 1/3 screen, maximum full screen).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelWidth(u8);
+
+impl PanelWidth {
+    pub const MIN: u8 = 4;
+    pub const MAX: u8 = 12;
+
+    pub fn new(units: u8) -> Self {
+        Self(units.clamp(Self::MIN, Self::MAX))
+    }
+
+    pub fn units(self) -> u8 {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelAction {
+    pub id: String,
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub preview_shortcut: Option<String>,
+    pub tone: Tone,
+    pub enabled: bool,
+    pub description: String,
+}
+
+impl PanelAction {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            shortcut: None,
+            preview_shortcut: None,
+            tone: Tone::Neutral,
+            enabled: true,
+            description: String::new(),
+        }
+    }
+
+    pub fn shortcut(mut self, key: impl Into<String>) -> Self {
+        self.shortcut = Some(key.into());
+        self
+    }
+
+    pub fn preview_shortcut(mut self, key: impl Into<String>) -> Self {
+        self.preview_shortcut = Some(key.into());
+        self
+    }
+
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn description(mut self, desc: impl Into<String>) -> Self {
+        self.description = desc.into();
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlQuery {
+    pub name: String,
+    pub sql: String,
+    pub rows_returned: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelRef {
+    pub id: PanelId,
+    pub key: PanelKey,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildRef {
+    pub id: PanelId,
+    pub key: PanelKey,
+    pub title: String,
+    pub is_preview: bool,
+}
+
+/// Complete provenance and introspection record for a Panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelContext {
+    pub panel_id: PanelId,
+    pub key: PanelKey,
+    pub kind_label: String,
+    pub title: String,
+    pub about: String,
+    pub width_units: u8,
+    pub parent: Option<PanelRef>,
+    pub child: Option<ChildRef>,
+    pub sql_queries: Vec<SqlQuery>,
+    pub available_actions: Vec<PanelAction>,
+}
+
+impl PanelContext {
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("# Panel Context: {}\n\n", self.title));
+        out.push_str(&format!("- **Identity**: `{}` (id #{})\n", self.key.display(), self.panel_id.0));
+        out.push_str(&format!("- **Kind**: {}\n", self.kind_label));
+        out.push_str(&format!("- **About**: {}\n", self.about));
+        out.push_str(&format!("- **Max Width**: {}/12 units\n", self.width_units));
+        match &self.parent {
+            Some(p) => out.push_str(&format!("- **Parent**: {} (`{}`)\n", p.title, p.key.display())),
+            None => out.push_str("- **Parent**: _none (hierarchy root)_\n"),
+        }
+        match &self.child {
+            Some(c) => out.push_str(&format!(
+                "- **Child**: {} (`{}`){}\n",
+                c.title,
+                c.key.display(),
+                if c.is_preview { " [in preview]" } else { "" }
+            )),
+            None => out.push_str("- **Child**: _none_\n"),
+        }
+
+        out.push_str("\n## SQL Queries\n");
+        if self.sql_queries.is_empty() {
+            out.push_str("_No SQL queries recorded._\n");
+        } else {
+            for q in &self.sql_queries {
+                out.push_str(&format!(
+                    "\n### {} ({} rows)\n```sql\n{}\n```\n",
+                    q.name, q.rows_returned, q.sql
+                ));
+            }
+        }
+
+        out.push_str("\n## Available Actions\n");
+        if self.available_actions.is_empty() {
+            out.push_str("_No actions._\n");
+        } else {
+            for act in &self.available_actions {
+                let key = act
+                    .shortcut
+                    .as_deref()
+                    .map(|s| format!(" [`{}`]", s))
+                    .unwrap_or_default();
+                let state = if act.enabled { "" } else { " (disabled)" };
+                out.push_str(&format!("- **{}**{}{}: {}\n", act.label, key, state, act.description));
+            }
+        }
+        out
+    }
+}
+
+/// Panel-local undo/redo stack. Superapp v2 intentionally drops global cross-app undo;
+/// only panels where editing semantics apply maintain a local undo history.
+#[derive(Clone, Debug)]
+pub struct LocalUndoStack<T: Clone + PartialEq> {
+    past: Vec<T>,
+    present: T,
+    future: Vec<T>,
+    limit: usize,
+}
+
+impl<T: Clone + PartialEq> LocalUndoStack<T> {
+    pub fn new(initial: T) -> Self {
+        Self {
+            past: Vec::new(),
+            present: initial,
+            future: Vec::new(),
+            limit: 64,
+        }
+    }
+
+    pub fn current(&self) -> &T {
+        &self.present
+    }
+
+    pub fn commit(&mut self, next: T) {
+        if next == self.present {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.present, next);
+        self.past.push(prev);
+        if self.past.len() > self.limit {
+            self.past.remove(0);
+        }
+        self.future.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.past.pop() {
+            let cur = std::mem::replace(&mut self.present, prev);
+            self.future.push(cur);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.future.pop() {
+            let cur = std::mem::replace(&mut self.present, next);
+            self.past.push(cur);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.past.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.future.len()
+    }
+}
+
+/// Snapshot of a panel's rendered presentation and metadata.
+#[derive(Clone, Debug)]
+pub struct PanelView {
+    pub id: PanelId,
+    pub key: PanelKey,
+    pub kind_label: String,
+    pub eyebrow: String,
+    pub title: String,
+    pub about: String,
+    pub max_width: PanelWidth,
+    pub document: UiDocument,
+    pub actions: Vec<PanelAction>,
+    pub sql_queries: Vec<SqlQuery>,
+    pub supports_local_undo: bool,
+    pub is_editable: bool,
+}
