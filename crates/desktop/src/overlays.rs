@@ -1276,15 +1276,22 @@ fn system_panel_card(
 }
 
 /// macOS `Cmd+Tab`-style floating MRU Locus switcher HUD (`Ctrl+Tab` / `Ctrl+Shift+Tab`).
-/// Stays visible while `Ctrl` is held; releasing `Ctrl` commits the highlighted Locus.
-pub fn render_locus_switcher<F>(state: &ShellState, theme: &Theme, on_action: F) -> Option<AnyElement>
+/// - Quick single `Ctrl+Tab` (< 140ms) switches instantly with ZERO HUD flash.
+/// - Holding `Ctrl` (or pressing a 2nd `Tab`) reveals this pure-typographic main-title strip
+///   with a full-ratio live GPU-scaled preview of the currently highlighted Locus below it.
+pub fn render_locus_switcher<F>(
+    state: &ShellState,
+    theme: &Theme,
+    live_preview: Option<(AnyElement, f32, f32)>,
+    on_action: F,
+) -> Option<AnyElement>
 where
     F: Fn(OverlayAction, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let sw = state.locus_switcher.as_ref()?;
     let cancel_cb = on_action.clone();
 
-    let cards: Vec<AnyElement> = sw
+    let pills: Vec<AnyElement> = sw
         .order
         .iter()
         .enumerate()
@@ -1294,142 +1301,84 @@ where
             let click_cb = on_action.clone();
             let meta_right = match (summary.main_panel_units.len(), summary.sidebar_count) {
                 (m, 0) => format!("{}p", m),
-                (m, sb) => format!("{}p · {}sb", m, sb),
+                (m, sb) => format!("{}p·{}sb", m, sb),
             };
 
             Some(
                 div()
-                    .id(SharedString::from(format!("lsw-card-{}", lid.0)))
-                    .w(px(164.0))
+                    .id(SharedString::from(format!("lsw-pill-{}", lid.0)))
+                    .max_w(px(230.0))
                     .flex_none()
-                    .p(px(11.0))
-                    .rounded(px(11.0))
-                    .bg(if is_sel {
-                        theme.cursor_bg
-                    } else {
-                        theme.inset_bg
-                    })
-                    .border_2()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(if is_sel { theme.ink } else { theme.inset_bg })
+                    .border_1()
                     .border_color(if is_sel {
-                        theme.border_focused
+                        theme.ink
                     } else {
-                        gpui::transparent_black()
+                        theme.border_subtle
                     })
                     .cursor_pointer()
-                    .when(!is_sel, |d| d.hover(|s| s.bg(theme.hover_bg)))
+                    .when(!is_sel, |d| {
+                        d.hover(|s| s.bg(theme.cursor_bg).border_color(theme.border))
+                    })
                     .on_click(move |_, window, cx| {
                         click_cb(OverlayAction::CommitLocusSwitcher(lid), window, cx);
                     })
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_center()
                     .gap(px(8.0))
-                    // Mini spatial schematic of the Locus (Main panels + optional Sidebar)
                     .child(
                         div()
-                            .w_full()
-                            .h(px(64.0))
-                            .p(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(theme.canvas)
-                            .border_1()
-                            .border_color(if is_sel {
-                                theme.border_preview
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if is_sel {
+                                theme.ink_inverse.opacity(0.16)
                             } else {
-                                theme.border_subtle
+                                theme.keycap_bg
                             })
-                            .flex()
-                            .flex_row()
-                            .gap(px(4.0))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(3.0))
-                                    .children(summary.main_panel_units.iter().take(4).map(|&(u, focused)| {
-                                        let weight = (u as f32).clamp(4.0, 12.0);
-                                        div()
-                                            .flex_grow()
-                                            .flex_basis(px(weight * 4.0))
-                                            .min_w(px(10.0))
-                                            .h_full()
-                                            .rounded(px(3.5))
-                                            .bg(theme.panel_focused_bg)
-                                            .border_1()
-                                            .border_color(if focused {
-                                                theme.border_focused
-                                            } else {
-                                                theme.border
-                                            })
-                                    })),
-                            )
-                            .when(summary.sidebar_open || summary.sidebar_count > 0, |row| {
-                                row.child(
-                                    div()
-                                        .w(px(if summary.sidebar_open { 38.0 } else { 8.0 }))
-                                        .flex_none()
-                                        .h_full()
-                                        .rounded(px(3.5))
-                                        .bg(theme.sidebar_bg)
-                                        .border_1()
-                                        .border_color(theme.border_preview),
-                                )
-                            }),
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_sel {
+                                theme.ink_inverse
+                            } else {
+                                theme.ink_secondary
+                            })
+                            .child(format!("⌘{}", summary.index + 1)),
                     )
-                    // Main panel title
                     .child(
                         div()
-                            .w_full()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.0))
+                            .text_size(px(13.5))
                             .font_weight(if is_sel {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(theme.ink)
+                            .text_color(if is_sel {
+                                theme.ink_inverse
+                            } else {
+                                theme.ink
+                            })
                             .child(summary.main_title),
                     )
-                    // Locus number + counts
                     .child(
                         div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(if is_sel { theme.ink } else { theme.keycap_bg })
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_sel {
-                                        theme.ink_inverse
-                                    } else {
-                                        theme.ink_secondary
-                                    })
-                                    .child(format!("⌘{}", summary.index + 1)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(9.5))
-                                    .text_color(theme.ink_muted)
-                                    .child(meta_right),
-                            ),
+                            .flex_none()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .text_color(if is_sel {
+                                theme.ink_inverse.opacity(0.68)
+                            } else {
+                                theme.ink_muted
+                            })
+                            .child(meta_right),
                     )
                     .into_any_element(),
             )
@@ -1441,7 +1390,7 @@ where
             .id("locus-switcher-scrim")
             .absolute()
             .inset_0()
-            .bg(gpui::rgba(0x11111122))
+            .bg(gpui::rgba(0x11111126))
             .p(px(28.0))
             .flex()
             .items_center()
@@ -1462,19 +1411,51 @@ where
                     .on_click(|_, _, _| {})
                     .flex()
                     .flex_col()
+                    .items_center()
+                    // 1. Clean typographic MRU Locus title strip (no fake box icons!)
                     .child(
                         div()
-                            .p(px(14.0))
+                            .w_full()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
                             .justify_center()
-                            .gap(px(10.0))
-                            .children(cards),
+                            .gap(px(8.0))
+                            .children(pills),
                     )
+                    // 2. Full-fidelity live GPU-scaled preview of the currently highlighted Locus
+                    .when_some(live_preview, |hud, (preview_el, pw, ph)| {
+                        hud.child(
+                            div()
+                                .p(px(14.0))
+                                .bg(theme.canvas)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("locus-switcher-preview")
+                                        .relative()
+                                        .w(px(pw))
+                                        .h(px(ph))
+                                        .rounded(px(10.0))
+                                        .border_1()
+                                        .border_color(theme.border_preview)
+                                        .bg(theme.canvas)
+                                        .overflow_hidden()
+                                        .child(preview_el),
+                                ),
+                        )
+                    })
+                    // 3. Minimal keyboard hint footer
                     .child(
                         div()
+                            .w_full()
                             .px(px(16.0))
                             .py(px(7.0))
                             .bg(theme.inset_bg)
@@ -1484,7 +1465,6 @@ where
                             .flex_row()
                             .items_center()
                             .justify_center()
-                            .gap(px(12.0))
                             .font_family(FONT_MONO)
                             .text_size(px(10.0))
                             .text_color(theme.ink_muted)

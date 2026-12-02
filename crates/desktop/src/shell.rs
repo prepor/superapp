@@ -37,6 +37,10 @@ use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 const FOOTER_HEIGHT: f32 = 42.0;
 const FRAME_BUDGET_60HZ_MS: f32 = 16.67;
 
+/// Hold delay before revealing the `Ctrl+Tab` selector HUD (matches macOS `Cmd+Tab`:
+/// a quick single `Ctrl+Tab` + release switches instantly with ZERO HUD flash!).
+const SWITCHER_HUD_DELAY_MS: u64 = 140;
+
 #[derive(Default)]
 struct AnimMetrics {
     label: &'static str,
@@ -149,6 +153,9 @@ pub struct SuperappShell {
     pointer_hover_enabled: bool,
     last_pointer_pos: Option<Point<Pixels>>,
     help_scroll: ScrollHandle,
+    /// Delayed HUD reveal so a quick `Ctrl+Tab` tap switches instantly with zero popup flash.
+    switcher_hud_visible: bool,
+    switcher_generation: u64,
 }
 
 impl SuperappShell {
@@ -289,6 +296,8 @@ impl SuperappShell {
             pointer_hover_enabled: true,
             last_pointer_pos: None,
             help_scroll: ScrollHandle::new(),
+            switcher_hud_visible: false,
+            switcher_generation: 0,
         }
     }
 
@@ -540,11 +549,15 @@ impl SuperappShell {
             OverlayAction::CommitLocusSwitcher(lid) => {
                 self.editing_panel = None;
                 self.overview_spring.set_target(0.0);
+                self.switcher_generation = self.switcher_generation.wrapping_add(1);
+                self.switcher_hud_visible = false;
                 if self.state.commit_locus_switcher_id(lid) {
                     self.snap_camera_to_active_locus();
                 }
             }
             OverlayAction::CancelLocusSwitcher => {
+                self.switcher_generation = self.switcher_generation.wrapping_add(1);
+                self.switcher_hud_visible = false;
                 self.state.cancel_locus_switcher();
             }
         }
@@ -618,29 +631,63 @@ impl SuperappShell {
         let alt = ks.modifiers.alt;
         let key = ks.key.as_str();
 
-        // macOS Cmd+Tab-style Ctrl+Tab MRU Locus switcher (kept open while Ctrl is pressed!)
+        // macOS Cmd+Tab-style Ctrl+Tab MRU Locus switcher:
+        // - Single quick Ctrl+Tab (< 140ms) + release switches instantly with ZERO UI flash!
+        // - Holding Ctrl (>= 140ms) or pressing a 2nd Tab reveals the typographic strip + live preview.
         if ctrl && !cmd && key == "tab" {
             self.editing_panel = None;
             self.overview_spring.set_target(0.0);
+            let was_open = self.state.locus_switcher.is_some();
             self.state.step_locus_switcher(shift);
+            if was_open {
+                // Second Tab while holding Ctrl -> reveal HUD immediately!
+                self.switcher_hud_visible = true;
+            } else {
+                // First Ctrl+Tab -> stay invisible for 140ms so quick taps never flash the HUD!
+                self.switcher_hud_visible = false;
+                self.switcher_generation = self.switcher_generation.wrapping_add(1);
+                let token = self.switcher_generation;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(SWITCHER_HUD_DELAY_MS))
+                        .await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.switcher_generation == token && shell.state.locus_switcher.is_some()
+                        {
+                            shell.switcher_hud_visible = true;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
             return true;
         }
         if self.state.locus_switcher.is_some() {
             match key {
                 "escape" => {
+                    self.switcher_generation = self.switcher_generation.wrapping_add(1);
+                    self.switcher_hud_visible = false;
                     self.state.cancel_locus_switcher();
                 }
                 "tab" => {
+                    self.switcher_hud_visible = true;
                     self.state.step_locus_switcher(shift);
                 }
                 "right" | "l" | "down" | "j" => {
+                    self.switcher_hud_visible = true;
                     self.state.step_locus_switcher(false);
                 }
                 "left" | "h" | "up" | "k" => {
+                    self.switcher_hud_visible = true;
                     self.state.step_locus_switcher(true);
                 }
-                "enter" if self.state.commit_locus_switcher() => {
-                    self.snap_camera_to_active_locus();
+                "enter" => {
+                    self.switcher_generation = self.switcher_generation.wrapping_add(1);
+                    self.switcher_hud_visible = false;
+                    if self.state.commit_locus_switcher() {
+                        self.snap_camera_to_active_locus();
+                    }
                 }
                 _ => {}
             }
@@ -1197,6 +1244,8 @@ impl SuperappShell {
         cx: &mut Context<Self>,
     ) {
         if self.state.locus_switcher.is_some() && !event.modifiers.control {
+            self.switcher_generation = self.switcher_generation.wrapping_add(1);
+            self.switcher_hud_visible = false;
             if self.state.commit_locus_switcher() {
                 self.snap_camera_to_active_locus();
             }
@@ -2718,10 +2767,40 @@ impl Render for SuperappShell {
             )),
         };
 
-        let entity_sw = cx.entity().clone();
-        let switcher_el = render_locus_switcher(&self.state, &theme, move |act, w, cx| {
-            entity_sw.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
-        });
+        let switcher_el = if self.switcher_hud_visible {
+            let live_preview = self.state.locus_switcher.as_ref().and_then(|sw| {
+                let target_lid = *sw.order.get(sw.selected)?;
+                let target_idx = self.state.loci.iter().position(|l| l.id == target_lid)?;
+                let vw = self.last_viewport_width;
+                let stage_h = (self.last_viewport_height - FOOTER_HEIGHT).max(200.0);
+                let max_pw = (vw * 0.62).max(320.0);
+                let max_ph = (stage_h * 0.60).max(200.0);
+                let preview_scale = (max_pw / vw).min(max_ph / stage_h).clamp(0.32, 0.62);
+                let pw = vw * preview_scale;
+                let ph = stage_h * preview_scale;
+                let preview_el = self.render_locus_live(
+                    target_idx,
+                    0.0,
+                    0.0,
+                    pw,
+                    ph,
+                    stage_h,
+                    preview_scale,
+                    0.0,
+                    true,
+                    false,
+                    &theme,
+                    cx,
+                );
+                Some((preview_el, pw, ph))
+            });
+            let entity_sw = cx.entity().clone();
+            render_locus_switcher(&self.state, &theme, live_preview, move |act, w, cx| {
+                entity_sw.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
+            })
+        } else {
+            None
+        };
 
         let root = div()
             .id("superapp-root")
