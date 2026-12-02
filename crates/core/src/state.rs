@@ -367,7 +367,9 @@ impl ShellState {
 
     pub fn is_focus_in_sidebar(&self) -> bool {
         let l = self.current_locus();
-        l.focus_region == FocusRegion::Sidebar && l.sidebar_open && !l.sidebar.is_empty()
+        l.sidebar_open
+            && !l.sidebar.is_empty()
+            && (l.focus_region == FocusRegion::Sidebar || l.main.is_empty())
     }
 
     pub fn focused_panel_id(&self) -> Option<PanelId> {
@@ -546,6 +548,8 @@ impl ShellState {
         l.sidebar_open = !l.sidebar_open;
         if !l.sidebar_open {
             l.focus_region = FocusRegion::Main;
+        } else if l.main.is_empty() && !l.sidebar.is_empty() {
+            l.focus_region = FocusRegion::Sidebar;
         }
     }
 
@@ -553,6 +557,10 @@ impl ShellState {
         let l = self.current_locus_mut();
         if !l.sidebar_open || l.sidebar.is_empty() {
             l.focus_region = FocusRegion::Main;
+            return;
+        }
+        if l.main.is_empty() {
+            l.focus_region = FocusRegion::Sidebar;
             return;
         }
         l.focus_region = match l.focus_region {
@@ -640,7 +648,7 @@ impl ShellState {
                 .is_some();
             if stepped {
                 self.record_current_nav(NavEventKind::FocusedPanel);
-            } else {
+            } else if !self.current_locus().main.is_empty() {
                 // At leftmost root of sidebar -> cross back into Main Stage!
                 self.current_locus_mut().focus_region = FocusRegion::Main;
                 self.record_current_nav(NavEventKind::FocusedPanel);
@@ -761,6 +769,7 @@ impl ShellState {
             return;
         };
 
+        let locus_id = self.loci[l_idx].id;
         match side {
             Some(s_idx) => {
                 let (detached, survives) = match self.loci[l_idx].sidebar[s_idx].close_panel(panel_id) {
@@ -787,29 +796,13 @@ impl ShellState {
                 for id in detached {
                     self.panels.remove(&id);
                 }
-                if !survives {
-                    // Promote first sidebar hierarchy if one exists, else switch Locus or respawn root.
-                    if !self.loci[l_idx].sidebar.is_empty() {
-                        let promoted = self.loci[l_idx].sidebar.remove(0);
-                        self.loci[l_idx].main = promoted;
-                        if self.loci[l_idx].active_sidebar >= self.loci[l_idx].sidebar.len() {
-                            self.loci[l_idx].active_sidebar = self.loci[l_idx].sidebar.len().saturating_sub(1);
-                        }
-                        if self.loci[l_idx].sidebar.is_empty() {
-                            self.loci[l_idx].sidebar_open = false;
-                            self.loci[l_idx].focus_region = FocusRegion::Main;
-                        }
-                    } else if self.loci.len() > 1 {
-                        self.loci.remove(l_idx);
-                        self.active_locus = self.active_locus.min(self.loci.len() - 1);
-                    } else {
-                        let root = self.spawn_panel(PanelKey::new("mail.inbox", "primary"));
-                        let hid = self.alloc_hierarchy_id();
-                        self.loci[l_idx].main = Hierarchy::new(hid, root);
-                    }
+                if !survives && !self.loci[l_idx].sidebar.is_empty() {
+                    self.loci[l_idx].sidebar_open = true;
+                    self.loci[l_idx].focus_region = FocusRegion::Sidebar;
                 }
             }
         }
+        self.cleanup_locus_after_detach(locus_id);
 
         self.record_current_nav(NavEventKind::ClosedPanel);
     }
@@ -1177,7 +1170,9 @@ impl ShellState {
         None
     }
 
-    fn detach_panel_subtree(&mut self, panel_id: PanelId) -> Option<Vec<PanelId>> {
+    /// Detaches `panel_id` (+ descendants) from its current hierarchy WITHOUT closing any Locus.
+    /// Call `cleanup_locus_after_detach` AFTER placing the detached chain at its destination.
+    fn detach_panel_subtree_raw(&mut self, panel_id: PanelId) -> Option<Vec<PanelId>> {
         let (l_idx, side, _) = self.locate_panel(panel_id)?;
         match side {
             Some(s_idx) => {
@@ -1185,38 +1180,85 @@ impl ShellState {
                 if !survives {
                     let hid = self.loci[l_idx].sidebar[s_idx].id;
                     self.loci[l_idx].remove_sidebar_hierarchy(hid);
+                    if self.loci[l_idx].sidebar.is_empty() {
+                        self.loci[l_idx].sidebar_open = false;
+                        self.loci[l_idx].focus_region = FocusRegion::Main;
+                    }
                 }
                 Some(chain)
             }
             None => {
-                let (chain, survives) = self.loci[l_idx].main.detach_subtree(panel_id)?;
-                if !survives {
-                    if !self.loci[l_idx].sidebar.is_empty() {
-                        let promoted = self.loci[l_idx].sidebar.remove(0);
-                        self.loci[l_idx].main = promoted;
-                        if self.loci[l_idx].active_sidebar >= self.loci[l_idx].sidebar.len() {
-                            self.loci[l_idx].active_sidebar = self.loci[l_idx].sidebar.len().saturating_sub(1);
-                        }
-                    } else if self.loci.len() > 1 {
-                        self.loci.remove(l_idx);
-                        if self.active_locus >= self.loci.len() {
-                            self.active_locus = self.loci.len() - 1;
-                        } else if l_idx < self.active_locus {
-                            self.active_locus -= 1;
-                        }
-                    } else {
-                        let root = self.spawn_panel(PanelKey::new("mail.inbox", "primary"));
-                        let hid = self.alloc_hierarchy_id();
-                        self.loci[l_idx].main = Hierarchy::new(hid, root);
-                    }
-                }
+                let (chain, _survives) = self.loci[l_idx].main.detach_subtree(panel_id)?;
                 Some(chain)
             }
         }
     }
 
+    /// Cleans up a Locus after panels were removed from it.
+    /// - NEVER closes a Locus that still has panels in either Main OR Sidebar!
+    /// - If Main is empty while Sidebar still has hierarchies, keeps the Locus alive with
+    ///   its Sidebar open & focused.
+    /// - Only removes a Locus if BOTH Main and Sidebar are completely empty (0 panels left).
+    fn cleanup_locus_after_detach(&mut self, locus_id: LocusId) {
+        let Some(l_idx) = self.loci.iter().position(|l| l.id == locus_id) else {
+            return;
+        };
+        if self.loci[l_idx].is_completely_empty() {
+            if self.loci.len() > 1 {
+                self.loci.remove(l_idx);
+                if self.active_locus >= self.loci.len() {
+                    self.active_locus = self.loci.len() - 1;
+                } else if l_idx < self.active_locus {
+                    self.active_locus -= 1;
+                }
+            } else {
+                let root = self.spawn_panel(PanelKey::new("mail.inbox", "primary"));
+                let hid = self.alloc_hierarchy_id();
+                self.loci[l_idx].main = Hierarchy::new(hid, root);
+                self.loci[l_idx].focus_region = FocusRegion::Main;
+            }
+        } else if self.loci[l_idx].main.is_empty() && !self.loci[l_idx].sidebar.is_empty() {
+            self.loci[l_idx].sidebar_open = true;
+            self.loci[l_idx].focus_region = FocusRegion::Sidebar;
+        }
+    }
+
     pub fn relocate_panel(&mut self, panel_id: PanelId, dest: DropDestination) -> bool {
-        let Some(chain) = self.detach_panel_subtree(panel_id) else {
+        let Some((src_l_idx, src_side, src_p_idx)) = self.locate_panel(panel_id) else {
+            return false;
+        };
+        let src_locus_id = self.loci[src_l_idx].id;
+
+        // Guard no-op relocations so we never churn IDs or remove a locus on an identity drop.
+        match dest {
+            DropDestination::LocusMain(tid)
+                if tid == src_locus_id && src_side.is_none() && src_p_idx == 0 =>
+            {
+                self.loci[src_l_idx].focus_region = FocusRegion::Main;
+                self.active_locus = src_l_idx;
+                return true;
+            }
+            DropDestination::LocusSidebar(tid) if tid == src_locus_id && src_p_idx == 0 => {
+                if let Some(s_idx) = src_side {
+                    self.loci[src_l_idx].active_sidebar = s_idx;
+                    self.loci[src_l_idx].sidebar_open = true;
+                    self.loci[src_l_idx].focus_region = FocusRegion::Sidebar;
+                    self.active_locus = src_l_idx;
+                    return true;
+                }
+            }
+            DropDestination::NewLocus
+                if src_side.is_none()
+                    && src_p_idx == 0
+                    && self.loci[src_l_idx].sidebar.is_empty() =>
+            {
+                self.active_locus = src_l_idx;
+                return true;
+            }
+            _ => {}
+        }
+
+        let Some(chain) = self.detach_panel_subtree_raw(panel_id) else {
             return false;
         };
         let new_h_id = self.alloc_hierarchy_id();
@@ -1224,11 +1266,14 @@ impl ShellState {
             return false;
         };
 
-        match dest {
+        let placed = match dest {
             DropDestination::LocusSidebar(target_locus_id) => {
                 if let Some(l_idx) = self.loci.iter().position(|l| l.id == target_locus_id) {
                     self.loci[l_idx].push_sidebar_hierarchy(new_hierarchy, true);
                     self.loci[l_idx].sidebar_open = true;
+                    if self.loci[l_idx].main.is_empty() {
+                        self.loci[l_idx].focus_region = FocusRegion::Sidebar;
+                    }
                     self.record_current_nav(NavEventKind::MovedToSidebar);
                     true
                 } else {
@@ -1238,7 +1283,9 @@ impl ShellState {
             DropDestination::LocusMain(target_locus_id) => {
                 if let Some(l_idx) = self.loci.iter().position(|l| l.id == target_locus_id) {
                     let old_main = std::mem::replace(&mut self.loci[l_idx].main, new_hierarchy);
-                    self.loci[l_idx].push_sidebar_hierarchy(old_main, false);
+                    if !old_main.is_empty() {
+                        self.loci[l_idx].push_sidebar_hierarchy(old_main, false);
+                    }
                     self.loci[l_idx].focus_region = FocusRegion::Main;
                     self.active_locus = l_idx;
                     self.record_current_nav(NavEventKind::SwitchedHierarchy);
@@ -1255,12 +1302,22 @@ impl ShellState {
                 self.record_current_nav(NavEventKind::ExtractedToLocus);
                 true
             }
+        };
+
+        if placed {
+            self.cleanup_locus_after_detach(src_locus_id);
         }
+        placed
     }
 
     pub fn move_panel_to_current_sidebar(&mut self, panel_id: PanelId) -> bool {
         let lid = self.current_locus().id;
         self.relocate_panel(panel_id, DropDestination::LocusSidebar(lid))
+    }
+
+    pub fn move_panel_to_current_main(&mut self, panel_id: PanelId) -> bool {
+        let lid = self.current_locus().id;
+        self.relocate_panel(panel_id, DropDestination::LocusMain(lid))
     }
 
     pub fn extract_panel_to_new_locus(&mut self, panel_id: PanelId) -> bool {
@@ -1311,6 +1368,21 @@ impl ShellState {
             }
         }
         None
+    }
+
+    pub fn launch_into_main(&mut self, key: PanelKey) {
+        let pid = self.spawn_panel(key);
+        let h_id = self.alloc_hierarchy_id();
+        let h = Hierarchy::new(h_id, pid);
+        let locus = self.current_locus_mut();
+        let old_main = std::mem::replace(&mut locus.main, h);
+        if !old_main.is_empty() {
+            locus.push_sidebar_hierarchy(old_main, false);
+        }
+        locus.focus_region = FocusRegion::Main;
+        self.overlay = OverlayMode::None;
+        self.launcher_query.clear();
+        self.record_current_nav(NavEventKind::OpenedPanel);
     }
 
     pub fn launch_into_sidebar(&mut self, key: PanelKey, focus_sidebar: bool) {

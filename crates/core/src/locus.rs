@@ -52,25 +52,28 @@ impl Locus {
         self.sidebar.get_mut(self.active_sidebar)
     }
 
+    pub fn is_completely_empty(&self) -> bool {
+        self.main.is_empty() && self.sidebar.is_empty()
+    }
+
     /// Returns the currently focused hierarchy (either Main or active Sidebar hierarchy).
     pub fn focused_hierarchy(&self) -> &Hierarchy {
-        match self.focus_region {
-            FocusRegion::Main => &self.main,
-            FocusRegion::Sidebar => {
-                if self.sidebar_open {
-                    self.active_sidebar_hierarchy().unwrap_or(&self.main)
-                } else {
-                    &self.main
-                }
-            }
+        let use_sidebar = self.sidebar_open
+            && !self.sidebar.is_empty()
+            && (self.focus_region == FocusRegion::Sidebar || self.main.is_empty());
+        if use_sidebar {
+            self.active_sidebar_hierarchy().unwrap_or(&self.main)
+        } else {
+            &self.main
         }
     }
 
     pub fn focused_hierarchy_mut(&mut self) -> &mut Hierarchy {
-        let in_sidebar = self.focus_region == FocusRegion::Sidebar
-            && self.sidebar_open
-            && !self.sidebar.is_empty();
-        if in_sidebar {
+        let use_sidebar = self.sidebar_open
+            && !self.sidebar.is_empty()
+            && (self.focus_region == FocusRegion::Sidebar || self.main.is_empty());
+        if use_sidebar {
+            self.focus_region = FocusRegion::Sidebar;
             &mut self.sidebar[self.active_sidebar]
         } else {
             self.focus_region = FocusRegion::Main;

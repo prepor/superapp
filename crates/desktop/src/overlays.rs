@@ -10,6 +10,7 @@ use crate::theme::{FONT_MONO, Theme};
 #[derive(Clone, Debug)]
 pub enum OverlayAction {
     Close,
+    LaunchMain(PanelKey),
     LaunchNewLocus(PanelKey),
     LaunchSidebar {
         key: PanelKey,
@@ -35,6 +36,7 @@ where
 {
     let results = state.launcher_results();
     let sel = state.launcher_selected.min(results.len().saturating_sub(1));
+    let main_is_empty = state.current_locus().main.is_empty();
     let close_cb = on_action.clone();
 
     div()
@@ -225,18 +227,19 @@ where
                                         .flex_none()
                                         .child(mono_pill(
                                             format!("lr-sb-{}", idx),
-                                            "Sidebar ↵",
+                                            if main_is_empty { "Main ↵" } else { "Sidebar ↵" },
                                             true,
                                             theme,
                                             move |w, cx| {
-                                                on_primary(
+                                                let act = if main_is_empty {
+                                                    OverlayAction::LaunchMain(k1.clone())
+                                                } else {
                                                     OverlayAction::LaunchSidebar {
                                                         key: k1.clone(),
                                                         focus_sidebar: true,
-                                                    },
-                                                    w,
-                                                    cx,
-                                                )
+                                                    }
+                                                };
+                                                on_primary(act, w, cx);
                                             },
                                         ))
                                         .child(mono_pill(
@@ -879,6 +882,7 @@ where
                                         ("⌘⌥↑ / ↓", "Cycle sidebar hierarchies"),
                                         ("⌘⌥1..9", "Jump to sidebar hierarchy"),
                                         ("⌘⇧S", "Move panel (+ children) to sidebar"),
+                                        ("⌘⇧M", "Move panel (+ children) to main"),
                                         ("⌘⇧E", "Extract panel (+ children) to new locus"),
                                     ],
                                     theme,

@@ -58,6 +58,9 @@ impl HeadlessSession {
 
     pub fn assert_focus_and_preview_visible(&self) -> Result<(), String> {
         let layout = self.state.compute_layout(self.viewport_width, false);
+        if layout.placements.is_empty() {
+            return Ok(());
+        }
         let f_idx = self.state.main_hierarchy().focused_index;
         let p = &layout.placements[f_idx];
         if p.x < layout.camera_x - 0.5 || p.x + p.width > layout.camera_x + layout.stage_width + 0.5 {
@@ -240,6 +243,42 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
             .sidebar
             .iter()
             .any(|sh| sh.panels.len() == 2 && sh.panels[0] == manifesto_id));
+
+        // Moving the root/parent panel of a Locus (even with an EMPTY sidebar!) from Main to
+        // its own Sidebar MUST NOT close the Locus or lose the moved panels!
+        let loci_before = h.state.loci.len();
+        h.state.launch_into_new_locus(crate::PanelKey::new("notes.index", "all"));
+        assert_eq!(h.state.loci.len(), loci_before + 1);
+        let fresh_idx = h.state.active_locus;
+        let fresh_id = h.state.loci[fresh_idx].id;
+        let fresh_root = h.state.loci[fresh_idx].main.panels[0];
+        assert!(h.state.loci[fresh_idx].sidebar.is_empty());
+
+        // Move parent panel from Main -> same Locus's Sidebar
+        assert!(h.state.move_panel_to_current_sidebar(fresh_root));
+        assert_eq!(
+            h.state.loci.len(),
+            loci_before + 1,
+            "Moving parent panel from main to sidebar must NOT close the locus"
+        );
+        assert_eq!(h.state.loci[fresh_idx].id, fresh_id);
+        assert!(h.state.loci[fresh_idx].main.is_empty());
+        assert_eq!(h.state.loci[fresh_idx].sidebar.len(), 1);
+        assert_eq!(h.state.loci[fresh_idx].sidebar[0].panels, vec![fresh_root]);
+        assert!(h.state.loci[fresh_idx].sidebar_open);
+        assert!(h.state.is_focus_in_sidebar());
+        h.assert_layout_invariants()?;
+
+        // Moving it back to Main restores Main cleanly without pushing an empty sidebar hierarchy
+        assert!(h.state.move_panel_to_current_main(fresh_root));
+        assert_eq!(h.state.loci[fresh_idx].main.panels, vec![fresh_root]);
+        assert!(h.state.loci[fresh_idx].sidebar.is_empty());
+        assert!(!h.state.is_focus_in_sidebar());
+
+        // Dropping root onto its own Main lane is a safe no-op (never closes locus)
+        assert!(h.state.relocate_panel(fresh_root, DropDestination::LocusMain(fresh_id)));
+        assert_eq!(h.state.loci.len(), loci_before + 1);
+        assert_eq!(h.state.loci[fresh_idx].main.panels, vec![fresh_root]);
 
         // Copy Panel Context emits isolated CopyToClipboard effect
         h.state.copy_focused_context_effect();

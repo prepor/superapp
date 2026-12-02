@@ -388,6 +388,11 @@ impl SuperappShell {
                 self.state.overlay = OverlayMode::None;
                 self.state.launcher_query.clear();
             }
+            OverlayAction::LaunchMain(key) => {
+                self.state.launch_into_main(key);
+                self.editing_panel = None;
+                self.snap_camera_to_active_locus();
+            }
             OverlayAction::LaunchNewLocus(key) => {
                 self.state.launch_into_new_locus(key);
                 self.editing_panel = None;
@@ -498,6 +503,8 @@ impl SuperappShell {
             } else if alt {
                 self.state
                     .launch_into_sidebar(item.template.key.clone(), false);
+            } else if self.state.current_locus().main.is_empty() {
+                self.state.launch_into_main(item.template.key.clone());
             } else {
                 self.state
                     .launch_into_sidebar(item.template.key.clone(), true);
@@ -655,6 +662,14 @@ impl SuperappShell {
                         self.editing_panel = None;
                         self.state.move_panel_to_current_sidebar(pid);
                         self.animate_camera_to_focus();
+                    }
+                    return true;
+                }
+                "m" if shift => {
+                    if let Some(pid) = self.state.focused_panel_id() {
+                        self.editing_panel = None;
+                        self.state.move_panel_to_current_main(pid);
+                        self.snap_camera_to_active_locus();
                     }
                     return true;
                 }
@@ -1430,6 +1445,105 @@ impl SuperappShell {
                         ),
                 )
             });
+
+        // Empty Main Stage placeholder (when main hierarchy was moved to sidebar)
+        if hierarchy.is_empty() {
+            if is_zoomed {
+                main_stage = main_stage.child(
+                    div()
+                        .absolute()
+                        .inset(px(12.0 * scale))
+                        .rounded(px((10.0 * scale).max(4.0)))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(theme.border_preview)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .text_color(theme.ink_muted)
+                        .child("drop panel here"),
+                );
+            } else if is_active_locus {
+                let active_sb_root = locus
+                    .active_sidebar_hierarchy()
+                    .and_then(|h| h.panels.first().copied());
+                main_stage = main_stage.child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::LIGHT)
+                                .text_color(theme.ink_muted)
+                                .child("main stage empty"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("ms-empty-launch-{}", locus_idx)))
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(theme.panel_focused_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.ink)
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(theme.border_focused))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            window.focus(&this.focus_handle);
+                                            this.state.launcher_selected = 0;
+                                            this.state.overlay = OverlayMode::Launcher;
+                                            this.notify_state_changed(cx);
+                                        }))
+                                        .child("Launch ⌘K"),
+                                )
+                                .when_some(active_sb_root, |row, sb_root| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ms-empty-promote-{}",
+                                                locus_idx
+                                            )))
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.inset_bg)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(11.5))
+                                            .text_color(theme.ink_secondary)
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme.cursor_bg)
+                                                    .border_color(theme.border_focused)
+                                                    .text_color(theme.ink)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                window.focus(&this.focus_handle);
+                                                this.state.move_panel_to_current_main(sb_root);
+                                                this.snap_camera_to_active_locus();
+                                                this.notify_state_changed(cx);
+                                            }))
+                                            .child("Move Sidebar Here ⌘⇧M"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        }
 
         // Quiet right-edge indicator when the Sidebar is closed but holds live hierarchies
         if !is_zoomed && is_active_locus && !locus.sidebar_open && !locus.sidebar.is_empty() {
