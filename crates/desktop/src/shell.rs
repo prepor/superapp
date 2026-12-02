@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseMoveEvent, Pixels, Point, ScrollWheelEvent, SharedString, Window, div, prelude::*, px,
-    size,
+    MouseMoveEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString, Window, div,
+    point, prelude::*, px, size,
 };
 use superapp_core::{
     DropDestination, Effect, FooterSnapshot, OverlayMode, PanelAction, PanelId, PanelView,
@@ -146,6 +146,7 @@ pub struct SuperappShell {
     /// Suppresses stale row hover styling while navigating by keyboard until the pointer actually moves.
     pointer_hover_enabled: bool,
     last_pointer_pos: Option<Point<Pixels>>,
+    help_scroll: ScrollHandle,
 }
 
 impl SuperappShell {
@@ -224,6 +225,7 @@ impl SuperappShell {
             state_dirty: true,
             pointer_hover_enabled: true,
             last_pointer_pos: None,
+            help_scroll: ScrollHandle::new(),
         }
     }
 
@@ -553,6 +555,7 @@ impl SuperappShell {
                     self.state.overlay = if self.state.overlay == OverlayMode::Help {
                         OverlayMode::None
                     } else {
+                        self.help_scroll.set_offset(point(px(0.0), px(0.0)));
                         OverlayMode::Help
                     };
                     self.editing_panel = None;
@@ -810,10 +813,35 @@ impl SuperappShell {
         }
 
         if self.state.overlay != OverlayMode::None {
-            if self.state.overlay == OverlayMode::Help
-                && (key == "?" || (key == "/" && shift) || key == "f1")
-            {
-                self.state.overlay = OverlayMode::None;
+            if self.state.overlay == OverlayMode::Help {
+                match key {
+                    "?" | "f1" => {
+                        self.state.overlay = OverlayMode::None;
+                    }
+                    "/" if shift => {
+                        self.state.overlay = OverlayMode::None;
+                    }
+                    "down" | "j" => {
+                        self.scroll_help_by(48.0);
+                    }
+                    "up" | "k" => {
+                        self.scroll_help_by(-48.0);
+                    }
+                    "pagedown" | "space" => {
+                        self.scroll_help_by(240.0);
+                    }
+                    "pageup" => {
+                        self.scroll_help_by(-240.0);
+                    }
+                    "home" => {
+                        self.help_scroll.set_offset(point(px(0.0), px(0.0)));
+                    }
+                    "end" => {
+                        let max_h = self.help_scroll.max_offset().height;
+                        self.help_scroll.set_offset(point(px(0.0), -max_h));
+                    }
+                    _ => {}
+                }
             }
             return true;
         }
@@ -899,11 +927,13 @@ impl SuperappShell {
         // Normal stage & sidebar keyboard navigation (always returns true -> ZERO macOS beep!)
         match key {
             "?" | "f1" => {
+                self.help_scroll.set_offset(point(px(0.0), px(0.0)));
                 self.state.overlay = OverlayMode::Help;
                 self.editing_panel = None;
                 true
             }
             "/" if shift => {
+                self.help_scroll.set_offset(point(px(0.0), px(0.0)));
                 self.state.overlay = OverlayMode::Help;
                 self.editing_panel = None;
                 true
@@ -991,6 +1021,13 @@ impl SuperappShell {
             self.flush_effects(cx);
             self.notify_state_changed(cx);
         }
+    }
+
+    fn scroll_help_by(&self, delta_y: f32) {
+        let cur: f32 = self.help_scroll.offset().y.into();
+        let max_h: f32 = self.help_scroll.max_offset().height.into();
+        let next = (cur - delta_y).clamp(-max_h.max(0.0), 0.0);
+        self.help_scroll.set_offset(point(px(0.0), px(next)));
     }
 
     fn on_root_mouse_move(
@@ -1240,6 +1277,7 @@ impl SuperappShell {
                 let body = div()
                     .id(SharedString::from(format!("pb-{}-{}", locus_idx, panel_id.0)))
                     .flex_1()
+                    .min_h_0()
                     .when(panel_interactive, |d| d.overflow_y_scroll())
                     .when(!panel_interactive, |d| d.overflow_hidden())
                     .px(px(24.0))
@@ -1661,6 +1699,7 @@ impl SuperappShell {
                 div()
                     .id(SharedString::from(format!("sb-body-{}-{}", locus_idx, active_pid.0)))
                     .flex_1()
+                    .min_h_0()
                     .when(interactive, |d| d.overflow_y_scroll())
                     .when(!interactive, |d| d.overflow_hidden())
                     .px(px(22.0))
@@ -2124,6 +2163,7 @@ impl SuperappShell {
                                 this.state.overlay = if this.state.overlay == OverlayMode::Help {
                                     OverlayMode::None
                                 } else {
+                                    this.help_scroll.set_offset(point(px(0.0), px(0.0)));
                                     OverlayMode::Help
                                 };
                                 this.notify_state_changed(cx);
@@ -2197,9 +2237,14 @@ impl Render for SuperappShell {
                     entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
                 }))
             }
-            OverlayMode::Help => Some(render_help_overlay(&self.state, &theme, move |act, w, cx| {
-                entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
-            })),
+            OverlayMode::Help => Some(render_help_overlay(
+                &self.state,
+                &theme,
+                &self.help_scroll,
+                move |act, w, cx| {
+                    entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
+                },
+            )),
         };
 
         let root = div()

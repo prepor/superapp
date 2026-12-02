@@ -1,7 +1,7 @@
 //! Lightweight true-monochrome sheets for Launcher, Context Inspector, and Nav History.
 //! (Overview is no longer a modal — it lives in `overview.rs` as a smooth zoom-out canvas.)
 
-use gpui::{AnyElement, FontWeight, SharedString, Window, div, prelude::*, px, relative};
+use gpui::{AnyElement, FontWeight, ScrollHandle, SharedString, Window, div, prelude::*, px, relative};
 use superapp_core::{PanelId, PanelKey, ShellState, Tone};
 
 use crate::selectable::{SelectableText, SharedSelection};
@@ -51,7 +51,8 @@ where
             div()
                 .id("launcher-sheet")
                 .w(px(680.0))
-                .max_h(px(520.0))
+                .h(px(520.0))
+                .max_h_full()
                 .rounded(px(14.0))
                 .bg(theme.overlay_bg)
                 .border_1()
@@ -63,6 +64,7 @@ where
                 .on_click(|_, _, _| {})
                 .child(
                     div()
+                        .flex_none()
                         .px(px(20.0))
                         .py(px(14.0))
                         .border_b_1()
@@ -98,6 +100,7 @@ where
                     div()
                         .id("launcher-list")
                         .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .p(px(8.0))
                         .flex()
@@ -264,6 +267,7 @@ where
                 )
                 .child(
                     div()
+                        .flex_none()
                         .h(px(30.0))
                         .px(px(16.0))
                         .bg(theme.inset_bg)
@@ -309,7 +313,8 @@ where
             div()
                 .id("ctx-sheet")
                 .w(px(720.0))
-                .max_h(px(640.0))
+                .h(px(640.0))
+                .max_h_full()
                 .rounded(px(14.0))
                 .bg(theme.overlay_bg)
                 .border_1()
@@ -321,6 +326,7 @@ where
                 .on_click(|_, _, _| {})
                 .child(
                     div()
+                        .flex_none()
                         .px(px(22.0))
                         .py(px(16.0))
                         .border_b_1()
@@ -379,6 +385,7 @@ where
                         div()
                             .id("ctx-scroll")
                             .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .p(px(22.0))
                             .flex()
@@ -526,7 +533,8 @@ where
             div()
                 .id("hist-sheet")
                 .w(px(580.0))
-                .max_h(px(520.0))
+                .h(px(520.0))
+                .max_h_full()
                 .rounded(px(14.0))
                 .bg(theme.overlay_bg)
                 .border_1()
@@ -538,6 +546,7 @@ where
                 .on_click(|_, _, _| {})
                 .child(
                     div()
+                        .flex_none()
                         .px(px(20.0))
                         .py(px(14.0))
                         .border_b_1()
@@ -571,6 +580,7 @@ where
                     div()
                         .id("hist-list")
                         .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .p(px(10.0))
                         .flex()
@@ -724,7 +734,12 @@ fn mono_pill(
 
 /// Power-user Help modal: global keybindings + direct launchers to System Panels
 /// (Effects log, SQL Explorer, Agents, Context Inspector, Nav History, and future slots).
-pub fn render_help_overlay<F>(state: &ShellState, theme: &Theme, on_action: F) -> AnyElement
+pub fn render_help_overlay<F>(
+    state: &ShellState,
+    theme: &Theme,
+    scroll_handle: &ScrollHandle,
+    on_action: F,
+) -> AnyElement
 where
     F: Fn(OverlayAction, &mut Window, &mut gpui::App) + Clone + 'static,
 {
@@ -761,6 +776,7 @@ where
         .absolute()
         .inset_0()
         .bg(theme.overlay_scrim)
+        .p(px(28.0))
         .flex()
         .items_center()
         .justify_center()
@@ -769,7 +785,8 @@ where
             div()
                 .id("help-sheet")
                 .w(px(840.0))
-                .max_h(px(640.0))
+                .h(px(640.0))
+                .max_h_full()
                 .rounded(px(14.0))
                 .bg(theme.overlay_bg)
                 .border_1()
@@ -782,6 +799,7 @@ where
                 // Header
                 .child(
                     div()
+                        .flex_none()
                         .px(px(22.0))
                         .py(px(15.0))
                         .border_b_1()
@@ -814,18 +832,26 @@ where
                             close_btn(OverlayAction::Close, w, cx);
                         })),
                 )
-                // Two-column body: Global Keybindings (left) + System Panels (right)
+                // Scrollable two-column body: Global Keybindings (left) + System Panels (right)
                 .child(
                     div()
                         .id("help-body")
                         .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(scroll_handle)
                         .p(px(22.0))
                         .flex()
-                        .flex_row()
-                        .gap(px(24.0))
-                        // Left column: Global Keybindings
+                        .flex_col()
                         .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(24.0))
+                                // Left column: Global Keybindings
+                                .child(
                             div()
                                 .flex_1()
                                 .flex()
@@ -1072,6 +1098,7 @@ where
                                                 .child("Diagnostics · Sync Queue · Keymap · Settings"),
                                         ),
                                 ),
+                        ),
                         ),
                 ),
         )
