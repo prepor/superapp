@@ -82,7 +82,7 @@ pub struct SidebarViewInfo {
 pub struct ExistingMatch {
     pub panel_id: PanelId,
     pub locus_id: LocusId,
-    pub locus_name: String,
+    pub locus_index: usize,
     pub hierarchy_id: HierarchyId,
     pub in_sidebar: bool,
     pub descendant_count: usize,
@@ -170,12 +170,12 @@ impl ShellState {
         let p_draft = s.spawn_panel(PanelKey::new("mail.draft", "thr-101"));
         let h_draft = Hierarchy::new(s.alloc_hierarchy_id(), p_draft);
 
-        let mut l_comms = Locus::new(s.alloc_locus_id(), "comms", h_inbox);
+        let mut l_comms = Locus::new(s.alloc_locus_id(), h_inbox);
         l_comms.push_sidebar_hierarchy(h_contacts, true);
         l_comms.push_sidebar_hierarchy(h_draft, false);
         l_comms.sidebar_open = false;
 
-        // --- Locus 2: notes & spec ---
+        // --- Locus 2 ---
         // Main: Notes Index (4u) -> Manifesto Editor (7u) -> Backlinks (4u, preview) [3 panels -> horizontal scroll!]
         // Sidebar: [Roadmap -> Milestone]
         let p_notes = s.spawn_panel(PanelKey::new("notes.index", "all"));
@@ -190,10 +190,10 @@ impl ShellState {
         let mut h_roadmap = Hierarchy::new(s.alloc_hierarchy_id(), p_roadmap);
         h_roadmap.open_child(p_roadmap, p_ms, false);
 
-        let mut l_notes = Locus::new(s.alloc_locus_id(), "notes & spec", h_notes);
+        let mut l_notes = Locus::new(s.alloc_locus_id(), h_notes);
         l_notes.push_sidebar_hierarchy(h_roadmap, true);
 
-        // --- Locus 3: files & data ---
+        // --- Locus 3 ---
         // Main: Files (/superapp) (5u) -> crates/ (5u, preview)
         // Sidebar: [SQL Tables -> mail_threads, Agents -> Layout Audit]
         let p_files = s.spawn_panel(PanelKey::new("files.dir", "/superapp"));
@@ -211,7 +211,7 @@ impl ShellState {
         let mut h_agents = Hierarchy::new(s.alloc_hierarchy_id(), p_agents);
         h_agents.open_child(p_agents, p_ag1, false);
 
-        let mut l_data = Locus::new(s.alloc_locus_id(), "files & data", h_files);
+        let mut l_data = Locus::new(s.alloc_locus_id(), h_files);
         l_data.push_sidebar_hierarchy(h_sql, true);
         l_data.push_sidebar_hierarchy(h_agents, false);
 
@@ -312,10 +312,14 @@ impl ShellState {
             .unwrap_or_else(|| format!("Panel #{}", id.0))
     }
 
-    /// Information needed to render the live right 1/3 Sidebar.
-    pub fn sidebar_view_info(&self) -> Option<SidebarViewInfo> {
-        let locus = self.current_locus();
-        if !locus.sidebar_open || locus.sidebar.is_empty() {
+    /// Information needed to render the live right 1/3 Sidebar for any Locus.
+    pub fn sidebar_view_info_for_locus(
+        &self,
+        locus_idx: usize,
+        force_open: bool,
+    ) -> Option<SidebarViewInfo> {
+        let locus = self.loci.get(locus_idx)?;
+        if (!locus.sidebar_open && !force_open) || locus.sidebar.is_empty() {
             return None;
         }
         let h = locus.active_sidebar_hierarchy()?;
@@ -343,7 +347,8 @@ impl ShellState {
         Some(SidebarViewInfo {
             active_panel,
             active_hierarchy_id: h.id,
-            is_focused: locus.focus_region == FocusRegion::Sidebar,
+            is_focused: locus_idx == self.active_locus
+                && locus.focus_region == FocusRegion::Sidebar,
             left_parent,
             right_child,
             depth_index: h.focused_index,
@@ -352,10 +357,19 @@ impl ShellState {
         })
     }
 
-    /// Computes stage geometry. Pass `ensure_focus_visible = false` during render so
-    /// manual trackpad horizontal scrolling is NEVER snapped back!
-    pub fn compute_layout(&self, viewport_width: f32, ensure_focus_visible: bool) -> StageLayout {
-        let locus = self.current_locus();
+    /// Information needed to render the live right 1/3 Sidebar of the active Locus.
+    pub fn sidebar_view_info(&self) -> Option<SidebarViewInfo> {
+        self.sidebar_view_info_for_locus(self.active_locus, false)
+    }
+
+    pub fn compute_layout_for_locus(
+        &self,
+        locus_idx: usize,
+        viewport_width: f32,
+        force_sidebar_open: Option<bool>,
+        ensure_focus_visible: bool,
+    ) -> StageLayout {
+        let locus = &self.loci[locus_idx];
         let h = &locus.main;
         let widths: Vec<PanelWidth> = h
             .panels
@@ -370,7 +384,7 @@ impl ShellState {
 
         compute_stage_layout(
             viewport_width,
-            locus.sidebar_open,
+            force_sidebar_open.unwrap_or(locus.sidebar_open),
             &widths,
             h.focused_index,
             h.preview_index(),
@@ -378,6 +392,10 @@ impl ShellState {
             ensure_focus_visible,
             LayoutConfig::default(),
         )
+    }
+
+    pub fn compute_layout(&self, viewport_width: f32, ensure_focus_visible: bool) -> StageLayout {
+        self.compute_layout_for_locus(self.active_locus, viewport_width, None, ensure_focus_visible)
     }
 
     /// Snaps / updates `camera_x` minimally so the focused Main panel (and preview)
@@ -397,9 +415,9 @@ impl ShellState {
     }
 
     fn record_current_nav(&mut self, kind: NavEventKind) {
-        let locus = self.current_locus();
+        let locus_idx = self.active_locus;
+        let locus = &self.loci[locus_idx];
         let locus_id = locus.id;
-        let locus_name = locus.name.clone();
         let h = locus.focused_hierarchy();
         if let Some(pid) = h.focused_panel()
             && let Some(view) = self.panel_view(pid)
@@ -407,7 +425,7 @@ impl ShellState {
             self.history.record(
                 kind,
                 locus_id,
-                locus_name,
+                locus_idx,
                 h.id,
                 pid,
                 view.key,
@@ -424,8 +442,10 @@ impl ShellState {
         if index < self.loci.len() && index != self.active_locus {
             self.active_locus = index;
             self.record_current_nav(NavEventKind::SwitchedLocus);
-            let name = self.current_locus().name.clone();
-            self.push_notification(format!("Locus: {}", name), Tone::Neutral);
+            self.push_notification(
+                format!("Locus {}/{}", index + 1, self.loci.len()),
+                Tone::Neutral,
+            );
         }
     }
 
@@ -656,7 +676,7 @@ impl ShellState {
                 self.history.record(
                     NavEventKind::PreviewedPanel,
                     locus.id,
-                    locus.name.clone(),
+                    l_idx,
                     locus.main.id,
                     child_id,
                     view.key,
@@ -1165,10 +1185,9 @@ impl ShellState {
                 if let Some(l_idx) = self.loci.iter().position(|l| l.id == target_locus_id) {
                     self.loci[l_idx].push_sidebar_hierarchy(new_hierarchy, true);
                     self.loci[l_idx].sidebar_open = true;
-                    let lname = self.loci[l_idx].name.clone();
                     self.record_current_nav(NavEventKind::MovedToSidebar);
                     self.push_notification(
-                        format!("Moved \"{}\"{} to {} sidebar", title, suffix, lname),
+                        format!("Moved \"{}\"{} to Locus {} sidebar", title, suffix, l_idx + 1),
                         Tone::Neutral,
                     );
                     true
@@ -1182,10 +1201,9 @@ impl ShellState {
                     self.loci[l_idx].push_sidebar_hierarchy(old_main, false);
                     self.loci[l_idx].focus_region = FocusRegion::Main;
                     self.active_locus = l_idx;
-                    let lname = self.loci[l_idx].name.clone();
                     self.record_current_nav(NavEventKind::SwitchedHierarchy);
                     self.push_notification(
-                        format!("Moved \"{}\"{} to {} main", title, suffix, lname),
+                        format!("Moved \"{}\"{} to Locus {}", title, suffix, l_idx + 1),
                         Tone::Neutral,
                     );
                     true
@@ -1195,13 +1213,12 @@ impl ShellState {
             }
             DropDestination::NewLocus => {
                 let lid = self.alloc_locus_id();
-                let locus_name = title.to_lowercase();
-                let locus = Locus::new(lid, locus_name.clone(), new_hierarchy);
+                let locus = Locus::new(lid, new_hierarchy);
                 self.loci.push(locus);
                 self.active_locus = self.loci.len() - 1;
                 self.record_current_nav(NavEventKind::ExtractedToLocus);
                 self.push_notification(
-                    format!("Extracted \"{}\"{} to new Locus", locus_name, suffix),
+                    format!("Extracted \"{}\"{} to Locus {}", title, suffix, self.loci.len()),
                     Tone::Neutral,
                 );
                 true
@@ -1243,7 +1260,7 @@ impl ShellState {
     }
 
     fn find_existing_by_key(&self, key: &PanelKey) -> Option<ExistingMatch> {
-        for locus in &self.loci {
+        for (l_idx, locus) in self.loci.iter().enumerate() {
             for (is_main, h) in locus.all_hierarchies() {
                 for (p_idx, &pid) in h.panels.iter().enumerate() {
                     if let Some(inst) = self.panels.get(&pid)
@@ -1252,7 +1269,7 @@ impl ShellState {
                         return Some(ExistingMatch {
                             panel_id: pid,
                             locus_id: locus.id,
-                            locus_name: locus.name.clone(),
+                            locus_index: l_idx,
                             hierarchy_id: h.id,
                             in_sidebar: !is_main,
                             descendant_count: h.panels.len().saturating_sub(p_idx + 1),
@@ -1286,13 +1303,13 @@ impl ShellState {
         let title = self.panel_title(pid);
         let h_id = self.alloc_hierarchy_id();
         let l_id = self.alloc_locus_id();
-        let locus = Locus::new(l_id, title.to_lowercase(), Hierarchy::new(h_id, pid));
+        let locus = Locus::new(l_id, Hierarchy::new(h_id, pid));
         self.loci.push(locus);
         self.active_locus = self.loci.len() - 1;
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.record_current_nav(NavEventKind::ExtractedToLocus);
-        self.push_notification(format!("Opened \"{}\" in new Locus", title), Tone::Neutral);
+        self.push_notification(format!("Opened \"{}\" in Locus {}", title, self.loci.len()), Tone::Neutral);
     }
 
     pub fn switch_to_existing_panel(&mut self, panel_id: PanelId) {
@@ -1417,7 +1434,7 @@ impl ShellState {
         let global_records = vec![
             GlobalRecord {
                 label: "LOCUS".into(),
-                value: format!("{} {}/{}", locus.name, self.active_locus + 1, self.loci.len()),
+                value: format!("{}/{}", self.active_locus + 1, self.loci.len()),
                 tone: Tone::Strong,
             },
             GlobalRecord {

@@ -1,32 +1,34 @@
 //! Main Superapp v2 Desktop Shell (GPUI).
 //!
-//! - True neutral monochrome (no dark mode, surgical accents only)
-//! - Borderless non-native fullscreen with minimal Windows Phone Pivot Locus bar
-//! - ZERO redundant top panel headers inside panels; crisp fixed panel borders
-//! - True horizontal trackpad scrolling in Main Stage (non-snapping!)
-//! - Live right 1/3 Sidebar: renders active sidebar panel in-place, children open
-//!   in the same sidebar, left/right indicators + hierarchy switcher
-//! - Smooth spring zoom-out Overview canvas with direct drag-and-drop
-//! - Perfectly vertically aligned Shared Footer (Focused + Preview + Records + Notifications)
+//! - No top bar (workspace runs edge-to-edge from top of display down to Shared Footer)
+//! - Anonymous Loci (no names — identified spatially by their live panels & index)
+//! - Zero macOS system beeps (every handled keystroke calls `cx.stop_propagation()`)
+//! - TRUE continuous live-panel Overview zoom-out: ONE unified workspace renderer
+//!   scales THE EXACT SAME live panels in place from 1:1 down to zoomed-out lanes,
+//!   while sibling Loci glide smoothly into view from above and below.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, Point,
     ScrollWheelEvent, SharedString, Window, div, prelude::*, px,
 };
-use superapp_core::{Effect, OverlayMode, PanelAction, PanelId, ShellState, Spring, Tone};
+use superapp_core::{
+    DropDestination, Effect, OverlayMode, PanelAction, PanelId, ShellState, Spring, Tone,
+};
 
 use crate::list_widget::ListWidgetEvent;
 use crate::overlays::{
     OverlayAction, render_context_inspector, render_history_overlay, render_launcher,
 };
-use crate::overview::{OverviewEvent, render_zoom_overview};
+use crate::overview::DragPanelSubtree;
 use crate::render_ui::{BlockEvent, render_document};
 use crate::selectable::{SharedSelection, TextSelectionState};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
+
+const FOOTER_HEIGHT: f32 = 70.0;
 
 pub struct SuperappShell {
     state: ShellState,
@@ -34,9 +36,11 @@ pub struct SuperappShell {
     selection: SharedSelection,
     editing_panel: Option<PanelId>,
     last_viewport_width: f32,
+    last_viewport_height: f32,
     overview_spring: Spring,
     camera_spring: Spring,
     last_frame_at: Instant,
+    was_animating: bool,
 }
 
 impl SuperappShell {
@@ -45,7 +49,9 @@ impl SuperappShell {
         window.focus(&focus_handle);
         let mut state = ShellState::demo();
         let vw: f32 = window.viewport_size().width.into();
+        let vh: f32 = window.viewport_size().height.into();
         let vw = if vw > 200.0 { vw } else { 1440.0 };
+        let vh = if vh > 200.0 { vh } else { 900.0 };
         let cam = state.ensure_focus_visible(vw);
 
         Self {
@@ -54,13 +60,14 @@ impl SuperappShell {
             selection: Rc::new(RefCell::new(TextSelectionState::default())),
             editing_panel: None,
             last_viewport_width: vw,
-            overview_spring: Spring::critically_damped(0.0, 420.0, 0.002),
+            last_viewport_height: vh,
+            overview_spring: Spring::critically_damped(0.0, 280.0, 0.0015),
             camera_spring: Spring::critically_damped(cam, 620.0, 0.4),
             last_frame_at: Instant::now(),
+            was_animating: false,
         }
     }
 
-    /// Executes any isolated `Effect`s emitted by `superapp-core` against macOS.
     fn flush_effects(&mut self, cx: &mut Context<Self>) {
         for eff in self.state.effects.drain_pending() {
             match eff {
@@ -79,6 +86,11 @@ impl SuperappShell {
     fn animate_camera_to_focus(&mut self) {
         let target = self.state.ensure_focus_visible(self.last_viewport_width);
         self.camera_spring.set_target(target);
+    }
+
+    fn snap_camera_to_active_locus(&mut self) {
+        let target = self.state.ensure_focus_visible(self.last_viewport_width);
+        self.camera_spring.snap(target);
     }
 
     fn copy_selected_text(&mut self, cx: &mut Context<Self>) -> bool {
@@ -159,37 +171,6 @@ impl SuperappShell {
         cx.notify();
     }
 
-    fn handle_overview_event(
-        &mut self,
-        ev: OverviewEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        window.focus(&self.focus_handle);
-        match ev {
-            OverviewEvent::FocusPanel(pid) => {
-                self.state.focus_panel(pid);
-                self.state.overview_open = false;
-                self.overview_spring.set_target(0.0);
-                self.editing_panel = None;
-                self.animate_camera_to_focus();
-            }
-            OverviewEvent::SwitchLocus(lid) => {
-                self.state.switch_locus_by_id(lid);
-                self.state.overview_open = false;
-                self.overview_spring.set_target(0.0);
-                self.editing_panel = None;
-                self.animate_camera_to_focus();
-            }
-            OverviewEvent::DropPanel { panel_id, dest } => {
-                self.state.relocate_panel(panel_id, dest);
-                self.animate_camera_to_focus();
-            }
-        }
-        self.flush_effects(cx);
-        cx.notify();
-    }
-
     fn handle_overlay_action(
         &mut self,
         action: OverlayAction,
@@ -205,7 +186,7 @@ impl SuperappShell {
             OverlayAction::LaunchNewLocus(key) => {
                 self.state.launch_into_new_locus(key);
                 self.editing_panel = None;
-                self.animate_camera_to_focus();
+                self.snap_camera_to_active_locus();
             }
             OverlayAction::LaunchSidebar { key, focus_sidebar } => {
                 self.state.launch_into_sidebar(key, focus_sidebar);
@@ -215,7 +196,7 @@ impl SuperappShell {
             OverlayAction::SwitchExisting(pid) => {
                 self.state.switch_to_existing_panel(pid);
                 self.editing_panel = None;
-                self.animate_camera_to_focus();
+                self.snap_camera_to_active_locus();
             }
             OverlayAction::MoveExistingToSidebar(pid) => {
                 self.state.launcher_move_existing_to_sidebar(pid);
@@ -226,7 +207,7 @@ impl SuperappShell {
                 self.state.launcher_query.clear();
                 self.state.extract_panel_to_new_locus(pid);
                 self.editing_panel = None;
-                self.animate_camera_to_focus();
+                self.snap_camera_to_active_locus();
             }
             OverlayAction::CopyContextMarkdown => {
                 self.state.copy_focused_context_effect();
@@ -234,15 +215,15 @@ impl SuperappShell {
             OverlayAction::JumpHistory(idx) => {
                 self.state.nav_jump_to(idx);
                 self.editing_panel = None;
-                self.animate_camera_to_focus();
+                self.snap_camera_to_active_locus();
             }
             OverlayAction::HistoryBack => {
                 self.state.nav_back();
-                self.animate_camera_to_focus();
+                self.snap_camera_to_active_locus();
             }
             OverlayAction::HistoryForward => {
                 self.state.nav_forward();
-                self.animate_camera_to_focus();
+                self.snap_camera_to_active_locus();
             }
         }
         self.flush_effects(cx);
@@ -262,7 +243,6 @@ impl SuperappShell {
         let dx: f32 = delta.x.into();
         let dy: f32 = delta.y.into();
 
-        // Two-finger horizontal swipe (dominant X) OR Shift+Wheel pans the Main Stage freely!
         let pan = if dx.abs() > 0.5 && dx.abs() >= dy.abs() * 0.7 {
             -dx
         } else if event.modifiers.shift && dy.abs() > 0.5 {
@@ -273,18 +253,40 @@ impl SuperappShell {
 
         if pan.abs() > 0.5 {
             let next_cam = self.state.scroll_stage_by(pan, self.last_viewport_width);
-            // Direct trackpad pan tracks 1:1 with zero spring fight!
             self.camera_spring.snap(next_cam);
             cx.notify();
         }
     }
 
-    fn on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn confirm_launcher(&mut self, cmd: bool, shift: bool, alt: bool) {
+        let results = self.state.launcher_results();
+        let sel = self.state.launcher_selected.min(results.len().saturating_sub(1));
+        if let Some(item) = results.get(sel) {
+            if let Some(ex) = &item.existing {
+                if cmd {
+                    self.state.launcher_move_existing_to_sidebar(ex.panel_id);
+                } else if shift {
+                    self.state.overlay = OverlayMode::None;
+                    self.state.launcher_query.clear();
+                    self.state.extract_panel_to_new_locus(ex.panel_id);
+                } else {
+                    self.state.switch_to_existing_panel(ex.panel_id);
+                }
+            } else if cmd {
+                self.state.launch_into_new_locus(item.template.key.clone());
+            } else if alt {
+                self.state
+                    .launch_into_sidebar(item.template.key.clone(), false);
+            } else {
+                self.state
+                    .launch_into_sidebar(item.template.key.clone(), true);
+            }
+            self.snap_camera_to_active_locus();
+        }
+    }
+
+    /// Processes a keystroke and returns `true` if handled (suppressing macOS `NSBeep`!).
+    fn process_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let ks = &event.keystroke;
         let cmd = ks.modifiers.platform;
         let shift = ks.modifiers.shift;
@@ -296,7 +298,7 @@ impl SuperappShell {
             match key {
                 "q" => {
                     cx.quit();
-                    return;
+                    return true;
                 }
                 "k" => {
                     self.state.overview_open = false;
@@ -308,16 +310,14 @@ impl SuperappShell {
                         OverlayMode::Launcher
                     };
                     self.editing_panel = None;
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 "o" | "0" => {
                     self.state.toggle_overview();
                     self.overview_spring
                         .set_target(if self.state.overview_open { 1.0 } else { 0.0 });
                     self.editing_panel = None;
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 "y" => {
                     self.state.overview_open = false;
@@ -328,8 +328,7 @@ impl SuperappShell {
                         OverlayMode::History
                     };
                     self.editing_panel = None;
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 "i" => {
                     if shift {
@@ -342,10 +341,8 @@ impl SuperappShell {
                         };
                     } else {
                         self.state.copy_focused_context_effect();
-                        self.flush_effects(cx);
                     }
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 "\\" | "b" => {
                     if shift {
@@ -354,27 +351,19 @@ impl SuperappShell {
                         self.state.toggle_sidebar();
                         self.animate_camera_to_focus();
                     }
-                    cx.notify();
-                    return;
+                    return true;
                 }
-                // Cycle hierarchies inside the right 1/3 Sidebar (`Cmd+Alt+Up/Down` or `Cmd+Alt+[/]`)
                 "up" if alt => {
                     self.state.cycle_sidebar_hierarchy(-1);
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 "down" if alt => {
                     self.state.cycle_sidebar_hierarchy(1);
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 "c" => {
-                    if self.copy_selected_text(cx) {
-                        cx.notify();
-                        return;
-                    }
+                    return self.copy_selected_text(cx);
                 }
-                // Cmd+A toggles mark-all / deselect-all in any ListView
                 "a" => {
                     if self.state.overlay == OverlayMode::None
                         && !self.state.overview_open
@@ -383,94 +372,82 @@ impl SuperappShell {
                     {
                         if shift {
                             self.state.clear_marks_in_focused_list();
-                            cx.notify();
-                            return;
+                            return true;
                         } else if self.state.toggle_mark_all_in_focused_list() {
-                            cx.notify();
-                            return;
+                            return true;
                         }
                     }
+                    return true;
                 }
-                // Local Panel Undo / Redo ONLY
                 "z" => {
                     if shift {
                         self.state.dispatch_local_redo();
                     } else {
                         self.state.dispatch_local_undo();
                     }
-                    cx.notify();
-                    return;
+                    return true;
                 }
-                // Dedicated Navigational History Back / Forward
                 "[" => {
                     self.editing_panel = None;
                     self.state.nav_back();
-                    self.animate_camera_to_focus();
-                    cx.notify();
-                    return;
+                    self.snap_camera_to_active_locus();
+                    return true;
                 }
                 "]" => {
                     self.editing_panel = None;
                     self.state.nav_forward();
-                    self.animate_camera_to_focus();
-                    cx.notify();
-                    return;
+                    self.snap_camera_to_active_locus();
+                    return true;
                 }
-                // Move focused panel (+ child chain) to Sidebar / Extract to New Locus
                 "s" if shift => {
                     if let Some(pid) = self.state.focused_panel_id() {
                         self.editing_panel = None;
                         self.state.move_panel_to_current_sidebar(pid);
                         self.animate_camera_to_focus();
-                        cx.notify();
                     }
-                    return;
+                    return true;
                 }
                 "e" if shift => {
                     if let Some(pid) = self.state.focused_panel_id() {
                         self.editing_panel = None;
                         self.state.extract_panel_to_new_locus(pid);
-                        self.animate_camera_to_focus();
-                        cx.notify();
+                        self.snap_camera_to_active_locus();
                     }
-                    return;
+                    return true;
                 }
                 "s" => {
                     if let Some(fid) = self.state.focused_panel_id() {
                         self.state.run_panel_action(fid, "note.save");
-                        self.flush_effects(cx);
-                        cx.notify();
                     }
-                    return;
+                    return true;
                 }
                 "w" => {
                     self.editing_panel = None;
                     self.state.close_focused_panel();
                     self.animate_camera_to_focus();
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 "left" => {
                     self.editing_panel = None;
                     self.state.focus_left();
                     self.animate_camera_to_focus();
-                    cx.notify();
-                    return;
+                    return true;
                 }
                 "right" => {
                     self.editing_panel = None;
                     self.state.focus_right();
                     self.animate_camera_to_focus();
-                    cx.notify();
-                    return;
+                    return true;
+                }
+                "enter" if self.state.overlay == OverlayMode::Launcher => {
+                    self.confirm_launcher(true, shift, alt);
+                    return true;
                 }
                 "enter" if self.state.overlay == OverlayMode::None && !self.state.overview_open => {
                     if let Some(fid) = self.state.focused_panel_id() {
                         self.state.run_panel_action(fid, "draft.send");
-                        self.flush_effects(cx);
-                        cx.notify();
                     }
-                    return;
+                    return true;
                 }
                 "v" => {
                     if let Some(ed_id) = self.editing_panel
@@ -484,9 +461,9 @@ impl SuperappShell {
                             .map(|s| s.to_string())
                     {
                         self.state.edit_focused_text(format!("{}{}", cur, pasted));
-                        cx.notify();
-                        return;
+                        return true;
                     }
+                    return false;
                 }
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                     if let Ok(n) = key.parse::<usize>() {
@@ -498,17 +475,17 @@ impl SuperappShell {
                             self.state.overview_open = false;
                             self.overview_spring.set_target(0.0);
                             self.state.switch_locus_index(n - 1);
-                            self.animate_camera_to_focus();
+                            self.snap_camera_to_active_locus();
                         }
-                        cx.notify();
-                        return;
+                        return true;
                     }
                 }
-                _ => {}
+                // Let unhandled OS shortcuts (Cmd+Tab, Cmd+H, Cmd+M, etc.) pass cleanly to macOS.
+                _ => return false,
             }
         }
 
-        // Escape: close overlay -> exit zoom overview -> blur filter -> exit typing -> clear marks -> clear selection
+        // Escape
         if key == "escape" {
             if self.state.overlay != OverlayMode::None {
                 self.state.overlay = OverlayMode::None;
@@ -523,11 +500,10 @@ impl SuperappShell {
             } else {
                 self.selection.borrow_mut().clear();
             }
-            cx.notify();
-            return;
+            return true;
         }
 
-        // Zoom-out Overview keyboard controls
+        // Overview keyboard controls
         if self.state.overview_open {
             match key {
                 "enter" => {
@@ -535,17 +511,19 @@ impl SuperappShell {
                     self.overview_spring.set_target(0.0);
                 }
                 "down" | "j" => {
-                    let next = (self.state.active_locus + 1).min(self.state.loci.len().saturating_sub(1));
+                    let next =
+                        (self.state.active_locus + 1).min(self.state.loci.len().saturating_sub(1));
                     self.state.switch_locus_index(next);
+                    self.snap_camera_to_active_locus();
                 }
                 "up" | "k" => {
                     let prev = self.state.active_locus.saturating_sub(1);
                     self.state.switch_locus_index(prev);
+                    self.snap_camera_to_active_locus();
                 }
                 _ => {}
             }
-            cx.notify();
-            return;
+            return true;
         }
 
         // Launcher keyboard controls
@@ -566,31 +544,10 @@ impl SuperappShell {
                     self.state.launcher_selected = 0;
                 }
                 "enter" => {
-                    let sel = self.state.launcher_selected.min(results.len().saturating_sub(1));
-                    if let Some(item) = results.get(sel) {
-                        if let Some(ex) = &item.existing {
-                            if cmd {
-                                self.state.launcher_move_existing_to_sidebar(ex.panel_id);
-                            } else if shift {
-                                self.state.overlay = OverlayMode::None;
-                                self.state.launcher_query.clear();
-                                self.state.extract_panel_to_new_locus(ex.panel_id);
-                            } else {
-                                self.state.switch_to_existing_panel(ex.panel_id);
-                            }
-                        } else if cmd {
-                            self.state.launch_into_new_locus(item.template.key.clone());
-                        } else if alt {
-                            self.state.launch_into_sidebar(item.template.key.clone(), false);
-                        } else {
-                            self.state.launch_into_sidebar(item.template.key.clone(), true);
-                        }
-                        self.animate_camera_to_focus();
-                    }
+                    self.confirm_launcher(false, shift, alt);
                 }
                 _ => {
-                    if !cmd
-                        && !ks.modifiers.control
+                    if !ks.modifiers.control
                         && let Some(ch) = &ks.key_char
                         && !ch.chars().any(|c| c.is_control())
                     {
@@ -599,12 +556,11 @@ impl SuperappShell {
                     }
                 }
             }
-            cx.notify();
-            return;
+            return true;
         }
 
         if self.state.overlay != OverlayMode::None {
-            return;
+            return true;
         }
 
         // ListView filter typing mode
@@ -614,8 +570,6 @@ impl SuperappShell {
             match key {
                 "backspace" => {
                     self.state.list_filter_backspace();
-                    cx.notify();
-                    return;
                 }
                 "down" => {
                     if !self.state.list_autocomplete_step(1) {
@@ -623,43 +577,31 @@ impl SuperappShell {
                         self.state.move_focused_selection(0, false);
                         self.animate_camera_to_focus();
                     }
-                    cx.notify();
-                    return;
                 }
                 "up" => {
                     self.state.list_autocomplete_step(-1);
-                    cx.notify();
-                    return;
                 }
                 "tab" => {
                     self.state.list_autocomplete_accept(fid, None);
-                    cx.notify();
-                    return;
                 }
                 "enter" => {
                     if !self.state.list_autocomplete_accept(fid, None) {
                         self.state.blur_focused_list_filter();
                     }
-                    cx.notify();
-                    return;
                 }
                 "space" => {
                     self.state.list_filter_type(" ");
-                    cx.notify();
-                    return;
                 }
                 _ => {
-                    if !cmd
-                        && !ks.modifiers.control
+                    if !ks.modifiers.control
                         && let Some(ch) = &ks.key_char
                         && !ch.chars().any(|c| c.is_control())
                     {
                         self.state.list_filter_type(ch);
-                        cx.notify();
-                        return;
                     }
                 }
             }
+            return true;
         }
 
         // Direct text editing inside Editor panels
@@ -677,64 +619,59 @@ impl SuperappShell {
                 "backspace" => {
                     text.pop();
                     self.state.edit_focused_text(text);
-                    cx.notify();
-                    return;
                 }
                 "enter" => {
                     text.push('\n');
                     self.state.edit_focused_text(text);
-                    cx.notify();
-                    return;
                 }
                 "space" => {
                     text.push(' ');
                     self.state.edit_focused_text(text);
-                    cx.notify();
-                    return;
                 }
                 _ => {
-                    if !cmd
-                        && !ks.modifiers.control
+                    if !ks.modifiers.control
                         && let Some(ch) = &ks.key_char
                         && !ch.chars().any(|c| c.is_control())
                     {
                         text.push_str(ch);
                         self.state.edit_focused_text(text);
-                        cx.notify();
-                        return;
                     }
                 }
             }
+            return true;
         }
 
-        // Power-user stage & sidebar keyboard navigation
+        // Normal stage & sidebar keyboard navigation (always returns true -> ZERO macOS beep!)
         match key {
-            "/" if !cmd && !shift => {
-                if let Some(fid) = self.state.focused_panel_id()
-                    && self.state.focus_list_filter(fid)
-                {
-                    cx.notify();
-                    return;
+            "/" if !shift => {
+                if let Some(fid) = self.state.focused_panel_id() {
+                    self.state.focus_list_filter(fid);
                 }
+                true
             }
             "down" | "j" => {
                 self.state.move_focused_selection(1, shift);
                 self.animate_camera_to_focus();
+                true
             }
             "up" | "k" => {
                 self.state.move_focused_selection(-1, shift);
                 self.animate_camera_to_focus();
+                true
             }
             "left" | "h" if !shift => {
                 self.state.focus_left();
                 self.animate_camera_to_focus();
+                true
             }
             "right" | "l" if !shift => {
                 self.state.focus_right();
                 self.animate_camera_to_focus();
+                true
             }
             "space" => {
                 self.state.trigger_space_action();
+                true
             }
             "enter" => {
                 if let Some(fid) = self.state.focused_panel_id()
@@ -746,214 +683,234 @@ impl SuperappShell {
                     self.state.trigger_primary_open();
                     self.animate_camera_to_focus();
                 }
+                true
             }
             "-" | "_" => {
                 if let Some(fid) = self.state.focused_panel_id() {
                     self.state.run_panel_action(fid, "width.narrow");
                     self.animate_camera_to_focus();
                 }
+                true
             }
             "=" | "+" => {
                 if let Some(fid) = self.state.focused_panel_id() {
                     self.state.run_panel_action(fid, "width.widen");
                     self.animate_camera_to_focus();
                 }
+                true
             }
             _ => {
-                if !cmd
-                    && !ks.modifiers.control
-                    && self.state.run_focused_shortcut(key, shift)
-                {
-                    self.animate_camera_to_focus();
+                if !ks.modifiers.control {
+                    if self.state.run_focused_shortcut(key, shift) {
+                        self.animate_camera_to_focus();
+                    }
+                    // Consume plain keypresses inside focused shell so macOS never beeps!
+                    return true;
                 }
+                false
             }
         }
-        self.flush_effects(cx);
-        cx.notify();
+    }
+
+    fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.process_key_down(event, cx) {
+            // Stops AppKit from falling through to NSBeep!
+            cx.stop_propagation();
+            self.flush_effects(cx);
+            cx.notify();
+        }
     }
 
     // -------------------------------------------------------------------------
-    // Minimal Borderless Top Pivot Strip (Windows Phone typography — zero chrome clutter)
+    // Unified Continuous Spatial Workspace (1:1 Stage <-> Smooth Live Zoom Overview)
     // -------------------------------------------------------------------------
 
-    fn render_top_pivot(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let active_locus_idx = self.state.active_locus;
-        let sidebar_open = self.state.current_locus().sidebar_open;
+    fn render_workspace(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let vw = self.last_viewport_width;
+        let stage_h = (self.last_viewport_height - FOOTER_HEIGHT).max(200.0);
+        let t = self.overview_spring.value.clamp(0.0, 1.0);
+        let is_zoomed = t > 0.001;
+        let overview_interactive = t > 0.25;
+        let locus_count = self.state.loci.len().max(1);
 
-        let breadcrumb: Vec<(String, bool, bool)> = self
-            .state
-            .main_hierarchy()
-            .panels
-            .iter()
-            .enumerate()
-            .map(|(i, &pid)| {
-                (
-                    self.state.panel_title(pid),
-                    !self.state.is_focus_in_sidebar() && i == self.state.main_hierarchy().focused_index,
-                    self.state.main_hierarchy().preview_index() == Some(i),
-                )
-            })
-            .collect();
+        // True isotropic live-panel camera zoom:
+        // Every panel shrinks proportionally in BOTH width and height (preserving its
+        // exact upright silhouette) while the wide Locus lane reveals the entire
+        // Parent -> Child chain and sibling Loci glide smoothly from above/below.
+        let top_pad_full = 16.0;
+        let gap_y_full = 14.0;
+        let new_lane_h = 46.0;
+        let avail_h = (stage_h
+            - top_pad_full * 2.0
+            - new_lane_h
+            - (locus_count as f32) * gap_y_full)
+            .max(160.0);
+        let target_scale_y = ((avail_h / (locus_count as f32)) / stage_h).clamp(0.22, 0.44);
+        let target_panel_scale_x = (target_scale_y * 1.18).clamp(0.28, 0.48);
+        let target_content_scale = (target_scale_y * 1.32).clamp(0.36, 0.54);
 
-        div()
-            .h(px(36.0))
-            .flex_none()
+        let scale_y = 1.0 + (target_scale_y - 1.0) * t;
+        let panel_scale_x = 1.0 + (target_panel_scale_x - 1.0) * t;
+        let content_scale = 1.0 + (target_content_scale - 1.0) * t;
+
+        let locus_w_full_overview = vw * 0.92;
+        let locus_w = vw + (locus_w_full_overview - vw) * t;
+        let locus_h = stage_h * scale_y;
+        let locus_x = (vw - locus_w) * 0.5;
+        let gap_y = gap_y_full * t;
+        let stride_y = locus_h + gap_y;
+
+        // Exact zero-jump vertical interpolation:
+        // - at t = 0: active locus sits at y = 0.0 (exact 1:1 edge-to-edge)
+        // - at t = 1: locus i sits at top_pad_full + i * stride_y (independent of active_locus,
+        //   so clicking ANY panel in ANY Locus starts zooming back in with 0.0px jump!)
+        let active_target_y = top_pad_full + (self.state.active_locus as f32) * stride_y;
+        let active_y = active_target_y * t;
+
+        let indices: Vec<usize> = if is_zoomed {
+            (0..self.state.loci.len()).collect()
+        } else {
+            vec![self.state.active_locus]
+        };
+
+        let mut canvas = div()
+            .id("unified-workspace")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .bg(theme.canvas)
-            .px(px(18.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            // Left: Windows Phone Pivot Locus Names
-            .child(
+            .overflow_hidden();
+
+        for l_idx in indices {
+            let locus_y = active_y + (l_idx as f32 - self.state.active_locus as f32) * stride_y;
+            canvas = canvas.child(self.render_locus_live(
+                l_idx,
+                locus_x,
+                locus_y,
+                locus_w,
+                locus_w_full_overview,
+                locus_h,
+                panel_scale_x,
+                target_panel_scale_x,
+                scale_y,
+                content_scale,
+                t,
+                overview_interactive,
+                theme,
+                cx,
+            ));
+        }
+
+        // Smoothly gliding `+ new locus` drop lane at the bottom of the zoomed-out stack
+        if is_zoomed {
+            let bottom_y = active_y
+                + (self.state.loci.len() as f32 - self.state.active_locus as f32) * stride_y;
+            canvas = canvas.child(
                 div()
+                    .id("ov-new-locus-drop")
+                    .absolute()
+                    .left(px(locus_x))
+                    .top(px(bottom_y))
+                    .w(px(locus_w))
+                    .h(px(new_lane_h))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(theme.border_preview)
+                    .bg(theme.inset_bg)
+                    .opacity(t)
+                    .drag_over::<DragPanelSubtree>(|s, _, _, _| {
+                        s.bg(gpui::rgb(0xe2e2e2)).border_color(gpui::rgb(0x111111))
+                    })
+                    .on_drop(cx.listener(|this, drag: &DragPanelSubtree, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.state
+                            .relocate_panel(drag.panel_id, DropDestination::NewLocus);
+                        this.snap_camera_to_active_locus();
+                        cx.notify();
+                    }))
                     .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(px(18.0))
-                    .children(self.state.loci.iter().enumerate().map(|(idx, locus)| {
-                        let is_active = idx == active_locus_idx;
-                        div()
-                            .id(SharedString::from(format!("piv-{}", locus.id.0)))
-                            .text_size(px(16.0))
-                            .font_weight(if is_active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::LIGHT
-                            })
-                            .text_color(if is_active {
-                                theme.ink
-                            } else {
-                                theme.ink_muted
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(theme.ink))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
-                                this.editing_panel = None;
-                                this.state.overview_open = false;
-                                this.overview_spring.set_target(0.0);
-                                this.state.switch_locus_index(idx);
-                                this.animate_camera_to_focus();
-                                cx.notify();
-                            }))
-                            .child(locus.name.clone())
-                    })),
-            )
-            // Center: Quiet linear chain trail
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
-                    .overflow_hidden()
-                    .children(breadcrumb.into_iter().enumerate().map(|(i, (title, is_f, is_p))| {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when(i > 0, |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.ink_muted)
-                                        .child("›"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .max_w(px(160.0))
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .font_weight(if is_f {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_f {
-                                        theme.ink
-                                    } else {
-                                        theme.ink_muted
-                                    })
-                                    .child(if is_p { format!("{} · preview", title) } else { title }),
-                            )
-                    })),
-            )
-            // Right: Quiet text-only mode toggles
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(14.0))
-                    .flex_none()
-                    .child(top_link(
-                        "tl-ov",
-                        if self.state.overview_open { "overview ●" } else { "overview" },
-                        self.state.overview_open,
-                        theme,
-                        cx.listener(|this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            this.state.toggle_overview();
-                            this.overview_spring
-                                .set_target(if this.state.overview_open { 1.0 } else { 0.0 });
-                            cx.notify();
-                        }),
-                    ))
-                    .child(top_link(
-                        "tl-k",
-                        "launch",
-                        self.state.overlay == OverlayMode::Launcher,
-                        theme,
-                        cx.listener(|this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            this.state.overview_open = false;
-                            this.overview_spring.set_target(0.0);
-                            this.state.launcher_selected = 0;
-                            this.state.overlay = OverlayMode::Launcher;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(top_link(
-                        "tl-sb",
-                        if sidebar_open { "sidebar ●" } else { "sidebar" },
-                        sidebar_open,
-                        theme,
-                        cx.listener(|this, _, window, cx| {
-                            window.focus(&this.focus_handle);
-                            this.state.toggle_sidebar();
-                            this.animate_camera_to_focus();
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .into_any_element()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::LIGHT)
+                    .text_color(theme.ink_secondary)
+                    .child("+ drop panel here for new locus"),
+            );
+        }
+
+        canvas.into_any_element()
     }
 
-    // -------------------------------------------------------------------------
-    // Main Linear Hierarchy Stage (NO panel headers, crisp borders, smooth H-scroll!)
-    // -------------------------------------------------------------------------
-
-    fn render_stage(
+    /// Renders a single Locus using THE EXACT SAME live panels at any zoom `t` (`0.0..=1.0`).
+    #[allow(clippy::too_many_arguments)]
+    fn render_locus_live(
         &self,
-        viewport_width: f32,
+        locus_idx: usize,
+        locus_x: f32,
+        locus_y: f32,
+        locus_w: f32,
+        locus_w_full_overview: f32,
+        locus_h: f32,
+        panel_scale_x: f32,
+        target_panel_scale_x: f32,
+        scale_y: f32,
+        content_scale: f32,
+        t: f32,
+        overview_mode: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // NOTE: ensure_focus_visible = false so manual horizontal scrolling never snaps back!
-        let layout = self.state.compute_layout(viewport_width, false);
-        let hierarchy = self.state.main_hierarchy();
-        let focus_in_main = !self.state.is_focus_in_sidebar();
-        let render_camera_x = self.camera_spring.value.clamp(0.0, layout.max_scroll);
+        let locus = &self.state.loci[locus_idx];
+        let locus_id = locus.id;
+        let is_active_locus = locus_idx == self.state.active_locus;
 
+        // Keep each Locus's 1:1 panel placement geometry stable across the entire zoom
+        // animation (zero sudden sidebar-toggle snap mid-zoom!).
+        let layout = self.state.compute_layout_for_locus(
+            locus_idx,
+            self.last_viewport_width,
+            Some(locus.sidebar_open),
+            false,
+        );
+
+        // Smoothly interpolate sidebar width from its true 1:1 width (1/3 if open, 0 if closed)
+        // to its zoomed-out right drop-lane width so closed sidebars glide open without popping.
+        let start_sidebar_w = if locus.sidebar_open {
+            (self.last_viewport_width / 3.0).round()
+        } else {
+            0.0
+        };
+        let target_sidebar_w = (locus_w_full_overview * 0.22).clamp(210.0, 320.0);
+        let sidebar_w_scaled = start_sidebar_w + (target_sidebar_w - start_sidebar_w) * t;
+        let stage_w_scaled = (locus_w - sidebar_w_scaled).max(80.0);
+
+        // Smooth horizontal camera interpolation:
+        // - at t = 0: exact live camera_x
+        // - at t = 1: shows the whole horizontal chain starting at x = 0 whenever it fits
+        let base_camera_x = if is_active_locus {
+            self.camera_spring.value.clamp(0.0, layout.max_scroll)
+        } else {
+            locus.camera_x.clamp(0.0, layout.max_scroll)
+        };
+        let overview_stage_w = (locus_w_full_overview - target_sidebar_w).max(120.0);
+        let overview_max_cam =
+            (layout.content_width - overview_stage_w / target_panel_scale_x).max(0.0);
+        let target_overview_cam = base_camera_x.min(overview_max_cam);
+        let render_camera_x = base_camera_x + (target_overview_cam - base_camera_x) * t;
+
+        let hierarchy = &locus.main;
+        let focus_in_main = is_active_locus && !self.state.is_focus_in_sidebar();
+        let panel_interactive = !overview_mode && is_active_locus;
         let entity = cx.entity().clone();
-        let stage_panels: Vec<AnyElement> = layout
+
+        let main_panels: Vec<AnyElement> = layout
             .placements
             .iter()
             .filter_map(|placement| {
@@ -961,9 +918,10 @@ impl SuperappShell {
                 let view = self.state.panel_view(panel_id)?;
                 let is_focused = focus_in_main && placement.is_focused;
                 let is_preview = placement.is_preview;
-                let left_px = placement.x - render_camera_x;
-                let width_px = placement.width;
+                let left_px = (placement.x - render_camera_x) * panel_scale_x;
+                let width_px = placement.width * panel_scale_x;
                 let has_preview_child = hierarchy.preview_index() == Some(placement.index + 1);
+                let child_count = hierarchy.panels.len().saturating_sub(placement.index + 1);
 
                 let entity_for_blocks = entity.clone();
                 let doc_elements = render_document(
@@ -972,6 +930,8 @@ impl SuperappShell {
                     is_focused,
                     has_preview_child,
                     self.editing_panel,
+                    content_scale,
+                    panel_interactive,
                     theme,
                     &self.selection,
                     move |ev, window, cx| {
@@ -981,85 +941,116 @@ impl SuperappShell {
                     },
                 );
 
-                // Clean, uniform rounded panel with ZERO redundant top header bar and
-                // ZERO broken inner top-bar border clipping!
-                Some(
-                    div()
-                        .id(SharedString::from(format!("sp-{}", panel_id.0)))
-                        .absolute()
-                        .top(px(4.0))
-                        .bottom(px(12.0))
-                        .left(px(left_px))
-                        .w(px(width_px))
-                        .rounded(px(12.0))
-                        .bg(if is_focused || is_preview {
-                            theme.panel_focused_bg
-                        } else {
-                            theme.panel_bg
-                        })
-                        .border_1()
-                        .border_color(if is_focused {
-                            theme.border_focused
-                        } else if is_preview {
-                            theme.border_preview
-                        } else {
-                            theme.border
-                        })
-                        .shadow(theme.panel_shadow(is_focused))
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
-                                if this.state.focused_panel_id() != Some(panel_id) {
-                                    this.editing_panel = None;
-                                    this.state.focus_panel(panel_id);
-                                    this.animate_camera_to_focus();
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        // Vertically scrollable body straight into typography (no redundant header strip!)
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("pb-{}", panel_id.0)))
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .px(px(24.0))
-                                .py(px(20.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(14.0))
-                                .children(doc_elements),
-                        )
-                        .into_any_element(),
-                )
+                let mut card = div()
+                    .id(SharedString::from(format!("sp-{}-{}", locus_idx, panel_id.0)))
+                    .absolute()
+                    .top(px(12.0 * scale_y))
+                    .bottom(px(12.0 * scale_y))
+                    .left(px(left_px))
+                    .w(px(width_px))
+                    .rounded(px((12.0 * content_scale).max(6.0)))
+                    .bg(if is_focused || is_preview {
+                        theme.panel_focused_bg
+                    } else {
+                        theme.panel_bg
+                    })
+                    .border_1()
+                    .border_color(if is_focused {
+                        theme.border_focused
+                    } else if is_preview {
+                        theme.border_preview
+                    } else {
+                        theme.border
+                    })
+                    .shadow(theme.panel_shadow(is_focused))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden();
+
+                if overview_mode {
+                    let drag = DragPanelSubtree {
+                        panel_id,
+                        title: view.title.clone(),
+                        child_count,
+                        position: Point::default(),
+                    };
+                    card = card
+                        .cursor_grab()
+                        .hover(|s| s.border_color(theme.border_focused))
+                        .on_drag(drag, |info, pos, _, cx| cx.new(|_| info.clone().at(pos)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.editing_panel = None;
+                            this.state.focus_panel(panel_id);
+                            this.state.overview_open = false;
+                            this.overview_spring.set_target(0.0);
+                            this.snap_camera_to_active_locus();
+                            cx.notify();
+                        }));
+                } else {
+                    card = card.on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus_handle);
+                            if this.state.focused_panel_id() != Some(panel_id) {
+                                this.editing_panel = None;
+                                this.state.focus_panel(panel_id);
+                                this.animate_camera_to_focus();
+                                cx.notify();
+                            }
+                        }),
+                    );
+                }
+
+                // Exact same live body (scrollable at 1:1, clipped smoothly while zoomed out)
+                let body = div()
+                    .id(SharedString::from(format!("pb-{}-{}", locus_idx, panel_id.0)))
+                    .flex_1()
+                    .when(panel_interactive, |d| d.overflow_y_scroll())
+                    .when(!panel_interactive, |d| d.overflow_hidden())
+                    .px(px(24.0 * content_scale))
+                    .py(px(20.0 * content_scale))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0 * content_scale))
+                    .children(doc_elements);
+
+                Some(card.child(body).into_any_element())
             })
             .collect();
 
-        // Subtle horizontal scroll indicator bar along bottom of main stage
-        let show_scroll_bar = layout.max_scroll > 2.0;
+        // Main stage horizontal scrollbar indicator (only at 1:1 when scrollable)
+        let show_scroll_bar = !overview_mode && is_active_locus && layout.max_scroll > 2.0;
         let thumb_ratio = (layout.stage_width / layout.content_width.max(1.0)).clamp(0.12, 1.0);
         let progress = if layout.max_scroll > 0.0 {
             (render_camera_x / layout.max_scroll).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let track_w = (layout.stage_width - 32.0).max(80.0);
+        let track_w = (stage_w_scaled - 32.0).max(80.0);
         let thumb_w = (track_w * thumb_ratio).max(36.0);
         let thumb_x = (track_w - thumb_w) * progress;
 
-        div()
-            .id("main-stage")
+        let mut main_stage = div()
+            .id(SharedString::from(format!("ms-{}", locus_idx)))
             .relative()
-            .w(px(layout.stage_width))
+            .w(px(stage_w_scaled))
             .h_full()
-            .bg(theme.canvas)
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(Self::on_stage_scroll_wheel))
-            .children(stage_panels)
+            .when(panel_interactive, |d| {
+                d.on_scroll_wheel(cx.listener(Self::on_stage_scroll_wheel))
+            })
+            .when(overview_mode, |d| {
+                d.drag_over::<DragPanelSubtree>(|s, _, _, _| s.bg(gpui::rgb(0xe7e7e7)))
+                    .on_drop(cx.listener(move |this, drag: &DragPanelSubtree, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.state
+                            .relocate_panel(drag.panel_id, DropDestination::LocusMain(locus_id));
+                        this.snap_camera_to_active_locus();
+                        cx.notify();
+                    }))
+            })
+            .children(main_panels)
             .when(show_scroll_bar, |this| {
                 this.child(
                     div()
@@ -1081,40 +1072,123 @@ impl SuperappShell {
                                 .bg(theme.ink_secondary),
                         ),
                 )
+            });
+
+        // Subtle locus number watermark ONLY while zoomed out (no names!)
+        if t > 0.15 {
+            main_stage = main_stage.child(
+                div()
+                    .absolute()
+                    .top(px(4.0))
+                    .left(px(8.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(theme.canvas.opacity(0.85))
+                    .font_family(FONT_MONO)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_active_locus {
+                        theme.ink
+                    } else {
+                        theme.ink_muted
+                    })
+                    .opacity(((t - 0.15) / 0.35).clamp(0.0, 1.0))
+                    .child(format!("⌘{}", locus_idx + 1)),
+            );
+        }
+
+        let sidebar_el = if sidebar_w_scaled > 4.0 {
+            Some(self.render_sidebar_live(
+                locus_idx,
+                sidebar_w_scaled,
+                scale_y,
+                content_scale,
+                t > 0.01,
+                overview_mode,
+                theme,
+                cx,
+            ))
+        } else {
+            None
+        };
+
+        div()
+            .id(SharedString::from(format!("locus-frame-{}", locus_id.0)))
+            .absolute()
+            .left(px(locus_x))
+            .top(px(locus_y))
+            .w(px(locus_w))
+            .h(px(locus_h))
+            .rounded(px(12.0 * t))
+            .bg(theme.canvas)
+            .when(t > 0.05, |d| {
+                d.border_1().border_color(if is_active_locus {
+                    theme.border_focused.opacity(t)
+                } else {
+                    theme.border.opacity(t)
+                })
             })
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(main_stage)
+            .when_some(sidebar_el, |d, sb| d.child(sb))
             .into_any_element()
     }
 
-    // -------------------------------------------------------------------------
-    // Live Right 1/3 Sidebar (In-Place Child Panel + Left/Right & Hierarchy Indicators)
-    // -------------------------------------------------------------------------
-
-    fn render_sidebar(
+    /// Renders the live right 1/3 Sidebar for a Locus (at both 1:1 and scaled Overview zoom!).
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_live(
         &self,
+        locus_idx: usize,
         sidebar_width: f32,
+        scale_y: f32,
+        content_scale: f32,
+        force_open: bool,
+        overview_mode: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(info) = self.state.sidebar_view_info() else {
+        let locus = &self.state.loci[locus_idx];
+        let locus_id = locus.id;
+        let is_active_locus = locus_idx == self.state.active_locus;
+        let interactive = !overview_mode && is_active_locus;
+        let Some(info) = self.state.sidebar_view_info_for_locus(locus_idx, force_open) else {
             return div()
+                .id(SharedString::from(format!("sb-empty-{}", locus_idx)))
                 .w(px(sidebar_width))
                 .h_full()
                 .flex_none()
                 .bg(theme.sidebar_bg)
                 .border_l_1()
                 .border_color(theme.border)
+                .when(overview_mode, |d| {
+                    d.drag_over::<DragPanelSubtree>(|s, _, _, _| s.bg(gpui::rgb(0xdddddd)))
+                        .on_drop(cx.listener(move |this, drag: &DragPanelSubtree, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.state.relocate_panel(
+                                drag.panel_id,
+                                DropDestination::LocusSidebar(locus_id),
+                            );
+                            cx.notify();
+                        }))
+                })
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.5))
+                .text_size(px(12.0 * content_scale))
                 .text_color(theme.ink_muted)
-                .child("Sidebar empty · ⌘K to launch")
+                .child("sidebar")
                 .into_any_element();
         };
 
         let active_pid = info.active_panel;
         let is_focused = info.is_focused;
+        let child_count = info.depth_len.saturating_sub(info.depth_index + 1);
+        let active_title = self.state.panel_title(active_pid);
         let entity = cx.entity().clone();
+
         let doc_elements = self
             .state
             .panel_view(active_pid)
@@ -1125,6 +1199,8 @@ impl SuperappShell {
                     is_focused,
                     false,
                     self.editing_panel,
+                    content_scale,
+                    interactive,
                     theme,
                     &self.selection,
                     move |ev, window, cx| {
@@ -1136,54 +1212,147 @@ impl SuperappShell {
             })
             .unwrap_or_default();
 
+        let mut panel_card = div()
+            .id(SharedString::from(format!("sb-card-{}-{}", locus_idx, active_pid.0)))
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .rounded(px((12.0 * content_scale).max(6.0)))
+            .bg(if is_focused {
+                theme.panel_focused_bg
+            } else {
+                theme.panel_bg
+            })
+            .border_1()
+            .border_color(if is_focused {
+                theme.border_focused
+            } else {
+                theme.border
+            })
+            .shadow(theme.panel_shadow(is_focused))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .when(info.left_parent.is_some(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(36.0 * scale_y))
+                        .bottom(px(36.0 * scale_y))
+                        .w(px(2.5))
+                        .bg(theme.ink.opacity(0.28)),
+                )
+            })
+            .when(info.right_child.is_some(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(px(36.0 * scale_y))
+                        .bottom(px(36.0 * scale_y))
+                        .w(px(2.5))
+                        .bg(theme.ink.opacity(0.28)),
+                )
+            });
+
+        if overview_mode {
+            let drag = DragPanelSubtree {
+                panel_id: active_pid,
+                title: active_title,
+                child_count,
+                position: Point::default(),
+            };
+            panel_card = panel_card
+                .cursor_grab()
+                .hover(|s| s.border_color(theme.border_focused))
+                .on_drag(drag, |info, pos, _, cx| cx.new(|_| info.clone().at(pos)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus_handle);
+                    this.editing_panel = None;
+                    this.state.focus_panel(active_pid);
+                    this.state.overview_open = false;
+                    this.overview_spring.set_target(0.0);
+                    this.snap_camera_to_active_locus();
+                    cx.notify();
+                }));
+        }
+
+        panel_card = panel_card.child(
+            div()
+                .id(SharedString::from(format!("sb-body-{}-{}", locus_idx, active_pid.0)))
+                .flex_1()
+                .when(interactive, |d| d.overflow_y_scroll())
+                .when(!interactive, |d| d.overflow_hidden())
+                .px(px(22.0 * content_scale))
+                .py(px(18.0 * content_scale))
+                .flex()
+                .flex_col()
+                .gap(px(14.0 * content_scale))
+                .children(doc_elements),
+        );
+
         div()
-            .id("right-sidebar")
+            .id(SharedString::from(format!("rsb-{}", locus_idx)))
             .w(px(sidebar_width))
             .h_full()
             .flex_none()
             .bg(theme.sidebar_bg)
             .border_l_1()
             .border_color(theme.border)
-            .px(px(12.0))
-            .pt(px(4.0))
-            .pb(px(12.0))
+            .px(px(12.0 * content_scale))
+            .pt(px(10.0 * scale_y))
+            .pb(px(12.0 * scale_y))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    window.focus(&this.focus_handle);
-                    if !this.state.is_focus_in_sidebar() {
-                        this.editing_panel = None;
-                        this.state.focus_sidebar();
+            .gap(px(8.0 * scale_y))
+            .when(interactive, |d| {
+                d.on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle);
+                        if !this.state.is_focus_in_sidebar() {
+                            this.editing_panel = None;
+                            this.state.focus_sidebar();
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
+            .when(overview_mode, |d| {
+                d.drag_over::<DragPanelSubtree>(|s, _, _, _| s.bg(gpui::rgb(0xdddddd)))
+                    .on_drop(cx.listener(move |this, drag: &DragPanelSubtree, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.state.relocate_panel(
+                            drag.panel_id,
+                            DropDestination::LocusSidebar(locus_id),
+                        );
                         cx.notify();
-                    }
-                }),
-            )
-            // 1. Sidebar Hierarchy Switcher (visual indicator + click/key switch between sidebar hierarchies)
+                    }))
+            })
+            // Sidebar Hierarchy Switcher + Left/Right Chain Indicators
             .child(
                 div()
-                    .h(px(26.0))
+                    .h(px(24.0 * content_scale.max(0.65)))
                     .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(10.0 * content_scale))
                             .overflow_hidden()
                             .children(info.tabs.iter().map(|tab| {
                                 let hid = tab.id;
                                 let is_act = tab.is_active;
                                 div()
-                                    .id(SharedString::from(format!("sbt-{}", hid.0)))
-                                    .h(px(24.0))
+                                    .id(SharedString::from(format!("sbt-{}-{}", locus_idx, hid.0)))
+                                    .h(px(22.0 * content_scale.max(0.65)))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -1194,16 +1363,19 @@ impl SuperappShell {
                                     } else {
                                         gpui::transparent_black()
                                     })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        window.focus(&this.focus_handle);
-                                        this.editing_panel = None;
-                                        this.state.activate_sidebar_hierarchy_id(hid);
-                                        cx.notify();
-                                    }))
+                                    .when(interactive, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                window.focus(&this.focus_handle);
+                                                this.editing_panel = None;
+                                                this.state.activate_sidebar_hierarchy_id(hid);
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(11.5 * content_scale.max(0.75)))
                                             .font_weight(if is_act {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -1219,7 +1391,7 @@ impl SuperappShell {
                                     .when(tab.depth > 1, |d| {
                                         d.child(
                                             div()
-                                                .text_size(px(9.5))
+                                                .text_size(px(9.5 * content_scale.max(0.75)))
                                                 .font_family(FONT_MONO)
                                                 .text_color(theme.ink_muted)
                                                 .child(format!("{}", tab.depth)),
@@ -1227,50 +1399,52 @@ impl SuperappShell {
                                     })
                             })),
                     )
-                    // Left / Right non-scrollable chain indicators (shows when parent/child exist!)
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .flex_none()
                             .when_some(info.left_parent.clone(), |d, (pid, label)| {
                                 d.child(
                                     div()
-                                        .id("sb-nav-left")
-                                        .px(px(6.0))
-                                        .h(px(20.0))
-                                        .rounded(px(5.0))
+                                        .id(SharedString::from(format!("sbl-{}", locus_idx)))
+                                        .px(px(5.0))
+                                        .h(px(19.0 * content_scale.max(0.7)))
+                                        .rounded(px(4.0))
                                         .bg(theme.panel_focused_bg)
                                         .border_1()
                                         .border_color(theme.border)
                                         .flex()
                                         .items_center()
-                                        .text_size(px(10.0))
+                                        .text_size(px(9.5 * content_scale.max(0.8)))
                                         .text_color(theme.ink)
-                                        .cursor_pointer()
-                                        .hover(|s| s.border_color(theme.border_focused))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            window.focus(&this.focus_handle);
-                                            this.state.focus_panel(pid);
-                                            cx.notify();
-                                        }))
+                                        .when(interactive, |b| {
+                                            b.cursor_pointer()
+                                                .hover(|s| s.border_color(theme.border_focused))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        window.focus(&this.focus_handle);
+                                                        this.state.focus_panel(pid);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                        })
                                         .child(format!("‹ {}", label)),
                                 )
                             })
-                            // Depth position dots (`• ● ◦`)
                             .when(info.depth_len > 1, |d| {
                                 d.child(
                                     div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(3.5))
+                                        .gap(px(3.0))
                                         .children((0..info.depth_len).map(|i| {
                                             div()
-                                                .w(px(if i == info.depth_index { 6.0 } else { 4.5 }))
-                                                .h(px(if i == info.depth_index { 6.0 } else { 4.5 }))
+                                                .w(px(if i == info.depth_index { 5.5 } else { 4.0 }))
+                                                .h(px(if i == info.depth_index { 5.5 } else { 4.0 }))
                                                 .rounded_full()
                                                 .bg(if i == info.depth_index {
                                                     theme.ink
@@ -1283,92 +1457,39 @@ impl SuperappShell {
                             .when_some(info.right_child.clone(), |d, (cid, label)| {
                                 d.child(
                                     div()
-                                        .id("sb-nav-right")
-                                        .px(px(6.0))
-                                        .h(px(20.0))
-                                        .rounded(px(5.0))
+                                        .id(SharedString::from(format!("sbr-{}", locus_idx)))
+                                        .px(px(5.0))
+                                        .h(px(19.0 * content_scale.max(0.7)))
+                                        .rounded(px(4.0))
                                         .bg(theme.panel_focused_bg)
                                         .border_1()
                                         .border_color(theme.border)
                                         .flex()
                                         .items_center()
-                                        .text_size(px(10.0))
+                                        .text_size(px(9.5 * content_scale.max(0.8)))
                                         .text_color(theme.ink)
-                                        .cursor_pointer()
-                                        .hover(|s| s.border_color(theme.border_focused))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            window.focus(&this.focus_handle);
-                                            this.state.focus_panel(cid);
-                                            cx.notify();
-                                        }))
+                                        .when(interactive, |b| {
+                                            b.cursor_pointer()
+                                                .hover(|s| s.border_color(theme.border_focused))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        window.focus(&this.focus_handle);
+                                                        this.state.focus_panel(cid);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                        })
                                         .child(format!("{} ›", label)),
                                 )
                             }),
                     ),
             )
-            // 2. Live Sidebar Panel Card (renders right inside the sidebar, children open here in-place!)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .rounded(px(12.0))
-                    .bg(if is_focused {
-                        theme.panel_focused_bg
-                    } else {
-                        theme.panel_bg
-                    })
-                    .border_1()
-                    .border_color(if is_focused {
-                        theme.border_focused
-                    } else {
-                        theme.border
-                    })
-                    .shadow(theme.panel_shadow(is_focused))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    // Subtle left/right vertical edge cues whenever parent/child exist off-view
-                    .when(info.left_parent.is_some(), |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(40.0))
-                                .bottom(px(40.0))
-                                .w(px(2.5))
-                                .bg(theme.ink.opacity(0.28)),
-                        )
-                    })
-                    .when(info.right_child.is_some(), |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top(px(40.0))
-                                .bottom(px(40.0))
-                                .w(px(2.5))
-                                .bg(theme.ink.opacity(0.28)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("sb-body-{}", active_pid.0)))
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .px(px(22.0))
-                            .py(px(18.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(14.0))
-                            .children(doc_elements),
-                    ),
-            )
+            .child(panel_card)
             .into_any_element()
     }
 
     // -------------------------------------------------------------------------
-    // Vertically Aligned Shared Footer (Monochrome + Surgical Accents)
+    // Vertically Aligned Shared Footer (Focused + Preview + Records + Notifications)
     // -------------------------------------------------------------------------
 
     fn render_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1377,13 +1498,13 @@ impl SuperappShell {
         let preview_id = self.state.preview_panel_id();
 
         div()
+            .h(px(FOOTER_HEIGHT))
             .flex_none()
             .bg(theme.footer_bg)
             .border_t_1()
             .border_color(theme.border)
             .flex()
             .flex_col()
-            // Upper Band: Fixed-height single-row action bar with exact vertical centering
             .child(
                 div()
                     .h(px(40.0))
@@ -1395,7 +1516,6 @@ impl SuperappShell {
                     .items_center()
                     .justify_between()
                     .gap(px(16.0))
-                    // Focused Panel Verbs
                     .child(
                         div()
                             .flex()
@@ -1406,7 +1526,7 @@ impl SuperappShell {
                             .child(
                                 div()
                                     .mr(px(4.0))
-                                    .max_w(px(140.0))
+                                    .max_w(px(150.0))
                                     .truncate()
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1438,7 +1558,6 @@ impl SuperappShell {
                                 )
                             })),
                     )
-                    // Preview Panel Verbs (clean monochrome divider when preview is active)
                     .when_some(footer.preview_title.clone(), |this, ptitle| {
                         this.child(
                             div()
@@ -1483,7 +1602,6 @@ impl SuperappShell {
                         )
                     }),
             )
-            // Lower Band: Global Records + Live Notification (strictly `items_center`)
             .child(
                 div()
                     .h(px(30.0))
@@ -1607,31 +1725,35 @@ impl Focusable for SuperappShell {
 impl Render for SuperappShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame_at).as_secs_f32();
+        let raw_dt = now.duration_since(self.last_frame_at).as_secs_f32();
         self.last_frame_at = now;
+        let dt = if self.was_animating {
+            raw_dt
+        } else {
+            1.0 / 120.0
+        };
 
-        // Advance smooth springs and request another frame ONLY while actively moving!
         let ov_moving = self.overview_spring.step(dt);
         let cam_moving = self.camera_spring.step(dt);
-        if ov_moving || cam_moving {
+        self.was_animating = ov_moving || cam_moving;
+        if self.was_animating {
             window.request_animation_frame();
         }
 
-        let viewport_width: f32 = window.viewport_size().width.into();
-        if viewport_width > 200.0 && (viewport_width - self.last_viewport_width).abs() > 1.0 {
-            self.last_viewport_width = viewport_width;
-            let cam = self.state.ensure_focus_visible(viewport_width);
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        if vw > 200.0 && (vw - self.last_viewport_width).abs() > 1.0 {
+            self.last_viewport_width = vw;
+            let cam = self.state.ensure_focus_visible(vw);
             self.camera_spring.snap(cam);
+        }
+        if vh > 200.0 && (vh - self.last_viewport_height).abs() > 1.0 {
+            self.last_viewport_height = vh;
         }
 
         let theme = Theme::monochrome();
-        let layout = self.state.compute_layout(self.last_viewport_width, false);
-        let sidebar_open = self.state.current_locus().sidebar_open;
-        let zoom = self.overview_spring.value;
-
-        let entity_ov = cx.entity().clone();
         let entity_ol = cx.entity().clone();
-
         let overlay_el: Option<AnyElement> = match self.state.overlay {
             OverlayMode::None => None,
             OverlayMode::Launcher => Some(render_launcher(&self.state, &theme, move |act, w, cx| {
@@ -1663,69 +1785,13 @@ impl Render for SuperappShell {
             .text_color(theme.ink)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            // Minimal borderless top Locus Pivot strip
-            .child(self.render_top_pivot(&theme, cx))
-            // Middle Workspace: either 1:1 Stage+Sidebar OR Smooth Zoom-Out Overview Canvas!
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .relative()
-                    .overflow_hidden()
-                    .child(if zoom > 0.08 {
-                        render_zoom_overview(
-                            &self.state,
-                            zoom,
-                            self.last_viewport_width,
-                            &theme,
-                            move |ev, w, cx| {
-                                entity_ov.update(cx, |shell, cx| {
-                                    shell.handle_overview_event(ev, w, cx);
-                                });
-                            },
-                        )
-                    } else {
-                        div()
-                            .size_full()
-                            .flex()
-                            .flex_row()
-                            .overflow_hidden()
-                            .child(self.render_stage(self.last_viewport_width, &theme, cx))
-                            .when(sidebar_open && layout.sidebar_width > 0.0, |this| {
-                                this.child(self.render_sidebar(layout.sidebar_width, &theme, cx))
-                            })
-                            .into_any_element()
-                    }),
-            )
+            // ZERO top bar — full continuous spatial workspace straight from y=0!
+            .child(self.render_workspace(&theme, cx))
             // Unified Shared Footer
             .child(self.render_footer(&theme, cx))
             // Lightweight sheets (Launcher / Context / Nav History)
             .when_some(overlay_el, |this, el| this.child(el))
     }
-}
-
-fn top_link(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    theme: &Theme,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .text_size(px(11.5))
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(if active { theme.ink } else { theme.ink_muted })
-        .cursor_pointer()
-        .hover(|s| s.text_color(theme.ink))
-        .on_click(on_click)
-        .child(label)
-        .into_any_element()
 }
 
 fn render_footer_chip(

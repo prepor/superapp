@@ -537,12 +537,12 @@ impl DemoStore {
                 row_count: 3,
                 size_label: "12 KB".into(),
                 description: "Persistent Locus main chain and sidebar hierarchies.".into(),
-                schema_sql: "CREATE TABLE loci_state (\n  locus_id INTEGER PRIMARY KEY,\n  name TEXT NOT NULL,\n  sidebar_open INTEGER NOT NULL,\n  active_sidebar INTEGER NOT NULL\n);".into(),
-                columns: vec!["locus".into(), "name".into(), "sidebar".into(), "focus".into(), "layout".into()],
+                schema_sql: "CREATE TABLE loci_state (\n  locus_id INTEGER PRIMARY KEY,\n  sidebar_open INTEGER NOT NULL,\n  active_sidebar INTEGER NOT NULL\n);".into(),
+                columns: vec!["locus".into(), "root".into(), "sidebar".into(), "focus".into(), "layout".into()],
                 rows: vec![
-                    vec!["L1".into(), "comms".into(), "2 chains".into(), "main".into(), "4u + 6u".into()],
-                    vec!["L2".into(), "notes & spec".into(), "1 chain".into(), "main".into(), "4u + 7u + 4u".into()],
-                    vec!["L3".into(), "files & data".into(), "2 chains".into(), "main".into(), "5u + 5u".into()],
+                    vec!["#1".into(), "inbox".into(), "2 chains".into(), "main".into(), "5u + 6u".into()],
+                    vec!["#2".into(), "notes".into(), "1 chain".into(), "main".into(), "4u + 7u + 4u".into()],
+                    vec!["#3".into(), "superapp/".into(), "2 chains".into(), "main".into(), "5u + 5u".into()],
                 ],
             },
             SqlTableData {

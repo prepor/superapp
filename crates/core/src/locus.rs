@@ -17,7 +17,6 @@ pub enum FocusRegion {
 #[derive(Clone, Debug)]
 pub struct Locus {
     pub id: LocusId,
-    pub name: String,
     /// Single linear parent -> child hierarchy on the horizontally scrollable Main Stage.
     pub main: Hierarchy,
     /// List of linear hierarchies housed inside the optional right 1/3 Sidebar.
@@ -33,10 +32,9 @@ pub struct Locus {
 }
 
 impl Locus {
-    pub fn new(id: LocusId, name: impl Into<String>, main: Hierarchy) -> Self {
+    pub fn new(id: LocusId, main: Hierarchy) -> Self {
         Self {
             id,
-            name: name.into(),
             main,
             sidebar: Vec::new(),
             active_sidebar: 0,

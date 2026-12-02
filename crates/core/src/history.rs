@@ -43,7 +43,7 @@ pub struct NavEntry {
     pub seq: u64,
     pub kind: NavEventKind,
     pub locus_id: LocusId,
-    pub locus_name: String,
+    pub locus_index: usize,
     pub hierarchy_id: HierarchyId,
     pub panel_id: PanelId,
     pub panel_key: PanelKey,
@@ -79,14 +79,13 @@ impl NavHistory {
         &mut self,
         kind: NavEventKind,
         locus_id: LocusId,
-        locus_name: impl Into<String>,
+        locus_index: usize,
         hierarchy_id: HierarchyId,
         panel_id: PanelId,
         panel_key: PanelKey,
         title: impl Into<String>,
     ) {
         let title = title.into();
-        let locus_name = locus_name.into();
 
         // Deduplicate consecutive identical location hops when simply re-clicking focus.
         if let Some(cur) = self.current()
@@ -109,7 +108,7 @@ impl NavHistory {
             seq,
             kind,
             locus_id,
-            locus_name,
+            locus_index,
             hierarchy_id,
             panel_id,
             panel_key,

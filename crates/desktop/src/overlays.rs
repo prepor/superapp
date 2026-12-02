@@ -161,8 +161,8 @@ where
                                                             .text_size(px(9.5))
                                                             .text_color(theme.ink_secondary)
                                                             .child(format!(
-                                                                "{}{}",
-                                                                ex.locus_name,
+                                                                "locus {}{}",
+                                                                ex.locus_index + 1,
                                                                 if ex.in_sidebar { " · sidebar" } else { "" }
                                                             )),
                                                     )
@@ -636,7 +636,11 @@ where
                                         .text_size(px(10.5))
                                         .text_color(theme.ink_muted)
                                         .flex_none()
-                                        .child(format!("{} · {}", entry.kind.label(), entry.locus_name)),
+                                        .child(format!(
+                                            "{} · locus {}",
+                                            entry.kind.label(),
+                                            entry.locus_index + 1
+                                        )),
                                 )
                         })),
                 ),

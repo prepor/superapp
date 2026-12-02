@@ -31,7 +31,7 @@ One engine (`superapp_core::listview`) and one renderer (`list_widget`) serve ev
 
 ## 3. Locus, Main Linear Hierarchy, and Live Right 1/3 Sidebar
 
-A **Locus** is a structured workspace with two clear zones:
+A **Locus** is an anonymous, numbered spatial workspace (Loci have no user-assigned names—they are recognized directly by their live panels and index `1/N`) with two clear zones:
 1. **Main Stage (Horizontally Scrollable)**:
    - Displays a single linear hierarchy of panels (`Parent → Child → Grandchild ...`, each panel having at most one parent and at most one child).
    - Panels define max width in `4..=12` units (`12` = full screen, `4` = 1/3 minimum).
@@ -46,10 +46,10 @@ A **Locus** is a structured workspace with two clear zones:
 
 ---
 
-## 4. Zoom-Out Overview & Structural Operations
+## 4. Continuous Live-Panel Zoom-Out Overview & Structural Operations
 
-- **Smooth Zoom-Out Overview (`Cmd+O` / `Cmd+0`)**: Rather than a popup modal, the workspace smoothly zooms out via a critically damped spring onto the same canvas to show all Loci stacked vertically—each displaying miniature Main panels on the left 2/3 and miniature Sidebar chains on the right 1/3, plus a `+ New Locus` drop lane.
-- **Direct Drag-and-Drop**: Drag any panel (carrying its entire child hierarchy and severing its parent link) onto any Locus Main stage, any Locus Sidebar, or `+ New Locus`.
+- **True Continuous Zoom-Out (`Cmd+O` / `Cmd+0`)**: There is no separate overview view, modal, or blur transition. Pressing `Cmd+O` smoothly zooms **the exact same live panels** down in place via a critically damped spring while sibling Loci glide smoothly into the vertical stack from above and below, revealing each Locus's live Main chain, live right 1/3 Sidebar, and a `+ new locus` drop lane. Clicking any panel smoothly zooms right back in on that exact panel.
+- **Direct Drag-and-Drop**: Drag any zoomed-out live panel (carrying its entire child hierarchy and severing its parent link) onto any Locus Main stage, any Locus Sidebar, or `+ new locus`.
 - **Launcher (`Cmd+K`)**: Open panels in a new Locus or current Locus's sidebar. When matching an already existing panel, offers both **Switch** and **Move to Sidebar (without switching)**.
 - **Direct Keyboard Moves**: `Cmd+Shift+S` moves focused panel (+ children) to current Locus's sidebar; `Cmd+Shift+E` extracts to a new Locus.
 
@@ -57,7 +57,7 @@ A **Locus** is a structured workspace with two clear zones:
 
 ## 5. True Monochrome Visual Identity & Shared Footer
 
-- **Borderless Non-Native Fullscreen**: Covers the display's visible frame with zero OS window decorations and a custom monochrome geometric app icon.
+- **Borderless Non-Native Fullscreen, Zero Top Bar**: Covers the display's visible frame with zero OS window decorations, no top app bar, no per-panel headers, and a custom monochrome geometric app icon. Content runs edge-to-edge down to the Shared Footer.
 - **True Neutral Monochrome (Light Only)**: Dark mode is intentionally omitted. Surfaces, borders, cursor wash, mark bars, and text selection use pure neutral grays and black.
 - **Surgical Color Accents Only**:
   - Vermilion (`#D9381E`): destructive actions, filter syntax errors, urgent alerts.
