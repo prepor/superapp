@@ -64,6 +64,8 @@ where
     let is_tabular = !vm.columns.is_empty();
 
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -290,6 +292,7 @@ where
                                     .gap(px(8.0))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .font_family(FONT_MONO)
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
@@ -298,6 +301,8 @@ where
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .text_size(px(11.0))
                                             .text_color(theme.ink_muted)
                                             .truncate()
@@ -310,6 +315,8 @@ where
                 .when(!vm.filter_errors.is_empty(), |this| {
                     this.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
@@ -386,18 +393,23 @@ where
         .when(is_tabular, |this| {
             this.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .px(px(12.0))
+                    .pl(px(15.0))
+                    .pr(px(10.0))
                     .py(px(6.0))
                     .border_b_1()
                     .border_color(theme.border)
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .children(vm.columns.iter().enumerate().map(|(c_idx, col)| {
                         div()
-                            .when(c_idx == 2, |c| c.flex_1().min_w_0())
-                            .when(c_idx != 2, |c| c.w(px(96.0)).flex_none())
+                            .when(c_idx == 2, |c| c.flex_grow().flex_basis(px(120.0)).min_w_0())
+                            .when(c_idx != 2, |c| c.flex_1().min_w_0())
+                            .truncate()
                             .text_size(px(9.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted)
@@ -639,6 +651,8 @@ where
                                 })
                                 .child(
                                     div()
+                                        .max_w(px(120.0))
+                                        .truncate()
                                         .text_size(px(11.0))
                                         .text_color(theme.ink_muted)
                                         .child(row.meta.clone()),
@@ -766,14 +780,16 @@ where
         .child(
             div()
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .children(row.cells.iter().enumerate().map(|(c_idx, cell)| {
                     div()
-                        .when(c_idx == 2, |c| c.flex_1().min_w_0())
-                        .when(c_idx != 2, |c| c.w(px(96.0)).flex_none())
+                        .when(c_idx == 2, |c| c.flex_grow().flex_basis(px(120.0)).min_w_0())
+                        .when(c_idx != 2, |c| c.flex_1().min_w_0())
                         .truncate()
                         .font_family(if c_idx == 0 { FONT_MONO } else { FONT_SANS })
                         .text_size(px(12.0))

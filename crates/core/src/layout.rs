@@ -79,18 +79,26 @@ pub fn compute_stage_layout(
         };
     }
 
-    let full_inner = (viewport_width - cfg.padding_x * 2.0).max(240.0);
-    let unit_px = full_inner / 12.0;
+    // Adapt the 12-unit grid directly to `usable_stage` (when the right 1/3 sidebar is
+    // open, EVERY panel adapts uniformly to the remaining 2/3 width!).
+    // Sizing each unit off `(usable_stage - gap) / 12.0` guarantees that any parent + child
+    // pair summing to <= 12u fits cleanly WITHOUT preview-only squishing — so clicking a
+    // preview panel to focus it causes ZERO relayout or width jumps!
+    let unit_px = ((usable_stage - cfg.gap).max(160.0)) / 12.0;
 
     let mut widths: Vec<f32> = panel_widths
         .iter()
         .map(|w| {
-            let units = w.units().clamp(PanelWidth::MIN, PanelWidth::MAX) as f32;
-            (units * unit_px).min(usable_stage)
+            let units = w.units().clamp(PanelWidth::MIN, PanelWidth::MAX);
+            if units >= PanelWidth::MAX {
+                usable_stage
+            } else {
+                (units as f32 * unit_px).min(usable_stage)
+            }
         })
         .collect();
 
-    // Focus + Preview simultaneous visibility guarantee.
+    // Overflow fallback ONLY if the user explicitly widened focused + preview past 12u total.
     if let Some(prev_idx) = preview_index
         && focused_index < widths.len()
         && prev_idx < widths.len()
@@ -98,7 +106,7 @@ pub fn compute_stage_layout(
     {
         let available_pair = (usable_stage - cfg.gap).max(160.0);
         let pair_sum = widths[focused_index] + widths[prev_idx];
-        if pair_sum > available_pair {
+        if pair_sum > available_pair + 0.5 {
             let scale = available_pair / pair_sum;
             let w_focus = (widths[focused_index] * scale).floor();
             let w_preview = (available_pair - w_focus).max(80.0);
@@ -227,5 +235,21 @@ mod tests {
         );
         assert!(layout.max_scroll > 260.0);
         assert!((layout.camera_x - 260.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn focusing_preview_panel_with_sidebar_open_causes_zero_relayout() {
+        let cfg = LayoutConfig::default();
+        let widths = [PanelWidth::new(5), PanelWidth::new(6)];
+
+        let before = compute_stage_layout(1440.0, true, &widths, 0, Some(1), 0.0, true, cfg);
+        let after =
+            compute_stage_layout(1440.0, true, &widths, 1, None, before.camera_x, true, cfg);
+
+        assert!((before.placements[0].x - after.placements[0].x).abs() < 0.01);
+        assert!((before.placements[0].width - after.placements[0].width).abs() < 0.01);
+        assert!((before.placements[1].x - after.placements[1].x).abs() < 0.01);
+        assert!((before.placements[1].width - after.placements[1].width).abs() < 0.01);
+        assert!((before.camera_x - after.camera_x).abs() < 0.01);
     }
 }

@@ -47,12 +47,15 @@ impl Render for DragPanelSubtree {
                     .border_1()
                     .border_color(theme.border_focused)
                     .shadow(theme.overlay_shadow())
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .justify_center()
                     .gap(px(1.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.ink)
@@ -61,6 +64,9 @@ impl Render for DragPanelSubtree {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(10.0))
                             .text_color(theme.ink_muted)
                             .child(sub),

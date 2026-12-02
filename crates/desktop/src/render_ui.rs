@@ -99,10 +99,19 @@ where
             title,
             stats,
         } => {
-            let mut col = div().flex().flex_col().gap(px(3.0)).mb(px(4.0));
+            let mut col = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .mb(px(4.0));
             if let Some(eyebrow) = eyebrow {
                 col = col.child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_focused {
@@ -115,6 +124,8 @@ where
             }
             col = col.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(px(30.0))
                     .line_height(relative(1.1))
                     .font_weight(FontWeight::LIGHT)
@@ -187,6 +198,9 @@ where
 
         // 3. Meta key-value strip
         Brick::Meta(entries) => div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -195,14 +209,18 @@ where
             .bg(theme.inset_bg)
             .children(entries.iter().enumerate().map(|(i, entry)| {
                 let mut row = div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
-                    .items_baseline()
+                    .items_start()
                     .gap(px(12.0))
                     .child(
                         div()
                             .w(px(68.0))
                             .flex_none()
+                            .pt(px(2.0))
+                            .truncate()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted)
@@ -216,7 +234,10 @@ where
                         div()
                             .id(SharedString::from(format!("{}-ml-{}", bid, i)))
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(13.0))
+                            .line_height(relative(1.4))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.ink)
                             .underline()
@@ -240,7 +261,10 @@ where
                     row = row.child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(13.0))
+                            .line_height(relative(1.4))
                             .text_color(theme.ink)
                             .child(text_node(
                                 format!("{}-mv-{}", bid, i),
@@ -257,6 +281,8 @@ where
 
         // 4. Unified Selectable Text brick (Body, Subheading, Quote, Code, Callout)
         Brick::Text(runs) => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -264,6 +290,8 @@ where
                 let tid = format!("{}-t-{}", bid, i);
                 match &run.kind {
                     TextKind::Subheading => div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(14.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.ink)
@@ -276,6 +304,8 @@ where
                         ))
                         .into_any_element(),
                     TextKind::Quote => div()
+                        .w_full()
+                        .min_w_0()
                         .pl(px(12.0))
                         .border_l_2()
                         .border_color(theme.border_preview)
@@ -291,6 +321,8 @@ where
                         ))
                         .into_any_element(),
                     TextKind::Code { language, caption } => div()
+                        .w_full()
+                        .min_w_0()
                         .rounded(px(8.0))
                         .bg(theme.inset_bg)
                         .border_1()
@@ -306,14 +338,22 @@ where
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(8.0))
                                 .text_size(px(9.5))
                                 .font_family(FONT_MONO)
                                 .text_color(theme.ink_muted)
-                                .child(caption.clone().unwrap_or_else(|| language.clone()))
-                                .child(language.clone()),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(caption.clone().unwrap_or_else(|| language.clone())),
+                                )
+                                .child(div().flex_none().child(language.clone())),
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .p(px(11.0))
                                 .font_family(FONT_MONO)
                                 .text_size(px(12.0))
@@ -329,6 +369,8 @@ where
                         )
                         .into_any_element(),
                     TextKind::Callout(tone) => div()
+                        .w_full()
+                        .min_w_0()
                         .p(px(11.0))
                         .rounded(px(8.0))
                         .bg(theme.tone_soft_bg(*tone))
@@ -346,6 +388,8 @@ where
                         ))
                         .into_any_element(),
                     TextKind::Body => div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(14.0))
                         .line_height(relative(1.6))
                         .text_color(theme.ink_secondary)
@@ -363,11 +407,16 @@ where
 
         // 5. Feed (chronological attributed entries, selectable by default)
         Brick::Feed(entries) => div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .children(entries.iter().enumerate().map(|(i, e)| {
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
@@ -380,6 +429,8 @@ where
                     })
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_baseline()
@@ -387,12 +438,16 @@ where
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_row()
                                     .items_baseline()
                                     .gap(px(7.0))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.ink)
@@ -401,6 +456,8 @@ where
                                     .when_some(e.role.clone(), |d, role| {
                                         d.child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(11.0))
                                                 .text_color(theme.ink_muted)
                                                 .child(role),
@@ -409,6 +466,7 @@ where
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_size(px(10.5))
                                     .text_color(theme.ink_muted)
                                     .child(e.timestamp.clone()),
@@ -416,6 +474,8 @@ where
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(13.5))
                             .line_height(relative(1.58))
                             .text_color(theme.ink)
@@ -449,6 +509,9 @@ where
 
             div()
                 .id(SharedString::from(format!("{}-ed", bid)))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .rounded(px(9.0))
@@ -474,8 +537,11 @@ where
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if is_editing_active {
@@ -491,6 +557,7 @@ where
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .text_size(px(10.5))
                                 .font_family(FONT_MONO)
                                 .text_color(theme.ink_muted)
@@ -499,6 +566,8 @@ where
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .p(px(14.0))
                         .min_h(px(220.0))
                         .text_size(px(14.0))

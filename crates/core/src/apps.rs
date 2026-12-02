@@ -728,7 +728,7 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
             title: format!("SELECT * FROM {}", tbl.name),
             kind_label: "Query".into(),
             subtitle: tbl.description.clone(),
-            default_width: PanelWidth::new(8),
+            default_width: PanelWidth::new(7),
         });
     }
     items
@@ -976,7 +976,7 @@ impl PanelInstance {
                     .map(|t| t.columns.clone())
                     .unwrap_or_default();
                 (
-                    PanelWidth::new(8),
+                    PanelWidth::new(7),
                     PanelState::SqlQueryView {
                         table_name: key.arg.clone(),
                         list: ListState::new(format!("sql-{}", key.arg), "Filter rows").with_columns(cols),

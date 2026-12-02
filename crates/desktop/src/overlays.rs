@@ -77,6 +77,9 @@ where
                         .justify_between()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(22.0))
                                 .font_weight(FontWeight::LIGHT)
                                 .text_color(if state.launcher_query.is_empty() {
@@ -92,6 +95,7 @@ where
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .text_size(px(11.0))
                                 .font_family(FONT_MONO)
                                 .text_color(theme.ink_muted)
@@ -140,12 +144,15 @@ where
                                         .gap(px(2.0))
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
                                                 .gap(px(7.0))
                                                 .child(
                                                     div()
+                                                        .flex_none()
                                                         .text_size(px(9.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme.ink_muted)
@@ -153,6 +160,7 @@ where
                                                 )
                                                 .child(
                                                     div()
+                                                        .min_w_0()
                                                         .truncate()
                                                         .text_size(px(13.5))
                                                         .font_weight(FontWeight::MEDIUM)
@@ -162,6 +170,7 @@ where
                                                 .when_some(existing.clone(), |this, ex| {
                                                     this.child(
                                                         div()
+                                                            .flex_none()
                                                             .px(px(5.5))
                                                             .py(px(1.0))
                                                             .rounded(px(4.0))
@@ -180,6 +189,8 @@ where
                                         )
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .truncate()
                                                 .text_size(px(11.5))
                                                 .text_color(theme.ink_muted)
@@ -396,6 +407,9 @@ where
                             .gap(px(14.0))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .p(px(12.0))
                                     .rounded(px(8.0))
                                     .bg(theme.inset_bg)
@@ -448,6 +462,9 @@ where
                                     )
                                     .children(c.sql_queries.iter().enumerate().map(|(i, q)| {
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .rounded(px(8.0))
                                             .bg(theme.inset_bg)
                                             .p(px(11.0))
@@ -477,6 +494,8 @@ where
                                     )
                                     .children(c.available_actions.iter().map(|a| {
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .px(px(10.0))
                                             .py(px(6.0))
                                             .rounded(px(6.0))
@@ -485,8 +504,12 @@ where
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
+                                            .gap(px(8.0))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(px(12.0))
                                                     .text_color(if a.tone == Tone::Alert {
                                                         theme.alert
@@ -498,6 +521,7 @@ where
                                             .when_some(a.shortcut.clone(), |d, sc| {
                                                 d.child(
                                                     div()
+                                                        .flex_none()
                                                         .font_family(FONT_MONO)
                                                         .text_size(px(10.5))
                                                         .text_color(theme.ink_muted)
@@ -623,6 +647,7 @@ where
                                         .flex_1()
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .w(px(6.0))
                                                 .h(px(6.0))
                                                 .rounded_full()
@@ -634,6 +659,8 @@ where
                                         )
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .text_size(px(13.0))
                                                 .font_weight(if is_cur {
                                                     FontWeight::MEDIUM
@@ -674,14 +701,18 @@ fn ctx_row(
     selection: &SharedSelection,
 ) -> AnyElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_row()
-        .items_baseline()
+        .items_start()
         .gap(px(12.0))
         .child(
             div()
                 .w(px(76.0))
                 .flex_none()
+                .pt(px(1.5))
+                .truncate()
                 .text_size(px(9.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.ink_muted)
@@ -690,8 +721,11 @@ fn ctx_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .when(mono, |d| d.font_family(FONT_MONO))
                 .text_size(px(12.0))
+                .line_height(relative(1.4))
                 .text_color(theme.ink)
                 .child(SelectableText::new(
                     format!("ctx-r-{}", label),
@@ -857,6 +891,7 @@ where
                                 .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(16.0))
@@ -1111,6 +1146,8 @@ where
 
 fn help_section(title: &'static str, rows: &[(&'static str, &'static str)], theme: &Theme) -> AnyElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(5.0))
@@ -1124,6 +1161,8 @@ fn help_section(title: &'static str, rows: &[(&'static str, &'static str)], them
         )
         .children(rows.iter().map(|(keys, desc)| {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1132,6 +1171,8 @@ fn help_section(title: &'static str, rows: &[(&'static str, &'static str)], them
                 .py(px(2.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(12.0))
                         .text_color(theme.ink_secondary)
                         .child(*desc),
@@ -1165,6 +1206,9 @@ fn system_panel_card(
 ) -> AnyElement {
     div()
         .id(SharedString::from(id))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p(px(11.0))
         .rounded(px(9.0))
         .bg(theme.inset_bg)
@@ -1179,6 +1223,8 @@ fn system_panel_card(
         .gap(px(6.0))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_baseline()
@@ -1186,6 +1232,8 @@ fn system_panel_card(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.ink)
@@ -1193,6 +1241,7 @@ fn system_panel_card(
                 )
                 .child(
                     div()
+                        .flex_none()
                         .font_family(FONT_MONO)
                         .text_size(px(10.0))
                         .text_color(if alert_meta {
@@ -1205,6 +1254,8 @@ fn system_panel_card(
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_size(px(11.5))
                 .line_height(relative(1.4))
                 .text_color(theme.ink_secondary)

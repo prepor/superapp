@@ -1407,6 +1407,8 @@ impl SuperappShell {
                 let body = div()
                     .id(SharedString::from(format!("pb-{}-{}", locus_idx, panel_id.0)))
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
                     .min_h_0()
                     .when(panel_interactive, |d| d.overflow_y_scroll())
                     .when(!panel_interactive, |d| d.overflow_hidden())
@@ -1890,11 +1892,13 @@ impl SuperappShell {
             })
             .unwrap_or_default();
 
-        // Exact native 1:1 sidebar card (ZERO reflow during zoom!)
+        // Exact native 1:1 sidebar card (clean uniform border — zero inner edge streaks!)
         let panel_card = div()
             .id(SharedString::from(format!("sb-card-{}-{}", locus_idx, active_pid.0)))
             .relative()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .rounded(px(12.0))
             .bg(if is_focused {
@@ -1914,32 +1918,12 @@ impl SuperappShell {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(info.left_parent.is_some(), |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(36.0))
-                        .bottom(px(36.0))
-                        .w(px(2.5))
-                        .bg(theme.ink.opacity(0.28)),
-                )
-            })
-            .when(info.right_child.is_some(), |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .top(px(36.0))
-                        .bottom(px(36.0))
-                        .w(px(2.5))
-                        .bg(theme.ink.opacity(0.28)),
-                )
-            })
             .child(
                 div()
                     .id(SharedString::from(format!("sb-body-{}-{}", locus_idx, active_pid.0)))
                     .flex_1()
+                    .w_full()
+                    .min_w_0()
                     .min_h_0()
                     .when(interactive, |d| d.overflow_y_scroll())
                     .when(!interactive, |d| d.overflow_hidden())
@@ -1951,175 +1935,191 @@ impl SuperappShell {
                     .children(doc_elements),
             );
 
-        // Exact native 1:1 sidebar chrome + panel
+        let has_multi_hierarchies = info.tabs.len() > 1;
+        let left_parent = info.left_parent.clone();
+        let right_child = info.right_child.clone();
+
+        // Exact native 1:1 sidebar chrome:
+        // - Left column: optional slim horizontal parent<->child step strip (ONLY when depth > 1) + live panel card
+        // - Right rail: clean vertical monochrome dots to switch between sidebar hierarchies
         let sidebar_1x1 = div()
             .w(px(native_sidebar_w))
             .h(px(stage_h))
             .bg(theme.sidebar_bg)
-            .px(px(12.0))
-            .pt(px(10.0))
-            .pb(px(12.0))
+            .pl(px(12.0))
+            .pr(if has_multi_hierarchies { px(4.0) } else { px(12.0) })
+            .py(px(12.0))
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            // Sidebar Hierarchy Switcher + Left/Right Chain Indicators
+            .flex_row()
+            .gap(px(4.0))
             .child(
                 div()
-                    .h(px(24.0))
-                    .flex_none()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .overflow_hidden()
-                            .children(info.tabs.iter().map(|tab| {
-                                let hid = tab.id;
-                                let is_act = tab.is_active;
-                                div()
-                                    .id(SharedString::from(format!("sbt-{}-{}", locus_idx, hid.0)))
-                                    .h(px(22.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .border_b_2()
-                                    .border_color(if is_act {
-                                        theme.ink
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .when(interactive, |d| {
-                                        d.cursor_pointer().on_click(cx.listener(
-                                            move |this, _, window, cx| {
-                                                window.focus(&this.focus_handle);
-                                                this.editing_panel = None;
-                                                this.state.activate_sidebar_hierarchy_id(hid);
-                                                this.notify_state_changed(cx);
-                                            },
-                                        ))
-                                    })
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(px(11.5))
-                                            .font_weight(if is_act {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if is_act {
-                                                theme.ink
-                                            } else {
-                                                theme.ink_muted
-                                            })
-                                            .child(tab.label.clone()),
-                                    )
-                                    .when(tab.depth > 1, |d| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(9.5))
-                                                .font_family(FONT_MONO)
-                                                .text_color(theme.ink_muted)
-                                                .child(format!("{}", tab.depth)),
-                                        )
-                                    })
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .flex_none()
-                            .when_some(info.left_parent.clone(), |d, (pid, label)| {
-                                d.child(
+                    .flex_col()
+                    .gap(px(8.0))
+                    .when(info.depth_len > 1, |col| {
+                        col.child(
+                            div()
+                                .h(px(22.0))
+                                .flex_none()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("sbl-{}", locus_idx)))
-                                        .px(px(5.0))
-                                        .h(px(19.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme.panel_focused_bg)
-                                        .border_1()
-                                        .border_color(theme.border)
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .text_size(px(9.5))
-                                        .text_color(theme.ink)
-                                        .when(interactive, |b| {
-                                            b.cursor_pointer()
-                                                .hover(|s| s.border_color(theme.border_focused))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        window.focus(&this.focus_handle);
-                                                        this.state.focus_panel(pid);
-                                                        this.notify_state_changed(cx);
-                                                    },
-                                                ))
-                                        })
-                                        .whitespace_nowrap()
-                                        .child(format!("‹ {}", label)),
+                                        .justify_start()
+                                        .when_some(left_parent.clone(), |d, (pid, label)| {
+                                            d.child(
+                                                div()
+                                                    .id(SharedString::from(format!("sbl-{}", locus_idx)))
+                                                    .max_w_full()
+                                                    .px(px(6.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.panel_focused_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.ink)
+                                                    .when(interactive, |b| {
+                                                        b.cursor_pointer()
+                                                            .hover(|s| s.border_color(theme.border_focused))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    window.focus(&this.focus_handle);
+                                                                    this.state.focus_panel(pid);
+                                                                    this.notify_state_changed(cx);
+                                                                },
+                                                            ))
+                                                    })
+                                                    .truncate()
+                                                    .child(format!("‹ {}", label)),
+                                            )
+                                        }),
                                 )
-                            })
-                            .when(info.depth_len > 1, |d| {
-                                d.child(
+                                .child(
                                     div()
+                                        .flex_none()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(3.0))
+                                        .gap(px(4.0))
                                         .children((0..info.depth_len).map(|i| {
+                                            let is_cur = i == info.depth_index;
                                             div()
-                                                .w(px(if i == info.depth_index { 5.5 } else { 4.0 }))
-                                                .h(px(if i == info.depth_index { 5.5 } else { 4.0 }))
+                                                .w(px(if is_cur { 12.0 } else { 4.5 }))
+                                                .h(px(4.5))
                                                 .rounded_full()
-                                                .bg(if i == info.depth_index {
+                                                .bg(if is_cur {
                                                     theme.ink
                                                 } else {
                                                     theme.border_preview
                                                 })
                                         })),
                                 )
-                            })
-                            .when_some(info.right_child.clone(), |d, (cid, label)| {
-                                d.child(
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("sbr-{}", locus_idx)))
-                                        .px(px(5.0))
-                                        .h(px(19.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme.panel_focused_bg)
-                                        .border_1()
-                                        .border_color(theme.border)
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .text_size(px(9.5))
-                                        .text_color(theme.ink)
-                                        .when(interactive, |b| {
-                                            b.cursor_pointer()
-                                                .hover(|s| s.border_color(theme.border_focused))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        window.focus(&this.focus_handle);
-                                                        this.state.focus_panel(cid);
-                                                        this.notify_state_changed(cx);
-                                                    },
-                                                ))
-                                        })
-                                        .whitespace_nowrap()
-                                        .child(format!("{} ›", label)),
-                                )
-                            }),
-                    ),
+                                        .justify_end()
+                                        .when_some(right_child.clone(), |d, (cid, label)| {
+                                            d.child(
+                                                div()
+                                                    .id(SharedString::from(format!("sbr-{}", locus_idx)))
+                                                    .max_w_full()
+                                                    .px(px(6.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.panel_focused_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.ink)
+                                                    .when(interactive, |b| {
+                                                        b.cursor_pointer()
+                                                            .hover(|s| s.border_color(theme.border_focused))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    window.focus(&this.focus_handle);
+                                                                    this.state.focus_panel(cid);
+                                                                    this.notify_state_changed(cx);
+                                                                },
+                                                            ))
+                                                    })
+                                                    .truncate()
+                                                    .child(format!("{} ›", label)),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(panel_card),
             )
-            .child(panel_card);
+            .when(has_multi_hierarchies, |row| {
+                row.child(
+                    div()
+                        .w(px(18.0))
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .children(info.tabs.iter().map(|tab| {
+                            let hid = tab.id;
+                            let is_act = tab.is_active;
+                            div()
+                                .id(SharedString::from(format!("sbt-{}-{}", locus_idx, hid.0)))
+                                .w(px(18.0))
+                                .py(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(interactive, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            window.focus(&this.focus_handle);
+                                            this.editing_panel = None;
+                                            this.state.activate_sidebar_hierarchy_id(hid);
+                                            this.notify_state_changed(cx);
+                                        },
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .w(px(5.0))
+                                        .h(px(if is_act { 20.0 } else { 5.0 }))
+                                        .rounded_full()
+                                        .bg(if is_act {
+                                            theme.ink
+                                        } else {
+                                            theme.border_preview
+                                        })
+                                        .when(interactive && !is_act, |d| {
+                                            d.hover(|s| s.bg(theme.ink_secondary))
+                                        }),
+                                )
+                        })),
+                )
+            });
 
         if is_zoomed {
             let scaled_sb = ScaledSubtree::new(
