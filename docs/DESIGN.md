@@ -42,6 +42,7 @@ A **Locus** is an anonymous, numbered spatial workspace (Loci have no user-assig
    - Renders the active panel of that sidebar hierarchy **live inside the sidebar**.
    - **Children open in-place inside the same sidebar** (not horizontally scrollable).
    - Displays crisp **left/right chain indicators** (`‹ parent`, `child ›`, edge rails, and depth dots) whenever panels exist to the left or right, plus a **sidebar hierarchy switcher** at the top (`Cmd+Alt+↑/↓`, `Cmd+Alt+1..9`, or click).
+   - When the sidebar is **closed** and holds hierarchies, a quiet monochrome **right-edge visual indicator** (`‹`, hierarchy dots, count) hugs the right edge of the workspace and opens the sidebar on click.
    - Focus crosses smoothly between Main and Sidebar (`←/→`, `Cmd+Shift+\`, or click).
 
 ---
@@ -63,7 +64,8 @@ A **Locus** is an anonymous, numbered spatial workspace (Loci have no user-assig
   - Vermilion (`#D9381E`): destructive actions, filter syntax errors, urgent alerts.
   - Signal Blue (`#1A56DB`): tiny unread dot only.
 - **Typography as Structure**: Oversized light display headings and quiet tracked eyebrows carry hierarchy (Windows Phone spirit). All text is **selectable by default** (`Cmd+C`).
-- **Shared Footer**: All panel verbs live in one vertically aligned bottom dock showing Focused actions, Preview actions (`Shift+<key>`), Global Records, and Notifications.
+- **Single-Row Action Bar (The Only Bar)**: No top bar, no second status bar, and no duplicated panel titles inside the bar. Left side renders Focused actions followed by a hairline divider (`›`) and Preview actions (`Shift+<key>`). Right side is strictly reserved for **global errors and actionable global notifications** (requiring user action, never ephemeral text toasts) plus a quiet `?` Help button.
+- **Dedicated Effects System Panel (`system.effects`) & Help Modal (`?` / `Cmd+/`)**: Every emitted side effect (sent mail, saved note, archived threads, deleted files, clipboard copies, sync operations) is recorded into the isolated `EffectLog` and always inspectable/filterable/retryable in the dedicated **Effects** panel. Pressing `?` or `Cmd+/` opens the monochrome **Help** modal listing global keybindings and direct links to System Panels (`Effects`, `SQL Explorer`, `Agents`, `Panel Context`, `Navigational History`, and future system panels).
 
 ---
 

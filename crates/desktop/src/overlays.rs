@@ -22,6 +22,11 @@ pub enum OverlayAction {
     JumpHistory(usize),
     HistoryBack,
     HistoryForward,
+    OpenEffects {
+        in_sidebar: bool,
+    },
+    OpenHistory,
+    OpenContextInspector,
 }
 
 pub fn render_launcher<F>(state: &ShellState, theme: &Theme, on_action: F) -> AnyElement
@@ -714,5 +719,472 @@ fn mono_pill(
         .hover(|s| s.opacity(0.8))
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(label)
+        .into_any_element()
+}
+
+/// Power-user Help modal: global keybindings + direct launchers to System Panels
+/// (Effects log, SQL Explorer, Agents, Context Inspector, Nav History, and future slots).
+pub fn render_help_overlay<F>(state: &ShellState, theme: &Theme, on_action: F) -> AnyElement
+where
+    F: Fn(OverlayAction, &mut Window, &mut gpui::App) + Clone + 'static,
+{
+    let close_scrim = on_action.clone();
+    let close_btn = on_action.clone();
+
+    let total_effects = state.effects.records().len();
+    let failed_effects = state.effects.failed_count();
+    let sql_count = state.store.sql_tables.len();
+    let agent_count = state.store.agent_sessions.len();
+    let history_count = state.history.entries().len();
+    let focused_title = state
+        .focused_panel_id()
+        .map(|pid| state.panel_title(pid))
+        .unwrap_or_else(|| "none".into());
+
+    let effects_meta = if failed_effects > 0 {
+        format!("{} recorded · {} failed", total_effects, failed_effects)
+    } else {
+        format!("{} recorded", total_effects)
+    };
+
+    let open_effects_sb = on_action.clone();
+    let open_effects_nl = on_action.clone();
+    let open_sql_sb = on_action.clone();
+    let open_sql_nl = on_action.clone();
+    let open_agents_sb = on_action.clone();
+    let open_agents_nl = on_action.clone();
+    let open_ctx = on_action.clone();
+    let open_hist = on_action.clone();
+
+    div()
+        .id("help-scrim")
+        .absolute()
+        .inset_0()
+        .bg(theme.overlay_scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(move |_, window, cx| close_scrim(OverlayAction::Close, window, cx))
+        .child(
+            div()
+                .id("help-sheet")
+                .w(px(840.0))
+                .max_h(px(640.0))
+                .rounded(px(14.0))
+                .bg(theme.overlay_bg)
+                .border_1()
+                .border_color(theme.border_focused)
+                .shadow(theme.overlay_shadow())
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .on_click(|_, _, _| {})
+                // Header
+                .child(
+                    div()
+                        .px(px(22.0))
+                        .py(px(15.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink_muted)
+                                        .child("SYSTEM · REFERENCE"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(24.0))
+                                        .font_weight(FontWeight::LIGHT)
+                                        .text_color(theme.ink)
+                                        .child("help & system panels"),
+                                ),
+                        )
+                        .child(mono_pill("help-close".into(), "Esc", false, theme, move |w, cx| {
+                            close_btn(OverlayAction::Close, w, cx);
+                        })),
+                )
+                // Two-column body: Global Keybindings (left) + System Panels (right)
+                .child(
+                    div()
+                        .id("help-body")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p(px(22.0))
+                        .flex()
+                        .flex_row()
+                        .gap(px(24.0))
+                        // Left column: Global Keybindings
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(16.0))
+                                .child(help_section(
+                                    "WORKSPACE & NAVIGATION",
+                                    &[
+                                        ("⌘O / ⌘0", "Continuous Overview zoom & DnD"),
+                                        ("⌘K", "Launcher (new locus or sidebar)"),
+                                        ("⌘1 .. ⌘9", "Switch active Locus"),
+                                        ("← → / h l", "Move focus Parent ↔ Child"),
+                                        ("⌘[ / ⌘]", "Navigational History Back / Forward"),
+                                        ("⌘Y", "Open Navigational History"),
+                                        ("⌘W", "Close focused panel"),
+                                        ("- / +", "Narrow / widen panel (4..12u)"),
+                                    ],
+                                    theme,
+                                ))
+                                .child(help_section(
+                                    "RIGHT 1/3 SIDEBAR",
+                                    &[
+                                        ("⌘\\ / ⌘B", "Toggle right 1/3 sidebar"),
+                                        ("⌘⇧\\", "Cross focus Main ↔ Sidebar"),
+                                        ("⌘⌥↑ / ↓", "Cycle sidebar hierarchies"),
+                                        ("⌘⌥1..9", "Jump to sidebar hierarchy"),
+                                        ("⌘⇧S", "Move panel (+ children) to sidebar"),
+                                        ("⌘⇧E", "Extract panel (+ children) to new locus"),
+                                    ],
+                                    theme,
+                                ))
+                                .child(help_section(
+                                    "LISTS · EDITING · SYSTEM",
+                                    &[
+                                        ("/", "Filter list (@tag @not:tag search)"),
+                                        ("↑ ↓ / j k", "Move cursor & update Preview"),
+                                        ("Space", "Toggle mark on row"),
+                                        ("⇧↑ / ⇧↓", "Range select / deselect"),
+                                        ("⌘A / Esc", "Toggle mark all / clear marks"),
+                                        ("Enter", "Open focused / edit text"),
+                                        ("⌘Z / ⌘⇧Z", "Panel-local undo / redo"),
+                                        ("⌘I / ⌘⇧I", "Copy / inspect Panel Context"),
+                                        ("⌘⇧L", "Open Effects system panel"),
+                                        ("? / ⌘/", "Toggle this Help modal"),
+                                    ],
+                                    theme,
+                                )),
+                        )
+                        // Right column: System Panels
+                        .child(
+                            div()
+                                .w(px(320.0))
+                                .flex_none()
+                                .pl(px(20.0))
+                                .border_l_1()
+                                .border_color(theme.border_subtle)
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink_muted)
+                                        .child("SYSTEM PANELS"),
+                                )
+                                .child(system_panel_card(
+                                    "sys-effects",
+                                    "Effects",
+                                    "All emitted side effects (mail, notes, files, clipboard, sync) with retry & payload inspector.",
+                                    &effects_meta,
+                                    failed_effects > 0,
+                                    theme,
+                                    vec![
+                                        mono_pill(
+                                            "hp-eff-sb".into(),
+                                            "Sidebar",
+                                            true,
+                                            theme,
+                                            move |w, cx| {
+                                                open_effects_sb(
+                                                    OverlayAction::OpenEffects { in_sidebar: true },
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                        mono_pill(
+                                            "hp-eff-nl".into(),
+                                            "New Locus",
+                                            false,
+                                            theme,
+                                            move |w, cx| {
+                                                open_effects_nl(
+                                                    OverlayAction::OpenEffects { in_sidebar: false },
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    ],
+                                ))
+                                .child(system_panel_card(
+                                    "sys-sql",
+                                    "SQL Explorer",
+                                    "Local relational tables, schemas, and query rows.",
+                                    &format!("{} tables", sql_count),
+                                    false,
+                                    theme,
+                                    vec![
+                                        mono_pill(
+                                            "hp-sql-sb".into(),
+                                            "Sidebar",
+                                            false,
+                                            theme,
+                                            move |w, cx| {
+                                                open_sql_sb(
+                                                    OverlayAction::LaunchSidebar {
+                                                        key: PanelKey::new("sql.tables", "local"),
+                                                        focus_sidebar: true,
+                                                    },
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                        mono_pill(
+                                            "hp-sql-nl".into(),
+                                            "New Locus",
+                                            false,
+                                            theme,
+                                            move |w, cx| {
+                                                open_sql_nl(
+                                                    OverlayAction::LaunchNewLocus(PanelKey::new(
+                                                        "sql.tables",
+                                                        "local",
+                                                    )),
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    ],
+                                ))
+                                .child(system_panel_card(
+                                    "sys-agents",
+                                    "Agents",
+                                    "Context-attached background sessions and transcripts.",
+                                    &format!("{} sessions", agent_count),
+                                    false,
+                                    theme,
+                                    vec![
+                                        mono_pill(
+                                            "hp-ag-sb".into(),
+                                            "Sidebar",
+                                            false,
+                                            theme,
+                                            move |w, cx| {
+                                                open_agents_sb(
+                                                    OverlayAction::LaunchSidebar {
+                                                        key: PanelKey::new("agent.sessions", "all"),
+                                                        focus_sidebar: true,
+                                                    },
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                        mono_pill(
+                                            "hp-ag-nl".into(),
+                                            "New Locus",
+                                            false,
+                                            theme,
+                                            move |w, cx| {
+                                                open_agents_nl(
+                                                    OverlayAction::LaunchNewLocus(PanelKey::new(
+                                                        "agent.sessions",
+                                                        "all",
+                                                    )),
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    ],
+                                ))
+                                .child(system_panel_card(
+                                    "sys-ctx",
+                                    "Panel Context",
+                                    "Identity, hierarchy links, SQL queries, and actions of focused panel.",
+                                    &format!("focused: {}", focused_title),
+                                    false,
+                                    theme,
+                                    vec![mono_pill(
+                                        "hp-ctx-open".into(),
+                                        "Inspect",
+                                        false,
+                                        theme,
+                                        move |w, cx| {
+                                            open_ctx(OverlayAction::OpenContextInspector, w, cx);
+                                        },
+                                    )],
+                                ))
+                                .child(system_panel_card(
+                                    "sys-hist",
+                                    "Navigational History",
+                                    "Linear timeline of opened, closed, and focused panels.",
+                                    &format!("{} entries", history_count),
+                                    false,
+                                    theme,
+                                    vec![mono_pill(
+                                        "hp-hist-open".into(),
+                                        "Open",
+                                        false,
+                                        theme,
+                                        move |w, cx| {
+                                            open_hist(OverlayAction::OpenHistory, w, cx);
+                                        },
+                                    )],
+                                ))
+                                .child(
+                                    div()
+                                        .mt(px(4.0))
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_dashed()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink_muted)
+                                                .child("FUTURE SYSTEM PANELS"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.ink_muted)
+                                                .child("Diagnostics · Sync Queue · Keymap · Settings"),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn help_section(title: &'static str, rows: &[(&'static str, &'static str)], theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(
+            div()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.ink_muted)
+                .mb(px(2.0))
+                .child(title),
+        )
+        .children(rows.iter().map(|(keys, desc)| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.ink_secondary)
+                        .child(*desc),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(theme.keycap_bg)
+                        .border_1()
+                        .border_color(theme.keycap_border)
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.0))
+                        .text_color(theme.ink)
+                        .child(*keys),
+                )
+        }))
+        .into_any_element()
+}
+
+fn system_panel_card(
+    id: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    meta: &str,
+    alert_meta: bool,
+    theme: &Theme,
+    buttons: Vec<AnyElement>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .p(px(11.0))
+        .rounded(px(9.0))
+        .bg(theme.inset_bg)
+        .border_1()
+        .border_color(if alert_meta {
+            theme.alert.opacity(0.45)
+        } else {
+            theme.border_subtle
+        })
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.0))
+                        .text_color(if alert_meta {
+                            theme.alert
+                        } else {
+                            theme.ink_muted
+                        })
+                        .child(meta.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(relative(1.4))
+                .text_color(theme.ink_secondary)
+                .child(desc),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .children(buttons),
+        )
         .into_any_element()
 }

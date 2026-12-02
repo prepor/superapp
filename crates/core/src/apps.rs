@@ -4,7 +4,7 @@
 //! SQL Tables, SQL Query Results, Agents) reuses the single universal `ListView`.
 //! All side effects are returned as pure `Effect` values for isolated testability.
 
-use crate::effects::Effect;
+use crate::effects::{Effect, EffectLog, EffectStatus};
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::panel::{LocalUndoStack, PanelAction, PanelId, PanelKey, PanelView, PanelWidth, SqlQuery};
 use crate::ui::{
@@ -684,6 +684,13 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
             subtitle: "Message composer with local undo".into(),
             default_width: PanelWidth::new(6),
         },
+        LaunchTemplate {
+            key: PanelKey::new("system.effects", "all"),
+            title: "Effects".into(),
+            kind_label: "System".into(),
+            subtitle: "Isolated side-effect log · @mail @note @files @clipboard @failed".into(),
+            default_width: PanelWidth::new(5),
+        },
     ];
 
     for t in &store.threads {
@@ -760,6 +767,8 @@ pub enum PanelState {
     SqlRowInspector { table_name: String, row_index: usize },
     AgentSessions { list: ListState },
     AgentConversation { session_id: String },
+    EffectsLog { list: ListState },
+    EffectDetail { effect_id: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -810,6 +819,9 @@ pub enum ActionEffect {
     Notify(String, Tone),
     OpenChild { target: NavTarget, preview: bool },
     CloseSelf,
+    RetryEffect(u64),
+    RetryAllFailedEffects,
+    SimulateSyncError,
 }
 
 impl PanelInstance {
@@ -995,6 +1007,18 @@ impl PanelInstance {
                     session_id: key.arg.clone(),
                 },
             ),
+            "system.effects" => (
+                PanelWidth::new(5),
+                PanelState::EffectsLog {
+                    list: ListState::new("effects", "Filter (@mail @note @files @clipboard @failed)"),
+                },
+            ),
+            "system.effect_detail" => (
+                PanelWidth::new(6),
+                PanelState::EffectDetail {
+                    effect_id: key.arg.parse::<u64>().unwrap_or(1),
+                },
+            ),
             _ => (
                 PanelWidth::new(5),
                 PanelState::NoteEditor {
@@ -1029,7 +1053,8 @@ impl PanelInstance {
             | PanelState::MilestoneDetail { list, .. }
             | PanelState::SqlTables { list }
             | PanelState::SqlQueryView { list, .. }
-            | PanelState::AgentSessions { list } => Some(list),
+            | PanelState::AgentSessions { list }
+            | PanelState::EffectsLog { list } => Some(list),
             _ => None,
         }
     }
@@ -1045,12 +1070,17 @@ impl PanelInstance {
             | PanelState::MilestoneDetail { list, .. }
             | PanelState::SqlTables { list }
             | PanelState::SqlQueryView { list, .. }
-            | PanelState::AgentSessions { list } => Some(list),
+            | PanelState::AgentSessions { list }
+            | PanelState::EffectsLog { list } => Some(list),
             _ => None,
         }
     }
 
-    pub fn list_source(&self, store: &DemoStore) -> Option<(Vec<ListRow>, Vec<FilterTagDef>)> {
+    pub fn list_source(
+        &self,
+        store: &DemoStore,
+        effects: &EffectLog,
+    ) -> Option<(Vec<ListRow>, Vec<FilterTagDef>)> {
         match &self.state {
             PanelState::MailInbox { .. } => {
                 let rows = store
@@ -1310,6 +1340,49 @@ impl PanelInstance {
                 ];
                 Some((rows, tags))
             }
+            PanelState::EffectsLog { .. } => {
+                let rows = effects
+                    .records()
+                    .iter()
+                    .rev()
+                    .map(|rec| {
+                        let failed = rec.status.is_failed();
+                        let subtitle = match &rec.status {
+                            EffectStatus::Applied => rec.subtitle.clone(),
+                            EffectStatus::Failed(err) => format!("ERROR · {}", err),
+                        };
+                        ListRow::new(format!("eff-{}", rec.id), &rec.summary)
+                            .subtitle(subtitle)
+                            .meta(format!("#{}", rec.id))
+                            .badge(
+                                rec.status.badge_label(),
+                                if failed { Tone::Alert } else { Tone::Neutral },
+                            )
+                            .target(NavTarget::new(
+                                "system.effect_detail",
+                                rec.id.to_string(),
+                                format!("Effect #{}", rec.id),
+                            ))
+                            .search_blob(format!(
+                                "{} {} {} {}",
+                                rec.kind, rec.category, rec.summary, rec.subtitle
+                            ))
+                            .with_bool_tag("failed", failed)
+                            .with_bool_tag("applied", !failed)
+                            .with_bool_tag(&rec.category, true)
+                            .with_field_tag("kind", &rec.kind)
+                    })
+                    .collect();
+                let tags = vec![
+                    FilterTagDef::boolean("failed", "Failed effects"),
+                    FilterTagDef::boolean("mail", "Mail effects"),
+                    FilterTagDef::boolean("note", "Note effects"),
+                    FilterTagDef::boolean("files", "File effects"),
+                    FilterTagDef::boolean("clipboard", "Clipboard effects"),
+                    FilterTagDef::boolean("system", "System effects"),
+                ];
+                Some((rows, tags))
+            }
             _ => None,
         }
     }
@@ -1415,8 +1488,9 @@ impl PanelInstance {
         delta: isize,
         extend_marks: bool,
         store: &DemoStore,
+        effects: &EffectLog,
     ) -> Option<NavTarget> {
-        if let Some((rows, tags)) = self.list_source(store) {
+        if let Some((rows, tags)) = self.list_source(store, effects) {
             return self
                 .list_state_mut()
                 .and_then(|ls| ls.step_cursor(delta, extend_marks, &rows, &tags));
@@ -1430,8 +1504,9 @@ impl PanelInstance {
         shift_range: bool,
         cmd_toggle: bool,
         store: &DemoStore,
+        effects: &EffectLog,
     ) -> Option<NavTarget> {
-        if let Some((rows, tags)) = self.list_source(store) {
+        if let Some((rows, tags)) = self.list_source(store, effects) {
             return self
                 .list_state_mut()
                 .and_then(|ls| ls.select_by_key(row_key, shift_range, cmd_toggle, &rows, &tags));
@@ -1439,8 +1514,12 @@ impl PanelInstance {
         None
     }
 
-    pub fn current_selection_target(&self, store: &DemoStore) -> Option<NavTarget> {
-        if let Some((rows, tags)) = self.list_source(store) {
+    pub fn current_selection_target(
+        &self,
+        store: &DemoStore,
+        effects: &EffectLog,
+    ) -> Option<NavTarget> {
+        if let Some((rows, tags)) = self.list_source(store, effects) {
             return self
                 .list_state()
                 .and_then(|ls| ls.cursor_target(&rows, &tags));
@@ -1448,7 +1527,12 @@ impl PanelInstance {
         None
     }
 
-    pub fn execute_action(&mut self, action_id: &str, store: &mut DemoStore) -> ActionOutcome {
+    pub fn execute_action(
+        &mut self,
+        action_id: &str,
+        store: &mut DemoStore,
+        effects: &EffectLog,
+    ) -> ActionOutcome {
         if action_id == "width.narrow" {
             let next = PanelWidth::new(self.max_width.units().saturating_sub(2));
             self.max_width = next;
@@ -1467,7 +1551,7 @@ impl PanelInstance {
             return ActionOutcome::none();
         }
         if action_id == "list.mark_all"
-            && let Some((rows, tags)) = self.list_source(store)
+            && let Some((rows, tags)) = self.list_source(store, effects)
             && let Some(ls) = self.list_state_mut()
         {
             let (all_on, count) = ls.toggle_mark_all_matching(&rows, &tags);
@@ -1487,14 +1571,14 @@ impl PanelInstance {
             return ActionOutcome::notify(format!("Cleared {} mark(s)", n), Tone::Neutral);
         }
         if action_id == "list.open"
-            && let Some(target) = self.current_selection_target(store)
+            && let Some(target) = self.current_selection_target(store, effects)
         {
             return ActionOutcome::open_child(target, false);
         }
 
         match &mut self.state {
             PanelState::MailInbox { .. } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let targets = self
                     .list_state()
                     .map(|ls| ls.action_target_keys(&rows, &tags))
@@ -1572,7 +1656,7 @@ impl PanelInstance {
                 }
             }
             PanelState::FilesDir { .. } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let targets = self
                     .list_state()
                     .map(|ls| ls.action_target_keys(&rows, &tags))
@@ -1614,7 +1698,7 @@ impl PanelInstance {
                 }
             }
             PanelState::ContactsList { .. } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let targets = self
                     .list_state()
                     .map(|ls| ls.action_target_keys(&rows, &tags))
@@ -1800,7 +1884,7 @@ impl PanelInstance {
                 _ => ActionOutcome::none(),
             },
             PanelState::MilestoneDetail { .. } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let targets = self
                     .list_state()
                     .map(|ls| ls.action_target_keys(&rows, &tags))
@@ -1880,14 +1964,45 @@ impl PanelInstance {
                     _ => ActionOutcome::none(),
                 }
             }
+            PanelState::EffectsLog { .. } => match action_id {
+                "effects.retry_failed" => ActionOutcome {
+                    effect_action: ActionEffect::RetryAllFailedEffects,
+                    emitted: Vec::new(),
+                },
+                "effects.simulate_error" => ActionOutcome {
+                    effect_action: ActionEffect::SimulateSyncError,
+                    emitted: Vec::new(),
+                },
+                _ => ActionOutcome::none(),
+            },
+            PanelState::EffectDetail { effect_id } => {
+                let eid = *effect_id;
+                match action_id {
+                    "effect.retry" => ActionOutcome {
+                        effect_action: ActionEffect::RetryEffect(eid),
+                        emitted: Vec::new(),
+                    },
+                    "effect.copy_payload" => {
+                        if let Some(rec) = effects.record_by_id(eid) {
+                            ActionOutcome::none().with_effect(Effect::CopyToClipboard {
+                                label: format!("Effect #{}", eid),
+                                text: rec.effect.payload_text(),
+                            })
+                        } else {
+                            ActionOutcome::none()
+                        }
+                    }
+                    _ => ActionOutcome::none(),
+                }
+            }
             _ => ActionOutcome::none(),
         }
     }
 
-    pub fn render_view(&self, store: &DemoStore) -> PanelView {
+    pub fn render_view(&self, store: &DemoStore, effects: &EffectLog) -> PanelView {
         match &self.state {
             PanelState::MailInbox { list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 let unread_count = store.threads.iter().filter(|t| !t.archived && t.unread).count();
                 let archived_count = store.threads.iter().filter(|t| t.archived).count();
@@ -1970,7 +2085,7 @@ impl PanelInstance {
                 }
             }
             PanelState::FilesDir { dir_path, list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 let marks = vm.marked_count;
                 let deleted_count = store.files.iter().filter(|f| f.deleted).count();
@@ -2247,7 +2362,7 @@ impl PanelInstance {
                 }
             }
             PanelState::ContactsList { list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 let marks = vm.marked_count;
 
@@ -2351,7 +2466,7 @@ impl PanelInstance {
                 }
             }
             PanelState::NotesIndex { list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 PanelView {
                     id: self.id,
@@ -2453,7 +2568,7 @@ impl PanelInstance {
                 }
             }
             PanelState::NoteBacklinks { note_id, list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 PanelView {
                     id: self.id,
@@ -2486,7 +2601,7 @@ impl PanelInstance {
                 }
             }
             PanelState::RoadmapIndex { list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 PanelView {
                     id: self.id,
@@ -2526,7 +2641,7 @@ impl PanelInstance {
                 list,
                 tasks,
             } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 let ms = store.milestones.iter().find(|m| m.id == *milestone_id);
                 let title = ms.map(|m| m.title.clone()).unwrap_or_else(|| "Milestone".into());
@@ -2597,7 +2712,7 @@ impl PanelInstance {
                 }
             }
             PanelState::SqlTables { list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 PanelView {
                     id: self.id,
@@ -2633,7 +2748,7 @@ impl PanelInstance {
                 }
             }
             PanelState::SqlQueryView { table_name, list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 let query_sql = format!("SELECT * FROM {} LIMIT 50;", table_name);
                 PanelView {
@@ -2731,7 +2846,7 @@ impl PanelInstance {
                 }
             }
             PanelState::AgentSessions { list } => {
-                let (rows, tags) = self.list_source(store).unwrap_or_default();
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
                 let vm = list.project(&rows, &tags);
                 PanelView {
                     id: self.id,
@@ -2804,6 +2919,155 @@ impl PanelInstance {
                         name: "load_turns".into(),
                         sql: format!("SELECT author, body FROM agent_turns WHERE session_id = '{}';", s.id),
                         rows_returned: s.turns.len(),
+                    }],
+                    supports_local_undo: false,
+                    is_editable: false,
+                }
+            }
+            PanelState::EffectsLog { list } => {
+                let (rows, tags) = self.list_source(store, effects).unwrap_or_default();
+                let vm = list.project(&rows, &tags);
+                let total = effects.records().len();
+                let failed = effects.failed_count();
+
+                let mut stats = vec![InlineStat {
+                    label: "recorded".into(),
+                    value: total.to_string(),
+                    tone: Tone::Neutral,
+                }];
+                if failed > 0 {
+                    stats.push(InlineStat {
+                        label: "failed".into(),
+                        value: failed.to_string(),
+                        tone: Tone::Alert,
+                    });
+                }
+
+                let mut actions = vec![
+                    PanelAction::new("list.open", "Inspect").shortcut("↵").tone(Tone::Strong),
+                    PanelAction::new("list.filter", "Filter").shortcut("/"),
+                ];
+                if failed > 0 {
+                    actions.push(
+                        PanelAction::new("effects.retry_failed", format!("Retry Failed ({})", failed))
+                            .shortcut("r")
+                            .tone(Tone::Alert),
+                    );
+                }
+                actions.push(PanelAction::new("effects.simulate_error", "Test Error").shortcut("x"));
+
+                PanelView {
+                    id: self.id,
+                    key: self.key.clone(),
+                    kind_label: "Effects".into(),
+                    eyebrow: "SYSTEM".into(),
+                    title: "effects".into(),
+                    about: format!("Isolated side-effect log ({} recorded, {} failed)", total, failed),
+                    max_width: self.max_width,
+                    document: UiDocument::new(vec![
+                        Brick::Header {
+                            eyebrow: Some("SYSTEM".into()),
+                            title: "effects".into(),
+                            stats,
+                        },
+                        Brick::ListView(vm),
+                    ]),
+                    actions,
+                    sql_queries: vec![SqlQuery {
+                        name: "list_effects".into(),
+                        sql: "SELECT id, kind, category, status, summary FROM system_effects ORDER BY id DESC;".into(),
+                        rows_returned: total,
+                    }],
+                    supports_local_undo: false,
+                    is_editable: false,
+                }
+            }
+            PanelState::EffectDetail { effect_id } => {
+                let Some(rec) = effects.record_by_id(*effect_id) else {
+                    return empty_panel_view(self, "Effect not found");
+                };
+                let failed_msg = match &rec.status {
+                    EffectStatus::Applied => None,
+                    EffectStatus::Failed(err) => Some(err.clone()),
+                };
+                let mut bricks = vec![
+                    Brick::Header {
+                        eyebrow: Some(rec.category.to_uppercase()),
+                        title: format!("effect #{}", rec.id),
+                        stats: vec![InlineStat {
+                            label: "status".into(),
+                            value: rec.status.badge_label().into(),
+                            tone: if failed_msg.is_some() {
+                                Tone::Alert
+                            } else {
+                                Tone::Neutral
+                            },
+                        }],
+                    },
+                    Brick::Meta(vec![
+                        MetaEntry {
+                            key: "KIND".into(),
+                            value: rec.kind.clone(),
+                            link: None,
+                        },
+                        MetaEntry {
+                            key: "SUMMARY".into(),
+                            value: rec.summary.clone(),
+                            link: None,
+                        },
+                    ]),
+                ];
+                if let Some(err) = &failed_msg {
+                    bricks.push(Brick::Text(vec![TextRunBlock {
+                        kind: TextKind::Callout(Tone::Alert),
+                        content: err.clone(),
+                    }]));
+                }
+                bricks.push(Brick::Text(vec![TextRunBlock {
+                    kind: TextKind::Code {
+                        language: "EFFECT".into(),
+                        caption: Some("PAYLOAD".into()),
+                    },
+                    content: rec.effect.payload_text(),
+                }]));
+
+                let mut actions = vec![
+                    PanelAction::new("effect.copy_payload", "Copy Payload")
+                        .shortcut("c")
+                        .preview_shortcut("⇧C"),
+                ];
+                if failed_msg.is_some() {
+                    actions.insert(
+                        0,
+                        PanelAction::new("effect.retry", "Retry Effect")
+                            .shortcut("r")
+                            .preview_shortcut("⇧R")
+                            .tone(Tone::Alert),
+                    );
+                } else {
+                    actions.insert(
+                        0,
+                        PanelAction::new("effect.retry", "Replay Effect")
+                            .shortcut("r")
+                            .preview_shortcut("⇧R")
+                            .tone(Tone::Strong),
+                    );
+                }
+
+                PanelView {
+                    id: self.id,
+                    key: self.key.clone(),
+                    kind_label: "Effect".into(),
+                    eyebrow: "EFFECT".into(),
+                    title: format!("effect #{}", rec.id),
+                    about: rec.summary.clone(),
+                    max_width: self.max_width,
+                    document: UiDocument::new(bricks),
+                    actions,
+                    sql_queries: vec![SqlQuery {
+                        name: "inspect_effect".into(),
+                        sql: format!("SELECT * FROM system_effects WHERE id = {};", rec.id),
+                        rows_returned: 1,
                     }],
                     supports_local_undo: false,
                     is_editable: false,

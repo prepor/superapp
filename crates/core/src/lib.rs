@@ -15,7 +15,7 @@ pub mod state;
 pub mod ui;
 
 pub use apps::{DemoStore, LaunchTemplate, PanelInstance};
-pub use effects::{Clock, Effect, EffectLog, FakeClock};
+pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeClock};
 pub use headless::{HeadlessSession, run_builtin_headless_suite};
 pub use hierarchy::{Hierarchy, HierarchyId};
 pub use history::{NavEntry, NavEventKind, NavHistory};
@@ -30,7 +30,7 @@ pub use panel::{
 };
 pub use spring::Spring;
 pub use state::{
-    DropDestination, ExistingMatch, FooterSnapshot, GlobalRecord, LauncherItem, Notification,
+    DropDestination, ExistingMatch, FooterSnapshot, GlobalAlert, GlobalAlertAction, LauncherItem,
     OverlayMode, ShellState, SidebarHierarchyTab, SidebarViewInfo,
 };
 pub use ui::{
@@ -44,7 +44,7 @@ mod tests {
     #[test]
     fn builtin_headless_e2e_suite_passes_completely() {
         let report = run_builtin_headless_suite().expect("headless E2E suite failed");
-        assert_eq!(report.len(), 4);
+        assert_eq!(report.len(), 5);
     }
 
     #[test]

@@ -23,7 +23,8 @@ use superapp_core::{
 
 use crate::list_widget::ListWidgetEvent;
 use crate::overlays::{
-    OverlayAction, render_context_inspector, render_history_overlay, render_launcher,
+    OverlayAction, render_context_inspector, render_help_overlay, render_history_overlay,
+    render_launcher,
 };
 use crate::overview::DragPanelSubtree;
 use crate::render_ui::{BlockEvent, render_document};
@@ -31,7 +32,8 @@ use crate::scaled::ScaledSubtree;
 use crate::selectable::{SharedSelection, TextSelectionState};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 
-const FOOTER_HEIGHT: f32 = 70.0;
+/// Single-row Shared Footer bar height (the ONLY persistent bar in the entire app).
+const FOOTER_HEIGHT: f32 = 42.0;
 const FRAME_BUDGET_60HZ_MS: f32 = 16.67;
 
 #[derive(Default)]
@@ -272,7 +274,8 @@ impl SuperappShell {
                 Effect::SendMail { .. }
                 | Effect::SaveNote { .. }
                 | Effect::ArchiveThreads { .. }
-                | Effect::DeleteFiles { .. } => {}
+                | Effect::DeleteFiles { .. }
+                | Effect::SyncWorkspace { .. } => {}
             }
         }
     }
@@ -419,6 +422,22 @@ impl SuperappShell {
                 self.state.nav_forward();
                 self.snap_camera_to_active_locus();
             }
+            OverlayAction::OpenEffects { in_sidebar } => {
+                self.editing_panel = None;
+                self.overview_spring.set_target(0.0);
+                self.state.open_effects_panel(None, in_sidebar);
+                self.animate_camera_to_focus();
+            }
+            OverlayAction::OpenHistory => {
+                self.state.overview_open = false;
+                self.overview_spring.set_target(0.0);
+                self.state.overlay = OverlayMode::History;
+            }
+            OverlayAction::OpenContextInspector => {
+                self.state.overview_open = false;
+                self.overview_spring.set_target(0.0);
+                self.state.overlay = OverlayMode::ContextInspector;
+            }
         }
         self.flush_effects(cx);
         self.notify_state_changed(cx);
@@ -520,6 +539,24 @@ impl SuperappShell {
                         OverlayMode::History
                     };
                     self.editing_panel = None;
+                    return true;
+                }
+                "/" | "?" => {
+                    self.state.overview_open = false;
+                    self.overview_spring.set_target(0.0);
+                    self.state.overlay = if self.state.overlay == OverlayMode::Help {
+                        OverlayMode::None
+                    } else {
+                        OverlayMode::Help
+                    };
+                    self.editing_panel = None;
+                    return true;
+                }
+                "l" if shift => {
+                    self.editing_panel = None;
+                    self.overview_spring.set_target(0.0);
+                    self.state.open_effects_panel(None, true);
+                    self.animate_camera_to_focus();
                     return true;
                 }
                 "i" => {
@@ -752,6 +789,11 @@ impl SuperappShell {
         }
 
         if self.state.overlay != OverlayMode::None {
+            if self.state.overlay == OverlayMode::Help
+                && (key == "?" || (key == "/" && shift) || key == "f1")
+            {
+                self.state.overlay = OverlayMode::None;
+            }
             return true;
         }
 
@@ -835,7 +877,17 @@ impl SuperappShell {
 
         // Normal stage & sidebar keyboard navigation (always returns true -> ZERO macOS beep!)
         match key {
-            "/" if !shift => {
+            "?" | "f1" => {
+                self.state.overlay = OverlayMode::Help;
+                self.editing_panel = None;
+                true
+            }
+            "/" if shift => {
+                self.state.overlay = OverlayMode::Help;
+                self.editing_panel = None;
+                true
+            }
+            "/" => {
                 if let Some(fid) = self.state.focused_panel_id() {
                     self.state.focus_list_filter(fid);
                 }
@@ -1294,6 +1346,78 @@ impl SuperappShell {
                 )
             });
 
+        // Quiet right-edge indicator when the Sidebar is closed but holds live hierarchies
+        if !is_zoomed && is_active_locus && !locus.sidebar_open && !locus.sidebar.is_empty() {
+            let sb_count = locus.sidebar.len();
+            let dot_count = sb_count.min(4);
+            let tab_h = 56.0 + (dot_count as f32) * 7.0;
+            let tab_top = ((stage_h - tab_h) * 0.5).max(24.0);
+            main_stage = main_stage.child(
+                div()
+                    .id(SharedString::from(format!("sb-edge-cue-{}", locus_idx)))
+                    .absolute()
+                    .right_0()
+                    .top(px(tab_top))
+                    .w(px(20.0))
+                    .h(px(tab_h))
+                    .rounded_l(px(8.0))
+                    .bg(theme.sidebar_bg)
+                    .border_t_1()
+                    .border_b_1()
+                    .border_l_1()
+                    .border_color(theme.border_preview)
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme.panel_focused_bg)
+                            .border_color(theme.border_focused)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus_handle);
+                        this.state.toggle_sidebar();
+                        this.animate_camera_to_focus();
+                        this.notify_state_changed(cx);
+                    }))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.ink_secondary)
+                            .child("‹"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(3.0))
+                            .children((0..dot_count).map(|di| {
+                                let is_act = di == locus.active_sidebar;
+                                div()
+                                    .w(px(if is_act { 4.5 } else { 3.5 }))
+                                    .h(px(if is_act { 4.5 } else { 3.5 }))
+                                    .rounded_full()
+                                    .bg(if is_act {
+                                        theme.ink
+                                    } else {
+                                        theme.border_preview
+                                    })
+                            })),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink_secondary)
+                            .child(format!("{}", sb_count)),
+                    ),
+            );
+        }
+
         // Subtle locus number watermark ONLY while zoomed out (no names!)
         if t > 0.15 {
             main_stage = main_stage.child(
@@ -1741,13 +1865,14 @@ impl SuperappShell {
     }
 
     // -------------------------------------------------------------------------
-    // Vertically Aligned Shared Footer (Focused + Preview + Records + Notifications)
+    // Single-Row Shared Footer (Focused Actions | Preview Actions | Global Alerts)
     // -------------------------------------------------------------------------
 
     fn render_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let footer = self.cached_footer_snapshot();
         let focused_id = self.state.focused_panel_id();
         let preview_id = self.state.preview_panel_id();
+        let show_preview_group = footer.has_preview && !footer.preview_actions.is_empty();
 
         div()
             .h(px(FOOTER_HEIGHT))
@@ -1755,211 +1880,207 @@ impl SuperappShell {
             .bg(theme.footer_bg)
             .border_t_1()
             .border_color(theme.border)
+            .px(px(16.0))
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(14.0))
+            // Left: Focused Actions + (optional) Preview Actions — zero panel title duplication!
             .child(
                 div()
-                    .h(px(40.0))
-                    .px(px(18.0))
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .mr(px(4.0))
-                                    .max_w(px(150.0))
-                                    .truncate()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.ink)
-                                    .child(if footer.focused_in_sidebar {
-                                        format!("SIDEBAR · {}", footer.focused_title.to_uppercase())
-                                    } else {
-                                        footer.focused_title.to_uppercase()
-                                    }),
-                            )
-                            .children(footer.focused_actions.iter().enumerate().map(|(i, act)| {
-                                render_footer_chip(
-                                    format!("fa-{}", i),
-                                    act,
-                                    false,
-                                    theme,
-                                    {
-                                        let aid = act.id.clone();
-                                        cx.listener(move |this, _, window, cx| {
-                                            window.focus(&this.focus_handle);
-                                            if let Some(pid) = focused_id {
-                                                this.state.run_panel_action(pid, &aid);
-                                                this.flush_effects(cx);
-                                                this.animate_camera_to_focus();
-                                                this.notify_state_changed(cx);
-                                            }
-                                        })
-                                    },
-                                )
-                            })),
-                    )
-                    .when_some(footer.preview_title.clone(), |this, ptitle| {
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .children(footer.focused_actions.iter().enumerate().map(|(i, act)| {
+                        render_footer_chip(
+                            format!("fa-{}", i),
+                            act,
+                            false,
+                            theme,
+                            {
+                                let aid = act.id.clone();
+                                cx.listener(move |this, _, window, cx| {
+                                    window.focus(&this.focus_handle);
+                                    if let Some(pid) = focused_id {
+                                        this.state.run_panel_action(pid, &aid);
+                                        this.flush_effects(cx);
+                                        this.animate_camera_to_focus();
+                                        this.notify_state_changed(cx);
+                                    }
+                                })
+                            },
+                        )
+                    }))
+                    .when(show_preview_group, |this| {
                         this.child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
-                                .pl(px(14.0))
+                                .ml(px(8.0))
+                                .pl(px(12.0))
                                 .border_l_1()
                                 .border_color(theme.border)
                                 .flex_none()
                                 .child(
                                     div()
-                                        .mr(px(4.0))
-                                        .max_w(px(150.0))
-                                        .truncate()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(11.0))
                                         .text_color(theme.ink_muted)
-                                        .child(format!("PREVIEW · {}", ptitle.to_uppercase())),
+                                        .child("›"),
                                 )
-                                .children(footer.preview_actions.iter().enumerate().map(|(i, act)| {
-                                    render_footer_chip(
-                                        format!("pa-{}", i),
-                                        act,
-                                        true,
-                                        theme,
-                                        {
-                                            let aid = act.id.clone();
-                                            cx.listener(move |this, _, window, cx| {
-                                                window.focus(&this.focus_handle);
-                                                if let Some(pid) = preview_id {
-                                                    this.state.run_panel_action(pid, &aid);
-                                                    this.flush_effects(cx);
-                                                    this.animate_camera_to_focus();
-                                                    cx.notify();
-                                                }
-                                            })
-                                        },
-                                    )
-                                })),
+                                .children(footer.preview_actions.iter().enumerate().map(
+                                    |(i, act)| {
+                                        render_footer_chip(
+                                            format!("pa-{}", i),
+                                            act,
+                                            true,
+                                            theme,
+                                            {
+                                                let aid = act.id.clone();
+                                                cx.listener(move |this, _, window, cx| {
+                                                    window.focus(&this.focus_handle);
+                                                    if let Some(pid) = preview_id {
+                                                        this.state.run_panel_action(pid, &aid);
+                                                        this.flush_effects(cx);
+                                                        this.animate_camera_to_focus();
+                                                        this.notify_state_changed(cx);
+                                                    }
+                                                })
+                                            },
+                                        )
+                                    },
+                                )),
                         )
                     }),
             )
+            // Right: Global Errors & Actionable Global Notifications ONLY + quiet `?` Help button
             .child(
                 div()
-                    .h(px(30.0))
-                    .px(px(18.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .child(
+                    .gap(px(8.0))
+                    .flex_none()
+                    .children(footer.global_alerts.iter().map(|alert| {
+                        let aid = alert.id;
+                        let is_err = alert.tone == Tone::Alert;
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(16.0))
-                            .children(footer.global_records.iter().enumerate().map(|(i, rec)| {
-                                div()
-                                    .id(SharedString::from(format!("gr-{}", i)))
-                                    .h(px(22.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        window.focus(&this.focus_handle);
-                                        match i {
-                                            0 => {
-                                                let next = !this.state.overview_open;
-                                                this.trigger_overview_toggle(next);
-                                            }
-                                            1 => {
-                                                this.state.toggle_sidebar();
-                                                this.animate_camera_to_focus();
-                                            }
-                                            3 => {
-                                                this.state.overview_open = false;
-                                                this.overview_spring.set_target(0.0);
-                                                this.state.overlay = OverlayMode::History;
-                                            }
-                                            _ => {}
-                                        }
-                                        this.notify_state_changed(cx);
-                                    }))
-                                    .when(rec.tone == Tone::Signal, |d| {
-                                        d.child(
-                                            div()
-                                                .w(px(5.5))
-                                                .h(px(5.5))
-                                                .rounded_full()
-                                                .bg(theme.signal),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.ink_muted)
-                                            .child(rec.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.ink_secondary)
-                                            .child(rec.value.clone()),
-                                    )
-                            })),
-                    )
-                    .child(
-                        div()
-                            .h(px(22.0))
+                            .id(SharedString::from(format!("ga-{}", aid)))
+                            .h(px(26.0))
+                            .pl(px(9.0))
+                            .pr(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if is_err {
+                                theme.alert_soft
+                            } else {
+                                theme.inset_bg
+                            })
+                            .border_1()
+                            .border_color(if is_err {
+                                theme.alert.opacity(0.45)
+                            } else {
+                                theme.border_focused
+                            })
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(7.0))
-                            .min_w_0()
-                            .when_some(footer.notification.clone(), |this, notif| {
-                                let is_alert = notif.tone == Tone::Alert;
-                                this.when(is_alert, |d| {
-                                    d.child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(theme.alert),
-                                    )
-                                })
-                                .child(
+                            .when(is_err, |d| {
+                                d.child(
                                     div()
-                                        .max_w(px(460.0))
-                                        .truncate()
-                                        .text_size(px(11.0))
-                                        .font_weight(if is_alert {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_alert {
-                                            theme.alert
-                                        } else {
-                                            theme.ink_secondary
-                                        })
-                                        .child(notif.message),
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(theme.alert),
                                 )
-                            }),
+                            })
+                            .child(
+                                div()
+                                    .max_w(px(260.0))
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_err { theme.alert } else { theme.ink })
+                                    .child(alert.message.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("ga-act-{}", aid)))
+                                    .h(px(18.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(if is_err { theme.alert } else { theme.ink })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink_inverse)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        this.overview_spring.set_target(0.0);
+                                        this.state.trigger_global_alert(aid);
+                                        this.animate_camera_to_focus();
+                                        this.notify_state_changed(cx);
+                                    }))
+                                    .child(alert.action_label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("ga-dis-{}", aid)))
+                                    .px(px(3.0))
+                                    .text_size(px(11.0))
+                                    .text_color(theme.ink_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme.ink))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        this.state.dismiss_global_alert(aid);
+                                        this.notify_state_changed(cx);
+                                    }))
+                                    .child("×"),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .id("footer-help-btn")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(theme.inset_bg)
+                            .border_1()
+                            .border_color(if self.state.overlay == OverlayMode::Help {
+                                theme.border_focused
+                            } else {
+                                theme.border
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.0))
+                            .text_color(theme.ink_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover_bg).text_color(theme.ink))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                this.state.overview_open = false;
+                                this.overview_spring.set_target(0.0);
+                                this.state.overlay = if this.state.overlay == OverlayMode::Help {
+                                    OverlayMode::None
+                                } else {
+                                    OverlayMode::Help
+                                };
+                                this.notify_state_changed(cx);
+                            }))
+                            .child("?"),
                     ),
             )
             .into_any_element()
@@ -2028,6 +2149,9 @@ impl Render for SuperappShell {
                     entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
                 }))
             }
+            OverlayMode::Help => Some(render_help_overlay(&self.state, &theme, move |act, w, cx| {
+                entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
+            })),
         };
 
         let root = div()

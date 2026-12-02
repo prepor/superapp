@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use crate::apps::{ActionEffect, DemoStore, LaunchTemplate, PanelInstance, launch_catalog};
-use crate::effects::{Effect, EffectLog};
+use crate::effects::{Effect, EffectLog, EffectStatus};
 use crate::hierarchy::{Hierarchy, HierarchyId};
 use crate::history::{NavEventKind, NavHistory};
 use crate::layout::{LayoutConfig, StageLayout, compute_stage_layout};
@@ -28,31 +28,35 @@ pub enum OverlayMode {
     Launcher,
     History,
     ContextInspector,
+    Help,
 }
 
+/// Action attached to a global error or actionable global notification in the footer bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GlobalAlertAction {
+    OpenEffects { focus_effect_id: Option<u64> },
+    OpenPanel(NavTarget),
+}
+
+/// Global error or actionable global notification shown on the right of the single footer bar.
+/// Purely informational outcomes (sent email, saved note, copied text, etc.) NEVER create alerts—
+/// they live permanently in the dedicated Effects system panel (`system.effects`).
 #[derive(Clone, Debug)]
-pub struct Notification {
+pub struct GlobalAlert {
     pub id: u64,
     pub message: String,
     pub tone: Tone,
-}
-
-#[derive(Clone, Debug)]
-pub struct GlobalRecord {
-    pub label: String,
-    pub value: String,
-    pub tone: Tone,
+    pub action_label: String,
+    pub action: GlobalAlertAction,
+    pub related_effect_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct FooterSnapshot {
-    pub focused_title: String,
-    pub focused_in_sidebar: bool,
     pub focused_actions: Vec<PanelAction>,
-    pub preview_title: Option<String>,
+    pub has_preview: bool,
     pub preview_actions: Vec<PanelAction>,
-    pub global_records: Vec<GlobalRecord>,
-    pub notification: Option<Notification>,
+    pub global_alerts: Vec<GlobalAlert>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,12 +124,13 @@ pub struct ShellState {
     pub overlay: OverlayMode,
     pub launcher_query: String,
     pub launcher_selected: usize,
-    pub notifications: Vec<Notification>,
+    /// Global errors & actionable global notifications ONLY (never text toasts!).
+    pub global_alerts: Vec<GlobalAlert>,
     pub effects: EffectLog,
     next_panel_id: u64,
     next_hierarchy_id: u64,
     next_locus_id: u64,
-    next_notif_id: u64,
+    next_alert_id: u64,
 }
 
 impl Default for ShellState {
@@ -146,12 +151,12 @@ impl ShellState {
             overlay: OverlayMode::None,
             launcher_query: String::new(),
             launcher_selected: 0,
-            notifications: Vec::new(),
+            global_alerts: Vec::new(),
             effects: EffectLog::default(),
             next_panel_id: 1,
             next_hierarchy_id: 1,
             next_locus_id: 1,
-            next_notif_id: 1,
+            next_alert_id: 1,
         };
 
         // --- Locus 1: comms ---
@@ -219,10 +224,6 @@ impl ShellState {
         s.active_locus = 0;
 
         s.record_current_nav(NavEventKind::Boot);
-        s.push_notification(
-            "⌘K launch · ⌘O overview · ⌘\\ sidebar · / filter · Space mark",
-            Tone::Neutral,
-        );
         s
     }
 
@@ -251,21 +252,101 @@ impl ShellState {
         id
     }
 
-    pub fn push_notification(&mut self, message: impl Into<String>, tone: Tone) {
-        let id = self.next_notif_id;
-        self.next_notif_id += 1;
-        self.notifications.push(Notification {
+    pub fn push_global_alert(
+        &mut self,
+        message: impl Into<String>,
+        tone: Tone,
+        action_label: impl Into<String>,
+        action: GlobalAlertAction,
+        related_effect_id: Option<u64>,
+    ) -> u64 {
+        let id = self.next_alert_id;
+        self.next_alert_id += 1;
+        self.global_alerts.push(GlobalAlert {
             id,
             message: message.into(),
             tone,
+            action_label: action_label.into(),
+            action,
+            related_effect_id,
         });
-        if self.notifications.len() > 24 {
-            self.notifications.remove(0);
+        if self.global_alerts.len() > 6 {
+            self.global_alerts.remove(0);
+        }
+        id
+    }
+
+    pub fn dismiss_global_alert(&mut self, alert_id: u64) {
+        self.global_alerts.retain(|a| a.id != alert_id);
+    }
+
+    pub fn trigger_global_alert(&mut self, alert_id: u64) {
+        let Some(pos) = self.global_alerts.iter().position(|a| a.id == alert_id) else {
+            return;
+        };
+        let alert = self.global_alerts.remove(pos);
+        match alert.action {
+            GlobalAlertAction::OpenEffects { focus_effect_id } => {
+                self.open_effects_panel(focus_effect_id, true);
+            }
+            GlobalAlertAction::OpenPanel(target) => {
+                self.launch_into_sidebar(PanelKey::new(target.kind, target.arg), true);
+            }
         }
     }
 
-    pub fn latest_notification(&self) -> Option<&Notification> {
-        self.notifications.last()
+    /// Opens (or focuses) the dedicated `Effects` system panel, optionally opening
+    /// a specific `EffectDetail` child inside it.
+    pub fn open_effects_panel(&mut self, focus_effect_id: Option<u64>, in_sidebar: bool) {
+        self.overlay = OverlayMode::None;
+        self.overview_open = false;
+        let key = PanelKey::new("system.effects", "all");
+        let existing_pid = self
+            .panels
+            .values()
+            .find(|p| p.key == key)
+            .map(|p| p.id);
+
+        let effects_pid = if let Some(pid) = existing_pid {
+            self.focus_panel(pid);
+            pid
+        } else if in_sidebar {
+            self.launch_into_sidebar(key, true);
+            self.focused_panel_id().unwrap()
+        } else {
+            self.launch_into_new_locus(key);
+            self.focused_panel_id().unwrap()
+        };
+
+        if let Some(eid) = focus_effect_id {
+            let target = NavTarget::new(
+                "system.effect_detail",
+                eid.to_string(),
+                format!("Effect #{}", eid),
+            );
+            self.open_child_from(effects_pid, target, false);
+        }
+    }
+
+    /// Emits a failed sync effect and surfaces a real actionable global error in the footer.
+    pub fn simulate_sync_error(&mut self) -> u64 {
+        let eid = self.effects.push_with_status(
+            Effect::SyncWorkspace {
+                service: "IMAP / Local Store".into(),
+                detail: "Delta sync timed out after 3000ms (offline)".into(),
+            },
+            EffectStatus::Failed("Upstream unreachable — retry from Effects panel".into()),
+        );
+        self.push_global_alert(
+            format!("Sync failed (#{})", eid),
+            Tone::Alert,
+            "Inspect",
+            GlobalAlertAction::OpenEffects {
+                focus_effect_id: Some(eid),
+            },
+            Some(eid),
+        );
+        eid
     }
 
     pub fn current_locus(&self) -> &Locus {
@@ -303,7 +384,9 @@ impl ShellState {
     }
 
     pub fn panel_view(&self, id: PanelId) -> Option<PanelView> {
-        self.panels.get(&id).map(|p| p.render_view(&self.store))
+        self.panels
+            .get(&id)
+            .map(|p| p.render_view(&self.store, &self.effects))
     }
 
     pub fn panel_title(&self, id: PanelId) -> String {
@@ -442,10 +525,6 @@ impl ShellState {
         if index < self.loci.len() && index != self.active_locus {
             self.active_locus = index;
             self.record_current_nav(NavEventKind::SwitchedLocus);
-            self.push_notification(
-                format!("Locus {}/{}", index + 1, self.loci.len()),
-                Tone::Neutral,
-            );
         }
     }
 
@@ -463,22 +542,11 @@ impl ShellState {
     }
 
     pub fn toggle_sidebar(&mut self) {
-        let open = {
-            let l = self.current_locus_mut();
-            l.sidebar_open = !l.sidebar_open;
-            if !l.sidebar_open {
-                l.focus_region = FocusRegion::Main;
-            }
-            l.sidebar_open
-        };
-        self.push_notification(
-            if open {
-                "Sidebar opened"
-            } else {
-                "Sidebar closed"
-            },
-            Tone::Neutral,
-        );
+        let l = self.current_locus_mut();
+        l.sidebar_open = !l.sidebar_open;
+        if !l.sidebar_open {
+            l.focus_region = FocusRegion::Main;
+        }
     }
 
     pub fn toggle_sidebar_focus(&mut self) {
@@ -692,7 +760,6 @@ impl ShellState {
         let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
             return;
         };
-        let closed_title = self.panel_title(panel_id);
 
         match side {
             Some(s_idx) => {
@@ -745,7 +812,6 @@ impl ShellState {
         }
 
         self.record_current_nav(NavEventKind::ClosedPanel);
-        self.push_notification(format!("Closed \"{}\"", closed_title), Tone::Neutral);
     }
 
     pub fn close_focused_panel(&mut self) {
@@ -836,7 +902,7 @@ impl ShellState {
         let tags = self
             .panels
             .get(&pid)
-            .and_then(|p| p.list_source(&self.store))
+            .and_then(|p| p.list_source(&self.store, &self.effects))
             .map(|(_, tags)| tags)
             .unwrap_or_default();
         self.panels
@@ -849,7 +915,7 @@ impl ShellState {
         let tags = self
             .panels
             .get(&panel_id)
-            .and_then(|p| p.list_source(&self.store))
+            .and_then(|p| p.list_source(&self.store, &self.effects))
             .map(|(_, tags)| tags)
             .unwrap_or_default();
         self.panels
@@ -865,9 +931,10 @@ impl ShellState {
         let in_sidebar = self.is_focus_in_sidebar();
         let target = {
             let store = &self.store;
+            let effects = &self.effects;
             self.panels
                 .get_mut(&pid)
-                .and_then(|p| p.move_selection(delta, extend_marks, store))
+                .and_then(|p| p.move_selection(delta, extend_marks, store, effects))
         };
         // In Main stage, walking a list automatically previews the selected item!
         // In Sidebar (1 panel at a time), walking moves cursor without replacing the list;
@@ -889,9 +956,10 @@ impl ShellState {
         let in_sidebar = self.is_focus_in_sidebar();
         let target = {
             let store = &self.store;
+            let effects = &self.effects;
             self.panels
                 .get_mut(&panel_id)
-                .and_then(|p| p.select_list_key(row_key, shift_range, cmd_toggle, store))
+                .and_then(|p| p.select_list_key(row_key, shift_range, cmd_toggle, store, effects))
         };
         if cmd_toggle || shift_range {
             return;
@@ -914,16 +982,7 @@ impl ShellState {
         if let Some(p) = self.panels.get_mut(&panel_id)
             && let Some(ls) = p.list_state_mut()
         {
-            let added = ls.toggle_mark_key(row_key);
-            let total = ls.marked_count();
-            self.push_notification(
-                if added {
-                    format!("Marked ({})", total)
-                } else {
-                    format!("Unmarked ({})", total)
-                },
-                Tone::Neutral,
-            );
+            ls.toggle_mark_key(row_key);
         }
     }
 
@@ -932,21 +991,13 @@ impl ShellState {
         let Some(pid) = self.focused_panel_id() else {
             return;
         };
-        if let Some((rows, tags)) = self.panels.get(&pid).and_then(|p| p.list_source(&self.store))
+        if let Some((rows, tags)) = self
+            .panels
+            .get(&pid)
+            .and_then(|p| p.list_source(&self.store, &self.effects))
             && let Some(ls) = self.panels.get_mut(&pid).and_then(|p| p.list_state_mut())
-            && let Some((_, added)) = ls.toggle_mark_cursor(&rows, &tags)
         {
-            let total = ls.marked_count();
-            self.push_notification(
-                if added {
-                    format!("Marked ({})", total)
-                } else if total > 0 {
-                    format!("Unmarked ({} left)", total)
-                } else {
-                    "Cleared marks".into()
-                },
-                Tone::Neutral,
-            );
+            ls.toggle_mark_cursor(&rows, &tags);
         }
     }
 
@@ -955,18 +1006,13 @@ impl ShellState {
         let Some(pid) = self.focused_panel_id() else {
             return false;
         };
-        if let Some((rows, tags)) = self.panels.get(&pid).and_then(|p| p.list_source(&self.store))
+        if let Some((rows, tags)) = self
+            .panels
+            .get(&pid)
+            .and_then(|p| p.list_source(&self.store, &self.effects))
             && let Some(ls) = self.panels.get_mut(&pid).and_then(|p| p.list_state_mut())
         {
-            let (all_on, count) = ls.toggle_mark_all_matching(&rows, &tags);
-            self.push_notification(
-                if all_on {
-                    format!("Marked all ({})", count)
-                } else {
-                    "Deselected all".into()
-                },
-                Tone::Neutral,
-            );
+            ls.toggle_mark_all_matching(&rows, &tags);
             return true;
         }
         false
@@ -979,8 +1025,7 @@ impl ShellState {
         if let Some(ls) = self.panels.get_mut(&pid).and_then(|p| p.list_state_mut())
             && ls.has_marks()
         {
-            let n = ls.clear_marks();
-            self.push_notification(format!("Cleared {} mark(s)", n), Tone::Neutral);
+            ls.clear_marks();
             return true;
         }
         false
@@ -996,7 +1041,7 @@ impl ShellState {
         let target = self
             .panels
             .get(&pid)
-            .and_then(|p| p.current_selection_target(&self.store));
+            .and_then(|p| p.current_selection_target(&self.store, &self.effects));
         if let Some(target) = target {
             self.open_child_from(pid, target, false);
         } else {
@@ -1007,7 +1052,7 @@ impl ShellState {
 
     pub fn run_panel_action(&mut self, panel_id: PanelId, action_id: &str) {
         let outcome = if let Some(panel) = self.panels.get_mut(&panel_id) {
-            panel.execute_action(action_id, &mut self.store)
+            panel.execute_action(action_id, &mut self.store, &self.effects)
         } else {
             return;
         };
@@ -1017,12 +1062,26 @@ impl ShellState {
         }
 
         match outcome.effect_action {
-            ActionEffect::None => {}
-            ActionEffect::Notify(msg, tone) => self.push_notification(msg, tone),
+            ActionEffect::None | ActionEffect::Notify(_, _) => {}
             ActionEffect::OpenChild { target, preview } => {
                 self.open_child_from(panel_id, target, preview);
             }
             ActionEffect::CloseSelf => self.close_panel(panel_id),
+            ActionEffect::RetryEffect(eid) => {
+                if self.effects.retry(eid).is_some() {
+                    self.global_alerts
+                        .retain(|a| a.related_effect_id != Some(eid));
+                }
+            }
+            ActionEffect::RetryAllFailedEffects => {
+                if self.effects.retry_all_failed() > 0 {
+                    self.global_alerts
+                        .retain(|a| a.related_effect_id.is_none());
+                }
+            }
+            ActionEffect::SimulateSyncError => {
+                self.simulate_sync_error();
+            }
         }
     }
 
@@ -1064,24 +1123,18 @@ impl ShellState {
     // -------------------------------------------------------------------------
 
     pub fn dispatch_local_undo(&mut self) {
-        let Some(fid) = self.focused_panel_id() else {
-            return;
-        };
-        match self.panels.get_mut(&fid).map(|p| p.local_undo()) {
-            Some(Ok(msg)) => self.push_notification(msg, Tone::Neutral),
-            Some(Err(msg)) => self.push_notification(msg, Tone::Alert),
-            None => {}
+        if let Some(fid) = self.focused_panel_id()
+            && let Some(p) = self.panels.get_mut(&fid)
+        {
+            let _ = p.local_undo();
         }
     }
 
     pub fn dispatch_local_redo(&mut self) {
-        let Some(fid) = self.focused_panel_id() else {
-            return;
-        };
-        match self.panels.get_mut(&fid).map(|p| p.local_redo()) {
-            Some(Ok(msg)) => self.push_notification(msg, Tone::Neutral),
-            Some(Err(msg)) => self.push_notification(msg, Tone::Alert),
-            None => {}
+        if let Some(fid) = self.focused_panel_id()
+            && let Some(p) = self.panels.get_mut(&fid)
+        {
+            let _ = p.local_redo();
         }
     }
 
@@ -1100,7 +1153,6 @@ impl ShellState {
                 label: format!("Context: {}", ctx.title),
                 text: md,
             });
-            self.push_notification(format!("Copied Context: {}", ctx.title), Tone::Neutral);
         }
     }
 
@@ -1110,7 +1162,6 @@ impl ShellState {
             label: format!("{} chars", len),
             text,
         });
-        self.push_notification(format!("Copied {} chars", len), Tone::Neutral);
     }
 
     // -------------------------------------------------------------------------
@@ -1165,19 +1216,12 @@ impl ShellState {
     }
 
     pub fn relocate_panel(&mut self, panel_id: PanelId, dest: DropDestination) -> bool {
-        let title = self.panel_title(panel_id);
         let Some(chain) = self.detach_panel_subtree(panel_id) else {
             return false;
         };
-        let child_count = chain.len().saturating_sub(1);
         let new_h_id = self.alloc_hierarchy_id();
         let Some(new_hierarchy) = Hierarchy::from_chain(new_h_id, chain) else {
             return false;
-        };
-        let suffix = if child_count > 0 {
-            format!(" (+{})", child_count)
-        } else {
-            String::new()
         };
 
         match dest {
@@ -1186,10 +1230,6 @@ impl ShellState {
                     self.loci[l_idx].push_sidebar_hierarchy(new_hierarchy, true);
                     self.loci[l_idx].sidebar_open = true;
                     self.record_current_nav(NavEventKind::MovedToSidebar);
-                    self.push_notification(
-                        format!("Moved \"{}\"{} to Locus {} sidebar", title, suffix, l_idx + 1),
-                        Tone::Neutral,
-                    );
                     true
                 } else {
                     false
@@ -1202,10 +1242,6 @@ impl ShellState {
                     self.loci[l_idx].focus_region = FocusRegion::Main;
                     self.active_locus = l_idx;
                     self.record_current_nav(NavEventKind::SwitchedHierarchy);
-                    self.push_notification(
-                        format!("Moved \"{}\"{} to Locus {}", title, suffix, l_idx + 1),
-                        Tone::Neutral,
-                    );
                     true
                 } else {
                     false
@@ -1217,10 +1253,6 @@ impl ShellState {
                 self.loci.push(locus);
                 self.active_locus = self.loci.len() - 1;
                 self.record_current_nav(NavEventKind::ExtractedToLocus);
-                self.push_notification(
-                    format!("Extracted \"{}\"{} to Locus {}", title, suffix, self.loci.len()),
-                    Tone::Neutral,
-                );
                 true
             }
         }
@@ -1283,7 +1315,6 @@ impl ShellState {
 
     pub fn launch_into_sidebar(&mut self, key: PanelKey, focus_sidebar: bool) {
         let pid = self.spawn_panel(key);
-        let title = self.panel_title(pid);
         let h_id = self.alloc_hierarchy_id();
         let h = Hierarchy::new(h_id, pid);
         let locus = self.current_locus_mut();
@@ -1295,12 +1326,10 @@ impl ShellState {
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.record_current_nav(NavEventKind::OpenedPanel);
-        self.push_notification(format!("Opened \"{}\" in sidebar", title), Tone::Neutral);
     }
 
     pub fn launch_into_new_locus(&mut self, key: PanelKey) {
         let pid = self.spawn_panel(key);
-        let title = self.panel_title(pid);
         let h_id = self.alloc_hierarchy_id();
         let l_id = self.alloc_locus_id();
         let locus = Locus::new(l_id, Hierarchy::new(h_id, pid));
@@ -1309,15 +1338,12 @@ impl ShellState {
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.record_current_nav(NavEventKind::ExtractedToLocus);
-        self.push_notification(format!("Opened \"{}\" in Locus {}", title, self.loci.len()), Tone::Neutral);
     }
 
     pub fn switch_to_existing_panel(&mut self, panel_id: PanelId) {
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
-        let title = self.panel_title(panel_id);
         self.focus_panel(panel_id);
-        self.push_notification(format!("Switched to \"{}\"", title), Tone::Neutral);
     }
 
     pub fn launcher_move_existing_to_sidebar(&mut self, panel_id: PanelId) {
@@ -1333,16 +1359,12 @@ impl ShellState {
     pub fn nav_back(&mut self) {
         if let Some(entry) = self.history.back() {
             self.restore_nav_entry(entry);
-        } else {
-            self.push_notification("Start of nav history", Tone::Neutral);
         }
     }
 
     pub fn nav_forward(&mut self) {
         if let Some(entry) = self.history.forward() {
             self.restore_nav_entry(entry);
-        } else {
-            self.push_notification("Latest nav history", Tone::Neutral);
         }
     }
 
@@ -1356,7 +1378,6 @@ impl ShellState {
     fn restore_nav_entry(&mut self, entry: crate::history::NavEntry) {
         if self.locate_panel(entry.panel_id).is_some() {
             self.focus_panel(entry.panel_id);
-            self.push_notification(format!("History → {}", entry.title), Tone::Neutral);
             return;
         }
         if let Some(l_idx) = self.loci.iter().position(|l| l.id == entry.locus_id) {
@@ -1368,7 +1389,6 @@ impl ShellState {
             .push_sidebar_hierarchy(Hierarchy::new(hid, pid), true);
         self.current_locus_mut().sidebar_open = true;
         self.current_locus_mut().focus_region = FocusRegion::Sidebar;
-        self.push_notification(format!("Reopened \"{}\"", entry.title), Tone::Neutral);
     }
 
     // -------------------------------------------------------------------------
@@ -1423,56 +1443,11 @@ impl ShellState {
         let focused_view = self.focused_panel_id().and_then(|id| self.panel_view(id));
         let preview_view = self.preview_panel_id().and_then(|id| self.panel_view(id));
 
-        let unread = self
-            .store
-            .threads
-            .iter()
-            .filter(|t| !t.archived && t.unread)
-            .count();
-
-        let locus = self.current_locus();
-        let global_records = vec![
-            GlobalRecord {
-                label: "LOCUS".into(),
-                value: format!("{}/{}", self.active_locus + 1, self.loci.len()),
-                tone: Tone::Strong,
-            },
-            GlobalRecord {
-                label: "SIDEBAR".into(),
-                value: if locus.sidebar_open {
-                    format!("{}/{}", locus.active_sidebar + 1, locus.sidebar.len().max(1))
-                } else {
-                    format!("{} closed", locus.sidebar.len())
-                },
-                tone: Tone::Neutral,
-            },
-            GlobalRecord {
-                label: "UNREAD".into(),
-                value: unread.to_string(),
-                tone: if unread > 0 { Tone::Signal } else { Tone::Neutral },
-            },
-            GlobalRecord {
-                label: "NAV".into(),
-                value: format!(
-                    "{}/{}",
-                    self.history.cursor() + 1,
-                    self.history.entries().len().max(1)
-                ),
-                tone: Tone::Neutral,
-            },
-        ];
-
         FooterSnapshot {
-            focused_title: focused_view
-                .as_ref()
-                .map(|v| v.title.clone())
-                .unwrap_or_else(|| "None".into()),
-            focused_in_sidebar: self.is_focus_in_sidebar(),
             focused_actions: focused_view.map(|v| v.actions).unwrap_or_default(),
-            preview_title: preview_view.as_ref().map(|v| v.title.clone()),
+            has_preview: preview_view.is_some(),
             preview_actions: preview_view.map(|v| v.actions).unwrap_or_default(),
-            global_records,
-            notification: self.latest_notification().cloned(),
+            global_alerts: self.global_alerts.clone(),
         }
     }
 }

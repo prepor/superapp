@@ -235,5 +235,54 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         report.push("PASS zoom_overview_spring_dnd_and_context_effect".into());
     }
 
+    // 5. Dedicated Effects system panel, actionable global error alerts, and clean single-row footer
+    {
+        let mut h = HeadlessSession::new(1440.0);
+        // Clean boot has zero text-toast clutter or global errors
+        let snap0 = h.state.footer_snapshot();
+        if !snap0.global_alerts.is_empty() {
+            return Err("Expected zero global alerts on clean boot".into());
+        }
+        // Closed sidebar holds live hierarchies (driving the right-edge sidebar visual cue)
+        if h.state.current_locus().sidebar_open || h.state.current_locus().sidebar.is_empty() {
+            return Err("Expected Locus 1 to boot with closed non-empty sidebar".into());
+        }
+
+        // Emit a normal effect -> recorded in Effects panel, NEVER spams footer alerts
+        h.state.copy_focused_context_effect();
+        if !h.state.footer_snapshot().global_alerts.is_empty() {
+            return Err("Informational effect should not create a global footer alert".into());
+        }
+        if h.state.effects.records().len() != 1 {
+            return Err("Expected 1 structured EffectRecord after copy".into());
+        }
+
+        // Simulate global sync error -> raises actionable alert in footer
+        let failed_id = h.state.simulate_sync_error();
+        let snap_err = h.state.footer_snapshot();
+        if snap_err.global_alerts.len() != 1 {
+            return Err("Expected 1 actionable global error alert in footer".into());
+        }
+        let alert_id = snap_err.global_alerts[0].id;
+
+        // Triggering the footer alert opens Effects panel directly to the failed EffectDetail
+        h.state.trigger_global_alert(alert_id);
+        let detail_pid = h.state.focused_panel_id().ok_or("No focused panel after alert trigger")?;
+        let detail_view = h.state.panel_view(detail_pid).ok_or("Missing EffectDetail view")?;
+        if detail_view.key.kind != "system.effect_detail"
+            || detail_view.key.arg != failed_id.to_string()
+        {
+            return Err(format!("Expected system.effect_detail:{}, got {:?}", failed_id, detail_view.key));
+        }
+
+        // Retrying the failed effect marks it Applied and clears failed count + alerts
+        h.state.run_panel_action(detail_pid, "effect.retry");
+        if h.state.effects.failed_count() != 0 || !h.state.footer_snapshot().global_alerts.is_empty()
+        {
+            return Err("Retry did not clear failed effect or global error alert".into());
+        }
+        report.push("PASS effects_system_panel_and_actionable_global_alerts".into());
+    }
+
     Ok(report)
 }
