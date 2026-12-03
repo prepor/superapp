@@ -1,74 +1,27 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#1A1A1A"/>
-      <stop offset="100%" stop-color="#0D0D0D"/>
-    </linearGradient>
-    <linearGradient id="panelMain" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#EFEFEF"/>
-    </linearGradient>
-    <linearGradient id="panelChild" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#D4D4D4"/>
-      <stop offset="100%" stop-color="#BDBDBD"/>
+      <stop offset="0%" stop-color="#FAFAFA"/>
+      <stop offset="100%" stop-color="#ECECEC"/>
     </linearGradient>
   </defs>
 
-  <!-- Squircle outer frame -->
-  <rect x="64" y="64" width="896" height="896" rx="204" ry="204" fill="url(#bg)"/>
-  <rect x="67" y="67" width="890" height="890" rx="201" ry="201" fill="none" stroke="#2C2C2C" stroke-width="6"/>
+  <!-- Crisp alabaster monochrome squircle -->
+  <rect x="64" y="64" width="896" height="896" rx="208" ry="208" fill="url(#bg)"/>
+  <rect x="67" y="67" width="890" height="890" rx="205" ry="205" fill="none" stroke="#D4D4D4" stroke-width="6"/>
 
-  <!-- Subtle top pivot typographic rules -->
-  <rect x="164" y="168" width="144" height="18" rx="9" fill="#FFFFFF" opacity="0.92"/>
-  <rect x="336" y="168" width="96" height="18" rx="9" fill="#FFFFFF" opacity="0.28"/>
-  <rect x="460" y="168" width="84" height="18" rx="9" fill="#FFFFFF" opacity="0.28"/>
+  <!-- Option B: Spatial Cascade (3 stepped overlapping hierarchy planes) -->
+  <!-- Back-right plane (grandchild / depth) -->
+  <rect x="576" y="316" width="244" height="448" rx="48" ry="48" fill="#CFCFCF"/>
 
-  <!-- Main focused panel (left) -->
-  <rect x="164" y="236" width="248" height="516" rx="34" fill="url(#panelMain)"/>
-  <!-- Typographic display lines inside focused panel -->
-  <rect x="202" y="286" width="88" height="14" rx="7" fill="#888888"/>
-  <rect x="202" y="320" width="156" height="32" rx="10" fill="#111111"/>
-  <!-- List rows + monochrome left mark rail -->
-  <rect x="202" y="400" width="10" height="56" rx="5" fill="#111111"/>
-  <rect x="226" y="408" width="140" height="16" rx="8" fill="#111111"/>
-  <rect x="226" y="436" width="96" height="12" rx="6" fill="#777777"/>
+  <!-- Subtle paper seam + middle plane (preview child) -->
+  <rect x="376" y="250" width="276" height="548" rx="58" ry="58" fill="#F3F3F3"/>
+  <rect x="390" y="264" width="248" height="520" rx="50" ry="50" fill="#7E7E7E"/>
 
-  <rect x="202" y="488" width="148" height="14" rx="7" fill="#555555"/>
-  <rect x="202" y="514" width="104" height="12" rx="6" fill="#A0A0A0"/>
+  <!-- Subtle paper seam + front-left monumental focused plane -->
+  <rect x="190" y="202" width="288" height="620" rx="60" ry="60" fill="#F5F5F5"/>
+  <rect x="204" y="216" width="260" height="592" rx="52" ry="52" fill="#111111"/>
 
-  <rect x="202" y="564" width="132" height="14" rx="7" fill="#555555"/>
-  <rect x="202" y="590" width="88" height="12" rx="6" fill="#A0A0A0"/>
-
-  <!-- Surgical Vermilion signal dot -->
-  <circle cx="364" cy="293" r="14" fill="#D9381E"/>
-
-  <!-- Preview child panel (middle) -->
-  <rect x="436" y="236" width="212" height="516" rx="34" fill="url(#panelChild)"/>
-  <rect x="472" y="286" width="76" height="14" rx="7" fill="#555555"/>
-  <rect x="472" y="320" width="136" height="28" rx="9" fill="#222222"/>
-  <rect x="472" y="394" width="132" height="14" rx="7" fill="#444444"/>
-  <rect x="472" y="424" width="116" height="14" rx="7" fill="#444444"/>
-  <rect x="472" y="454" width="128" height="14" rx="7" fill="#444444"/>
-  <rect x="472" y="484" width="86" height="14" rx="7" fill="#666666"/>
-
-  <!-- Right 1/3 Sidebar slice -->
-  <rect x="676" y="236" width="184" height="516" rx="34" fill="#282828" stroke="#3B3B3B" stroke-width="4"/>
-  <!-- Sidebar hierarchy switcher dots -->
-  <rect x="708" y="274" width="48" height="12" rx="6" fill="#FFFFFF"/>
-  <rect x="768" y="274" width="32" height="12" rx="6" fill="#666666"/>
-  <rect x="708" y="322" width="114" height="24" rx="8" fill="#E5E5E5"/>
-  <rect x="708" y="378" width="118" height="12" rx="6" fill="#777777"/>
-  <rect x="708" y="406" width="96" height="12" rx="6" fill="#777777"/>
-  <rect x="708" y="434" width="110" height="12" rx="6" fill="#555555"/>
-  <!-- Sidebar left/right edge indicator dots -->
-  <circle cx="752" cy="706" r="7" fill="#666666"/>
-  <circle cx="776" cy="706" r="9" fill="#FFFFFF"/>
-  <circle cx="800" cy="706" r="7" fill="#666666"/>
-
-  <!-- Shared Footer Dock -->
-  <rect x="164" y="786" width="696" height="54" rx="20" fill="#222222" stroke="#333333" stroke-width="4"/>
-  <rect x="194" y="805" width="94" height="16" rx="8" fill="#E8E8E8"/>
-  <rect x="306" y="805" width="76" height="16" rx="8" fill="#7A7A7A"/>
-  <rect x="400" y="805" width="76" height="16" rx="8" fill="#7A7A7A"/>
-  <rect x="716" y="805" width="114" height="16" rx="8" fill="#555555"/>
+  <!-- Surgical Vermilion focal beacon -->
+  <circle cx="293" cy="305" r="29" fill="#D9381E"/>
 </svg>

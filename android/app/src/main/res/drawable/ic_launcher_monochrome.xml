@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Android 13+ / Samsung One UI themed monochrome icon layer (Spatial Cascade) -->
+    <path
+        android:fillColor="#FF000000"
+        android:fillAlpha="0.32"
+        android:pathData="M65.8,36.2 h11.8 a4.4,4.4 0 0 1 4.4,4.4 v31.9 a4.4,4.4 0 0 1 -4.4,4.4 h-11.8 v-40.7 z" />
+    <path
+        android:fillColor="#FF000000"
+        android:fillAlpha="0.62"
+        android:pathData="M50.9,31.5 h10.0 a4.5,4.5 0 0 1 4.5,4.5 v38.3 a4.5,4.5 0 0 1 -4.5,4.5 h-10.0 v-47.3 z" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M30.7,27.1 h14.2 a4.7,4.7 0 0 1 4.7,4.7 v44.4 a4.7,4.7 0 0 1 -4.7,4.7 h-14.2 a4.7,4.7 0 0 1 -4.7,-4.7 v-44.4 a4.7,4.7 0 0 1 4.7,-4.7 z" />
+</vector>

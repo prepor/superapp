@@ -4,17 +4,29 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Superapp v2 monochrome architectural panels motif (2x4u + sidebar dots) -->
+    <!-- Superapp v2 — Spatial Cascade (centered strictly inside Android's 66/108 adaptive safe zone) -->
+    <!-- Back-right plane (grandchild / depth) -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M24,30 h24 a4,4 0 0 1 4,4 v40 a4,4 0 0 1 -4,4 h-24 a4,4 0 0 1 -4,-4 v-40 a4,4 0 0 1 4,-4 z" />
+        android:fillColor="#FFCFCFCF"
+        android:pathData="M64.2,36.2 h13.4 a4.4,4.4 0 0 1 4.4,4.4 v31.9 a4.4,4.4 0 0 1 -4.4,4.4 h-13.4 a4.4,4.4 0 0 1 -4.4,-4.4 v-31.9 a4.4,4.4 0 0 1 4.4,-4.4 z" />
+    <!-- Crisp paper separator seam around middle plane -->
+    <path
+        android:fillColor="#FFF4F4F4"
+        android:pathData="M46.9,30.2 h14.5 a5.3,5.3 0 0 1 5.3,5.3 v39.2 a5.3,5.3 0 0 1 -5.3,5.3 h-14.5 a5.3,5.3 0 0 1 -5.3,-5.3 v-39.2 a5.3,5.3 0 0 1 5.3,-5.3 z" />
+    <!-- Middle plane (preview child) -->
+    <path
+        android:fillColor="#FF7E7E7E"
+        android:pathData="M47.4,31.5 h13.5 a4.5,4.5 0 0 1 4.5,4.5 v38.3 a4.5,4.5 0 0 1 -4.5,4.5 h-13.5 a4.5,4.5 0 0 1 -4.5,-4.5 v-38.3 a4.5,4.5 0 0 1 4.5,-4.5 z" />
+    <!-- Crisp paper separator seam around front focused plane -->
+    <path
+        android:fillColor="#FFF4F4F4"
+        android:pathData="M30.2,25.8 h15.2 a5.5,5.5 0 0 1 5.5,5.5 v45.4 a5.5,5.5 0 0 1 -5.5,5.5 h-15.2 a5.5,5.5 0 0 1 -5.5,-5.5 v-45.4 a5.5,5.5 0 0 1 5.5,-5.5 z" />
+    <!-- Front-left monumental focused plane -->
     <path
         android:fillColor="#FF111111"
-        android:pathData="M28,42 h16 v3 h-16 z M28,50 h12 v2.5 h-12 z M28,58 h14 v2.5 h-14 z" />
+        android:pathData="M30.7,27.1 h14.2 a4.7,4.7 0 0 1 4.7,4.7 v44.4 a4.7,4.7 0 0 1 -4.7,4.7 h-14.2 a4.7,4.7 0 0 1 -4.7,-4.7 v-44.4 a4.7,4.7 0 0 1 4.7,-4.7 z" />
+    <!-- Surgical Vermilion focal beacon -->
     <path
-        android:fillColor="#D9FFFFFF"
-        android:pathData="M58,30 h20 a4,4 0 0 1 4,4 v40 a4,4 0 0 1 -4,4 h-20 a4,4 0 0 1 -4,-4 v-40 a4,4 0 0 1 4,-4 z" />
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M86,47 a2.5,2.5 0 1 0 5,0 a2.5,2.5 0 1 0 -5,0 z M86,56 a2,2 0 1 0 4,0 a2,2 0 1 0 -4,0 z M86,64 a2,2 0 1 0 4,0 a2,2 0 1 0 -4,0 z" />
+        android:fillColor="#FFD9381E"
+        android:pathData="M34.1,32.55 a2.65,2.65 0 1 0 0,5.3 a2.65,2.65 0 1 0 0,-5.3 z" />
 </vector>
