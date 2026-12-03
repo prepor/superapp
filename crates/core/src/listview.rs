@@ -215,6 +215,9 @@ pub struct ListState {
     pub autocomplete_selected: usize,
     pub cursor_key: Option<String>,
     pub cursor_index: usize,
+    /// Last movement direction in this list (`+1` = downward, `-1` = upward).
+    /// Used when an item is archived/removed to advance cursor & preview in the user's travel direction.
+    pub last_move_dir: i8,
     pub retained_key: Option<String>,
     pub marks: BTreeSet<String>,
     /// Anchor key & base marks before an active Shift+Arrow range walk so
@@ -234,6 +237,7 @@ impl ListState {
             autocomplete_selected: 0,
             cursor_key: None,
             cursor_index: 0,
+            last_move_dir: 1,
             retained_key: None,
             marks: BTreeSet::new(),
             range_anchor_key: None,
@@ -370,6 +374,11 @@ impl ListState {
             return None;
         }
         let cur_idx = view.rows.iter().position(|r| r.is_cursor).unwrap_or(0);
+        if delta > 0 {
+            self.last_move_dir = 1;
+        } else if delta < 0 {
+            self.last_move_dir = -1;
+        }
         let next_idx = (cur_idx as isize + delta).clamp(0, (view.rows.len() - 1) as isize) as usize;
 
         if extend_marks {
@@ -413,7 +422,15 @@ impl ListState {
         tags: &[FilterTagDef],
     ) -> Option<NavTarget> {
         let view = self.project(rows, tags);
+        let prev_idx = view.rows.iter().position(|r| r.is_cursor);
         let target_idx = view.rows.iter().position(|r| r.key == key)?;
+        if let Some(pi) = prev_idx {
+            if target_idx > pi {
+                self.last_move_dir = 1;
+            } else if target_idx < pi {
+                self.last_move_dir = -1;
+            }
+        }
 
         if cmd_toggle {
             self.toggle_mark_key(key);
@@ -456,6 +473,83 @@ impl ListState {
             self.retained_key = None;
         }
         landing.target.clone()
+    }
+
+    /// Advances the cursor past one or more removed/archived keys in `self.last_move_dir`
+    /// (`+1` = next surviving row below, fallback above; `-1` = previous surviving row above,
+    /// fallback below). Clears removed keys from marks and returns the next row's `NavTarget`.
+    pub fn advance_past_removed(
+        &mut self,
+        removed_keys: &[String],
+        rows_before: &[ListRow],
+        tags: &[FilterTagDef],
+    ) -> Option<NavTarget> {
+        let view = self.project(rows_before, tags);
+        let removed: BTreeSet<&str> = removed_keys.iter().map(String::as_str).collect();
+        for k in removed_keys {
+            self.marks.remove(k);
+        }
+        self.range_base_marks = None;
+        self.retained_key = None;
+
+        if view.rows.is_empty() {
+            self.cursor_key = None;
+            self.cursor_index = 0;
+            return None;
+        }
+
+        // Anchor from the removed item (if cursor is among removed) or current cursor index.
+        let anchor_idx = self
+            .cursor_key
+            .as_deref()
+            .and_then(|ck| view.rows.iter().position(|r| r.key == ck))
+            .or_else(|| {
+                if self.last_move_dir < 0 {
+                    view.rows
+                        .iter()
+                        .position(|r| removed.contains(r.key.as_str()))
+                } else {
+                    view.rows
+                        .iter()
+                        .rposition(|r| removed.contains(r.key.as_str()))
+                }
+            })
+            .unwrap_or(self.cursor_index.min(view.rows.len() - 1));
+
+        // If the cursor itself wasn't removed, stay on it.
+        if !removed.contains(view.rows[anchor_idx].key.as_str()) {
+            let stay = &view.rows[anchor_idx];
+            self.cursor_key = Some(stay.key.clone());
+            self.cursor_index = anchor_idx;
+            return stay.target.clone();
+        }
+
+        let pick_forward = || {
+            ((anchor_idx + 1)..view.rows.len())
+                .find(|&i| !removed.contains(view.rows[i].key.as_str()))
+        };
+        let pick_backward = || {
+            (0..anchor_idx)
+                .rev()
+                .find(|&i| !removed.contains(view.rows[i].key.as_str()))
+        };
+
+        let next_idx = if self.last_move_dir < 0 {
+            pick_backward().or_else(pick_forward)
+        } else {
+            pick_forward().or_else(pick_backward)
+        };
+
+        if let Some(ni) = next_idx {
+            let landing = &view.rows[ni];
+            self.cursor_key = Some(landing.key.clone());
+            self.cursor_index = ni;
+            landing.target.clone()
+        } else {
+            self.cursor_key = None;
+            self.cursor_index = 0;
+            None
+        }
     }
 
     pub fn cursor_target(&self, rows: &[ListRow], tags: &[FilterTagDef]) -> Option<NavTarget> {
@@ -978,5 +1072,30 @@ mod tests {
         ls.set_filter("@from:el".into());
         assert!(ls.accept_autocomplete(Some(0), &tags));
         assert_eq!(ls.filter_text, "@from:Elena ");
+    }
+
+    #[test]
+    fn directional_advance_past_removed_respects_last_move_dir() {
+        let tags = sample_tags();
+        let rows = sample_rows(); // r1, r2, r3
+        let mut ls = ListState::new("test", "Filter...");
+
+        // Moving down to r2 -> archiving r2 advances DOWN to r3
+        ls.step_cursor(1, false, &rows, &tags);
+        assert_eq!(ls.cursor_key.as_deref(), Some("r2"));
+        assert_eq!(ls.last_move_dir, 1);
+        ls.advance_past_removed(&["r2".into()], &rows, &tags);
+        assert_eq!(ls.cursor_key.as_deref(), Some("r3"));
+
+        // Moving up from r3 to r2 -> archiving r2 advances UP to r1
+        ls.step_cursor(-1, false, &rows, &tags);
+        assert_eq!(ls.cursor_key.as_deref(), Some("r2"));
+        assert_eq!(ls.last_move_dir, -1);
+        ls.advance_past_removed(&["r2".into()], &rows, &tags);
+        assert_eq!(ls.cursor_key.as_deref(), Some("r1"));
+
+        // At top edge moving up -> archiving r1 falls back forward to r2
+        ls.advance_past_removed(&["r1".into()], &rows, &tags);
+        assert_eq!(ls.cursor_key.as_deref(), Some("r2"));
     }
 }

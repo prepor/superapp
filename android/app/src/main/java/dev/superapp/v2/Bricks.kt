@@ -187,7 +187,7 @@ fun PanelCard(
 }
 
 // =============================================================================
-// 1. Header Brick (Windows Phone light display typography + eyebrow + stats)
+// 1. Header Brick (Windows Phone light display typography + stats; no category eyebrow)
 // =============================================================================
 
 @Composable
@@ -196,18 +196,6 @@ private fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        if (!header.eyebrow.isNullOrBlank()) {
-            Text(
-                text = header.eyebrow.uppercase(),
-                color = SuperappColors.InkMuted,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.9.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = if (interactive) Modifier.padding(end = 30.dp) else Modifier,
-            )
-        }
         Text(
             text = header.title,
             color = SuperappColors.Ink,
@@ -215,6 +203,7 @@ private fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
             lineHeight = 34.sp,
             fontWeight = FontWeight.Light,
             letterSpacing = (-0.6).sp,
+            modifier = if (interactive) Modifier.padding(end = 32.dp) else Modifier,
         )
         if (header.stats.isNotEmpty()) {
             Row(

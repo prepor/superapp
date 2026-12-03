@@ -30,7 +30,8 @@
 3. **Zero Top Bar, Zero Per-Panel Titlebars**:
    - macOS runs borderless non-native fullscreen over the display's visible frame (zero OS titlebar, zero native Spaces fullscreen transition).
    - Android runs edge-to-edge under transparent system bars with zero app bar.
-   - Panels establish identity strictly through typography (`Header` brick: oversized light display heading + tracked uppercase eyebrow + optional inline stats).
+   - Panels establish identity strictly through oversized light display typography (`Header` brick title + optional inline stats). **Do NOT render category/eyebrow labels (`DATA`, `MAIL`, `NOTES`, etc.) inside panels** on either macOS or Android.
+   - On **macOS**, the system Menu Bar (always visible above the borderless visible-frame window) displays the active hierarchy's root panel app name and the focused panel name (updated lazily via `cx.set_menus` only when changed). On **Android**, nothing extra is shown there.
    - **Never duplicate panel titles** in the bottom bar or below panels.
 4. **Single Persistent Bar (Bottom Action Bar Only)**:
    - Left side: panel actions (`Focused` on Cover; `Focused › Preview` on Desktop and Fold Inner when Sidebar is closed).
@@ -55,6 +56,7 @@ Every application (Mail, Files, Contacts, Notes, Backlinks, Roadmap, Checklists,
 - **Inline Search & Tag Query Grammar**: Free-text substring match across columns plus `@tag`, `@tag:value`, `@not:tag`, `@tag:"quoted value"`, live `@` autocomplete, and non-blocking inline syntax diagnostics.
 - **Hidden Marks Band**: Marked rows filtered out by the active query remain selected, appear in a compact `"MARKED · HIDDEN BY FILTER"` band above visible rows, and still participate in batch actions.
 - **Stable Cursor & Post-Mutation Retention**: Cursor tracks by stable row key; rows that stop matching the active filter right after an in-place mutation stay gently retained until the cursor moves.
+- **Directional Post-Archive / Removal Advance**: `ListState` tracks `last_move_dir` (`+1` down / `-1` up across keyboard steps and pointer clicks). Archiving or deleting from either the list (`inbox.batch_archive`, `files.batch_delete`) or a Preview/focused child panel (`thread.archive`) advances the list cursor and live Preview/child panel in `last_move_dir` (falling back to the opposite edge if at bounds, or closing the child if the list empties). Works identically on macOS and Android.
 - **Live Preview vs Focus**:
   - Desktop: walking rows or single-clicking in Main updates Preview without stealing focus; `Enter` or double-click promotes focus. Multi-select via `Space` (mark & unmark), `Shift+↑/↓` or `Shift+j/k` (anchor range), `Cmd+A` (toggle all matching), `Esc` / `Cmd+Shift+A` (clear), `Cmd+Click` / `Shift+Click`.
   - Fold 8: Cover tap opens directly (`open_focused = true`); Inner tap opens Preview on the right `4u` slot (tapping the already-previewed row focuses it). Long-press any row enters mark mode; subsequent taps toggle marks while `markedCount > 0`.
@@ -140,6 +142,7 @@ Every application (Mail, Files, Contacts, Notes, Backlinks, Roadmap, Checklists,
 3. **macOS Mission Control Interception (`Ctrl+←/→`)**:
    - macOS system hotkeys 79–82 eat `Ctrl+Left`/`Ctrl+Right` before reaching the app. Always keep `` ` ``/`~`, `H`/`L`, `A`/`D`, `1`–`9`, and hover-to-preview wired in the `Ctrl+Tab` switcher.
 4. **Silence macOS System Beeps**: Every handled keystroke in GPUI must call `cx.stop_propagation()`.
+5. **macOS Modifier Glyphs & Keycap Typography**: Never render modifier symbols (`⌘`, `⇧`, `⌥`, `⌃`, `⏎`) in `Menlo` (where `⇧` is a tiny misaligned needle and `⌘`/`⌥` shrink off-baseline) or `Helvetica Neue` (falls back to oversized `LucidaGrande`). Always use `".SystemUIFont"` (`FONT_SANS` / `FONT_KEYCAP` -> native SF Pro), native `⏎` (`U+23CE`), canonical Apple HIG modifier order (`⌃` → `⌥` → `⇧` → `⌘`), and NEVER show unshifted focused shortcuts on Preview footer chips.
 
 ### C. Android / JNI / Jetpack Compose Low-Level Laws
 1. **JNI Snapshot Contract**:

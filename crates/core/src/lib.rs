@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn builtin_headless_e2e_suite_passes_completely() {
         let report = run_builtin_headless_suite().expect("headless E2E suite failed");
-        assert_eq!(report.len(), 5);
+        assert_eq!(report.len(), 6);
     }
 
     #[test]

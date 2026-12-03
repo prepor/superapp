@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, Menu,
     ModifiersChangedEvent, MouseMoveEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent,
     SharedString, Subscription, Window, div, point, prelude::*, px, rgba, size,
 };
@@ -31,7 +31,7 @@ use crate::overview::DragPanelSubtree;
 use crate::render_ui::{BlockEvent, render_document};
 use crate::scaled::ScaledSubtree;
 use crate::selectable::{SharedSelection, TextSelectionState};
-use crate::theme::{FONT_MONO, FONT_SANS, Theme};
+use crate::theme::{FONT_KEYCAP, FONT_MONO, FONT_SANS, Theme};
 
 /// Single-row Shared Footer bar height (the ONLY persistent bar in the entire app).
 const FOOTER_HEIGHT: f32 = 42.0;
@@ -156,6 +156,7 @@ pub struct SuperappShell {
     /// Delayed HUD reveal so a quick `Ctrl+Tab` tap switches instantly with zero popup flash.
     switcher_hud_visible: bool,
     switcher_generation: u64,
+    last_menu_bar_key: Option<(String, String)>,
     _window_activation_sub: Subscription,
 }
 
@@ -287,7 +288,7 @@ impl SuperappShell {
             }
         });
 
-        Self {
+        let mut shell = Self {
             state,
             focus_handle,
             selection: Rc::new(RefCell::new(TextSelectionState::default())),
@@ -310,8 +311,44 @@ impl SuperappShell {
             help_scroll: ScrollHandle::new(),
             switcher_hud_visible: false,
             switcher_generation: 0,
+            last_menu_bar_key: None,
             _window_activation_sub: window_activation_sub,
+        };
+        shell.sync_macos_menu_bar(cx);
+        shell
+    }
+
+    fn sync_macos_menu_bar(&mut self, cx: &mut Context<Self>) {
+        let (root_app, raw_focused) = self.state.active_menu_bar_context();
+        let focused = if raw_focused.chars().count() > 36 {
+            let clipped: String = raw_focused.chars().take(35).collect();
+            format!("{}…", clipped.trim_end())
+        } else {
+            raw_focused
+        };
+        let key = (root_app, focused);
+        if self.last_menu_bar_key.as_ref() == Some(&key) {
+            return;
         }
+        self.last_menu_bar_key = Some(key.clone());
+
+        let mut menus = vec![
+            Menu {
+                name: "Superapp".into(),
+                items: vec![],
+            },
+            Menu {
+                name: key.0.clone().into(),
+                items: vec![],
+            },
+        ];
+        if !key.1.is_empty() && !key.1.eq_ignore_ascii_case(&key.0) {
+            menus.push(Menu {
+                name: key.1.into(),
+                items: vec![],
+            });
+        }
+        cx.set_menus(menus);
     }
 
     fn invalidate_view_caches(&mut self) {
@@ -342,6 +379,7 @@ impl SuperappShell {
 
     fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
         self.sync_sidebar_spring();
+        self.sync_macos_menu_bar(cx);
         self.invalidate_view_caches();
         cx.notify();
     }
@@ -1822,7 +1860,7 @@ impl SuperappShell {
                                                 this.snap_camera_to_active_locus();
                                                 this.notify_state_changed(cx);
                                             }))
-                                            .child("Move Sidebar Here ⌘⇧M"),
+                                            .child("Move Sidebar Here ⇧⌘M"),
                                     )
                                 }),
                         ),
@@ -2045,8 +2083,8 @@ impl SuperappShell {
                             } else {
                                 theme.keycap_bg
                             })
-                            .font_family(FONT_MONO)
-                            .text_size(px(9.5))
+                            .font_family(FONT_KEYCAP)
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_active_locus {
                                 theme.ink_inverse
@@ -2963,8 +3001,10 @@ fn render_footer_chip(
     theme: &Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    // Preview actions ONLY display an explicit Shift-prefixed `preview_shortcut`
+    // (never fall back to the focused panel's unshifted shortcut!).
     let key_hint = if is_preview {
-        act.preview_shortcut.as_ref().or(act.shortcut.as_ref())
+        act.preview_shortcut.as_ref()
     } else {
         act.shortcut.as_ref()
     };
@@ -3014,8 +3054,8 @@ fn render_footer_chip(
         .when_some(key_hint.cloned(), |d, sc| {
             d.child(
                 div()
-                    .h(px(16.0))
-                    .px(px(4.0))
+                    .h(px(17.0))
+                    .px(px(4.5))
                     .rounded(px(3.5))
                     .bg(theme.keycap_bg)
                     .border_1()
@@ -3023,8 +3063,9 @@ fn render_footer_chip(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family(FONT_MONO)
-                    .text_size(px(9.5))
+                    .font_family(FONT_KEYCAP)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.ink_secondary)
                     .child(sc),
             )

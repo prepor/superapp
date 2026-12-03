@@ -94,8 +94,10 @@ where
 
     match brick {
         // 1. Header: Windows Phone display typography + optional inline minimal stats
+        // (Category eyebrows are intentionally omitted inside panels; macOS shows root app
+        // & focused panel name in the system menu bar.)
         Brick::Header {
-            eyebrow,
+            eyebrow: _,
             title,
             stats,
         } => {
@@ -106,22 +108,6 @@ where
                 .flex_col()
                 .gap(px(3.0))
                 .mb(px(4.0));
-            if let Some(eyebrow) = eyebrow {
-                col = col.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_focused {
-                            theme.ink_secondary
-                        } else {
-                            theme.ink_muted
-                        })
-                        .child(eyebrow.clone()),
-                );
-            }
             col = col.child(
                 div()
                     .w_full()

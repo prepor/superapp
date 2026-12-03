@@ -9,7 +9,8 @@
 use gpui::{BoxShadow, Hsla, point, px, rgb, rgba};
 use superapp_core::Tone;
 
-pub const FONT_SANS: &str = "Helvetica Neue";
+pub const FONT_SANS: &str = ".SystemUIFont";
+pub const FONT_KEYCAP: &str = ".SystemUIFont";
 pub const FONT_MONO: &str = "Menlo";
 
 #[derive(Clone, Copy, Debug)]

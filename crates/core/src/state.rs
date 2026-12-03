@@ -452,6 +452,78 @@ impl ShellState {
         }
     }
 
+    /// Clean application domain name for a panel kind (used in the macOS system menu bar).
+    pub fn panel_app_name(&self, id: PanelId) -> String {
+        let Some(p) = self.panels.get(&id) else {
+            return "Superapp".into();
+        };
+        match p.key.kind.as_str() {
+            k if k.starts_with("mail.") => "Mail".into(),
+            k if k.starts_with("files.") => "Files".into(),
+            k if k.starts_with("contacts.") => "People".into(),
+            k if k.starts_with("notes.") => "Notes".into(),
+            k if k.starts_with("tasks.") => "Tasks".into(),
+            k if k.starts_with("sql.") => "Data".into(),
+            k if k.starts_with("agent.") => "Agents".into(),
+            k if k.starts_with("system.") => "System".into(),
+            _ => self
+                .panel_view(id)
+                .map(|v| v.kind_label)
+                .unwrap_or_else(|| "Superapp".into()),
+        }
+    }
+
+    /// Returns `(root_app_name, focused_panel_title)` for the macOS Menu Bar.
+    pub fn active_menu_bar_context(&self) -> (String, String) {
+        if self.overview_open {
+            return (
+                "Overview".into(),
+                format!("Locus {}/{}", self.active_locus + 1, self.loci.len().max(1)),
+            );
+        }
+        let locus = self.current_locus();
+        let active_hierarchy = if locus.sidebar_open
+            && !locus.sidebar.is_empty()
+            && (locus.focus_region == FocusRegion::Sidebar || locus.main.is_empty())
+        {
+            locus.active_sidebar_hierarchy()
+        } else if !locus.main.is_empty() {
+            Some(&locus.main)
+        } else {
+            locus.active_sidebar_hierarchy()
+        };
+
+        let root_app = active_hierarchy
+            .and_then(|h| h.panels.first().copied())
+            .map(|pid| self.panel_app_name(pid))
+            .unwrap_or_else(|| "Superapp".into());
+
+        let focused_title = self
+            .focused_panel_id()
+            .map(|pid| self.panel_title(pid))
+            .unwrap_or_default();
+
+        (root_app, focused_title)
+    }
+
+    pub fn parent_panel_of(&self, panel_id: PanelId) -> Option<PanelId> {
+        let (l_idx, side, _) = self.locate_panel(panel_id)?;
+        let h = match side {
+            None => &self.loci[l_idx].main,
+            Some(s_idx) => &self.loci[l_idx].sidebar[s_idx],
+        };
+        h.parent_of(panel_id)
+    }
+
+    pub fn child_panel_of(&self, panel_id: PanelId) -> Option<(PanelId, bool)> {
+        let (l_idx, side, _) = self.locate_panel(panel_id)?;
+        let h = match side {
+            None => &self.loci[l_idx].main,
+            Some(s_idx) => &self.loci[l_idx].sidebar[s_idx],
+        };
+        h.child_of(panel_id)
+    }
+
     /// Structured summary for a Locus by ID (used by `Ctrl+Tab` switcher cards).
     pub fn locus_summary(&self, id: LocusId) -> Option<LocusSummary> {
         let index = self.loci.iter().position(|l| l.id == id)?;
@@ -1305,6 +1377,16 @@ impl ShellState {
     }
 
     pub fn run_panel_action(&mut self, panel_id: PanelId, action_id: &str) {
+        // Snapshot parent list rows BEFORE mutating store so child-side archive/delete actions
+        // (e.g. `thread.archive`) can advance the parent list & preview in `last_move_dir`!
+        let parent_id = self.parent_panel_of(panel_id);
+        let parent_list_before = parent_id.and_then(|pid| {
+            self.panels
+                .get(&pid)
+                .and_then(|p| p.list_source(&self.store, &self.effects))
+        });
+        let was_focused = self.focused_panel_id() == Some(panel_id);
+
         let outcome = if let Some(panel) = self.panels.get_mut(&panel_id) {
             panel.execute_action(action_id, &mut self.store, &self.effects)
         } else {
@@ -1319,6 +1401,36 @@ impl ShellState {
             ActionEffect::None | ActionEffect::Notify(_, _) => {}
             ActionEffect::OpenChild { target, preview } => {
                 self.open_child_from(panel_id, target, preview);
+            }
+            ActionEffect::AdvancePreview(next_target) => {
+                let in_main = self
+                    .locate_panel(panel_id)
+                    .is_some_and(|(_, side, _)| side.is_none());
+                if let Some((child_id, _)) = self.child_panel_of(panel_id) {
+                    if let Some(target) = next_target {
+                        if in_main {
+                            self.open_child_from(panel_id, target, true);
+                        }
+                    } else {
+                        self.close_panel(child_id);
+                    }
+                }
+            }
+            ActionEffect::ItemRemoved { key } => {
+                if let (Some(pid), Some((rows_before, tags))) = (parent_id, parent_list_before) {
+                    let next_target = self
+                        .panels
+                        .get_mut(&pid)
+                        .and_then(|p| p.list_state_mut())
+                        .and_then(|ls| ls.advance_past_removed(&[key], &rows_before, &tags));
+                    if let Some(target) = next_target {
+                        self.open_child_from(pid, target, !was_focused);
+                    } else {
+                        self.close_panel(panel_id);
+                    }
+                } else {
+                    self.close_panel(panel_id);
+                }
             }
             ActionEffect::CloseSelf => self.close_panel(panel_id),
             ActionEffect::RetryEffect(eid) => {

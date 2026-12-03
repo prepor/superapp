@@ -6,7 +6,7 @@ use gpui::{AnyElement, FontWeight, ScrollHandle, SharedString, Window, div, prel
 use superapp_core::{LocusId, PanelId, PanelKey, ShellState, Tone};
 
 use crate::selectable::{SelectableText, SharedSelection};
-use crate::theme::{FONT_MONO, Theme};
+use crate::theme::{FONT_KEYCAP, FONT_MONO, Theme};
 
 #[derive(Clone, Debug)]
 pub enum OverlayAction {
@@ -211,21 +211,21 @@ where
                                         .flex_none()
                                         .child(mono_pill(
                                             format!("lr-sw-{}", idx),
-                                            "Switch ↵",
+                                            "Switch ⏎",
                                             true,
                                             theme,
                                             move |w, cx| on_primary(OverlayAction::SwitchExisting(pid), w, cx),
                                         ))
                                         .child(mono_pill(
                                             format!("lr-sb-{}", idx),
-                                            "To Sidebar ⌘↵",
+                                            "To Sidebar ⌘⏎",
                                             false,
                                             theme,
                                             move |w, cx| on_secondary(OverlayAction::MoveExistingToSidebar(pid), w, cx),
                                         ))
                                         .child(mono_pill(
                                             format!("lr-nl-{}", idx),
-                                            "Locus ⇧↵",
+                                            "Locus ⇧⏎",
                                             false,
                                             theme,
                                             move |w, cx| on_tertiary(OverlayAction::ExtractExistingToLocus(pid), w, cx),
@@ -242,7 +242,7 @@ where
                                         .flex_none()
                                         .child(mono_pill(
                                             format!("lr-sb-{}", idx),
-                                            if main_is_empty { "Main ↵" } else { "Sidebar ↵" },
+                                            if main_is_empty { "Main ⏎" } else { "Sidebar ⏎" },
                                             true,
                                             theme,
                                             move |w, cx| {
@@ -259,7 +259,7 @@ where
                                         ))
                                         .child(mono_pill(
                                             format!("lr-pk-{}", idx),
-                                            "Park ⌥↵",
+                                            "Park ⌥⏎",
                                             false,
                                             theme,
                                             move |w, cx| {
@@ -275,7 +275,7 @@ where
                                         ))
                                         .child(mono_pill(
                                             format!("lr-nl-{}", idx),
-                                            "New Locus ⌘↵",
+                                            "New Locus ⌘⏎",
                                             false,
                                             theme,
                                             move |w, cx| on_tertiary(OverlayAction::LaunchNewLocus(k3.clone()), w, cx),
@@ -297,7 +297,7 @@ where
                         .justify_between()
                         .text_size(px(10.5))
                         .text_color(theme.ink_muted)
-                        .child("↵ switch/sidebar · ⌘↵ move existing to sidebar / new locus · ⌥↵ park in sidebar")
+                        .child("⏎ switch/sidebar · ⌘⏎ move existing to sidebar / new locus · ⌥⏎ park in sidebar")
                         .child("Esc"),
                 ),
         )
@@ -526,8 +526,9 @@ where
                                                 d.child(
                                                     div()
                                                         .flex_none()
-                                                        .font_family(FONT_MONO)
-                                                        .text_size(px(10.5))
+                                                        .font_family(FONT_KEYCAP)
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.ink_muted)
                                                         .child(sc),
                                                 )
@@ -918,12 +919,12 @@ where
                                     "RIGHT 1/3 SIDEBAR",
                                     &[
                                         ("⌘\\ / ⌘B", "Toggle right 1/3 sidebar"),
-                                        ("⌘⇧\\", "Cross focus Main ↔ Sidebar"),
-                                        ("⌘⌥↑ / ↓", "Cycle sidebar hierarchies"),
-                                        ("⌘⌥1..9", "Jump to sidebar hierarchy"),
-                                        ("⌘⇧S", "Move panel (+ children) to sidebar"),
-                                        ("⌘⇧M", "Move panel (+ children) to main"),
-                                        ("⌘⇧E", "Extract panel (+ children) to new locus"),
+                                        ("⇧⌘\\", "Cross focus Main ↔ Sidebar"),
+                                        ("⌥⌘↑ / ↓", "Cycle sidebar hierarchies"),
+                                        ("⌥⌘1..9", "Jump to sidebar hierarchy"),
+                                        ("⇧⌘S", "Move panel (+ children) to sidebar"),
+                                        ("⇧⌘M", "Move panel (+ children) to main"),
+                                        ("⇧⌘E", "Extract panel (+ children) to new locus"),
                                     ],
                                     theme,
                                 ))
@@ -936,10 +937,10 @@ where
                                         ("⇧↑ / ⇧↓", "Range select / shrink back"),
                                         ("Esc / ⌘D", "Deselect all marks"),
                                         ("⌘A / ⇧⌘A", "Toggle mark all / clear marks"),
-                                        ("Enter", "Open focused / edit text"),
-                                        ("⌘Z / ⌘⇧Z", "Panel-local undo / redo"),
-                                        ("⌘I / ⌘⇧I", "Copy / inspect Panel Context"),
-                                        ("⌘⇧L", "Open Effects system panel"),
+                                        ("⏎", "Open focused / edit text"),
+                                        ("⌘Z / ⇧⌘Z", "Panel-local undo / redo"),
+                                        ("⌘I / ⇧⌘I", "Copy / inspect Panel Context"),
+                                        ("⇧⌘L", "Open Effects system panel"),
                                         ("? / ⌘/", "Toggle this Help modal"),
                                     ],
                                     theme,
@@ -1191,8 +1192,9 @@ fn help_section(title: &'static str, rows: &[(&'static str, &'static str)], them
                         .bg(theme.keycap_bg)
                         .border_1()
                         .border_color(theme.keycap_border)
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.0))
+                        .font_family(FONT_KEYCAP)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.ink)
                         .child(*keys),
                 )
@@ -1347,8 +1349,8 @@ where
                             } else {
                                 theme.keycap_bg
                             })
-                            .font_family(FONT_MONO)
-                            .text_size(px(9.5))
+                            .font_family(FONT_KEYCAP)
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_sel {
                                 theme.ink_inverse
@@ -1471,8 +1473,8 @@ where
                             .flex_row()
                             .items_center()
                             .justify_center()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
+                            .font_family(FONT_KEYCAP)
+                            .text_size(px(10.5))
                             .text_color(theme.ink_muted)
                             .child("Release ⌃ to switch · Tab / ` / ⇧Tab · H / L · 1–9 · Esc cancel"),
                     ),

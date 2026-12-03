@@ -374,5 +374,47 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         report.push("PASS effects_system_panel_and_actionable_global_alerts".into());
     }
 
+    // 7. Directional Mail archive auto-advance (both downward & upward, from Inbox & Preview Thread!)
+    {
+        let mut h = HeadlessSession::new(1440.0);
+        let inbox_id = h.state.focused_panel_id().ok_or("Missing inbox")?;
+        // Initial threads order: thr-101, thr-102, thr-103, thr-104, ...
+        // Move DOWN to thr-102 -> Preview opens thr-102, last_move_dir = +1
+        h.state.move_focused_selection(1, false);
+        let prev1 = h.state.preview_panel_id().ok_or("Expected preview on thr-102")?;
+        if h.state.panels[&prev1].key.arg != "thr-102" {
+            return Err("Expected preview to be thr-102".into());
+        }
+        // Archive from Preview (`Shift+E` -> `thread.archive`) -> advances DOWN to thr-103!
+        h.state.run_panel_action(prev1, "thread.archive");
+        let prev2 = h.state.preview_panel_id().ok_or("Expected preview after downward archive")?;
+        if h.state.panels[&prev2].key.arg != "thr-103" {
+            return Err(format!(
+                "Expected downward archive to advance preview to thr-103, got {}",
+                h.state.panels[&prev2].key.arg
+            ));
+        }
+
+        // Move DOWN to thr-104, then move UP back to thr-103 -> last_move_dir = -1!
+        h.state.move_focused_selection(1, false);
+        h.state.move_focused_selection(-1, false);
+        // Archive from Inbox (`e` -> `inbox.batch_archive`) -> advances UP to thr-101!
+        h.state.run_panel_action(inbox_id, "inbox.batch_archive");
+        let prev3 = h.state.preview_panel_id().ok_or("Expected preview after upward archive")?;
+        if h.state.panels[&prev3].key.arg != "thr-101" {
+            return Err(format!(
+                "Expected upward archive to advance preview to thr-101, got {}",
+                h.state.panels[&prev3].key.arg
+            ));
+        }
+
+        // Verify macOS menu bar context helper reports root app + focused panel name cleanly
+        let (root_app, focused_name) = h.state.active_menu_bar_context();
+        if root_app != "Mail" || focused_name != "inbox" {
+            return Err(format!("Unexpected menu bar context: ({}, {})", root_app, focused_name));
+        }
+        report.push("PASS directional_mail_archive_and_menu_bar_context".into());
+    }
+
     Ok(report)
 }

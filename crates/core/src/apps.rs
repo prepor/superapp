@@ -812,6 +812,20 @@ impl ActionOutcome {
             emitted: Vec::new(),
         }
     }
+
+    pub fn advance_preview(next_target: Option<NavTarget>) -> Self {
+        Self {
+            effect_action: ActionEffect::AdvancePreview(next_target),
+            emitted: Vec::new(),
+        }
+    }
+
+    pub fn item_removed(key: impl Into<String>) -> Self {
+        Self {
+            effect_action: ActionEffect::ItemRemoved { key: key.into() },
+            emitted: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -819,6 +833,10 @@ pub enum ActionEffect {
     None,
     Notify(String, Tone),
     OpenChild { target: NavTarget, preview: bool },
+    /// List panel archived/deleted row(s): advance any open child preview to `Option<NavTarget>`.
+    AdvancePreview(Option<NavTarget>),
+    /// Child panel archived/deleted its own item: advance parent list & preview/focused child in `last_move_dir`.
+    ItemRemoved { key: String },
     CloseSelf,
     RetryEffect(u64),
     RetryAllFailedEffects,
@@ -1599,16 +1617,17 @@ impl PanelInstance {
                                 archived_ids.push(t.id.clone());
                             }
                         }
-                        if let Some(ls) = self.list_state_mut() {
-                            for k in &targets {
-                                ls.marks.remove(k);
-                            }
+                        let next_target = self
+                            .list_state_mut()
+                            .and_then(|ls| ls.advance_past_removed(&archived_ids, &rows, &tags));
+                        if archived_ids.is_empty() {
+                            ActionOutcome::none()
+                        } else {
+                            ActionOutcome::advance_preview(next_target)
+                                .with_effect(Effect::ArchiveThreads {
+                                    thread_ids: archived_ids,
+                                })
                         }
-                        let n = archived_ids.len();
-                        ActionOutcome::notify(format!("Archived {} thread(s)", n), Tone::Alert)
-                            .with_effect(Effect::ArchiveThreads {
-                                thread_ids: archived_ids,
-                            })
                     }
                     "inbox.batch_read" => {
                         if let Some(ls) = self.list_state_mut() {
@@ -1672,16 +1691,13 @@ impl PanelInstance {
                                 removed.push(f.path.clone());
                             }
                         }
-                        if let Some(ls) = self.list_state_mut() {
-                            for k in &targets {
-                                ls.marks.remove(k);
-                            }
-                        }
+                        let next_target = self
+                            .list_state_mut()
+                            .and_then(|ls| ls.advance_past_removed(&removed, &rows, &tags));
                         if removed.is_empty() {
                             ActionOutcome::notify("Select files to remove", Tone::Alert)
                         } else {
-                            let n = removed.len();
-                            ActionOutcome::notify(format!("Removed {} file(s)", n), Tone::Alert)
+                            ActionOutcome::advance_preview(next_target)
                                 .with_effect(Effect::DeleteFiles { paths: removed })
                         }
                     }
@@ -1771,7 +1787,7 @@ impl PanelInstance {
                         if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
                             t.archived = true;
                             t.unread = false;
-                            ActionOutcome::notify(format!("Archived \"{}\"", t.subject), Tone::Alert)
+                            ActionOutcome::item_removed(tid.clone())
                                 .with_effect(Effect::ArchiveThreads {
                                     thread_ids: vec![tid],
                                 })
@@ -2030,7 +2046,7 @@ impl PanelInstance {
                 }
 
                 let mut actions = vec![
-                    PanelAction::new("list.open", "Open").shortcut("↵").tone(Tone::Strong),
+                    PanelAction::new("list.open", "Open").shortcut("⏎").tone(Tone::Strong),
                     PanelAction::new("list.filter", "Filter").shortcut("/"),
                     PanelAction::new("inbox.compose", "Compose").shortcut("c"),
                 ];
@@ -2093,7 +2109,7 @@ impl PanelInstance {
                 let dir_name = dir_path.rsplit('/').next().unwrap_or("files");
 
                 let mut actions = vec![
-                    PanelAction::new("list.open", "Open").shortcut("↵").tone(Tone::Strong),
+                    PanelAction::new("list.open", "Open").shortcut("⏎").tone(Tone::Strong),
                     PanelAction::new("list.filter", "Filter").shortcut("/"),
                 ];
                 if marks > 0 {
@@ -2272,7 +2288,9 @@ impl PanelInstance {
                         PanelAction::new("thread.toggle_read", if t.unread { "Read" } else { "Unread" })
                             .shortcut("m")
                             .preview_shortcut("⇧M"),
-                        PanelAction::new("thread.contact", "Sender").shortcut("p"),
+                        PanelAction::new("thread.contact", "Sender")
+                            .shortcut("p")
+                            .preview_shortcut("⇧P"),
                         PanelAction::new("thread.archive", "Archive")
                             .shortcut("e")
                             .preview_shortcut("⇧E")
@@ -2340,7 +2358,7 @@ impl PanelInstance {
                     ]),
                     actions: vec![
                         PanelAction::new("draft.send", if *sent { "Sent" } else { "Send" })
-                            .shortcut("⌘↵")
+                            .shortcut("⌘⏎")
                             .tone(Tone::Strong)
                             .enabled(!*sent),
                         PanelAction::new("draft.append_bullet", "Append")
@@ -2368,7 +2386,7 @@ impl PanelInstance {
                 let marks = vm.marked_count;
 
                 let mut actions = vec![
-                    PanelAction::new("list.open", "Open").shortcut("↵").tone(Tone::Strong),
+                    PanelAction::new("list.open", "Open").shortcut("⏎").tone(Tone::Strong),
                     PanelAction::new("list.filter", "Filter").shortcut("/"),
                 ];
                 if marks > 0 {
@@ -2416,9 +2434,18 @@ impl PanelInstance {
                 let Some(c) = store.contacts.iter().find(|c| c.id == *contact_id) else {
                     return empty_panel_view(self, "Unknown contact");
                 };
-                let mut actions = vec![PanelAction::new("contact.compose", "Mail").shortcut("c").tone(Tone::Strong)];
+                let mut actions = vec![
+                    PanelAction::new("contact.compose", "Mail")
+                        .shortcut("c")
+                        .preview_shortcut("⇧C")
+                        .tone(Tone::Strong),
+                ];
                 if c.primary_thread_id.is_some() {
-                    actions.push(PanelAction::new("contact.open_thread", "Thread").shortcut("t"));
+                    actions.push(
+                        PanelAction::new("contact.open_thread", "Thread")
+                            .shortcut("t")
+                            .preview_shortcut("⇧T"),
+                    );
                 }
                 PanelView {
                     id: self.id,
@@ -2490,7 +2517,7 @@ impl PanelInstance {
                         Brick::ListView(vm),
                     ]),
                     actions: vec![
-                        PanelAction::new("list.open", "Open").shortcut("↵").tone(Tone::Strong),
+                        PanelAction::new("list.open", "Open").shortcut("⏎").tone(Tone::Strong),
                         PanelAction::new("list.filter", "Filter").shortcut("/"),
                     ],
                     sql_queries: vec![SqlQuery {
@@ -2551,7 +2578,9 @@ impl PanelInstance {
                             .tone(if dirty { Tone::Strong } else { Tone::Neutral })
                             .enabled(dirty),
                         PanelAction::new("note.append_thought", "Append").shortcut("a"),
-                        PanelAction::new("note.backlinks", "Backlinks").shortcut("b"),
+                        PanelAction::new("note.backlinks", "Backlinks")
+                            .shortcut("b")
+                            .preview_shortcut("⇧B"),
                         PanelAction::new("note.undo", "Undo")
                             .shortcut("⌘Z")
                             .enabled(body.can_undo()),
@@ -2591,7 +2620,7 @@ impl PanelInstance {
                         },
                         Brick::ListView(vm),
                     ]),
-                    actions: vec![PanelAction::new("list.open", "Open").shortcut("↵").tone(Tone::Strong)],
+                    actions: vec![PanelAction::new("list.open", "Open").shortcut("⏎").tone(Tone::Strong)],
                     sql_queries: vec![SqlQuery {
                         name: "load_backlinks".into(),
                         sql: format!("SELECT source_key, title FROM links WHERE target_id = '{}';", note_id),
@@ -2625,7 +2654,7 @@ impl PanelInstance {
                         Brick::ListView(vm),
                     ]),
                     actions: vec![
-                        PanelAction::new("list.open", "Open").shortcut("↵").tone(Tone::Strong),
+                        PanelAction::new("list.open", "Open").shortcut("⏎").tone(Tone::Strong),
                         PanelAction::new("list.filter", "Filter").shortcut("/"),
                     ],
                     sql_queries: vec![SqlQuery {
@@ -2736,7 +2765,7 @@ impl PanelInstance {
                         Brick::ListView(vm),
                     ]),
                     actions: vec![
-                        PanelAction::new("list.open", "Query").shortcut("↵").tone(Tone::Strong),
+                        PanelAction::new("list.open", "Query").shortcut("⏎").tone(Tone::Strong),
                         PanelAction::new("list.filter", "Filter").shortcut("/"),
                     ],
                     sql_queries: vec![SqlQuery {
@@ -2780,7 +2809,7 @@ impl PanelInstance {
                         Brick::ListView(vm),
                     ]),
                     actions: vec![
-                        PanelAction::new("list.open", "Inspect").shortcut("↵").tone(Tone::Strong),
+                        PanelAction::new("list.open", "Inspect").shortcut("⏎").tone(Tone::Strong),
                         PanelAction::new("list.filter", "Filter").shortcut("/"),
                         PanelAction::new("width.narrow", "Narrower").shortcut("-"),
                         PanelAction::new("width.widen", "Wider").shortcut("+"),
@@ -2870,7 +2899,7 @@ impl PanelInstance {
                         Brick::ListView(vm),
                     ]),
                     actions: vec![
-                        PanelAction::new("list.open", "Open").shortcut("↵").tone(Tone::Strong),
+                        PanelAction::new("list.open", "Open").shortcut("⏎").tone(Tone::Strong),
                         PanelAction::new("list.filter", "Filter").shortcut("/"),
                     ],
                     sql_queries: vec![SqlQuery {
@@ -2914,6 +2943,7 @@ impl PanelInstance {
                     actions: vec![
                         PanelAction::new("agent.ask_followup", "Run Audit")
                             .shortcut("r")
+                            .preview_shortcut("⇧R")
                             .tone(Tone::Strong),
                     ],
                     sql_queries: vec![SqlQuery {
@@ -2945,7 +2975,7 @@ impl PanelInstance {
                 }
 
                 let mut actions = vec![
-                    PanelAction::new("list.open", "Inspect").shortcut("↵").tone(Tone::Strong),
+                    PanelAction::new("list.open", "Inspect").shortcut("⏎").tone(Tone::Strong),
                     PanelAction::new("list.filter", "Filter").shortcut("/"),
                 ];
                 if failed > 0 {
