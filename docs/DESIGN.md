@@ -52,7 +52,7 @@ Violating any of these breaks the core product identity:
 ```
                          ┌──────────────────────────────────────────┐
                          │        crates/core (pure Rust)           │
-                         │  AppState · 6 Bricks · ListView Engine   │
+                         │ ShellState · 6 Bricks · ListView Engine  │
                          │  Locus · Hierarchy · Spring · Effects    │
                          └──────────────┬──────────────┬────────────┘
                                         │              │ (feature = "serde")
@@ -79,7 +79,7 @@ Violating any of these breaks the core product identity:
 | `hierarchy.rs` | Linear panel chain (`Parent → Child → Grandchild`, max 1 child per panel), focus/preview indices, subtree detach/close (`close_panel` returns `(detached_ids, survives)`). |
 | `locus.rs` | Anonymous numbered spatial workspace (`LocusId`): one `main: Hierarchy` + `sidebar: Vec<Hierarchy>` with `active_sidebar`, `sidebar_open`, `focus_region`. |
 | `layout.rs` | Desktop 12-unit horizontal strip solver (`4..=12` units, camera clamping) + `FoldPosture` (`CoverSingle4u` / `InnerDual4u`) & `compute_fold_stage_layout`. |
-| `state.rs` | Central `AppState` state machine: panel open/preview/focus/close, `relocate_panel`, `cleanup_locus_after_detach`, `locus_mru` (`Ctrl+Tab` / recent switch), Overview, Launcher, Filter focus/blur (`blur_all_list_filters`, `blur_list_filter`), Global Alerts, Nav History, seeded demo stores. |
+| `state.rs` | Central `ShellState` state machine: panel open/preview/focus/close, `relocate_panel`, `cleanup_locus_after_detach`, `locus_mru` (`Ctrl+Tab` / recent switch), Overview, Launcher, Filter focus/blur (`blur_all_list_filters`, `blur_list_filter`), Global Alerts, Nav History, seeded demo stores. |
 | `apps.rs` | Seeded personal apps & stores built purely from the 6 bricks: Mail (Inbox/Threads/Drafts), Files, Contacts, Notes (live Editor + backlinks), Roadmap/Checklist, SQL Tables/Queries, Agents, Effects Log (`system.effects`). |
 | `effects.rs` | Isolated side-effect ledger (`EffectLog`, `EffectRecord`, `EffectKind`: `CopyToClipboard`, `SendMail`, `SaveNote`, `ArchiveThreads`, `DeleteFiles`, retry/inspect). |
 | `history.rs` | Dedicated Navigational History (`NavHistory`, `NavEventKind`), independent from local panel undo. |
@@ -104,11 +104,11 @@ Violating any of these breaks the core product identity:
 ### Android Galaxy Fold 8 (`crates/android-jni/` & `android/`)
 | File | Responsibility |
 |---|---|
-| `crates/android-jni/src/lib.rs` | Builds `libsuperapp_android.so` (`arm64-v8a`, ~1.5 MB release). Holds global `Mutex<AppState>`, exposes `CoreBridge.nativeInit()` and `CoreBridge.nativeDispatch(cmdJson)` returning JSON `AppSnapshot` + drained `CopyToClipboard` text. |
+| `crates/android-jni/src/lib.rs` | Builds `libsuperapp_android.so` (`arm64-v8a`, ~1.5 MB release). Holds global `Mutex<BridgeRuntime>` (`ShellState`), exposes `CoreBridge.nativeInit()` and `CoreBridge.nativeDispatch(cmdJson)` returning JSON `AppSnapshot` (including all active-Locus sidebar hierarchy panels for live vertical paging) + drained `CopyToClipboard` text. |
 | `android/.../CoreBridge.kt` | JNI bindings, `@Serializable` DTOs (`AppSnapshot`, `LocusDto`, `PanelViewDto`, `BrickDto`, `FooterDto`), and `CoreStore` (`MutableState<AppSnapshot>`) + clipboard bridge. |
 | `android/.../FoldPosture.kt` | `androidx.window:window:1.5.0` `WindowInfoTracker.windowLayoutInfo` collector -> `FoldGeometry` (`CoverSingle4u` vs `InnerDual4u`, `hingeWidthDp`, `isTableTop`). Threshold: Inner when `widthDp >= 600.dp` or `FoldingFeature` is present. |
 | `android/.../MainActivity.kt` | Edge-to-edge host, predictive `BackHandler` priority chain, `overviewT` spring (`DampingRatioNoBouncy`, `stiffness = 380f`), wires `UnifiedContinuousWorkspace`, `MruQuickSwitcherSheet`, `OverlayHost`, `BottomActionBar`. |
-| `android/.../WorkspaceStage.kt` | `LocusLiveStage`: `CoverLocusStage` (`HorizontalPager` + full-width right-to-left Sidebar sheet), `InnerLocusStage` (`2 × 4u` straddling hinge + native 1:1 `Modifier.horizontalScroll` + right-to-left Sidebar push), `LiveSidebarContent` (vertical hierarchy dots + slim depth bar), `MainChainDots` (live 120Hz scroll-tracked & spring-animated monochrome dots). |
+| `android/.../WorkspaceStage.kt` | `LocusLiveStage`: `CoverLocusStage` (`HorizontalPager` + full-width right-to-left Sidebar sheet), `InnerLocusStage` (`2 × 4u` straddling hinge + native 1:1 `Modifier.horizontalScroll` + right-to-left Sidebar push), `LiveSidebarContent` (live `VerticalPager(userScrollEnabled = false)` driven 1:1 exclusively by the flush right-edge `28dp` vertical dots rail + slim depth bar), `MainChainDots` (live 120Hz scroll-tracked & spring-animated monochrome dots). |
 | `android/.../OverviewAndSwitcher.kt` | `UnifiedContinuousWorkspace`: single-frame unified pixel-locked GPU zoom-out/zoom-in Overview, `OverviewLocusTitlePill`, 1-tap tile `×` close, direct 120Hz hold-and-drag (`detectDragGesturesAfterLongPress`, `12dp` activation slop, Main / right-edge `sb` / `+ New Locus` / bottom Vermilion `× Close` drop zones), and `MruQuickSwitcherSheet`. |
 | `android/.../Bricks.kt` | `PanelCard` (with whisper-quiet top-right `×` close button aligned with eyebrow) + all 6 bricks (`HeaderBrick`, `ListViewBrick` with `FocusRequester` + soft keyboard + IME Search + filter tags + long-press mark rail, `MetaBrick`, `TextBrick`, `FeedBrick`, `EditorBrick`). Fast miniature path when `interactive = false` (`rows.take(5)`, `entries.take(3)`). |
 | `android/.../BottomActionBar.kt` | Single-row `56dp` thumb bar: left scrollable action pills (filtering out desktop-only `list.open`, `width.narrow`, `width.widen`), right thumb cluster (Global Alerts badge, Sidebar dots pill, `1/N` Overview pill with `0ms` tap / long-press MRU / swipe-up recent ping-pong / swipe left-right sibling Loci, `+` Launcher / long-press System & Help). |
@@ -139,12 +139,12 @@ Violating any of these breaks the core product identity:
 - **Main Stage** holds **one linear hierarchy** (`Parent → Child → Grandchild`). Opening a child from a middle panel replaces downstream children; each panel has at most 1 parent and 1 child.
 - **Right Sidebar** holds `Vec<Hierarchy>` with **one active hierarchy rendered live** (`4/12` width on Desktop, `4u` on Fold 8):
   - Children inside the Sidebar open **in-place** (depth bar `‹ parent` · depth dots · `child ›`), never horizontally scrolling.
-  - Vertical monochrome dots on the right edge switch between Sidebar hierarchies (`Cmd+Alt+↑/↓`, `Cmd+Alt+1..9` on Desktop; tap dots on Android).
+  - Vertical monochrome dots flush on the right edge switch between Sidebar hierarchies (`Cmd+Alt+↑/↓`, `Cmd+Alt+1..9` on Desktop; tap OR drag vertically along the `28dp` right-edge dots rail on Fold 8 to 1:1 vertically scroll live Sidebar hierarchies without conflicting with inner panel scrolling).
   - When closed and non-empty, a quiet right-edge handle (`‹` + dots) hugs the right edge and opens the Sidebar on click/tap.
   - On Fold 8 Cover (`1 × 4u`), opening Sidebar slides a full-width sheet right-to-left and auto-focuses Sidebar. On Fold 8 Inner (`2 × 4u`), Sidebar pushes Main right-to-left into `4u Main | 4u Sidebar`.
 
 ### Panel Closing & Cleanup Rules
-- `AppState::close_panel(panel_id)` detaches `panel_id` **and its downstream children** in that hierarchy:
+- `ShellState::close_panel(panel_id)` detaches `panel_id` **and its downstream children** in that hierarchy:
   - If the panel was in Main and Main empties while Sidebar is non-empty -> Sidebar auto-opens and takes focus (`cleanup_locus_after_detach`).
   - If the entire Locus becomes empty and `loci.len() > 1` -> the Locus is removed cleanly and `active_locus` + `locus_mru` are adjusted.
   - If it was the last Locus -> root `mail.inbox` respawns so the workspace is never empty.
@@ -166,7 +166,7 @@ Violating any of these breaks the core product identity:
   - Holding any panel inside a tile (`detectDragGesturesAfterLongPress` + `12dp` activation slop so hold-without-moving cancels cleanly) lifts a floating card above your finger and reveals live drop zones: **Main** (left 68%), right-edge **Sidebar `sb`** strip (right 32%, works even if Sidebar is closed), **`+ New Locus`**, and bottom-center **Vermilion `× Close`**.
 
 ### Instant Recent Locus Switching (`Ctrl+Tab` / Mobile MRU)
-- `AppState::locus_mru` tracks most-recently-used `LocusId`s.
+- `ShellState::locus_mru` tracks most-recently-used `LocusId`s.
 - **macOS**: Single `Ctrl+Tab` (quick tap & release) instantly switches to the previous Locus with zero modal flash. Holding `Ctrl` and tapping `Tab` opens the MRU typographic strip with live Locus preview; navigate via `Tab`/`Shift+Tab`, `` ` ``/`~`, `H`/`L`, `A`/`D`, `1`–`9`, or mouse hover, and release `Ctrl` to commit. (Note: macOS Mission Control hotkeys 79–82 intercept `Ctrl+←/→` at the OS level, which is why `` ` ``/`H`/`L`/`A`/`D`/`1`–`9` & hover exist.)
 - **Android Fold 8**:
   - Tap `1/N`: opens Overview at `0ms` (**never add `onDoubleClick`** — Android adds a 300ms double-tap delay!).

@@ -452,7 +452,7 @@ private fun SystemHelpSheet(
                     "Multi-select" to "Long-press any row (3dp ink rail, no checkboxes); tap rows to toggle",
                     "Quick Locus" to "Swipe up on 1/3 for instant recent Locus; swipe right dock for siblings",
                     "MRU Preview" to "Long-press 1/3 for live-preview Locus switcher (Ctrl+Tab twin)",
-                    "Sidebar" to "Tap right-edge ‹ pill or bottom sidebar chip; tap vertical dots to switch chains",
+                    "Sidebar" to "Tap right-edge ‹ pill or bottom sidebar chip; tap or scroll vertically along right dots rail",
                     "Close Panel" to "Tap quiet × in any panel's top-right corner, or × / drag to bottom Close in Overview",
                     "Overview" to "Tap 1/3 for live zoom grid; hold & drag any panel to Main, sb, + New Locus, or × Close",
                 )

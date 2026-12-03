@@ -75,6 +75,10 @@ data class SidebarTabDto(
     val label: String,
     val depth: Int,
     val isActive: Boolean,
+    val activePanelId: Long = 0L,
+    val depthIndex: Int = 0,
+    val leftParentTitle: String? = null,
+    val rightChildTitle: String? = null,
 )
 
 @Serializable

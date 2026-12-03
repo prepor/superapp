@@ -90,6 +90,10 @@ pub struct SidebarTabDto {
     pub label: String,
     pub depth: usize,
     pub is_active: bool,
+    pub active_panel_id: u64,
+    pub depth_index: usize,
+    pub left_parent_title: Option<String>,
+    pub right_child_title: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -713,7 +717,7 @@ fn convert_panel(v: PanelView) -> PanelViewDto {
     }
 }
 
-fn convert_sidebar_info(s: SidebarViewInfo) -> SidebarViewInfoDto {
+fn convert_sidebar_info(state: &ShellState, locus_idx: usize, s: SidebarViewInfo) -> SidebarViewInfoDto {
     let (left_parent_id, left_parent_title) = match s.left_parent {
         Some((pid, t)) => (Some(pid.0), Some(t)),
         None => (None, None),
@@ -722,6 +726,7 @@ fn convert_sidebar_info(s: SidebarViewInfo) -> SidebarViewInfoDto {
         Some((pid, t)) => (Some(pid.0), Some(t)),
         None => (None, None),
     };
+    let sidebar_hierarchies = state.loci.get(locus_idx).map(|l| l.sidebar.as_slice()).unwrap_or(&[]);
     SidebarViewInfoDto {
         active_panel: s.active_panel.0,
         active_hierarchy_id: s.active_hierarchy_id.0,
@@ -735,12 +740,28 @@ fn convert_sidebar_info(s: SidebarViewInfo) -> SidebarViewInfoDto {
         tabs: s
             .tabs
             .into_iter()
-            .map(|t: SidebarHierarchyTab| SidebarTabDto {
-                id: t.id.0,
-                index: t.index,
-                label: t.label,
-                depth: t.depth,
-                is_active: t.is_active,
+            .map(|t: SidebarHierarchyTab| {
+                let sh = sidebar_hierarchies.get(t.index);
+                let active_pid = sh.and_then(|h| h.focused_panel());
+                let lp_title = sh
+                    .zip(active_pid)
+                    .and_then(|(h, pid)| h.parent_of(pid))
+                    .map(|pid| state.panel_title(pid));
+                let rc_title = sh
+                    .zip(active_pid)
+                    .and_then(|(h, pid)| h.child_of(pid))
+                    .map(|(cid, _)| state.panel_title(cid));
+                SidebarTabDto {
+                    id: t.id.0,
+                    index: t.index,
+                    label: t.label,
+                    depth: t.depth,
+                    is_active: t.is_active,
+                    active_panel_id: active_pid.map(|p| p.0).unwrap_or(s.active_panel.0),
+                    depth_index: sh.map(|h| h.focused_index).unwrap_or(0),
+                    left_parent_title: lp_title,
+                    right_child_title: rc_title,
+                }
             })
             .collect(),
     }
@@ -842,13 +863,25 @@ fn build_snapshot(rt: &mut BridgeRuntime) -> AppSnapshot {
         }
         // Always expose sidebar active panel (force_open = true) so Cover/Inner slide-in
         // animations and Overview thumbnails render live panels immediately with zero blank frames.
+        // For the active Locus, also expose every sidebar hierarchy's active panel so vertical
+        // paging along the right dots rail scrolls live panels at 120Hz with zero blank frames!
         let sb_info = state
             .sidebar_view_info_for_locus(idx, true)
             .map(|info| {
                 if let Some(view) = state.panel_view(info.active_panel) {
                     panels.insert(info.active_panel.0.to_string(), convert_panel(view));
                 }
-                convert_sidebar_info(info)
+                if idx == state.active_locus {
+                    for sh in &locus.sidebar {
+                        if let Some(pid) = sh.focused_panel()
+                            && !panels.contains_key(&pid.0.to_string())
+                            && let Some(view) = state.panel_view(pid)
+                        {
+                            panels.insert(pid.0.to_string(), convert_panel(view));
+                        }
+                    }
+                }
+                convert_sidebar_info(state, idx, info)
             });
 
         let main_preview_index = if locus.main.preview_active

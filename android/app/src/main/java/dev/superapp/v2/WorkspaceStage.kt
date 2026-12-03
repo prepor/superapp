@@ -6,7 +6,10 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -32,6 +36,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -43,9 +49,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -284,6 +292,7 @@ private fun CoverLocusStage(
                     )
             )
 
+            val hasMultiSidebar = sbInfo.tabs.size > 1
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -291,9 +300,15 @@ private fun CoverLocusStage(
                         translationX = (1f - sidebarProgress) * fullWidthPx
                     }
                     .background(SuperappColors.Canvas)
-                    .padding(horizontal = pad, vertical = pad),
+                    .padding(
+                        start = pad,
+                        top = pad,
+                        bottom = pad,
+                        end = if (hasMultiSidebar) 0.dp else pad,
+                    ),
             ) {
                 LiveSidebarContent(
+                    locusId = locus.id,
                     snapshot = snapshot,
                     sbInfo = sbInfo,
                     isCoverMode = true,
@@ -628,14 +643,16 @@ private fun InnerLocusStage(
         if (sbInfo != null && sidebarProgress > 0.005f) {
             val openX = pad + slotW + hingeGap
             val slideOffsetDp = (totalW - openX) * (1f - sidebarProgress)
+            val hasMultiSidebar = sbInfo.tabs.size > 1
 
             Box(
                 modifier = Modifier
                     .offset { IntOffset((openX + slideOffsetDp).roundToPx(), pad.roundToPx()) }
-                    .width(slotW)
+                    .width(slotW + if (hasMultiSidebar) pad else 0.dp)
                     .height((totalH - pad * 2).coerceAtLeast(100.dp)),
             ) {
                 LiveSidebarContent(
+                    locusId = locus.id,
                     snapshot = snapshot,
                     sbInfo = sbInfo,
                     isCoverMode = false,
@@ -654,6 +671,7 @@ private fun InnerLocusStage(
 
 @Composable
 private fun LiveSidebarContent(
+    locusId: Long,
     snapshot: AppSnapshot,
     sbInfo: SidebarViewInfoDto,
     isCoverMode: Boolean,
@@ -664,186 +682,208 @@ private fun LiveSidebarContent(
     val activePanel = snapshot.panel(sbInfo.activePanel)
     val focusManager = if (interactive) LocalFocusManager.current else null
     val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
+    val haptics = if (interactive) LocalHapticFeedback.current else null
+    val activeTabIdx = sbInfo.tabs.indexOfFirst { it.isActive }.coerceIn(0, (sbInfo.tabs.size - 1).coerceAtLeast(0))
 
-    Row(
-        modifier = Modifier.fillMaxSize(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            // Slim monochrome top bar ONLY when depth > 1 OR on Cover sheet (for easy 1-tap close)
-            if (sbInfo.depthLen > 1 || isCoverMode) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (sbInfo.leftParentTitle != null) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(SuperappColors.Surface)
-                                .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
-                                .then(
-                                    if (interactive) {
-                                        Modifier.clickable {
-                                            focusManager?.clearFocus()
-                                            keyboardController?.hide()
-                                            store.sidebarBack()
-                                        }
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "‹ ${sbInfo.leftParentTitle}",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = SuperappColors.Ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    } else if (isCoverMode && onCloseCoverSidebar != null) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(SuperappColors.Surface)
-                                .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
-                                .then(if (interactive) Modifier.clickable { onCloseCoverSidebar() } else Modifier)
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "‹ Main",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = SuperappColors.Ink,
-                            )
-                        }
-                    } else {
-                        Spacer(modifier = Modifier.width(1.dp))
-                    }
+    if (interactive && sbInfo.tabs.size > 1) {
+        key(locusId) {
+            val sbPagerState = rememberPagerState(
+                initialPage = activeTabIdx,
+                pageCount = { sbInfo.tabs.size },
+            )
+            val scope = rememberCoroutineScope()
+            var isRailDragging by remember { mutableStateOf(false) }
+            var lastDetentPage by remember { mutableIntStateOf(activeTabIdx) }
+            val latestActiveTabIdx by rememberUpdatedState(activeTabIdx)
+            val latestTabCount by rememberUpdatedState(sbInfo.tabs.size)
 
-                    // Depth dots
-                    if (sbInfo.depthLen > 1) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            for (d in 0 until sbInfo.depthLen) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(if (d == sbInfo.depthIndex) 7.dp else 5.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (d == sbInfo.depthIndex) SuperappColors.Ink else SuperappColors.BorderPreview
-                                        )
-                                )
-                            }
-                        }
-                    }
-
-                    if (sbInfo.rightChildTitle != null) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(SuperappColors.Surface)
-                                .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
-                                .then(
-                                    if (interactive) {
-                                        Modifier.clickable {
-                                            focusManager?.clearFocus()
-                                            keyboardController?.hide()
-                                            store.sidebarForward()
-                                        }
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "${sbInfo.rightChildTitle} ›",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = SuperappColors.Ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    } else {
-                        val activeTab = sbInfo.tabs.firstOrNull { it.isActive }
-                        if (activeTab != null && sbInfo.tabs.size > 1) {
-                            Text(
-                                text = "${activeTab.index + 1}/${sbInfo.tabs.size} · ${activeTab.label}",
-                                fontFamily = SuperappColors.Mono,
-                                fontSize = 10.5.sp,
-                                color = SuperappColors.InkMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        } else {
-                            Spacer(modifier = Modifier.width(1.dp))
-                        }
+            LaunchedEffect(activeTabIdx, sbInfo.tabs.size) {
+                if (!isRailDragging && activeTabIdx < sbInfo.tabs.size) {
+                    val off = kotlin.math.abs(sbPagerState.currentPageOffsetFraction)
+                    if (sbPagerState.currentPage != activeTabIdx || off > 0.005f) {
+                        sbPagerState.animateScrollToPage(
+                            page = activeTabIdx,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = 460f,
+                            ),
+                        )
                     }
                 }
             }
 
-            if (activePanel != null) {
-                PanelCard(
-                    panel = activePanel,
-                    isFocused = sbInfo.isFocused,
-                    isPreview = false,
-                    isCoverMode = isCoverMode,
-                    inSidebar = true,
-                    interactive = interactive,
-                    store = store,
-                    onActivatePanel = { store.focusSidebarRegion() },
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-            }
-        }
+            val liveVerticalPos = (sbPagerState.currentPage + sbPagerState.currentPageOffsetFraction)
+                .coerceIn(0f, (sbInfo.tabs.size - 1).coerceAtLeast(0).toFloat())
 
-        // Vertical monochrome dots on the right side for switching multiple sidebar hierarchies!
-        if (sbInfo.tabs.size > 1) {
-            Column(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .width(20.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
-                horizontalAlignment = Alignment.CenterHorizontally,
+            val railDraggableState = rememberDraggableState { delta ->
+                sbPagerState.dispatchRawDelta(-delta)
+                val approx = (sbPagerState.currentPage + sbPagerState.currentPageOffsetFraction)
+                    .roundToInt()
+                    .coerceIn(0, (latestTabCount - 1).coerceAtLeast(0))
+                if (approx != lastDetentPage) {
+                    lastDetentPage = approx
+                    haptics?.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                for (tab in sbInfo.tabs) {
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .then(
-                                if (interactive) {
-                                    Modifier.clickable {
+                // Live VerticalPager across Sidebar hierarchies (scroll disabled on card so panel
+                // content scrolls normally; driven 1:1 ONLY by the right-edge vertical dots rail!)
+                VerticalPager(
+                    state = sbPagerState,
+                    userScrollEnabled = false,
+                    pageSpacing = 10.dp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) { pageIdx ->
+                    val tab = sbInfo.tabs.getOrNull(pageIdx)
+                    val pid = tab?.activePanelId?.takeIf { it != 0L }
+                        ?: if (pageIdx == activeTabIdx) sbInfo.activePanel else 0L
+                    val pagePanel = if (pid != 0L) snapshot.panel(pid) else null
+                    val isCurrent = pageIdx == activeTabIdx
+
+                    SidebarHierarchyPage(
+                        panel = pagePanel,
+                        isFocused = sbInfo.isFocused && isCurrent,
+                        depthIndex = tab?.depthIndex ?: sbInfo.depthIndex,
+                        depthLen = tab?.depth ?: sbInfo.depthLen,
+                        leftParentTitle = tab?.leftParentTitle ?: if (isCurrent) sbInfo.leftParentTitle else null,
+                        rightChildTitle = tab?.rightChildTitle ?: if (isCurrent) sbInfo.rightChildTitle else null,
+                        tabIndex = pageIdx,
+                        tabCount = sbInfo.tabs.size,
+                        tabLabel = tab?.label ?: "",
+                        isCoverMode = isCoverMode,
+                        interactive = isCurrent,
+                        store = store,
+                        onCloseCoverSidebar = onCloseCoverSidebar,
+                    )
+                }
+
+                // Flush right-edge vertical dots rail — ONLY surface that vertically scrolls hierarchies!
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(28.dp)
+                        .clip(RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp))
+                        .background(
+                            if (isRailDragging) SuperappColors.Ink.copy(alpha = 0.06f) else Color.Transparent
+                        )
+                        .draggable(
+                            orientation = Orientation.Vertical,
+                            state = railDraggableState,
+                            onDragStarted = {
+                                isRailDragging = true
+                                lastDetentPage = latestActiveTabIdx
+                                focusManager?.clearFocus()
+                                keyboardController?.hide()
+                            },
+                            onDragStopped = { velocity ->
+                                val exactPos = sbPagerState.currentPage + sbPagerState.currentPageOffsetFraction
+                                val targetPage = when {
+                                    velocity < -450f -> kotlin.math.ceil(exactPos.toDouble()).toInt()
+                                    velocity > 450f -> kotlin.math.floor(exactPos.toDouble()).toInt()
+                                    else -> exactPos.roundToInt()
+                                }.coerceIn(0, (latestTabCount - 1).coerceAtLeast(0))
+
+                                if (targetPage != latestActiveTabIdx) {
+                                    isRailDragging = false
+                                    haptics?.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    store.selectSidebarHierarchy(targetPage)
+                                } else {
+                                    scope.launch {
+                                        sbPagerState.animateScrollToPage(
+                                            page = targetPage,
+                                            animationSpec = spring(
+                                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                                stiffness = 460f,
+                                            ),
+                                        )
+                                        isRailDragging = false
+                                    }
+                                }
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        for (tab in sbInfo.tabs) {
+                            val vis = (1f - kotlin.math.abs(tab.index - liveVerticalPos)).coerceIn(0f, 1f)
+                            val dotHeight = 6.dp + 14.dp * vis
+                            val dotWidth = 5.dp + 1.dp * vis
+                            val dotColor = lerp(SuperappColors.BorderPreview, SuperappColors.Ink, vis)
+
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
                                         focusManager?.clearFocus()
                                         keyboardController?.hide()
+                                        haptics?.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         store.selectSidebarHierarchy(tab.index)
-                                    }
-                                } else {
-                                    Modifier
-                                }
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(dotWidth)
+                                        .height(dotHeight)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(dotColor),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Single hierarchy OR non-interactive Overview/MRU miniature -> zero pager overhead
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val activeTab = sbInfo.tabs.getOrNull(activeTabIdx)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            ) {
+                SidebarHierarchyPage(
+                    panel = activePanel,
+                    isFocused = sbInfo.isFocused,
+                    depthIndex = sbInfo.depthIndex,
+                    depthLen = sbInfo.depthLen,
+                    leftParentTitle = sbInfo.leftParentTitle,
+                    rightChildTitle = sbInfo.rightChildTitle,
+                    tabIndex = activeTabIdx,
+                    tabCount = sbInfo.tabs.size,
+                    tabLabel = activeTab?.label ?: "",
+                    isCoverMode = isCoverMode,
+                    interactive = interactive,
+                    store = store,
+                    onCloseCoverSidebar = onCloseCoverSidebar,
+                )
+            }
+
+            if (sbInfo.tabs.size > 1) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    for (tab in sbInfo.tabs) {
                         Box(
                             modifier = Modifier
                                 .width(if (tab.isActive) 6.dp else 5.dp)
@@ -851,11 +891,174 @@ private fun LiveSidebarContent(
                                 .clip(RoundedCornerShape(3.dp))
                                 .background(
                                     if (tab.isActive) SuperappColors.Ink else SuperappColors.BorderPreview
-                                )
+                                ),
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SidebarHierarchyPage(
+    panel: PanelViewDto?,
+    isFocused: Boolean,
+    depthIndex: Int,
+    depthLen: Int,
+    leftParentTitle: String?,
+    rightChildTitle: String?,
+    tabIndex: Int,
+    tabCount: Int,
+    tabLabel: String,
+    isCoverMode: Boolean,
+    interactive: Boolean,
+    store: CoreStore,
+    onCloseCoverSidebar: (() -> Unit)?,
+) {
+    val focusManager = if (interactive) LocalFocusManager.current else null
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // Slim monochrome top bar ONLY when depth > 1 OR on Cover sheet (for easy 1-tap return to Main)
+        if (depthLen > 1 || isCoverMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (leftParentTitle != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(SuperappColors.Surface)
+                            .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
+                            .then(
+                                if (interactive) {
+                                    Modifier.clickable {
+                                        focusManager?.clearFocus()
+                                        keyboardController?.hide()
+                                        store.sidebarBack()
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "‹ $leftParentTitle",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SuperappColors.Ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else if (isCoverMode && onCloseCoverSidebar != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(SuperappColors.Surface)
+                            .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
+                            .then(if (interactive) Modifier.clickable { onCloseCoverSidebar() } else Modifier)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "‹ Main",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SuperappColors.Ink,
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
+                }
+
+                if (depthLen > 1) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        for (d in 0 until depthLen) {
+                            Box(
+                                modifier = Modifier
+                                    .size(if (d == depthIndex) 7.dp else 5.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (d == depthIndex) SuperappColors.Ink else SuperappColors.BorderPreview
+                                    ),
+                            )
+                        }
+                    }
+                }
+
+                if (rightChildTitle != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(SuperappColors.Surface)
+                            .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
+                            .then(
+                                if (interactive) {
+                                    Modifier.clickable {
+                                        focusManager?.clearFocus()
+                                        keyboardController?.hide()
+                                        store.sidebarForward()
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "$rightChildTitle ›",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SuperappColors.Ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else if (tabCount > 1 && tabLabel.isNotEmpty()) {
+                    Text(
+                        text = "${tabIndex + 1}/$tabCount · $tabLabel",
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 10.5.sp,
+                        color = SuperappColors.InkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Spacer(modifier = Modifier.width(1.dp))
+                }
+            }
+        }
+
+        if (panel != null) {
+            PanelCard(
+                panel = panel,
+                isFocused = isFocused,
+                isPreview = false,
+                isCoverMode = isCoverMode,
+                inSidebar = true,
+                interactive = interactive,
+                store = store,
+                onActivatePanel = { store.focusSidebarRegion() },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
         }
     }
 }
