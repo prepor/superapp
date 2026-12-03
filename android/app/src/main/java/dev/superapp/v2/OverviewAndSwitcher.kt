@@ -1,10 +1,10 @@
 package dev.superapp.v2
 
-import androidx.compose.foundation.ExperimentalFoundationApi
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -12,7 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -33,12 +32,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -64,6 +67,25 @@ private data class OverviewGridSpec(
     val originX: Dp,
     val originY: Dp,
     val maxScrollDp: Dp,
+)
+
+private sealed interface OverviewDropTarget {
+    data class LocusMain(val locusId: Long) : OverviewDropTarget
+    data class LocusSidebar(val locusId: Long) : OverviewDropTarget
+    data object NewLocus : OverviewDropTarget
+}
+
+private data class OverviewDragSession(
+    val panelId: Long,
+    val eyebrow: String,
+    val title: String,
+    val descendantCount: Int,
+    val startX: Float,
+    val startY: Float,
+    val pointerX: Float,
+    val pointerY: Float,
+    val movedEnough: Boolean = false,
+    val hoverTarget: OverviewDropTarget? = null,
 )
 
 private fun computeOverviewGridSpec(
@@ -121,15 +143,67 @@ private fun computeOverviewGridSpec(
 }
 
 /**
- * TRUE Continuous Live-Panel Spatial Workspace (1:1 Stage <-> Smooth GPU Zoom Overview):
- * Matches desktop's exact continuous 2D zoom-out / zoom-in geometry:
- * - ZERO blur effects, ZERO crossfade!
- * - The exact active Locus smoothly scales from 1:1 `(0, 0)` directly into its grid tile while
- *   sibling Loci glide smoothly in from offscreen.
- * - Tapping any Locus zooms smoothly straight into that exact Locus from its grid slot!
- * - All zoom transforms execute strictly inside GPU `graphicsLayer` (0 recompositions per frame -> 120 FPS!).
+ * Resolves the exact panel visually sitting under `(localX, tileWPx)` inside an Overview Locus tile,
+ * returning `(panelId, descendantCount)`.
  */
-@OptIn(ExperimentalFoundationApi::class)
+private fun resolvePanelAtTileTouch(
+    locus: LocusDto,
+    isCover: Boolean,
+    localX: Float,
+    tileWPx: Float,
+): Pair<Long, Int>? {
+    val sbOpen = locus.sidebarOpen && locus.sidebarInfo != null
+    val mainIds = locus.mainPanelIds
+
+    if (isCover) {
+        if (sbOpen) {
+            val sb = locus.sidebarInfo
+            val desc = (sb.depthLen - 1 - sb.depthIndex).coerceAtLeast(0)
+            return sb.activePanel to desc
+        }
+        val idx = locus.mainFocusedIndex.coerceIn(0, (mainIds.size - 1).coerceAtLeast(0))
+        val pid = mainIds.getOrNull(idx) ?: return null
+        return pid to (mainIds.size - 1 - idx).coerceAtLeast(0)
+    }
+
+    // Inner screen (2×4u): left half = slot 0, right half = slot 1 (Sidebar if open, else 2nd Main panel)
+    val rightHalf = localX >= tileWPx * 0.5f
+    if (sbOpen) {
+        if (rightHalf) {
+            val sb = locus.sidebarInfo
+            val desc = (sb.depthLen - 1 - sb.depthIndex).coerceAtLeast(0)
+            return sb.activePanel to desc
+        }
+        val idx = locus.mainFocusedIndex.coerceIn(0, (mainIds.size - 1).coerceAtLeast(0))
+        val pid = mainIds.getOrNull(idx)
+            ?: return locus.sidebarInfo.activePanel to (locus.sidebarInfo.depthLen - 1 - locus.sidebarInfo.depthIndex).coerceAtLeast(0)
+        return pid to (mainIds.size - 1 - idx).coerceAtLeast(0)
+    }
+
+    if (mainIds.isEmpty()) {
+        val sb = locus.sidebarInfo ?: return null
+        return sb.activePanel to (sb.depthLen - 1 - sb.depthIndex).coerceAtLeast(0)
+    }
+    if (mainIds.size == 1) {
+        return mainIds[0] to 0
+    }
+
+    val leading = when {
+        locus.mainPreviewIndex != null && locus.mainPreviewIndex == locus.mainFocusedIndex + 1 ->
+            locus.mainFocusedIndex
+        else -> (locus.mainFocusedIndex - 1).coerceIn(0, (mainIds.size - 2).coerceAtLeast(0))
+    }
+    val chosenIdx = if (rightHalf && leading + 1 < mainIds.size) leading + 1 else leading
+    return mainIds[chosenIdx] to (mainIds.size - 1 - chosenIdx).coerceAtLeast(0)
+}
+
+/**
+ * TRUE Continuous Live-Panel Spatial Workspace (1:1 Stage <-> Smooth GPU Zoom Overview):
+ * - ZERO blur effects, ZERO crossfade, ZERO modal sheets for moving panels!
+ * - Tapping a Locus tile zooms smoothly straight into that exact Locus.
+ * - Holding directly on any panel inside a tile lifts it into direct 120Hz touch drag-and-drop
+ *   onto any Locus's Main stage, right-edge Sidebar (`sb`) strip, or `+ New Locus`!
+ */
 @Composable
 fun UnifiedContinuousWorkspace(
     snapshot: AppSnapshot,
@@ -138,7 +212,6 @@ fun UnifiedContinuousWorkspace(
     stageHeight: Dp,
     overviewT: State<Float>,
     store: CoreStore,
-    onRequestRelocateLocus: (LocusDto) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -152,10 +225,14 @@ fun UnifiedContinuousWorkspace(
     val overviewInteractive by remember { derivedStateOf { overviewT.value > 0.35f } }
 
     var overviewScrollPx by remember { mutableFloatStateOf(0f) }
+    var activeDrag by remember { mutableStateOf<OverviewDragSession?>(null) }
+    var lastDragEndMs by remember { mutableLongStateOf(0L) }
+
     val maxScrollPx = with(density) { grid.maxScrollDp.toPx() }
     LaunchedEffect(snapshot.overviewOpen, maxScrollPx) {
         if (!snapshot.overviewOpen) {
             overviewScrollPx = 0f
+            activeDrag = null
         } else {
             overviewScrollPx = overviewScrollPx.coerceIn(0f, maxScrollPx)
         }
@@ -169,6 +246,45 @@ fun UnifiedContinuousWorkspace(
     val tileWPx = with(density) { grid.tileW.toPx() }
     val tileHPx = with(density) { grid.tileH.toPx() }
 
+    val latestSnapshot by rememberUpdatedState(snapshot)
+    val latestGrid by rememberUpdatedState(grid)
+    val latestScrollPx by rememberUpdatedState(overviewScrollPx)
+    val dragActivateSlopPx = with(density) { 12.dp.toPx() }
+
+    fun hitTestDropTarget(canvasX: Float, canvasY: Float): OverviewDropTarget? {
+        val g = latestGrid
+        val scroll = latestScrollPx
+        val loci = latestSnapshot.loci
+        val oX = with(density) { g.originX.toPx() }
+        val oY = with(density) { g.originY.toPx() }
+        val tW = with(density) { g.tileW.toPx() }
+        val tH = with(density) { g.tileH.toPx() }
+        val gp = with(density) { g.gap.toPx() }
+
+        for (loc in loci) {
+            val col = loc.index % g.cols
+            val row = loc.index / g.cols
+            val left = oX + col * (tW + gp)
+            val top = oY + row * (tH + gp) - scroll
+            if (canvasX in left..(left + tW) && canvasY in top..(top + tH)) {
+                return if (canvasX >= left + tW * 0.68f) {
+                    OverviewDropTarget.LocusSidebar(loc.id)
+                } else {
+                    OverviewDropTarget.LocusMain(loc.id)
+                }
+            }
+        }
+        val newSlot = loci.size
+        val nCol = newSlot % g.cols
+        val nRow = newSlot / g.cols
+        val nLeft = oX + nCol * (tW + gp)
+        val nTop = oY + nRow * (tH + gp) - scroll
+        if (canvasX in nLeft..(nLeft + tW) && canvasY in nTop..(nTop + tH)) {
+            return OverviewDropTarget.NewLocus
+        }
+        return null
+    }
+
     val activeIdx = snapshot.activeLocus.coerceIn(0, (snapshot.loci.size - 1).coerceAtLeast(0))
     val activeCol = activeIdx % grid.cols
     val activeRow = activeIdx / grid.cols
@@ -181,7 +297,7 @@ fun UnifiedContinuousWorkspace(
             .background(SuperappColors.Canvas)
             .clip(RoundedCornerShape(0.dp))
             .then(
-                if (overviewInteractive && maxScrollPx > 1f) {
+                if (overviewInteractive && activeDrag == null && maxScrollPx > 1f) {
                     Modifier.pointerInput(maxScrollPx) {
                         detectVerticalDragGestures { _, dragAmount ->
                             overviewScrollPx = (overviewScrollPx - dragAmount).coerceIn(0f, maxScrollPx)
@@ -192,7 +308,7 @@ fun UnifiedContinuousWorkspace(
                 }
             ),
     ) {
-        // Subtle Overview header (fades cleanly in/out on GPU alpha, zero layout shift)
+        // Subtle Overview header (fades cleanly in/out on GPU alpha)
         if (isZoomed) {
             Row(
                 modifier = Modifier
@@ -205,22 +321,28 @@ fun UnifiedContinuousWorkspace(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "OVERVIEW · ${snapshot.loci.size} LOCI",
+                    text = if (activeDrag != null) {
+                        "DROP ON MAIN · SIDEBAR (SB) · + NEW LOCUS"
+                    } else {
+                        "OVERVIEW · ${snapshot.loci.size} LOCI"
+                    },
                     fontFamily = SuperappColors.Mono,
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.sp,
-                    color = SuperappColors.InkMuted,
+                    color = if (activeDrag != null) SuperappColors.Ink else SuperappColors.InkMuted,
                 )
-                Text(
-                    text = "Tap to zoom in · Hold to move panels",
-                    fontSize = 11.sp,
-                    color = SuperappColors.InkMuted,
-                )
+                if (activeDrag == null) {
+                    Text(
+                        text = "Tap to open · Hold & drag panel",
+                        fontSize = 11.sp,
+                        color = SuperappColors.InkMuted,
+                    )
+                }
             }
         }
 
-        // 1. Live Continuous GPU-Scaled Loci (Active Locus ALWAYS stays mounted in place — zero flicker!)
+        // 1. Live Continuous GPU-Scaled Loci (Active Locus ALWAYS stays mounted in place!)
         for (locus in snapshot.loci) {
             val isActive = locus.index == activeIdx
             if (!isActive && !isZoomed) continue
@@ -258,9 +380,6 @@ fun UnifiedContinuousWorkspace(
                         snapshot = snapshot,
                         locus = locus,
                         fold = fold,
-                        // Keep active Locus always mounted as interactive=true so zooming out/in
-                        // causes ZERO teardown, ZERO scroll-position loss, and ZERO frame-1 hitch!
-                        // (During Overview, the hit-target overlay above intercepts all taps.)
                         interactive = isActive,
                         store = store,
                         modifier = Modifier.fillMaxSize(),
@@ -269,12 +388,14 @@ fun UnifiedContinuousWorkspace(
             }
         }
 
-        // 2. "+ New Locus" tile gliding in cleanly at the trailing grid slot!
+        // 2. "+ New Locus" tile (also acts as a live drop target during drag!)
         if (isZoomed) {
             val newSlot = snapshot.loci.size
             val newCol = newSlot % grid.cols
             val newRow = newSlot / grid.cols
             val shape = RoundedCornerShape(14.dp)
+            val newHovered = activeDrag?.hoverTarget == OverviewDropTarget.NewLocus
+
             Box(
                 modifier = Modifier
                     .wrapContentSize(align = Alignment.TopStart, unbounded = true)
@@ -292,10 +413,14 @@ fun UnifiedContinuousWorkspace(
                         alpha = ((t - 0.2f) / 0.8f).coerceIn(0f, 1f)
                     }
                     .clip(shape)
-                    .background(SuperappColors.InsetBg)
-                    .border(1.dp, SuperappColors.Border, shape)
+                    .background(if (newHovered) SuperappColors.Ink else SuperappColors.InsetBg)
+                    .border(
+                        width = if (newHovered) 2.dp else 1.dp,
+                        color = if (newHovered) SuperappColors.Ink else SuperappColors.Border,
+                        shape = shape,
+                    )
                     .then(
-                        if (overviewInteractive) {
+                        if (overviewInteractive && activeDrag == null) {
                             Modifier.clickable { store.setOverlay("Launcher") }
                         } else {
                             Modifier
@@ -311,20 +436,22 @@ fun UnifiedContinuousWorkspace(
                         text = "+",
                         fontSize = 26.sp,
                         fontWeight = FontWeight.Light,
-                        color = SuperappColors.InkSecondary,
+                        color = if (newHovered) SuperappColors.InkInverse else SuperappColors.InkSecondary,
                     )
                     Text(
-                        text = "New Locus",
+                        text = if (newHovered) "Drop → New Locus" else "New Locus",
                         fontFamily = SuperappColors.Mono,
                         fontSize = 11.sp,
-                        color = SuperappColors.InkMuted,
+                        fontWeight = if (newHovered) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (newHovered) SuperappColors.InkInverse else SuperappColors.InkMuted,
                     )
                 }
             }
         }
 
-        // 3. Crisp 1:1 Overview Borders, Frosted Main-Panel Title Overlays, Move Pills & Touch Targets!
+        // 3. Crisp 1:1 Overview Borders, Frosted Title Overlays, Direct Hold-and-Drag & Live Drop Zones!
         if (isZoomed) {
+            val dragging = activeDrag
             for (locus in snapshot.loci) {
                 val isActive = locus.index == activeIdx
                 val col = locus.index % grid.cols
@@ -335,6 +462,11 @@ fun UnifiedContinuousWorkspace(
                 } else {
                     "${locus.mainPanelIds.size}p"
                 }
+                val mainHovered = dragging?.hoverTarget == OverviewDropTarget.LocusMain(locus.id)
+                val sbHovered = dragging?.hoverTarget == OverviewDropTarget.LocusSidebar(locus.id)
+
+                val tileLeftPx = originXPx + col * (tileWPx + gapPx)
+                val tileTopPx = originYPx + row * (tileHPx + gapPx) - overviewScrollPx
 
                 Box(
                     modifier = Modifier
@@ -357,54 +489,155 @@ fun UnifiedContinuousWorkspace(
                         }
                         .clip(shape)
                         .border(
-                            width = if (isActive) 2.dp else 1.dp,
-                            color = if (isActive) SuperappColors.BorderFocused else SuperappColors.Border,
+                            width = if (mainHovered || sbHovered || isActive) 2.dp else 1.dp,
+                            color = if (mainHovered || sbHovered || isActive) {
+                                SuperappColors.BorderFocused
+                            } else {
+                                SuperappColors.Border
+                            },
                             shape = shape,
                         )
                         .then(
                             if (overviewInteractive) {
-                                Modifier.combinedClickable(
-                                    onClick = { store.switchLocusIndex(locus.index) },
-                                    onLongClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onRequestRelocateLocus(locus)
-                                    },
-                                )
+                                Modifier
+                                    .clickable {
+                                        if (activeDrag == null && SystemClock.uptimeMillis() - lastDragEndMs > 180L) {
+                                            store.switchLocusIndex(locus.index)
+                                        }
+                                    }
+                                    .pointerInput(locus.id, fold.isCover, tileLeftPx, tileTopPx, tileWPx) {
+                                        detectDragGesturesAfterLongPress(
+                                            onDragStart = { localOffset ->
+                                                val currentLocus = latestSnapshot.loci
+                                                    .firstOrNull { it.id == locus.id }
+                                                    ?: return@detectDragGesturesAfterLongPress
+                                                val picked = resolvePanelAtTileTouch(
+                                                    locus = currentLocus,
+                                                    isCover = fold.isCover,
+                                                    localX = localOffset.x,
+                                                    tileWPx = tileWPx,
+                                                ) ?: return@detectDragGesturesAfterLongPress
+                                                val (pid, descCount) = picked
+                                                val pv = latestSnapshot.panel(pid)
+                                                val px = tileLeftPx + localOffset.x
+                                                val py = tileTopPx + localOffset.y
+                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                activeDrag = OverviewDragSession(
+                                                    panelId = pid,
+                                                    eyebrow = pv?.eyebrow ?: "",
+                                                    title = pv?.title ?: "Panel",
+                                                    descendantCount = descCount,
+                                                    startX = px,
+                                                    startY = py,
+                                                    pointerX = px,
+                                                    pointerY = py,
+                                                    movedEnough = false,
+                                                    hoverTarget = null,
+                                                )
+                                            },
+                                            onDrag = { change, dragAmount ->
+                                                change.consume()
+                                                val cur = activeDrag ?: return@detectDragGesturesAfterLongPress
+                                                val nx = cur.pointerX + dragAmount.x
+                                                val ny = cur.pointerY + dragAmount.y
+                                                val dx = nx - cur.startX
+                                                val dy = ny - cur.startY
+                                                val moved = cur.movedEnough || (dx * dx + dy * dy >= dragActivateSlopPx * dragActivateSlopPx)
+                                                val nextTarget = if (moved) hitTestDropTarget(nx, ny) else null
+                                                if (nextTarget != cur.hoverTarget && nextTarget != null) {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                                activeDrag = cur.copy(
+                                                    pointerX = nx,
+                                                    pointerY = ny,
+                                                    movedEnough = moved,
+                                                    hoverTarget = nextTarget,
+                                                )
+                                            },
+                                            onDragEnd = {
+                                                val cur = activeDrag
+                                                activeDrag = null
+                                                lastDragEndMs = SystemClock.uptimeMillis()
+                                                if (cur != null) {
+                                                    when (val target = cur.hoverTarget) {
+                                                        is OverviewDropTarget.LocusMain ->
+                                                            store.relocatePanel(cur.panelId, "LocusMain", target.locusId)
+                                                        is OverviewDropTarget.LocusSidebar ->
+                                                            store.relocatePanel(cur.panelId, "LocusSidebar", target.locusId)
+                                                        OverviewDropTarget.NewLocus ->
+                                                            store.relocatePanel(cur.panelId, "NewLocus", null)
+                                                        null -> Unit
+                                                    }
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                activeDrag = null
+                                                lastDragEndMs = SystemClock.uptimeMillis()
+                                            },
+                                        )
+                                    }
                             } else {
                                 Modifier
                             }
                         ),
                 ) {
-                    // Top-right Move handle
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(8.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(SuperappColors.PillTranslucentLight)
-                            .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
-                            .then(
-                                if (overviewInteractive) {
-                                    Modifier.clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onRequestRelocateLocus(locus)
+                    // Live Main & Right-Edge Sidebar (`sb`) drop zones revealed cleanly during drag!
+                    if (dragging != null) {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            // Main stage drop zone (left 68%)
+                            Box(
+                                modifier = Modifier
+                                    .weight(0.68f)
+                                    .fillMaxHeight()
+                                    .background(
+                                        if (mainHovered) SuperappColors.Ink.copy(alpha = 0.14f) else Color.Transparent
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (mainHovered) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(SuperappColors.Ink)
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = "→ Main",
+                                            fontFamily = SuperappColors.Mono,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = SuperappColors.InkInverse,
+                                        )
                                     }
-                                } else {
-                                    Modifier
                                 }
-                            )
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        Text(
-                            text = "Move",
-                            fontFamily = SuperappColors.Mono,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = SuperappColors.Ink,
-                        )
+                            }
+
+                            // Dedicated Right-Edge Sidebar (`sb`) drop strip (right 32% — works even if Sidebar is closed!)
+                            Box(
+                                modifier = Modifier
+                                    .weight(0.32f)
+                                    .fillMaxHeight()
+                                    .background(
+                                        if (sbHovered) SuperappColors.Ink else SuperappColors.Ink.copy(alpha = 0.08f)
+                                    )
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (sbHovered) SuperappColors.Ink else SuperappColors.Border,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (sbHovered) "→ sb" else "sb",
+                                    fontFamily = SuperappColors.Mono,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (sbHovered) SuperappColors.InkInverse else SuperappColors.InkSecondary,
+                                )
+                            }
+                        }
                     }
 
-                    // Frosted bottom-left main-panel title overlay
+                    // Frosted bottom-left main-panel title overlay (clean — no Move button clutter!)
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
@@ -452,6 +685,76 @@ fun UnifiedContinuousWorkspace(
                 }
             }
         }
+
+        // 4. Floating dragged panel card lifted directly above your finger (120Hz GPU translation!)
+        val drag = activeDrag
+        if (drag != null) {
+            val cardW = 196.dp
+            val cardWPx = with(density) { cardW.toPx() }
+            val liftYPx = with(density) { 64.dp.toPx() }
+            val padPx = with(density) { 8.dp.toPx() }
+            val cardHPx = with(density) { 68.dp.toPx() }
+            val dragShape = RoundedCornerShape(12.dp)
+
+            Column(
+                modifier = Modifier
+                    .offset {
+                        val clampedX = (drag.pointerX - cardWPx / 2f)
+                            .coerceIn(padPx, (stageWPx - cardWPx - padPx).coerceAtLeast(padPx))
+                        val clampedY = (drag.pointerY - liftYPx)
+                            .coerceIn(padPx, (stageHPx - cardHPx - padPx).coerceAtLeast(padPx))
+                        IntOffset(clampedX.roundToInt(), clampedY.roundToInt())
+                    }
+                    .width(cardW)
+                    .shadow(12.dp, dragShape)
+                    .clip(dragShape)
+                    .background(SuperappColors.Surface)
+                    .border(2.dp, SuperappColors.Ink, dragShape)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = drag.eyebrow.ifEmpty { "PANEL" }.uppercase(),
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SuperappColors.InkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (drag.descendantCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(SuperappColors.Ink)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                text = "+${drag.descendantCount}",
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SuperappColors.InkInverse,
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = drag.title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SuperappColors.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
@@ -496,7 +799,6 @@ fun MruQuickSwitcherSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // 1. Typographic MRU Locus Title Strip (zero wireframe box icons!)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -546,7 +848,6 @@ fun MruQuickSwitcherSheet(
                 }
             }
 
-            // 2. Full-Ratio Live Preview of the Highlighted Locus right below!
             if (highlighted != null) {
                 BoxWithConstraints(
                     modifier = Modifier
@@ -598,7 +899,6 @@ fun MruQuickSwitcherSheet(
                 }
             }
 
-            // 3. Action footer
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -617,166 +917,6 @@ fun MruQuickSwitcherSheet(
                             strong = true,
                             onClick = {
                                 store.switchLocusById(highlighted.id)
-                                onDismiss()
-                            },
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-// =============================================================================
-// Touch-Friendly Structural Relocate Sheet (Overview Panel Moves for Thumbs!)
-// =============================================================================
-
-@Composable
-fun RelocatePanelSheet(
-    snapshot: AppSnapshot,
-    sourceLocus: LocusDto,
-    store: CoreStore,
-    onDismiss: () -> Unit,
-) {
-    val panelOptions = remember(sourceLocus, snapshot.panels) {
-        buildList {
-            for (pid in sourceLocus.mainPanelIds) {
-                snapshot.panel(pid)?.let { add(Triple(pid, it.title, "Main")) }
-            }
-            sourceLocus.sidebarInfo?.activePanel?.let { spid ->
-                snapshot.panel(spid)?.let { add(Triple(spid, it.title, "Sidebar")) }
-            }
-        }
-    }
-    var selectedPanelId by remember(sourceLocus.id) {
-        mutableStateOf(panelOptions.firstOrNull()?.first)
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(SuperappColors.Scrim)
-            .clickable(onClick = onDismiss)
-            .padding(16.dp),
-        contentAlignment = Alignment.BottomCenter,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(SuperappColors.OverlayBg)
-                .border(1.dp, SuperappColors.BorderFocused, RoundedCornerShape(16.dp))
-                .clickable(enabled = false) {}
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text(
-                        text = "RELOCATE PANEL · LOCUS ${sourceLocus.index + 1}",
-                        fontFamily = SuperappColors.Mono,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SuperappColors.InkMuted,
-                    )
-                    Text(
-                        text = "Moves panel + children, detaching parent",
-                        fontSize = 12.sp,
-                        color = SuperappColors.InkSecondary,
-                    )
-                }
-                MonochromePillButton(label = "Done", strong = false, onClick = onDismiss)
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                for ((pid, title, zone) in panelOptions) {
-                    val active = pid == selectedPanelId
-                    MonochromePillButton(
-                        label = "$title ($zone)",
-                        strong = active,
-                        onClick = { selectedPanelId = pid },
-                    )
-                }
-            }
-
-            val pid = selectedPanelId
-            if (pid != null) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 260.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    for (targetLocus in snapshot.loci) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(SuperappColors.InsetBg)
-                                .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(10.dp))
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "Locus ${targetLocus.index + 1} · ${targetLocus.mainTitle}",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = SuperappColors.Ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                MonochromePillButton(
-                                    label = "→ Main",
-                                    strong = false,
-                                    onClick = {
-                                        store.relocatePanel(pid, "LocusMain", targetLocus.id)
-                                        onDismiss()
-                                    },
-                                )
-                                MonochromePillButton(
-                                    label = "→ Sidebar",
-                                    strong = false,
-                                    onClick = {
-                                        store.relocatePanel(pid, "LocusSidebar", targetLocus.id)
-                                        onDismiss()
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        MonochromePillButton(
-                            label = "+ Extract to New Locus",
-                            strong = true,
-                            onClick = {
-                                store.relocatePanel(pid, "NewLocus", null)
-                                onDismiss()
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        MonochromePillButton(
-                            label = "Close Panel",
-                            strong = false,
-                            alert = true,
-                            onClick = {
-                                store.closePanel(pid)
                                 onDismiss()
                             },
                         )

@@ -63,7 +63,6 @@ private fun SuperappFoldShell(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var showMruSwitcher by remember { mutableStateOf(false) }
-    var relocateLocusId by remember { mutableStateOf<Long?>(null) }
 
     val activeLocus = snapshot.currentLocus()
     val focusedPanel = snapshot.panel(snapshot.focusedPanelId)
@@ -76,7 +75,6 @@ private fun SuperappFoldShell(
 
     // Predictive Android Back handling tailored for Galaxy Fold 8
     val canHandleBack = showMruSwitcher ||
-        relocateLocusId != null ||
         snapshot.overlay != "None" ||
         snapshot.overviewOpen ||
         focusedFilterActive ||
@@ -88,7 +86,6 @@ private fun SuperappFoldShell(
     BackHandler(enabled = canHandleBack) {
         when {
             showMruSwitcher -> showMruSwitcher = false
-            relocateLocusId != null -> relocateLocusId = null
             snapshot.overlay != "None" -> store.setOverlay("None")
             snapshot.overviewOpen -> store.setOverviewOpen(false)
             focusedFilterActive -> {
@@ -140,7 +137,6 @@ private fun SuperappFoldShell(
                     stageHeight = stageH,
                     overviewT = overviewT,
                     store = store,
-                    onRequestRelocateLocus = { loc -> relocateLocusId = loc.id },
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -157,19 +153,6 @@ private fun SuperappFoldShell(
                         stageHeight = stageH,
                         store = store,
                         onDismiss = { showMruSwitcher = false },
-                    )
-                }
-
-                // Structural Panel Relocation Sheet (Long-press / Move inside Overview)
-                val relocLocus = relocateLocusId?.let { id ->
-                    snapshot.loci.firstOrNull { it.id == id }
-                }
-                if (relocLocus != null) {
-                    RelocatePanelSheet(
-                        snapshot = snapshot,
-                        sourceLocus = relocLocus,
-                        store = store,
-                        onDismiss = { relocateLocusId = null },
                     )
                 }
 

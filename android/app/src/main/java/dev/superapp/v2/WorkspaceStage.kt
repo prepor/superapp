@@ -206,12 +206,11 @@ private fun CoverLocusStage(
                 }
             }
 
-            // Quiet slim chain indicator ONLY when Main has > 1 panel (zero heavy top bar!)
+            // Quiet slim chain dots ONLY when Main has > 1 panel (zero title duplication!)
             if (panelIds.size > 1) {
                 MainChainDots(
                     panelIds = panelIds,
                     focusedIndex = locus.mainFocusedIndex,
-                    snapshot = snapshot,
                     interactive = interactive,
                     onSelect = { idx ->
                         focusManager?.clearFocus()
@@ -481,7 +480,6 @@ private fun InnerLocusStage(
                             MainChainDots(
                                 panelIds = panelIds,
                                 focusedIndex = locus.mainFocusedIndex,
-                                snapshot = snapshot,
                                 interactive = true,
                                 onSelect = { idx ->
                                     focusManager?.clearFocus()
@@ -554,7 +552,6 @@ private fun InnerLocusStage(
                         MainChainDots(
                             panelIds = panelIds,
                             focusedIndex = locus.mainFocusedIndex,
-                            snapshot = snapshot,
                             interactive = false,
                             onSelect = {},
                         )
@@ -874,7 +871,6 @@ private fun ClosedSidebarRightHandle(
 private fun MainChainDots(
     panelIds: List<Long>,
     focusedIndex: Int,
-    snapshot: AppSnapshot,
     interactive: Boolean,
     onSelect: (Int) -> Unit,
 ) {
@@ -883,34 +879,22 @@ private fun MainChainDots(
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        panelIds.forEachIndexed { idx, pid ->
+        panelIds.forEachIndexed { idx, _ ->
             val active = idx == focusedIndex
-            val title = snapshot.panel(pid)?.title ?: ""
-            Row(
+            Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .then(if (interactive) Modifier.clickable { onSelect(idx) } else Modifier)
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 Box(
                     modifier = Modifier
-                        .width(if (active) 14.dp else 5.dp)
+                        .width(if (active) 16.dp else 6.dp)
                         .height(5.dp)
                         .clip(RoundedCornerShape(3.dp))
                         .background(if (active) SuperappColors.Ink else SuperappColors.BorderPreview)
                 )
-                if (active && title.isNotEmpty()) {
-                    Text(
-                        text = title,
-                        fontFamily = SuperappColors.Mono,
-                        fontSize = 10.sp,
-                        color = SuperappColors.InkSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
         }
     }

@@ -462,7 +462,7 @@ private fun SystemHelpSheet(
                     "Quick Locus" to "Swipe up on 1/3 for instant recent Locus; swipe right dock for siblings",
                     "MRU Preview" to "Long-press 1/3 for live-preview Locus switcher (Ctrl+Tab twin)",
                     "Sidebar" to "Tap right-edge ‹ pill or bottom sidebar chip; tap vertical dots to switch chains",
-                    "Overview" to "Tap 1/3 (instant) for live-panel grid; hold any Locus tile to relocate panels",
+                    "Overview" to "Tap 1/3 for live zoom grid; hold & drag any panel to Main, Sidebar (sb), or + New Locus",
                 )
                 Column(
                     modifier = Modifier
