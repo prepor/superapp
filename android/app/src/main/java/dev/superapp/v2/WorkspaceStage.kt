@@ -34,6 +34,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -41,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -134,38 +136,43 @@ private fun CoverLocusStage(
                 .padding(horizontal = pad, vertical = pad),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (panelIds.isEmpty()) {
+            if (panelIds.isEmpty()) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     EmptyMainStageCard(
                         hasSidebar = locus.sidebarCount > 0,
                         interactive = interactive,
                         store = store,
                     )
-                } else if (interactive) {
-                    key(locus.id) {
-                        val targetPage = locus.mainFocusedIndex.coerceIn(0, panelIds.lastIndex)
-                        val pagerState = rememberPagerState(
-                            initialPage = targetPage,
-                            pageCount = { panelIds.size },
-                        )
-                        LaunchedEffect(targetPage, panelIds.size) {
-                            if (pagerState.currentPage != targetPage && targetPage < panelIds.size) {
-                                pagerState.animateScrollToPage(targetPage)
-                            }
-                        }
-                        LaunchedEffect(pagerState) {
-                            snapshotFlow { pagerState.settledPage }
-                                .distinctUntilChanged()
-                                .drop(1)
-                                .collect { settled ->
-                                    if (settled != locus.mainFocusedIndex && settled < panelIds.size) {
-                                        focusManager?.clearFocus()
-                                        keyboardController?.hide()
-                                        store.focusMainIndex(settled)
-                                    }
-                                }
-                        }
+                }
+            } else if (interactive) {
+                key(locus.id) {
+                    val targetPage = locus.mainFocusedIndex.coerceIn(0, panelIds.lastIndex)
+                    val pagerState = rememberPagerState(
+                        initialPage = targetPage,
+                        pageCount = { panelIds.size },
+                    )
+                    val latestFocusedIdx by rememberUpdatedState(locus.mainFocusedIndex)
+                    val latestCount by rememberUpdatedState(panelIds.size)
 
+                    LaunchedEffect(targetPage, panelIds.size) {
+                        if (pagerState.currentPage != targetPage && targetPage < panelIds.size) {
+                            pagerState.animateScrollToPage(targetPage)
+                        }
+                    }
+                    LaunchedEffect(pagerState) {
+                        snapshotFlow { pagerState.settledPage }
+                            .distinctUntilChanged()
+                            .drop(1)
+                            .collect { settled ->
+                                if (settled != latestFocusedIdx && settled < latestCount) {
+                                    focusManager?.clearFocus()
+                                    keyboardController?.hide()
+                                    store.focusMainIndex(settled)
+                                }
+                            }
+                    }
+
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         HorizontalPager(
                             state = pagerState,
                             pageSpacing = 10.dp,
@@ -187,8 +194,28 @@ private fun CoverLocusStage(
                             }
                         }
                     }
-                } else {
-                    // Non-interactive live preview (Overview / MRU Switcher) -> render focused panel cleanly
+
+                    if (panelIds.size > 1) {
+                        val livePagerPos = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                            .coerceIn(0f, (panelIds.size - 1).coerceAtLeast(0).toFloat())
+                        MainChainDots(
+                            count = panelIds.size,
+                            focusedIndex = locus.mainFocusedIndex,
+                            scrollPosition = livePagerPos,
+                            visibleSpan = 1f,
+                            isCover = true,
+                            interactive = true,
+                            onSelect = { idx ->
+                                focusManager?.clearFocus()
+                                keyboardController?.hide()
+                                store.focusMainIndex(idx)
+                            },
+                        )
+                    }
+                }
+            } else {
+                // Non-interactive live preview (Overview / MRU Switcher) -> render focused panel cleanly
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val pid = panelIds.getOrNull(locus.mainFocusedIndex) ?: panelIds.first()
                     val pv = snapshot.panel(pid)
                     if (pv != null) {
@@ -204,20 +231,18 @@ private fun CoverLocusStage(
                         )
                     }
                 }
-            }
 
-            // Quiet slim chain dots ONLY when Main has > 1 panel (zero title duplication!)
-            if (panelIds.size > 1) {
-                MainChainDots(
-                    panelIds = panelIds,
-                    focusedIndex = locus.mainFocusedIndex,
-                    interactive = interactive,
-                    onSelect = { idx ->
-                        focusManager?.clearFocus()
-                        keyboardController?.hide()
-                        store.focusMainIndex(idx)
-                    },
-                )
+                if (panelIds.size > 1) {
+                    MainChainDots(
+                        count = panelIds.size,
+                        focusedIndex = locus.mainFocusedIndex,
+                        scrollPosition = locus.mainFocusedIndex.coerceIn(0, panelIds.lastIndex).toFloat(),
+                        visibleSpan = 1f,
+                        isCover = true,
+                        interactive = false,
+                        onSelect = {},
+                    )
+                }
             }
         }
 
@@ -433,13 +458,14 @@ private fun InnerLocusStage(
                         }
                     }
 
+                    val showInnerDots = panelIds.size > 2 || (sidebarOpen && panelIds.size > 1)
                     val effectivePanelW = if (panelIds.size == 1) {
                         val fullSolo = totalW - pad * 2
                         fullSolo + (slotW - fullSolo) * sidebarProgress
                     } else {
                         slotW
                     }
-                    val panelH = (totalH - pad * 2 - if (panelIds.size > 2) 18.dp else 0.dp).coerceAtLeast(100.dp)
+                    val panelH = (totalH - pad * 2 - if (showInnerDots) 18.dp else 0.dp).coerceAtLeast(100.dp)
 
                     Row(
                         modifier = Modifier
@@ -470,27 +496,44 @@ private fun InnerLocusStage(
                         }
                     }
 
-                    // Minimal chain dots when > 2 panels exist in Main on Inner screen (tapping glides & focuses!)
-                    if (panelIds.size > 2) {
+                    // Live scroll-synced & spring-animated chain dots when Main overflows its viewport!
+                    if (showInnerDots) {
+                        val liveScrollCols = if (stridePx > 1f) {
+                            (mainScrollState.value.toFloat() / stridePx)
+                                .coerceIn(0f, (panelIds.size - 1).coerceAtLeast(0).toFloat())
+                        } else {
+                            0f
+                        }
+                        val visibleSpanCols = (2f - sidebarProgress).coerceIn(1f, 2f)
+
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .padding(bottom = 4.dp),
                         ) {
                             MainChainDots(
-                                panelIds = panelIds,
+                                count = panelIds.size,
                                 focusedIndex = locus.mainFocusedIndex,
+                                scrollPosition = liveScrollCols,
+                                visibleSpan = visibleSpanCols,
+                                isCover = false,
                                 interactive = true,
                                 onSelect = { idx ->
                                     focusManager?.clearFocus()
                                     keyboardController?.hide()
-                                    store.focusMainIndex(idx)
-                                    val targetPx = (idx * stridePx).roundToInt()
-                                    scope.launch {
-                                        mainScrollState.animateScrollTo(
-                                            targetPx.coerceIn(0, mainScrollState.maxValue),
-                                            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
-                                        )
+                                    if (idx != locus.mainFocusedIndex) {
+                                        store.focusMainIndex(idx)
+                                    } else {
+                                        val targetPx = computeFocusVisibleScrollPx(mainScrollState.value.toFloat())
+                                        scope.launch {
+                                            mainScrollState.animateScrollTo(
+                                                value = targetPx.coerceIn(0, mainScrollState.maxValue),
+                                                animationSpec = spring(
+                                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                                    stiffness = 520f,
+                                                ),
+                                            )
+                                        }
                                     }
                                 },
                             )
@@ -508,12 +551,13 @@ private fun InnerLocusStage(
                     else -> 0
                 }
                 val visibleCount = if (sidebarOpen) 1 else 2
+                val showInnerDots = panelIds.size > 2 || (sidebarOpen && panelIds.size > 1)
                 val effectivePanelW = if (panelIds.size == 1 && !sidebarOpen) {
                     totalW - pad * 2
                 } else {
                     slotW
                 }
-                val panelH = (totalH - pad * 2 - if (panelIds.size > 2) 18.dp else 0.dp).coerceAtLeast(100.dp)
+                val panelH = (totalH - pad * 2 - if (showInnerDots) 18.dp else 0.dp).coerceAtLeast(100.dp)
 
                 Row(
                     modifier = Modifier
@@ -543,15 +587,18 @@ private fun InnerLocusStage(
                     }
                 }
 
-                if (panelIds.size > 2) {
+                if (showInnerDots) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 4.dp),
                     ) {
                         MainChainDots(
-                            panelIds = panelIds,
+                            count = panelIds.size,
                             focusedIndex = locus.mainFocusedIndex,
+                            scrollPosition = targetLeading.toFloat(),
+                            visibleSpan = visibleCount.toFloat(),
+                            isCover = false,
                             interactive = false,
                             onSelect = {},
                         )
@@ -869,18 +916,46 @@ private fun ClosedSidebarRightHandle(
 
 @Composable
 private fun MainChainDots(
-    panelIds: List<Long>,
+    count: Int,
     focusedIndex: Int,
+    scrollPosition: Float,
+    visibleSpan: Float,
+    isCover: Boolean,
     interactive: Boolean,
     onSelect: (Int) -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        panelIds.forEachIndexed { idx, _ ->
-            val active = idx == focusedIndex
+        for (idx in 0 until count) {
+            val vis = (minOf(idx + 1f, scrollPosition + visibleSpan) - maxOf(idx.toFloat(), scrollPosition))
+                .coerceIn(0f, 1f)
+            val focusedAnim by animateFloatAsState(
+                targetValue = if (idx == focusedIndex) 1f else 0f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = 520f,
+                ),
+                label = "chainDotFocus_$idx",
+            )
+
+            val dotWidth: Dp
+            val dotColor: Color
+            if (isCover) {
+                // Cover (1×4u): active pill morphs 1:1 with finger drag & animated pager scroll
+                dotWidth = 6.dp + 12.dp * vis
+                dotColor = lerp(SuperappColors.BorderPreview, SuperappColors.Ink, vis)
+            } else {
+                // Inner (2×4u / 1×4u w/ Sidebar): visible columns morph 1:1 with horizontal scroll,
+                // focused column spring-animates to full Ink emphasis (and stays subtly tinted if scrolled off)
+                dotWidth = 6.dp + 8.dp * vis + 3.dp * (vis * focusedAnim) + 1.dp * ((1f - vis) * focusedAnim)
+                val scrollTint = lerp(SuperappColors.BorderPreview, SuperappColors.InkMuted, vis)
+                val focusTint = lerp(SuperappColors.InkSecondary, SuperappColors.Ink, vis)
+                dotColor = lerp(scrollTint, focusTint, focusedAnim)
+            }
+
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
@@ -890,10 +965,10 @@ private fun MainChainDots(
             ) {
                 Box(
                     modifier = Modifier
-                        .width(if (active) 16.dp else 6.dp)
+                        .width(dotWidth)
                         .height(5.dp)
                         .clip(RoundedCornerShape(3.dp))
-                        .background(if (active) SuperappColors.Ink else SuperappColors.BorderPreview)
+                        .background(dotColor),
                 )
             }
         }

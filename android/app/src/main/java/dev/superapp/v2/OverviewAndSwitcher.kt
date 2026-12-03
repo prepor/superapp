@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,21 +41,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 
 private data class OverviewGridSpec(
@@ -102,7 +112,7 @@ private fun computeOverviewGridSpec(
     }
     val rows = (slotCount + cols - 1) / cols
     val padX = 14.dp
-    val padTop = 36.dp
+    val padTop = 42.dp
     val padBottom = 14.dp
     val gap = 12.dp
 
@@ -229,10 +239,14 @@ fun UnifiedContinuousWorkspace(
     var lastDragEndMs by remember { mutableLongStateOf(0L) }
 
     val maxScrollPx = with(density) { grid.maxScrollDp.toPx() }
-    LaunchedEffect(snapshot.overviewOpen, maxScrollPx) {
+    LaunchedEffect(snapshot.overviewOpen) {
         if (!snapshot.overviewOpen) {
-            overviewScrollPx = 0f
             activeDrag = null
+        }
+    }
+    LaunchedEffect(isZoomed, maxScrollPx) {
+        if (!isZoomed) {
+            overviewScrollPx = 0f
         } else {
             overviewScrollPx = overviewScrollPx.coerceIn(0f, maxScrollPx)
         }
@@ -308,21 +322,23 @@ fun UnifiedContinuousWorkspace(
                 }
             ),
     ) {
-        // Subtle Overview header (fades cleanly in/out on GPU alpha)
+        // Subtle Overview header (fades & settles cleanly once tiles clear the top strip)
         if (isZoomed) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
                     .graphicsLayer {
-                        alpha = ((overviewT.value - 0.3f) / 0.7f).coerceIn(0f, 1f)
+                        val headerAlpha = ((overviewT.value - 0.52f) / 0.48f).coerceIn(0f, 1f)
+                        alpha = headerAlpha
+                        translationY = -8.dp.toPx() * (1f - headerAlpha)
                     },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = if (activeDrag != null) {
-                        "DROP ON MAIN · SIDEBAR (SB) · + NEW LOCUS"
+                        "DROP ON MAIN · SIDEBAR · + NEW LOCUS"
                     } else {
                         "OVERVIEW · ${snapshot.loci.size} LOCI"
                     },
@@ -334,7 +350,7 @@ fun UnifiedContinuousWorkspace(
                 )
                 if (activeDrag == null) {
                     Text(
-                        text = "Tap to open · Hold & drag panel",
+                        text = "Hold & drag panel",
                         fontSize = 11.sp,
                         color = SuperappColors.InkMuted,
                     )
@@ -342,83 +358,326 @@ fun UnifiedContinuousWorkspace(
             }
         }
 
-        // 1. Live Continuous GPU-Scaled Loci (Active Locus ALWAYS stays mounted in place!)
+        val dragging = activeDrag
+        val fullWInt = stageWPx.roundToInt().coerceAtLeast(1)
+        val fullHInt = stageHPx.roundToInt().coerceAtLeast(1)
+        val maxPillWidth = (grid.tileW - 16.dp).coerceAtLeast(96.dp)
+
+        // 1. Unified Pixel-Locked Continuous GPU-Scaled Locus Frames:
+        //    Live scaled stage + hardware rounded clip + crisp 1:1 border + frosted title pill +
+        //    touch & drag-drop zones all share ONE exact animated frame `(wPx, hPx)` at `(tx, ty)`.
+        //    Active Locus stays mounted continuously -> zero teardown, zero border/title desync!
         for (locus in snapshot.loci) {
             val isActive = locus.index == activeIdx
             if (!isActive && !isZoomed) continue
 
             val col = locus.index % grid.cols
             val row = locus.index / grid.cols
-            val tileShape = RoundedCornerShape(14.dp)
+            val meta = if (locus.sidebarCount > 0) {
+                "${locus.mainPanelIds.size}p·${locus.sidebarCount}sb"
+            } else {
+                "${locus.mainPanelIds.size}p"
+            }
+            val mainHovered = dragging?.hoverTarget == OverviewDropTarget.LocusMain(locus.id)
+            val sbHovered = dragging?.hoverTarget == OverviewDropTarget.LocusSidebar(locus.id)
+            val tileLeftPx = originXPx + col * (tileWPx + gapPx)
+            val tileTopPx = originYPx + row * (tileHPx + gapPx) - overviewScrollPx
+            val borderColor = if (mainHovered || sbHovered || isActive) {
+                SuperappColors.BorderFocused
+            } else {
+                SuperappColors.Border
+            }
+            val borderWidthDp = if (mainHovered || sbHovered || isActive) 1.5.dp else 1.dp
 
             key(locus.id) {
                 Box(
                     modifier = Modifier
-                        .wrapContentSize(align = Alignment.TopStart, unbounded = true)
-                        .size(stageWidth, stageHeight)
-                        .graphicsLayer {
-                            val t = overviewT.value
+                        .zIndex(if (isActive) 1f else 0f)
+                        .layout { measurable, _ ->
+                            val t = overviewT.value.coerceIn(0f, 1f)
                             val scale = 1f + (grid.targetScale - 1f) * t
+                            val wPx = (stageWPx * scale).roundToInt().coerceAtLeast(1)
+                            val hPx = (stageHPx * scale).roundToInt().coerceAtLeast(1)
+                            val placeable = measurable.measure(Constraints.fixed(wPx, hPx))
+                            layout(wPx, hPx) {
+                                val gapNow = gapPx * t
+                                val strideX = stageWPx * scale + gapNow
+                                val strideY = stageHPx * scale + gapNow
+                                val ax = activeTargetXPx * t
+                                val ay = activeTargetYPx * t
+                                val tx = ax + (col - activeCol) * strideX
+                                val ty = ay + (row - activeRow) * strideY - overviewScrollPx * t
+                                placeable.placeWithLayer(0, 0) {
+                                    translationX = tx
+                                    translationY = ty
+                                    val rPx = 12.dp.toPx() * t
+                                    clip = rPx > 0.5f
+                                    shape = if (rPx > 0.5f) RoundedCornerShape(rPx) else RectangleShape
+                                }
+                            }
+                        }
+                        .drawWithContent {
+                            drawContent()
+                            val t = overviewT.value.coerceIn(0f, 1f)
+                            val borderAlpha = ((t - 0.04f) / 0.30f).coerceIn(0f, 1f)
+                            if (borderAlpha > 0.005f) {
+                                val rPx = 12.dp.toPx() * t
+                                val strokePx = borderWidthDp.toPx()
+                                val half = strokePx / 2f
+                                val r = (rPx - half).coerceAtLeast(0f)
+                                drawRoundRect(
+                                    color = borderColor.copy(alpha = borderAlpha),
+                                    topLeft = Offset(half, half),
+                                    size = Size(
+                                        (size.width - strokePx).coerceAtLeast(0f),
+                                        (size.height - strokePx).coerceAtLeast(0f),
+                                    ),
+                                    cornerRadius = CornerRadius(r, r),
+                                    style = Stroke(width = strokePx),
+                                )
+                            }
+                        },
+                ) {
+                    // Child A: Live Locus Stage — measured with CONSTANT native Constraints.fixed(fullW, fullH)
+                    // so Compose short-circuits re-measuring the Locus subtree on every animation frame,
+                    // then GPU-scaled to exact `targetW / fullW` for 0.00px edge lock with the frame border.
+                    Box(
+                        modifier = Modifier.layout { measurable, constraints ->
+                            val placeable = measurable.measure(Constraints.fixed(fullWInt, fullHInt))
+                            val targetW = constraints.maxWidth
+                            val targetH = constraints.maxHeight
+                            layout(targetW, targetH) {
+                                placeable.placeWithLayer(0, 0) {
+                                    scaleX = targetW.toFloat() / fullWInt.toFloat()
+                                    scaleY = targetH.toFloat() / fullHInt.toFloat()
+                                    transformOrigin = TransformOrigin(0f, 0f)
+                                    if (!isActive) {
+                                        compositingStrategy = CompositingStrategy.Offscreen
+                                    }
+                                }
+                            }
+                        },
+                    ) {
+                        LocusLiveStage(
+                            snapshot = snapshot,
+                            locus = locus,
+                            fold = fold,
+                            interactive = isActive,
+                            store = store,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    // Child B: Overview tap-to-zoom-in & direct hold-and-drag touch layer
+                    if (overviewInteractive) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable {
+                                    if (activeDrag == null && SystemClock.uptimeMillis() - lastDragEndMs > 180L) {
+                                        store.switchLocusIndex(locus.index)
+                                    }
+                                }
+                                .pointerInput(locus.id, fold.isCover, tileLeftPx, tileTopPx, tileWPx) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = { localOffset ->
+                                            val currentLocus = latestSnapshot.loci
+                                                .firstOrNull { it.id == locus.id }
+                                                ?: return@detectDragGesturesAfterLongPress
+                                            val picked = resolvePanelAtTileTouch(
+                                                locus = currentLocus,
+                                                isCover = fold.isCover,
+                                                localX = localOffset.x,
+                                                tileWPx = tileWPx,
+                                            ) ?: return@detectDragGesturesAfterLongPress
+                                            val (pid, descCount) = picked
+                                            val pv = latestSnapshot.panel(pid)
+                                            val px = tileLeftPx + localOffset.x
+                                            val py = tileTopPx + localOffset.y
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            activeDrag = OverviewDragSession(
+                                                panelId = pid,
+                                                eyebrow = pv?.eyebrow ?: "",
+                                                title = pv?.title ?: "Panel",
+                                                descendantCount = descCount,
+                                                startX = px,
+                                                startY = py,
+                                                pointerX = px,
+                                                pointerY = py,
+                                                movedEnough = false,
+                                                hoverTarget = null,
+                                            )
+                                        },
+                                        onDrag = { change, dragAmount ->
+                                            change.consume()
+                                            val cur = activeDrag ?: return@detectDragGesturesAfterLongPress
+                                            val nx = cur.pointerX + dragAmount.x
+                                            val ny = cur.pointerY + dragAmount.y
+                                            val dx = nx - cur.startX
+                                            val dy = ny - cur.startY
+                                            val moved = cur.movedEnough || (dx * dx + dy * dy >= dragActivateSlopPx * dragActivateSlopPx)
+                                            val nextTarget = if (moved) hitTestDropTarget(nx, ny) else null
+                                            if (nextTarget != cur.hoverTarget && nextTarget != null) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            activeDrag = cur.copy(
+                                                pointerX = nx,
+                                                pointerY = ny,
+                                                movedEnough = moved,
+                                                hoverTarget = nextTarget,
+                                            )
+                                        },
+                                        onDragEnd = {
+                                            val cur = activeDrag
+                                            activeDrag = null
+                                            lastDragEndMs = SystemClock.uptimeMillis()
+                                            if (cur != null) {
+                                                when (val target = cur.hoverTarget) {
+                                                    is OverviewDropTarget.LocusMain ->
+                                                        store.relocatePanel(cur.panelId, "LocusMain", target.locusId)
+                                                    is OverviewDropTarget.LocusSidebar ->
+                                                        store.relocatePanel(cur.panelId, "LocusSidebar", target.locusId)
+                                                    OverviewDropTarget.NewLocus ->
+                                                        store.relocatePanel(cur.panelId, "NewLocus", null)
+                                                    null -> Unit
+                                                }
+                                            }
+                                        },
+                                        onDragCancel = {
+                                            activeDrag = null
+                                            lastDragEndMs = SystemClock.uptimeMillis()
+                                        },
+                                    )
+                                },
+                        )
+                    }
+
+                    // Child C: Live Main & Right-Edge Sidebar (`sb`) drop zones revealed during drag
+                    if (dragging != null) {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(0.68f)
+                                    .fillMaxHeight()
+                                    .background(
+                                        if (mainHovered) SuperappColors.Ink.copy(alpha = 0.14f) else Color.Transparent
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (mainHovered) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(SuperappColors.Ink)
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = "→ Main",
+                                            fontFamily = SuperappColors.Mono,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = SuperappColors.InkInverse,
+                                        )
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(0.32f)
+                                    .fillMaxHeight()
+                                    .background(
+                                        if (sbHovered) SuperappColors.Ink else SuperappColors.Ink.copy(alpha = 0.08f)
+                                    )
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (sbHovered) SuperappColors.Ink else SuperappColors.Border,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (sbHovered) "→ sb" else "sb",
+                                    fontFamily = SuperappColors.Mono,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (sbHovered) SuperappColors.InkInverse else SuperappColors.InkSecondary,
+                                )
+                            }
+                        }
+                    }
+
+                    // Child D: Crisp 1:1 Frosted Title Pill — physically anchored to Alignment.BottomStart
+                    // of the LIVE animated Locus frame (never drifts, never re-wraps mid-zoom!)
+                    if (isZoomed) {
+                        OverviewLocusTitlePill(
+                            index = locus.index,
+                            title = locus.mainTitle,
+                            meta = meta,
+                            isActive = isActive,
+                            maxPillWidth = maxPillWidth,
+                            overviewT = overviewT,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(8.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. "+ New Locus" tile (animated with the exact same live frame size & corner radius!)
+        if (isZoomed) {
+            val newSlot = snapshot.loci.size
+            val newCol = newSlot % grid.cols
+            val newRow = newSlot / grid.cols
+            val newHovered = dragging?.hoverTarget == OverviewDropTarget.NewLocus
+            val newBorderColor = if (newHovered) SuperappColors.Ink else SuperappColors.Border
+            val newBorderWidth = if (newHovered) 1.5.dp else 1.dp
+
+            Box(
+                modifier = Modifier
+                    .layout { measurable, _ ->
+                        val t = overviewT.value.coerceIn(0f, 1f)
+                        val scale = 1f + (grid.targetScale - 1f) * t
+                        val wPx = (stageWPx * scale).roundToInt().coerceAtLeast(1)
+                        val hPx = (stageHPx * scale).roundToInt().coerceAtLeast(1)
+                        val placeable = measurable.measure(Constraints.fixed(wPx, hPx))
+                        layout(wPx, hPx) {
                             val gapNow = gapPx * t
                             val strideX = stageWPx * scale + gapNow
                             val strideY = stageHPx * scale + gapNow
                             val ax = activeTargetXPx * t
                             val ay = activeTargetYPx * t
-                            translationX = ax + (col - activeCol) * strideX
-                            translationY = ay + (row - activeRow) * strideY - overviewScrollPx * t
-                            scaleX = scale
-                            scaleY = scale
-                            transformOrigin = TransformOrigin(0f, 0f)
-                            clip = t > 0.01f
-                            shape = tileShape
-                            if (!isActive) {
-                                compositingStrategy = CompositingStrategy.Offscreen
+                            val tx = ax + (newCol - activeCol) * strideX
+                            val ty = ay + (newRow - activeRow) * strideY - overviewScrollPx * t
+                            placeable.placeWithLayer(0, 0) {
+                                translationX = tx
+                                translationY = ty
+                                alpha = ((t - 0.15f) / 0.55f).coerceIn(0f, 1f)
+                                val rPx = 12.dp.toPx() * t
+                                clip = rPx > 0.5f
+                                shape = if (rPx > 0.5f) RoundedCornerShape(rPx) else RectangleShape
                             }
-                        },
-                ) {
-                    LocusLiveStage(
-                        snapshot = snapshot,
-                        locus = locus,
-                        fold = fold,
-                        interactive = isActive,
-                        store = store,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-            }
-        }
-
-        // 2. "+ New Locus" tile (also acts as a live drop target during drag!)
-        if (isZoomed) {
-            val newSlot = snapshot.loci.size
-            val newCol = newSlot % grid.cols
-            val newRow = newSlot / grid.cols
-            val shape = RoundedCornerShape(14.dp)
-            val newHovered = activeDrag?.hoverTarget == OverviewDropTarget.NewLocus
-
-            Box(
-                modifier = Modifier
-                    .wrapContentSize(align = Alignment.TopStart, unbounded = true)
-                    .size(grid.tileW, grid.tileH)
-                    .graphicsLayer {
-                        val t = overviewT.value
-                        val scale = 1f + (grid.targetScale - 1f) * t
-                        val gapNow = gapPx * t
-                        val strideX = stageWPx * scale + gapNow
-                        val strideY = stageHPx * scale + gapNow
-                        val ax = activeTargetXPx * t
-                        val ay = activeTargetYPx * t
-                        translationX = ax + (newCol - activeCol) * strideX
-                        translationY = ay + (newRow - activeRow) * strideY - overviewScrollPx * t
-                        alpha = ((t - 0.2f) / 0.8f).coerceIn(0f, 1f)
+                        }
                     }
-                    .clip(shape)
                     .background(if (newHovered) SuperappColors.Ink else SuperappColors.InsetBg)
-                    .border(
-                        width = if (newHovered) 2.dp else 1.dp,
-                        color = if (newHovered) SuperappColors.Ink else SuperappColors.Border,
-                        shape = shape,
-                    )
+                    .drawWithContent {
+                        drawContent()
+                        val t = overviewT.value.coerceIn(0f, 1f)
+                        val rPx = 12.dp.toPx() * t
+                        val strokePx = newBorderWidth.toPx()
+                        val half = strokePx / 2f
+                        val r = (rPx - half).coerceAtLeast(0f)
+                        drawRoundRect(
+                            color = newBorderColor,
+                            topLeft = Offset(half, half),
+                            size = Size(
+                                (size.width - strokePx).coerceAtLeast(0f),
+                                (size.height - strokePx).coerceAtLeast(0f),
+                            ),
+                            cornerRadius = CornerRadius(r, r),
+                            style = Stroke(width = strokePx),
+                        )
+                    }
                     .then(
                         if (overviewInteractive && activeDrag == null) {
                             Modifier.clickable { store.setOverlay("Launcher") }
@@ -449,243 +708,6 @@ fun UnifiedContinuousWorkspace(
             }
         }
 
-        // 3. Crisp 1:1 Overview Borders, Frosted Title Overlays, Direct Hold-and-Drag & Live Drop Zones!
-        if (isZoomed) {
-            val dragging = activeDrag
-            for (locus in snapshot.loci) {
-                val isActive = locus.index == activeIdx
-                val col = locus.index % grid.cols
-                val row = locus.index / grid.cols
-                val shape = RoundedCornerShape(14.dp)
-                val meta = if (locus.sidebarCount > 0) {
-                    "${locus.mainPanelIds.size}p·${locus.sidebarCount}sb"
-                } else {
-                    "${locus.mainPanelIds.size}p"
-                }
-                val mainHovered = dragging?.hoverTarget == OverviewDropTarget.LocusMain(locus.id)
-                val sbHovered = dragging?.hoverTarget == OverviewDropTarget.LocusSidebar(locus.id)
-
-                val tileLeftPx = originXPx + col * (tileWPx + gapPx)
-                val tileTopPx = originYPx + row * (tileHPx + gapPx) - overviewScrollPx
-
-                Box(
-                    modifier = Modifier
-                        .offset {
-                            val t = overviewT.value
-                            val scale = 1f + (grid.targetScale - 1f) * t
-                            val gapNow = gapPx * t
-                            val strideX = stageWPx * scale + gapNow
-                            val strideY = stageHPx * scale + gapNow
-                            val ax = activeTargetXPx * t
-                            val ay = activeTargetYPx * t
-                            IntOffset(
-                                (ax + (col - activeCol) * strideX).roundToInt(),
-                                (ay + (row - activeRow) * strideY - overviewScrollPx * t).roundToInt(),
-                            )
-                        }
-                        .size(grid.tileW, grid.tileH)
-                        .graphicsLayer {
-                            alpha = ((overviewT.value - 0.72f) / 0.28f).coerceIn(0f, 1f)
-                        }
-                        .clip(shape)
-                        .border(
-                            width = if (mainHovered || sbHovered || isActive) 2.dp else 1.dp,
-                            color = if (mainHovered || sbHovered || isActive) {
-                                SuperappColors.BorderFocused
-                            } else {
-                                SuperappColors.Border
-                            },
-                            shape = shape,
-                        )
-                        .then(
-                            if (overviewInteractive) {
-                                Modifier
-                                    .clickable {
-                                        if (activeDrag == null && SystemClock.uptimeMillis() - lastDragEndMs > 180L) {
-                                            store.switchLocusIndex(locus.index)
-                                        }
-                                    }
-                                    .pointerInput(locus.id, fold.isCover, tileLeftPx, tileTopPx, tileWPx) {
-                                        detectDragGesturesAfterLongPress(
-                                            onDragStart = { localOffset ->
-                                                val currentLocus = latestSnapshot.loci
-                                                    .firstOrNull { it.id == locus.id }
-                                                    ?: return@detectDragGesturesAfterLongPress
-                                                val picked = resolvePanelAtTileTouch(
-                                                    locus = currentLocus,
-                                                    isCover = fold.isCover,
-                                                    localX = localOffset.x,
-                                                    tileWPx = tileWPx,
-                                                ) ?: return@detectDragGesturesAfterLongPress
-                                                val (pid, descCount) = picked
-                                                val pv = latestSnapshot.panel(pid)
-                                                val px = tileLeftPx + localOffset.x
-                                                val py = tileTopPx + localOffset.y
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                activeDrag = OverviewDragSession(
-                                                    panelId = pid,
-                                                    eyebrow = pv?.eyebrow ?: "",
-                                                    title = pv?.title ?: "Panel",
-                                                    descendantCount = descCount,
-                                                    startX = px,
-                                                    startY = py,
-                                                    pointerX = px,
-                                                    pointerY = py,
-                                                    movedEnough = false,
-                                                    hoverTarget = null,
-                                                )
-                                            },
-                                            onDrag = { change, dragAmount ->
-                                                change.consume()
-                                                val cur = activeDrag ?: return@detectDragGesturesAfterLongPress
-                                                val nx = cur.pointerX + dragAmount.x
-                                                val ny = cur.pointerY + dragAmount.y
-                                                val dx = nx - cur.startX
-                                                val dy = ny - cur.startY
-                                                val moved = cur.movedEnough || (dx * dx + dy * dy >= dragActivateSlopPx * dragActivateSlopPx)
-                                                val nextTarget = if (moved) hitTestDropTarget(nx, ny) else null
-                                                if (nextTarget != cur.hoverTarget && nextTarget != null) {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                }
-                                                activeDrag = cur.copy(
-                                                    pointerX = nx,
-                                                    pointerY = ny,
-                                                    movedEnough = moved,
-                                                    hoverTarget = nextTarget,
-                                                )
-                                            },
-                                            onDragEnd = {
-                                                val cur = activeDrag
-                                                activeDrag = null
-                                                lastDragEndMs = SystemClock.uptimeMillis()
-                                                if (cur != null) {
-                                                    when (val target = cur.hoverTarget) {
-                                                        is OverviewDropTarget.LocusMain ->
-                                                            store.relocatePanel(cur.panelId, "LocusMain", target.locusId)
-                                                        is OverviewDropTarget.LocusSidebar ->
-                                                            store.relocatePanel(cur.panelId, "LocusSidebar", target.locusId)
-                                                        OverviewDropTarget.NewLocus ->
-                                                            store.relocatePanel(cur.panelId, "NewLocus", null)
-                                                        null -> Unit
-                                                    }
-                                                }
-                                            },
-                                            onDragCancel = {
-                                                activeDrag = null
-                                                lastDragEndMs = SystemClock.uptimeMillis()
-                                            },
-                                        )
-                                    }
-                            } else {
-                                Modifier
-                            }
-                        ),
-                ) {
-                    // Live Main & Right-Edge Sidebar (`sb`) drop zones revealed cleanly during drag!
-                    if (dragging != null) {
-                        Row(modifier = Modifier.fillMaxSize()) {
-                            // Main stage drop zone (left 68%)
-                            Box(
-                                modifier = Modifier
-                                    .weight(0.68f)
-                                    .fillMaxHeight()
-                                    .background(
-                                        if (mainHovered) SuperappColors.Ink.copy(alpha = 0.14f) else Color.Transparent
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (mainHovered) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(SuperappColors.Ink)
-                                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    ) {
-                                        Text(
-                                            text = "→ Main",
-                                            fontFamily = SuperappColors.Mono,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = SuperappColors.InkInverse,
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Dedicated Right-Edge Sidebar (`sb`) drop strip (right 32% — works even if Sidebar is closed!)
-                            Box(
-                                modifier = Modifier
-                                    .weight(0.32f)
-                                    .fillMaxHeight()
-                                    .background(
-                                        if (sbHovered) SuperappColors.Ink else SuperappColors.Ink.copy(alpha = 0.08f)
-                                    )
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (sbHovered) SuperappColors.Ink else SuperappColors.Border,
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = if (sbHovered) "→ sb" else "sb",
-                                    fontFamily = SuperappColors.Mono,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (sbHovered) SuperappColors.InkInverse else SuperappColors.InkSecondary,
-                                )
-                            }
-                        }
-                    }
-
-                    // Frosted bottom-left main-panel title overlay (clean — no Move button clutter!)
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(8.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(
-                                if (isActive) SuperappColors.PillTranslucentDark else SuperappColors.PillTranslucentLight
-                            )
-                            .border(
-                                1.dp,
-                                if (isActive) SuperappColors.Ink else SuperappColors.Border,
-                                RoundedCornerShape(9.dp),
-                            )
-                            .padding(horizontal = 9.dp, vertical = 5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "${locus.index + 1}",
-                            fontFamily = SuperappColors.Mono,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isActive) SuperappColors.InkInverse else SuperappColors.InkSecondary,
-                        )
-                        Text(
-                            text = locus.mainTitle,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isActive) SuperappColors.InkInverse else SuperappColors.Ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        Text(
-                            text = meta,
-                            fontFamily = SuperappColors.Mono,
-                            fontSize = 9.5.sp,
-                            color = if (isActive) {
-                                SuperappColors.InkInverse.copy(alpha = 0.7f)
-                            } else {
-                                SuperappColors.InkMuted
-                            },
-                        )
-                    }
-                }
-            }
-        }
-
         // 4. Floating dragged panel card lifted directly above your finger (120Hz GPU translation!)
         val drag = activeDrag
         if (drag != null) {
@@ -698,6 +720,7 @@ fun UnifiedContinuousWorkspace(
 
             Column(
                 modifier = Modifier
+                    .zIndex(10f)
                     .offset {
                         val clampedX = (drag.pointerX - cardWPx / 2f)
                             .coerceIn(padPx, (stageWPx - cardWPx - padPx).coerceAtLeast(padPx))
@@ -755,6 +778,72 @@ fun UnifiedContinuousWorkspace(
                 )
             }
         }
+    }
+}
+
+/**
+ * Crisp 1:1 Desktop-grade monochrome frosted title pill anchored inside each live Locus frame.
+ * Constant `maxPillWidth` guarantees zero text re-wrapping or ellipsis jitter during zoom.
+ */
+@Composable
+private fun OverviewLocusTitlePill(
+    index: Int,
+    title: String,
+    meta: String,
+    isActive: Boolean,
+    maxPillWidth: Dp,
+    overviewT: State<Float>,
+    modifier: Modifier = Modifier,
+) {
+    val pillShape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = modifier
+            .widthIn(max = maxPillWidth)
+            .graphicsLayer {
+                alpha = ((overviewT.value - 0.18f) / 0.42f).coerceIn(0f, 1f)
+            }
+            .shadow(3.dp, pillShape)
+            .clip(pillShape)
+            .background(Color(0xF2FFFFFF))
+            .border(
+                width = 1.dp,
+                color = if (isActive) SuperappColors.BorderFocused else SuperappColors.Border,
+                shape = pillShape,
+            )
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(if (isActive) SuperappColors.Ink else SuperappColors.TagBg)
+                .padding(horizontal = 5.dp, vertical = 1.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "${index + 1}",
+                fontFamily = SuperappColors.Mono,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isActive) SuperappColors.InkInverse else SuperappColors.InkSecondary,
+            )
+        }
+        Text(
+            text = title,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = SuperappColors.Ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Text(
+            text = meta,
+            fontFamily = SuperappColors.Mono,
+            fontSize = 9.5.sp,
+            color = SuperappColors.InkMuted,
+        )
     }
 }
 
