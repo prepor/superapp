@@ -11,9 +11,13 @@
  */
 package dev.superapp.v2
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -996,18 +1000,43 @@ private fun SidebarHierarchyPage(
 
                 if (depthLen > 1) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         for (d in 0 until depthLen) {
+                            val activeDot by animateFloatAsState(
+                                targetValue = if (d == depthIndex) 1f else 0f,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = 520f,
+                                ),
+                                label = "sbDepthDot_$d",
+                            )
                             Box(
                                 modifier = Modifier
-                                    .size(if (d == depthIndex) 7.dp else 5.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (d == depthIndex) SuperappColors.Ink else SuperappColors.BorderPreview
-                                    ),
-                            )
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .then(
+                                        if (interactive) {
+                                            Modifier.clickable {
+                                                focusManager?.clearFocus()
+                                                keyboardController?.hide()
+                                                store.focusSidebarDepth(d)
+                                            }
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                                    .padding(horizontal = 4.dp, vertical = 5.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(5.dp + 8.dp * activeDot)
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(lerp(SuperappColors.BorderPreview, SuperappColors.Ink, activeDot)),
+                                )
+                            }
                         }
                     }
                 }
@@ -1057,19 +1086,56 @@ private fun SidebarHierarchyPage(
         }
 
         if (panel != null) {
-            PanelCard(
-                panel = panel,
-                isFocused = isFocused,
-                isPreview = false,
-                isCoverMode = isCoverMode,
-                inSidebar = true,
-                interactive = interactive,
-                store = store,
-                onActivatePanel = { store.focusSidebarRegion() },
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            )
+            if (interactive) {
+                AnimatedContent(
+                    targetState = Triple(depthIndex, panel.id, panel),
+                    contentKey = { (dIdx, pid, _) -> Pair(dIdx, pid) },
+                    transitionSpec = {
+                        val forward = targetState.first >= initialState.first
+                        val spec = spring<androidx.compose.ui.unit.IntOffset>(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = 520f,
+                        )
+                        if (forward) {
+                            slideInHorizontally(spec) { w -> w } togetherWith
+                                slideOutHorizontally(spec) { w -> -w }
+                        } else {
+                            slideInHorizontally(spec) { w -> -w } togetherWith
+                                slideOutHorizontally(spec) { w -> w }
+                        }
+                    },
+                    label = "sidebarHorizontalDepthSlide",
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) { (_, _, animatedPanel) ->
+                    PanelCard(
+                        panel = animatedPanel,
+                        isFocused = isFocused,
+                        isPreview = false,
+                        isCoverMode = isCoverMode,
+                        inSidebar = true,
+                        interactive = true,
+                        store = store,
+                        onActivatePanel = { store.focusSidebarRegion() },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            } else {
+                PanelCard(
+                    panel = panel,
+                    isFocused = isFocused,
+                    isPreview = false,
+                    isCoverMode = isCoverMode,
+                    inSidebar = true,
+                    interactive = false,
+                    store = store,
+                    onActivatePanel = { store.focusSidebarRegion() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
+            }
         }
     }
 }

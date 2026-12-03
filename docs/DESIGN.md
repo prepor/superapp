@@ -53,7 +53,7 @@ Every agent must understand these primitives and their exact structural invarian
 
 ### Sidebar (Live Hierarchy Runner)
 - Holds a **list of linear panel hierarchies** (`Vec<Hierarchy>`), with **strictly ONE hierarchy active at any point in time**, rendered **live** inside the Sidebar.
-- **In-place child navigation (NOT horizontally scrollable)**: Unlike Main, opening a child panel inside the Sidebar navigates **in-place** within the same Sidebar slot, showing crisp left/right chain indicators (`‹ parent`, depth dots, `child ›`) whenever panels exist to the left and/or right.
+- **In-place child navigation (NOT a free-scrolling strip)**: Unlike Main, opening a child panel inside the Sidebar navigates **in-place** within the same Sidebar slot, showing crisp left/right chain indicators (`‹ parent`, depth dots, `child ›`) whenever panels exist to the left and/or right. On desktop, horizontal two-finger trackpad swipes / `Shift+Wheel` over the Sidebar act as a **gesture-only step** between parent ↔ child (one step per swipe with momentum-tail lock and `restrict_scroll_to_axis = true` on the vertical scroll body so horizontal swipes never nudge vertical scroll).
 - **Hierarchy switcher**: Multiple Sidebar hierarchies are represented and switched via **vertical monochrome dots on the right edge**:
   - Desktop: click dots or `⌥⌘↑/↓`, `⌥⌘1..9`.
   - Fold 8: tap dots OR **1:1 vertical scroll strictly along the flush right-edge `28dp` dots rail** (`VerticalPager(userScrollEnabled = false)` on the card so scrolling inside panel content has zero gesture conflict; right rail drives `dispatchRawDelta(-delta)` at 120Hz with live morphing dots, boundary haptic detents, and velocity-aware snap).

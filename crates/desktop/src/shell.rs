@@ -13,13 +13,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, Menu,
-    ModifiersChangedEvent, MouseMoveEvent, Pixels, Point, ScrollHandle, ScrollWheelEvent,
-    SharedString, Subscription, Window, div, point, prelude::*, px, rgba, size,
+    AnyElement, ClipboardItem, Context, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
+    Menu, ModifiersChangedEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollHandle,
+    ScrollWheelEvent, SharedString, Subscription, TouchPhase, Window, div, point, prelude::*, px,
+    rgba, size,
 };
 use superapp_core::{
-    DropDestination, Effect, FooterSnapshot, LocusId, OverlayMode, PanelAction, PanelId,
-    PanelPlacement, PanelView, ShellState, Spring, StageLayout, Tone,
+    DropDestination, Effect, FooterSnapshot, HierarchyId, LocusId, OverlayMode, PanelAction,
+    PanelId, PanelPlacement, PanelView, ShellState, Spring, StageLayout, Tone,
 };
 
 use crate::list_widget::ListWidgetEvent;
@@ -139,8 +140,11 @@ pub struct SuperappShell {
     last_viewport_height: f32,
     overview_spring: Spring,
     sidebar_spring: Spring,
+    sidebar_depth_spring: Spring,
+    sidebar_tab_spring: Spring,
     camera_spring: Spring,
     last_active_locus_id: LocusId,
+    last_sidebar_hierarchy_id: Option<HierarchyId>,
     last_frame_at: Instant,
     was_animating: bool,
     perf_log: bool,
@@ -157,6 +161,11 @@ pub struct SuperappShell {
     switcher_hud_visible: bool,
     switcher_generation: u64,
     last_menu_bar_key: Option<(String, String)>,
+    /// Horizontal trackpad swipe / `Shift+Wheel` gesture state over Sidebar (steps parent <-> child once per gesture).
+    sidebar_hscroll_accum: f32,
+    sidebar_hscroll_locked: bool,
+    sidebar_hscroll_in_momentum: bool,
+    sidebar_hscroll_last_at: Instant,
     _window_activation_sub: Subscription,
 }
 
@@ -182,6 +191,16 @@ impl SuperappShell {
         } else {
             0.0
         };
+        let initial_sb_tab = state.current_locus().active_sidebar as f32;
+        let initial_sb_hid = state
+            .current_locus()
+            .active_sidebar_hierarchy()
+            .map(|h| h.id);
+        let initial_sb_depth = state
+            .current_locus()
+            .active_sidebar_hierarchy()
+            .map(|h| h.focused_index as f32)
+            .unwrap_or(0.0);
 
         if bench_overview {
             cx.spawn(async move |this, cx| {
@@ -297,8 +316,11 @@ impl SuperappShell {
             last_viewport_height: vh,
             overview_spring: Spring::critically_damped(0.0, 280.0, 0.0015),
             sidebar_spring: Spring::critically_damped(initial_sidebar, 780.0, 0.002),
+            sidebar_depth_spring: Spring::critically_damped(initial_sb_depth, 760.0, 0.002),
+            sidebar_tab_spring: Spring::critically_damped(initial_sb_tab, 760.0, 0.002),
             camera_spring: Spring::critically_damped(cam, 780.0, 0.4),
             last_active_locus_id: initial_locus_id,
+            last_sidebar_hierarchy_id: initial_sb_hid,
             last_frame_at: Instant::now(),
             was_animating: false,
             perf_log,
@@ -312,6 +334,10 @@ impl SuperappShell {
             switcher_hud_visible: false,
             switcher_generation: 0,
             last_menu_bar_key: None,
+            sidebar_hscroll_accum: 0.0,
+            sidebar_hscroll_locked: false,
+            sidebar_hscroll_in_momentum: false,
+            sidebar_hscroll_last_at: Instant::now(),
             _window_activation_sub: window_activation_sub,
         };
         shell.sync_macos_menu_bar(cx);
@@ -358,21 +384,43 @@ impl SuperappShell {
     fn sync_sidebar_spring(&mut self) {
         let cur_locus = self.state.current_locus();
         let target = if cur_locus.sidebar_open { 1.0 } else { 0.0 };
+        let active_tab = cur_locus.active_sidebar as f32;
+        let active_hid = cur_locus.active_sidebar_hierarchy().map(|h| h.id);
+        let active_depth = cur_locus
+            .active_sidebar_hierarchy()
+            .map(|h| h.focused_index as f32)
+            .unwrap_or(0.0);
+
         if cur_locus.id != self.last_active_locus_id {
-            // Switched to a different Locus -> snap sidebar spring immediately (no cross-locus slide).
+            // Switched to a different Locus -> snap all sidebar springs immediately (no cross-locus slide).
             self.last_active_locus_id = cur_locus.id;
+            self.last_sidebar_hierarchy_id = active_hid;
             self.sidebar_spring.snap(target);
-        } else if (self.sidebar_spring.target - target).abs() > 0.001 {
-            self.sidebar_spring.set_target(target);
-            if !self.state.overview_open && self.overview_spring.value < 0.01 {
-                self.metrics.start(
-                    if target > 0.5 {
-                        "sidebar-open"
-                    } else {
-                        "sidebar-close"
-                    },
-                    self.perf_log,
-                );
+            self.sidebar_tab_spring.snap(active_tab);
+            self.sidebar_depth_spring.snap(active_depth);
+        } else {
+            if (self.sidebar_spring.target - target).abs() > 0.001 {
+                self.sidebar_spring.set_target(target);
+                if !self.state.overview_open && self.overview_spring.value < 0.01 {
+                    self.metrics.start(
+                        if target > 0.5 {
+                            "sidebar-open"
+                        } else {
+                            "sidebar-close"
+                        },
+                        self.perf_log,
+                    );
+                }
+            }
+            if (self.sidebar_tab_spring.target - active_tab).abs() > 0.001 {
+                self.sidebar_tab_spring.set_target(active_tab);
+            }
+            if active_hid != self.last_sidebar_hierarchy_id {
+                // Switching vertical hierarchy -> snap horizontal depth so motion stays purely vertical.
+                self.last_sidebar_hierarchy_id = active_hid;
+                self.sidebar_depth_spring.snap(active_depth);
+            } else if (self.sidebar_depth_spring.target - active_depth).abs() > 0.001 {
+                self.sidebar_depth_spring.set_target(active_depth);
             }
         }
     }
@@ -647,6 +695,78 @@ impl SuperappShell {
             let next_cam = self.state.scroll_stage_by(pan, self.last_viewport_width);
             self.camera_spring.snap(next_cam);
             cx.notify();
+        }
+    }
+
+    /// Horizontal trackpad swipe / `Shift+Wheel` gesture over Sidebar:
+    /// steps in-place between parent <-> child cleanly (once per swipe, ignoring momentum tail!).
+    fn on_sidebar_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.overlay != OverlayMode::None || self.state.overview_open {
+            return;
+        }
+        match event.touch_phase {
+            TouchPhase::Started => {
+                self.sidebar_hscroll_accum = 0.0;
+                self.sidebar_hscroll_locked = false;
+                self.sidebar_hscroll_in_momentum = false;
+            }
+            TouchPhase::Ended => {
+                self.sidebar_hscroll_accum = 0.0;
+                self.sidebar_hscroll_in_momentum = true;
+                return;
+            }
+            TouchPhase::Moved => {}
+        }
+
+        let now = Instant::now();
+        if now.duration_since(self.sidebar_hscroll_last_at).as_millis() > 280 {
+            self.sidebar_hscroll_accum = 0.0;
+            self.sidebar_hscroll_locked = false;
+            self.sidebar_hscroll_in_momentum = false;
+        }
+        self.sidebar_hscroll_last_at = now;
+
+        if self.sidebar_hscroll_in_momentum || self.sidebar_hscroll_locked {
+            return;
+        }
+
+        let delta = event.delta.pixel_delta(px(28.0));
+        let dx: f32 = delta.x.into();
+        let dy: f32 = delta.y.into();
+
+        // Only capture dominant horizontal gestures so vertical panel scrolling stays 100% untouched.
+        let pan = if dx.abs() > 0.5 && dx.abs() >= dy.abs() * 1.15 {
+            -dx
+        } else if event.modifiers.shift && dy.abs() > 0.5 {
+            -dy
+        } else {
+            return;
+        };
+
+        if (pan > 0.0 && self.sidebar_hscroll_accum < 0.0)
+            || (pan < 0.0 && self.sidebar_hscroll_accum > 0.0)
+        {
+            self.sidebar_hscroll_accum = 0.0;
+        }
+        self.sidebar_hscroll_accum += pan;
+
+        let threshold = match event.delta {
+            ScrollDelta::Lines(_) => 20.0,
+            ScrollDelta::Pixels(_) => 36.0,
+        };
+        if self.sidebar_hscroll_accum.abs() >= threshold {
+            let forward = self.sidebar_hscroll_accum > 0.0;
+            self.sidebar_hscroll_accum = 0.0;
+            self.sidebar_hscroll_locked = true;
+            if self.state.step_sidebar_depth(forward) {
+                self.editing_panel = None;
+                self.notify_state_changed(cx);
+            }
         }
     }
 
@@ -1696,7 +1816,8 @@ impl SuperappShell {
                             .absolute()
                             .top(px(12.0))
                             .left(px(left_px))
-                            .on_mouse_down(
+                            .on_scroll_wheel(cx.listener(Self::on_sidebar_scroll_wheel))
+                        .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
                                     window.focus(&this.focus_handle);
@@ -2141,8 +2262,320 @@ impl SuperappShell {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_panel_card(
+        &self,
+        locus_idx: usize,
+        pid: PanelId,
+        is_focused: bool,
+        interactive: bool,
+        is_zoomed: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity().clone();
+        let doc_elements = self
+            .cached_panel_view(pid)
+            .as_ref()
+            .map(|view| {
+                render_document(
+                    pid,
+                    &view.document,
+                    is_focused,
+                    false,
+                    self.editing_panel,
+                    interactive,
+                    interactive && self.pointer_hover_enabled,
+                    theme,
+                    &self.selection,
+                    move |ev, window, cx| {
+                        entity.update(cx, |shell, cx| {
+                            shell.handle_block_event(ev, window, cx);
+                        });
+                    },
+                )
+            })
+            .unwrap_or_default();
+
+        div()
+            .id(SharedString::from(format!("sb-card-{}-{}", locus_idx, pid.0)))
+            .relative()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(12.0))
+            .bg(if is_focused {
+                theme.panel_focused_bg
+            } else {
+                theme.panel_bg
+            })
+            .border_1()
+            .border_color(if is_focused {
+                theme.border_focused
+            } else {
+                theme.border
+            })
+            .when(is_focused || !is_zoomed, |d| {
+                d.shadow(theme.panel_shadow(is_focused))
+            })
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(SharedString::from(format!("sb-body-{}-{}", locus_idx, pid.0)))
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .when(interactive, |d| {
+                        let mut d = d.overflow_y_scroll();
+                        d.style().restrict_scroll_to_axis = Some(true);
+                        d
+                    })
+                    .when(!interactive, |d| d.overflow_hidden())
+                    .px(px(22.0))
+                    .py(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .children(doc_elements),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_hierarchy_col(
+        &self,
+        locus_idx: usize,
+        h_idx: usize,
+        col_w: f32,
+        is_focused_region: bool,
+        interactive: bool,
+        is_zoomed: bool,
+        depth_pos: f32,
+        animate_depth: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let locus = &self.state.loci[locus_idx];
+        let Some(h) = locus.sidebar.get(h_idx) else {
+            return div().flex_1().into_any_element();
+        };
+        let depth_len = h.panels.len();
+        let depth_idx = h.focused_index.min(depth_len.saturating_sub(1));
+        let Some(active_pid) = h.panels.get(depth_idx).copied() else {
+            return div().flex_1().into_any_element();
+        };
+        let left_parent = h
+            .parent_of(active_pid)
+            .map(|pid| (pid, self.state.panel_title(pid)));
+        let right_child = h
+            .child_of(active_pid)
+            .map(|(cid, _)| (cid, self.state.panel_title(cid)));
+
+        let depth_animating = animate_depth
+            && depth_len > 1
+            && (depth_pos - depth_idx as f32).abs() > 0.003;
+
+        let card_viewport = if depth_animating {
+            let max_d = (depth_len - 1) as isize;
+            let lo = (depth_pos.floor() as isize).clamp(0, max_d) as usize;
+            let hi = (depth_pos.ceil() as isize).clamp(0, max_d) as usize;
+            let stride = col_w + 12.0;
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .children((lo..=hi).map(|d_i| {
+                    let pid = h.panels[d_i];
+                    let x_off = (d_i as f32 - depth_pos) * stride;
+                    let card_focused = is_focused_region && d_i == depth_idx;
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(x_off))
+                        .w(px(col_w))
+                        .flex()
+                        .flex_col()
+                        .child(self.render_sidebar_panel_card(
+                            locus_idx,
+                            pid,
+                            card_focused,
+                            interactive && d_i == depth_idx,
+                            is_zoomed,
+                            theme,
+                            cx,
+                        ))
+                }))
+                .into_any_element()
+        } else {
+            self.render_sidebar_panel_card(
+                locus_idx,
+                active_pid,
+                is_focused_region,
+                interactive,
+                is_zoomed,
+                theme,
+                cx,
+            )
+        };
+
+        div()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .when(depth_len > 1, |col| {
+                col.child(
+                    div()
+                        .h(px(22.0))
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_start()
+                                .when_some(left_parent.clone(), |d, (pid, label)| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("sbl-{}-{}", locus_idx, h_idx)))
+                                            .max_w_full()
+                                            .px(px(6.0))
+                                            .h(px(20.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.panel_focused_bg)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.ink)
+                                            .when(interactive, |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|s| s.border_color(theme.border_focused))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            window.focus(&this.focus_handle);
+                                                            this.state.focus_panel(pid);
+                                                            this.notify_state_changed(cx);
+                                                        },
+                                                    ))
+                                            })
+                                            .truncate()
+                                            .child(format!("‹ {}", label)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(1.0))
+                                .children((0..depth_len).map(|i| {
+                                    let frac = (1.0 - (i as f32 - depth_pos).abs()).clamp(0.0, 1.0);
+                                    let is_cur = i == depth_idx;
+                                    let dot_w = 5.0 + 8.0 * frac;
+                                    let dot_col = lerp_hsla(theme.border_preview, theme.ink, frac);
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sb-depth-{}-{}-{}",
+                                            locus_idx, h_idx, i
+                                        )))
+                                        .h(px(18.0))
+                                        .px(px(3.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(interactive, |d| {
+                                            d.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    window.focus(&this.focus_handle);
+                                                    this.editing_panel = None;
+                                                    if this.state.focus_sidebar_depth(i) {
+                                                        this.notify_state_changed(cx);
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(dot_w))
+                                                .h(px(5.0))
+                                                .rounded_full()
+                                                .bg(dot_col)
+                                                .when(interactive && !is_cur, |d| {
+                                                    d.hover(|s| s.bg(theme.ink_secondary))
+                                                }),
+                                        )
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .when_some(right_child.clone(), |d, (cid, label)| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("sbr-{}-{}", locus_idx, h_idx)))
+                                            .max_w_full()
+                                            .px(px(6.0))
+                                            .h(px(20.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.panel_focused_bg)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.ink)
+                                            .when(interactive, |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|s| s.border_color(theme.border_focused))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            window.focus(&this.focus_handle);
+                                                            this.state.focus_panel(cid);
+                                                            this.notify_state_changed(cx);
+                                                        },
+                                                    ))
+                                            })
+                                            .truncate()
+                                            .child(format!("{} ›", label)),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .child(card_viewport)
+            .into_any_element()
+    }
+
     /// Renders the live right 1/3 Sidebar for a Locus at native 1:1 layout,
-    /// smoothly GPU-scaled via `ScaledSubtree` during Overview zoom.
+    /// smoothly GPU-scaled via `ScaledSubtree` during Overview zoom, with
+    /// spring-animated horizontal (parent <-> child) and vertical (hierarchy) glides.
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_live(
         &self,
@@ -2203,85 +2636,103 @@ impl SuperappShell {
         let active_pid = info.active_panel;
         let is_focused = info.is_focused;
         let child_count = info.depth_len.saturating_sub(info.depth_index + 1);
-        let entity = cx.entity().clone();
-
-        let cached_view = self.cached_panel_view(active_pid);
-        let active_title = cached_view
+        let active_title = self
+            .cached_panel_view(active_pid)
             .as_ref()
             .map(|v| v.title.clone())
             .unwrap_or_else(|| self.state.panel_title(active_pid));
-        let doc_elements = cached_view
-            .as_ref()
-            .map(|view| {
-                render_document(
-                    active_pid,
-                    &view.document,
-                    is_focused,
-                    false,
-                    self.editing_panel,
-                    interactive,
-                    interactive && self.pointer_hover_enabled,
-                    theme,
-                    &self.selection,
-                    move |ev, window, cx| {
-                        entity.update(cx, |shell, cx| {
-                            shell.handle_block_event(ev, window, cx);
-                        });
-                    },
-                )
-            })
-            .unwrap_or_default();
-
-        // Exact native 1:1 sidebar card (clean uniform border — zero inner edge streaks!)
-        let panel_card = div()
-            .id(SharedString::from(format!("sb-card-{}-{}", locus_idx, active_pid.0)))
-            .relative()
-            .flex_1()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .rounded(px(12.0))
-            .bg(if is_focused {
-                theme.panel_focused_bg
-            } else {
-                theme.panel_bg
-            })
-            .border_1()
-            .border_color(if is_focused {
-                theme.border_focused
-            } else {
-                theme.border
-            })
-            .when(is_focused || !is_zoomed, |d| {
-                d.shadow(theme.panel_shadow(is_focused))
-            })
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(
-                div()
-                    .id(SharedString::from(format!("sb-body-{}-{}", locus_idx, active_pid.0)))
-                    .flex_1()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .when(interactive, |d| d.overflow_y_scroll())
-                    .when(!interactive, |d| d.overflow_hidden())
-                    .px(px(22.0))
-                    .py(px(18.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .children(doc_elements),
-            );
 
         let has_multi_hierarchies = info.tabs.len() > 1;
-        let left_parent = info.left_parent.clone();
-        let right_child = info.right_child.clone();
+        let active_h_idx = locus
+            .active_sidebar
+            .min(locus.sidebar.len().saturating_sub(1));
+        let tab_pos = if interactive {
+            self.sidebar_tab_spring
+                .value
+                .clamp(0.0, locus.sidebar.len().saturating_sub(1) as f32)
+        } else {
+            active_h_idx as f32
+        };
+        let depth_pos = if interactive {
+            self.sidebar_depth_spring
+                .value
+                .clamp(0.0, info.depth_len.saturating_sub(1) as f32)
+        } else {
+            info.depth_index as f32
+        };
+
+        let col_w = (native_sidebar_w
+            - 12.0
+            - if has_multi_hierarchies {
+                4.0 + 4.0 + 18.0
+            } else {
+                12.0
+            })
+        .max(120.0);
+        let col_h = (stage_h - 24.0).max(120.0);
+
+        let tab_animating = interactive
+            && locus.sidebar.len() > 1
+            && (tab_pos - active_h_idx as f32).abs() > 0.003;
+
+        let main_col_el = if tab_animating {
+            let max_h = (locus.sidebar.len() - 1) as isize;
+            let lo = (tab_pos.floor() as isize).clamp(0, max_h) as usize;
+            let hi = (tab_pos.ceil() as isize).clamp(0, max_h) as usize;
+            let v_stride = col_h + 12.0;
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .children((lo..=hi).map(|h_i| {
+                    let y_off = (h_i as f32 - tab_pos) * v_stride;
+                    let is_act_h = h_i == active_h_idx;
+                    let h_depth = locus.sidebar[h_i].focused_index as f32;
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(y_off))
+                        .h(px(col_h))
+                        .child(self.render_sidebar_hierarchy_col(
+                            locus_idx,
+                            h_i,
+                            col_w,
+                            is_focused && is_act_h,
+                            interactive && is_act_h,
+                            is_zoomed,
+                            h_depth,
+                            false,
+                            theme,
+                            cx,
+                        ))
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.render_sidebar_hierarchy_col(
+                    locus_idx,
+                    active_h_idx,
+                    col_w,
+                    is_focused,
+                    interactive,
+                    is_zoomed,
+                    depth_pos,
+                    interactive,
+                    theme,
+                    cx,
+                ))
+                .into_any_element()
+        };
 
         // Exact native 1:1 sidebar chrome:
-        // - Left column: optional slim horizontal parent<->child step strip (ONLY when depth > 1) + live panel card
-        // - Right rail: clean vertical monochrome dots to switch between sidebar hierarchies
+        // - Left column: animated hierarchy viewport (horizontal parent<->child + vertical hierarchy glides)
+        // - Right rail: smoothly morphing vertical monochrome dots to switch between sidebar hierarchies
         let sidebar_1x1 = div()
             .w(px(native_sidebar_w))
             .h(px(stage_h))
@@ -2292,126 +2743,7 @@ impl SuperappShell {
             .flex()
             .flex_row()
             .gap(px(4.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .when(info.depth_len > 1, |col| {
-                        col.child(
-                            div()
-                                .h(px(22.0))
-                                .flex_none()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_start()
-                                        .when_some(left_parent.clone(), |d, (pid, label)| {
-                                            d.child(
-                                                div()
-                                                    .id(SharedString::from(format!("sbl-{}", locus_idx)))
-                                                    .max_w_full()
-                                                    .px(px(6.0))
-                                                    .h(px(20.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(theme.panel_focused_bg)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(10.0))
-                                                    .text_color(theme.ink)
-                                                    .when(interactive, |b| {
-                                                        b.cursor_pointer()
-                                                            .hover(|s| s.border_color(theme.border_focused))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    window.focus(&this.focus_handle);
-                                                                    this.state.focus_panel(pid);
-                                                                    this.notify_state_changed(cx);
-                                                                },
-                                                            ))
-                                                    })
-                                                    .truncate()
-                                                    .child(format!("‹ {}", label)),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .children((0..info.depth_len).map(|i| {
-                                            let is_cur = i == info.depth_index;
-                                            div()
-                                                .w(px(if is_cur { 12.0 } else { 4.5 }))
-                                                .h(px(4.5))
-                                                .rounded_full()
-                                                .bg(if is_cur {
-                                                    theme.ink
-                                                } else {
-                                                    theme.border_preview
-                                                })
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .when_some(right_child.clone(), |d, (cid, label)| {
-                                            d.child(
-                                                div()
-                                                    .id(SharedString::from(format!("sbr-{}", locus_idx)))
-                                                    .max_w_full()
-                                                    .px(px(6.0))
-                                                    .h(px(20.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(theme.panel_focused_bg)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(10.0))
-                                                    .text_color(theme.ink)
-                                                    .when(interactive, |b| {
-                                                        b.cursor_pointer()
-                                                            .hover(|s| s.border_color(theme.border_focused))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    window.focus(&this.focus_handle);
-                                                                    this.state.focus_panel(cid);
-                                                                    this.notify_state_changed(cx);
-                                                                },
-                                                            ))
-                                                    })
-                                                    .truncate()
-                                                    .child(format!("{} ›", label)),
-                                            )
-                                        }),
-                                ),
-                        )
-                    })
-                    .child(panel_card),
-            )
+            .child(main_col_el)
             .when(has_multi_hierarchies, |row| {
                 row.child(
                     div()
@@ -2426,6 +2758,9 @@ impl SuperappShell {
                         .children(info.tabs.iter().map(|tab| {
                             let hid = tab.id;
                             let is_act = tab.is_active;
+                            let frac = (1.0 - (tab.index as f32 - tab_pos).abs()).clamp(0.0, 1.0);
+                            let dot_h = 5.0 + 15.0 * frac;
+                            let dot_col = lerp_hsla(theme.border_preview, theme.ink, frac);
                             div()
                                 .id(SharedString::from(format!("sbt-{}-{}", locus_idx, hid.0)))
                                 .w(px(18.0))
@@ -2446,13 +2781,9 @@ impl SuperappShell {
                                 .child(
                                     div()
                                         .w(px(5.0))
-                                        .h(px(if is_act { 20.0 } else { 5.0 }))
+                                        .h(px(dot_h))
                                         .rounded_full()
-                                        .bg(if is_act {
-                                            theme.ink
-                                        } else {
-                                            theme.border_preview
-                                        })
+                                        .bg(dot_col)
                                         .when(interactive && !is_act, |d| {
                                             d.hover(|s| s.bg(theme.ink_secondary))
                                         }),
@@ -2529,6 +2860,7 @@ impl SuperappShell {
                         .top_0()
                         .border_l_1()
                         .border_color(theme.border)
+                        .on_scroll_wheel(cx.listener(Self::on_sidebar_scroll_wheel))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -2794,8 +3126,11 @@ impl Render for SuperappShell {
 
         let ov_moving = self.overview_spring.step(dt);
         let sb_moving = self.sidebar_spring.step(dt);
+        let sb_depth_moving = self.sidebar_depth_spring.step(dt);
+        let sb_tab_moving = self.sidebar_tab_spring.step(dt);
         let cam_moving = self.camera_spring.step(dt);
-        self.was_animating = ov_moving || sb_moving || cam_moving;
+        self.was_animating =
+            ov_moving || sb_moving || sb_depth_moving || sb_tab_moving || cam_moving;
         if self.was_animating {
             window.request_animation_frame();
         }
@@ -2964,6 +3299,16 @@ fn compute_overview_grid(locus_count: usize, vw: f32, stage_h: f32) -> OverviewG
         gap,
         origin_x,
         origin_y,
+    }
+}
+
+fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    Hsla {
+        h: a.h + (b.h - a.h) * t,
+        s: a.s + (b.s - a.s) * t,
+        l: a.l + (b.l - a.l) * t,
+        a: a.a + (b.a - a.a) * t,
     }
 }
 

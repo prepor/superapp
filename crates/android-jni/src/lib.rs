@@ -422,6 +422,10 @@ pub enum CoreCommand {
     },
     SidebarBack,
     SidebarForward,
+    #[serde(rename_all = "camelCase")]
+    FocusSidebarDepth {
+        index: usize,
+    },
     MoveFocusedToSidebar,
     MoveSidebarToMain,
     ExtractFocusedToNewLocus,
@@ -1052,6 +1056,9 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             {
                 state.focus_panel(parent_id);
             }
+        }
+        CoreCommand::FocusSidebarDepth { index } => {
+            state.focus_sidebar_depth(index);
         }
         CoreCommand::SidebarForward => {
             if let Some(info) = state.sidebar_view_info()

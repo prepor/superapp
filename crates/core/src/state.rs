@@ -902,6 +902,56 @@ impl ShellState {
         }
     }
 
+    /// Steps horizontally through the active Sidebar hierarchy's parent <-> child chain
+    /// (used by desktop trackpad horizontal swipe / `Shift+Wheel` gesture over Sidebar).
+    /// Preserves Main focus if Main is currently focused; focuses the stepped panel if Sidebar is focused.
+    pub fn step_sidebar_depth(&mut self, forward: bool) -> bool {
+        let was_in_sidebar = self.is_focus_in_sidebar();
+        let target_pid = {
+            let locus = self.current_locus();
+            if !locus.sidebar_open {
+                return false;
+            }
+            let Some(h) = locus.active_sidebar_hierarchy() else {
+                return false;
+            };
+            let Some(active_pid) = h.focused_panel() else {
+                return false;
+            };
+            if forward {
+                h.child_of(active_pid).map(|(cid, _)| cid)
+            } else {
+                h.parent_of(active_pid)
+            }
+        };
+
+        let Some(pid) = target_pid else {
+            return false;
+        };
+
+        if was_in_sidebar {
+            self.focus_panel(pid);
+        } else if let Some(h) = self.current_locus_mut().active_sidebar_hierarchy_mut() {
+            h.focus_panel(pid);
+        }
+        true
+    }
+
+    /// Jumps directly to panel index `depth_idx` inside the active Sidebar hierarchy
+    /// (used when clicking/tapping the top depth dots inside the Sidebar).
+    pub fn focus_sidebar_depth(&mut self, depth_idx: usize) -> bool {
+        let pid = self
+            .current_locus()
+            .active_sidebar_hierarchy()
+            .and_then(|h| h.panels.get(depth_idx).copied());
+        if let Some(pid) = pid {
+            self.focus_panel(pid);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn blur_all_list_filters(&mut self, except: Option<PanelId>) {
         for (&pid, panel) in &mut self.panels {
             if Some(pid) != except

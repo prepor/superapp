@@ -478,6 +478,10 @@ class CoreStore(private val appContext: Context) {
 
     fun sidebarBack() = dispatch(buildJsonObject { put("type", "sidebarBack") })
     fun sidebarForward() = dispatch(buildJsonObject { put("type", "sidebarForward") })
+    fun focusSidebarDepth(index: Int) = dispatch(buildJsonObject {
+        put("type", "focusSidebarDepth")
+        put("index", index)
+    })
     fun moveFocusedToSidebar() = dispatch(buildJsonObject { put("type", "moveFocusedToSidebar") })
     fun moveSidebarToMain() = dispatch(buildJsonObject { put("type", "moveSidebarToMain") })
     fun extractFocusedToNewLocus() = dispatch(buildJsonObject { put("type", "extractFocusedToNewLocus") })
