@@ -13,7 +13,7 @@
    - Desktop (`crates/desktop`, GPUI `0.2.2` + Metal on macOS) is keyboard-first with smooth trackpad/pointer support.
    - Android (`crates/android-jni` + `android/`, Jetpack Compose + `androidx.window`) targets **Samsung Galaxy Fold 8 ONLY** (`arm64-v8a`, Cover `1×4u` and Inner `2×4u`). Do **not** add generic phone/tablet layouts or `material3`.
 3. **Orphan `v2` From Scratch**: All v2 work lives on branch `v2` (preserving v1 untouched on `main`). Never merge `main` into `v2` or import v1 code. Never stage, commit, or delete untracked `.claude/`.
-4. **Pure Zero-Default-Dep Core**: `superapp-core` owns 100% of `ShellState` and compiles with zero external crates by default. `serde` is strictly an optional feature enabled only by `crates/android-jni`.
+4. **Platform- & UI-Agnostic Core**: `superapp-core` owns 100% of `ShellState`, layout geometry, UI IR, and isolated effects, staying completely decoupled from UI frameworks (`gpui`, Compose, AppKit, Android JNI) and direct OS side effects so desktop, Android, and headless tests share one engine. (Adding purposeful Rust dependencies to `superapp-core` is fine when genuinely useful.)
 5. **Testability by Design**: Isolated side effects (`Effect` data in `EffectLog`), deterministic virtual clock & springs (`FakeClock`, `Spring`), and a headless E2E suite runnable without a GUI window.
 6. **60 FPS Hard Performance Principle**: Responsiveness is a first-class invariant, never an afterthought. Every pan, scroll, Sidebar slide, and Overview zoom MUST hold **`≥ 60 FPS` (`≤ 16.67ms/frame`, 0 dropped @ 60Hz)** with comfortable headroom for 120Hz displays. `[profile.dev.package."*"] opt-level = 3` stays enabled so dev builds run at 120 FPS too.
 
