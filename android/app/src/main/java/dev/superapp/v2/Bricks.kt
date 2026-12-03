@@ -84,6 +84,7 @@ fun PanelCard(
     val scrollState: ScrollState? = if (interactive) rememberScrollState() else null
     val focusManager = if (interactive) LocalFocusManager.current else null
     val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
+    val haptics = if (interactive) LocalHapticFeedback.current else null
 
     Box(
         modifier = modifier
@@ -142,6 +143,40 @@ fun PanelCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
         }
+
+        // Whisper-quiet 1-tap panel close button in the empty top-right eyebrow corner (0dp added height, no header bar!)
+        if (interactive) {
+            val scrolled = (scrollState?.value ?: 0) > 6
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 6.dp, end = 6.dp)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(if (scrolled) bg.copy(alpha = 0.92f) else Color.Transparent)
+                    .then(
+                        if (scrolled) {
+                            Modifier.border(1.dp, SuperappColors.BorderSubtle, CircleShape)
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clickable {
+                        focusManager?.clearFocus()
+                        keyboardController?.hide()
+                        haptics?.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        store.closePanel(panel.id)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "×",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Light,
+                    color = SuperappColors.InkMuted,
+                )
+            }
+        }
     }
 }
 
@@ -164,6 +199,7 @@ private fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
                 letterSpacing = 0.9.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = if (interactive) Modifier.padding(end = 30.dp) else Modifier,
             )
         }
         Text(

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -83,6 +84,7 @@ private sealed interface OverviewDropTarget {
     data class LocusMain(val locusId: Long) : OverviewDropTarget
     data class LocusSidebar(val locusId: Long) : OverviewDropTarget
     data object NewLocus : OverviewDropTarget
+    data object ClosePanel : OverviewDropTarget
 }
 
 private data class OverviewDragSession(
@@ -266,6 +268,14 @@ fun UnifiedContinuousWorkspace(
     val dragActivateSlopPx = with(density) { 12.dp.toPx() }
 
     fun hitTestDropTarget(canvasX: Float, canvasY: Float): OverviewDropTarget? {
+        // Check bottom-center Close drop zone FIRST so it always wins cleanly over tiles behind it!
+        val closeHalfW = with(density) { 120.dp.toPx() }
+        val closeTop = stageHPx - with(density) { 78.dp.toPx() }
+        val centerX = stageWPx * 0.5f
+        if (canvasY >= closeTop && canvasX in (centerX - closeHalfW)..(centerX + closeHalfW)) {
+            return OverviewDropTarget.ClosePanel
+        }
+
         val g = latestGrid
         val scroll = latestScrollPx
         val loci = latestSnapshot.loci
@@ -338,7 +348,7 @@ fun UnifiedContinuousWorkspace(
             ) {
                 Text(
                     text = if (activeDrag != null) {
-                        "DROP ON MAIN · SIDEBAR · + NEW LOCUS"
+                        "DROP ON MAIN · SIDEBAR · + NEW LOCUS · × CLOSE"
                     } else {
                         "OVERVIEW · ${snapshot.loci.size} LOCI"
                     },
@@ -539,6 +549,8 @@ fun UnifiedContinuousWorkspace(
                                                         store.relocatePanel(cur.panelId, "LocusSidebar", target.locusId)
                                                     OverviewDropTarget.NewLocus ->
                                                         store.relocatePanel(cur.panelId, "NewLocus", null)
+                                                    OverviewDropTarget.ClosePanel ->
+                                                        store.closePanel(cur.panelId)
                                                     null -> Unit
                                                 }
                                             }
@@ -619,6 +631,51 @@ fun UnifiedContinuousWorkspace(
                                 .align(Alignment.BottomStart)
                                 .padding(8.dp),
                         )
+
+                        // Quick 1-tap frosted `×` close badge (closes this Locus's active panel;
+                        // removes the Locus if it was the last panel!). Hidden during drag.
+                        if (dragging == null) {
+                            val closeTargetId = if (locus.focusInSidebar && locus.sidebarInfo != null) {
+                                locus.sidebarInfo.activePanel
+                            } else {
+                                locus.mainPanelIds.getOrNull(locus.mainFocusedIndex)
+                                    ?: locus.mainPanelIds.lastOrNull()
+                                    ?: locus.sidebarInfo?.activePanel
+                            }
+                            if (closeTargetId != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(8.dp)
+                                        .graphicsLayer {
+                                            alpha = ((overviewT.value - 0.18f) / 0.42f).coerceIn(0f, 1f)
+                                        }
+                                        .size(28.dp)
+                                        .shadow(3.dp, CircleShape)
+                                        .clip(CircleShape)
+                                        .background(Color(0xF2FFFFFF))
+                                        .border(1.dp, SuperappColors.Border, CircleShape)
+                                        .then(
+                                            if (overviewInteractive) {
+                                                Modifier.clickable {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    store.closePanel(closeTargetId)
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "×",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = SuperappColors.InkSecondary,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -708,9 +765,46 @@ fun UnifiedContinuousWorkspace(
             }
         }
 
-        // 4. Floating dragged panel card lifted directly above your finger (120Hz GPU translation!)
+        // 3. Bottom-Center Drag-to-Close Drop Dock (appears smoothly whenever lifting a panel!)
         val drag = activeDrag
         if (drag != null) {
+            val closeHovered = drag.hoverTarget == OverviewDropTarget.ClosePanel
+            val closeShape = RoundedCornerShape(14.dp)
+            val suffix = if (drag.descendantCount > 0) " (+${drag.descendantCount})" else ""
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 14.dp)
+                    .zIndex(9f)
+                    .height(46.dp)
+                    .shadow(8.dp, closeShape)
+                    .clip(closeShape)
+                    .background(if (closeHovered) SuperappColors.Alert else Color(0xF6FFFFFF))
+                    .border(
+                        width = if (closeHovered) 2.dp else 1.5.dp,
+                        color = if (closeHovered) SuperappColors.Alert else SuperappColors.Alert.copy(alpha = 0.55f),
+                        shape = closeShape,
+                    )
+                    .padding(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "×",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (closeHovered) SuperappColors.InkInverse else SuperappColors.Alert,
+                )
+                Text(
+                    text = if (closeHovered) "Release to Close$suffix" else "Drop here to Close$suffix",
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (closeHovered) SuperappColors.InkInverse else SuperappColors.Alert,
+                )
+            }
+
+            // 4. Floating dragged panel card lifted directly above your finger (120Hz GPU translation!)
             val cardW = 196.dp
             val cardWPx = with(density) { cardW.toPx() }
             val liftYPx = with(density) { 64.dp.toPx() }
@@ -732,7 +826,7 @@ fun UnifiedContinuousWorkspace(
                     .shadow(12.dp, dragShape)
                     .clip(dragShape)
                     .background(SuperappColors.Surface)
-                    .border(2.dp, SuperappColors.Ink, dragShape)
+                    .border(2.dp, if (closeHovered) SuperappColors.Alert else SuperappColors.Ink, dragShape)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {

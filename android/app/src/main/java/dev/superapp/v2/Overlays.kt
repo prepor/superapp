@@ -399,15 +399,6 @@ private fun SystemHelpSheet(
                                 store.extractFocusedToNewLocus()
                             },
                         )
-                        MonochromePillButton(
-                            label = "Close Panel",
-                            strong = false,
-                            alert = true,
-                            onClick = {
-                                store.setOverlay("None")
-                                store.closePanel(focusedPanel.id)
-                            },
-                        )
                     }
                 }
 
@@ -462,7 +453,8 @@ private fun SystemHelpSheet(
                     "Quick Locus" to "Swipe up on 1/3 for instant recent Locus; swipe right dock for siblings",
                     "MRU Preview" to "Long-press 1/3 for live-preview Locus switcher (Ctrl+Tab twin)",
                     "Sidebar" to "Tap right-edge ‹ pill or bottom sidebar chip; tap vertical dots to switch chains",
-                    "Overview" to "Tap 1/3 for live zoom grid; hold & drag any panel to Main, Sidebar (sb), or + New Locus",
+                    "Close Panel" to "Tap quiet × in any panel's top-right corner, or × / drag to bottom Close in Overview",
+                    "Overview" to "Tap 1/3 for live zoom grid; hold & drag any panel to Main, sb, + New Locus, or × Close",
                 )
                 Column(
                     modifier = Modifier
