@@ -7,7 +7,6 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -23,13 +22,11 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 
@@ -107,21 +104,16 @@ private fun SuperappFoldShell(
         }
     }
 
-    // Isolate animation state reads strictly inside graphicsLayer lambdas (zero per-frame recomposition!)
-    val overviewAlphaState = animateFloatAsState(
+    // Continuous GPU zoom progress (0f = 1:1 active Locus, 1f = multi-column Overview grid).
+    // Strictly read inside GPU graphicsLayer lambdas -> zero recompositions per animation frame!
+    val overviewT = animateFloatAsState(
         targetValue = if (snapshot.overviewOpen) 1f else 0f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = 640f,
+            stiffness = 380f,
         ),
-        label = "overviewZoom",
+        label = "continuousOverviewZoom",
     )
-    val showLiveStage by remember(snapshot.overviewOpen) {
-        derivedStateOf { !snapshot.overviewOpen || overviewAlphaState.value < 0.99f }
-    }
-    val showOverview by remember(snapshot.overviewOpen) {
-        derivedStateOf { snapshot.overviewOpen || overviewAlphaState.value > 0.01f }
-    }
 
     Box(
         modifier = Modifier
@@ -132,7 +124,7 @@ private fun SuperappFoldShell(
             .imePadding(),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Edge-to-edge Workspace (ZERO top app bar!)
+            // Edge-to-edge Unified Continuous Spatial Workspace (ZERO top app bar!)
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -141,53 +133,16 @@ private fun SuperappFoldShell(
                 val stageW = maxWidth
                 val stageH = maxHeight
 
-                // 1:1 Live Active Locus Stage (gently zooms out during Overview transition)
-                if (activeLocus != null && showLiveStage) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                val a = overviewAlphaState.value
-                                val liveScale = 1f - 0.07f * a
-                                scaleX = liveScale
-                                scaleY = liveScale
-                                alpha = 1f - a
-                            },
-                    ) {
-                        LocusLiveStage(
-                            snapshot = snapshot,
-                            locus = activeLocus,
-                            fold = fold,
-                            interactive = !snapshot.overviewOpen,
-                            store = store,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                }
-
-                // Aspect-Preserving Multi-Column Live Overview Grid
-                if (showOverview) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                val a = overviewAlphaState.value
-                                alpha = a
-                                val ovScale = 0.94f + 0.06f * a
-                                scaleX = ovScale
-                                scaleY = ovScale
-                            },
-                    ) {
-                        OverviewGrid(
-                            snapshot = snapshot,
-                            fold = fold,
-                            stageWidth = stageW,
-                            stageHeight = stageH,
-                            store = store,
-                            onRequestRelocateLocus = { loc -> relocateLocusId = loc.id },
-                        )
-                    }
-                }
+                UnifiedContinuousWorkspace(
+                    snapshot = snapshot,
+                    fold = fold,
+                    stageWidth = stageW,
+                    stageHeight = stageH,
+                    overviewT = overviewT,
+                    store = store,
+                    onRequestRelocateLocus = { loc -> relocateLocusId = loc.id },
+                    modifier = Modifier.fillMaxSize(),
+                )
 
                 // Touch MRU Quick-Switcher (Long-press `1/3` — mobile Ctrl+Tab hold!)
                 androidx.compose.animation.AnimatedVisibility(

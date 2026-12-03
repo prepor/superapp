@@ -1,13 +1,13 @@
 package dev.superapp.v2
 
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,35 +24,46 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
  * Unified Live Workspace Stage for a single Locus on Galaxy Fold 8.
- * Reused at 1:1 on the active canvas AND GPU-scaled inside Overview & MRU Quick-Switcher!
+ * Reused at 1:1 on the active canvas AND GPU-scaled continuously inside Overview & MRU Quick-Switcher!
  *
- * - Cover screen (1 × 4u): horizontal pager across Main linear hierarchy + full-width right-to-left Sidebar sheet.
- * - Inner screen (2 × 4u): two equal 4u slots straddling the fold hinge; Sidebar slides smoothly right-to-left
- *   into the right 4u slot, pushing Main cleanly into the left 4u slot (`4u Main | 4u Sidebar`).
+ * - Cover screen (1 × 4u): smooth HorizontalPager across Main linear hierarchy + full-width right-to-left Sidebar sheet.
+ * - Inner screen (2 × 4u): two equal 4u slots straddling the fold hinge with TRUE native horizontal touch scrolling
+ *   (1:1 finger tracking, fling inertia, zero focus-stealing on drag, zero snap-back!), plus smooth right-to-left
+ *   4u Sidebar push (`4u Main | 4u Sidebar`).
  */
 @Composable
 fun LocusLiveStage(
@@ -97,11 +108,14 @@ private fun CoverLocusStage(
 ) {
     val pad = SuperappDimens.OuterPadding
     val panelIds = locus.mainPanelIds
+    val focusManager = if (interactive) LocalFocusManager.current else null
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
+
     val sidebarProgress by animateFloatAsState(
         targetValue = if (locus.sidebarOpen && locus.sidebarInfo != null) 1f else 0f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = 460f,
+            stiffness = 520f,
         ),
         label = "coverSidebarSpring",
     )
@@ -128,40 +142,49 @@ private fun CoverLocusStage(
                         store = store,
                     )
                 } else if (interactive) {
-                    val targetPage = locus.mainFocusedIndex.coerceIn(0, panelIds.lastIndex)
-                    val pagerState = rememberPagerState(
-                        initialPage = targetPage,
-                        pageCount = { panelIds.size },
-                    )
-                    LaunchedEffect(locus.id, targetPage, panelIds.size) {
-                        if (pagerState.currentPage != targetPage) {
-                            pagerState.animateScrollToPage(targetPage)
+                    key(locus.id) {
+                        val targetPage = locus.mainFocusedIndex.coerceIn(0, panelIds.lastIndex)
+                        val pagerState = rememberPagerState(
+                            initialPage = targetPage,
+                            pageCount = { panelIds.size },
+                        )
+                        LaunchedEffect(targetPage, panelIds.size) {
+                            if (pagerState.currentPage != targetPage && targetPage < panelIds.size) {
+                                pagerState.animateScrollToPage(targetPage)
+                            }
                         }
-                    }
-                    LaunchedEffect(pagerState.settledPage) {
-                        if (pagerState.settledPage != targetPage && pagerState.settledPage < panelIds.size) {
-                            store.focusMainIndex(pagerState.settledPage)
+                        LaunchedEffect(pagerState) {
+                            snapshotFlow { pagerState.settledPage }
+                                .distinctUntilChanged()
+                                .drop(1)
+                                .collect { settled ->
+                                    if (settled != locus.mainFocusedIndex && settled < panelIds.size) {
+                                        focusManager?.clearFocus()
+                                        keyboardController?.hide()
+                                        store.focusMainIndex(settled)
+                                    }
+                                }
                         }
-                    }
 
-                    HorizontalPager(
-                        state = pagerState,
-                        pageSpacing = 10.dp,
-                        modifier = Modifier.fillMaxSize(),
-                    ) { pageIdx ->
-                        val pid = panelIds[pageIdx]
-                        val pv = snapshot.panel(pid)
-                        if (pv != null) {
-                            PanelCard(
-                                panel = pv,
-                                isFocused = !locus.focusInSidebar && pageIdx == locus.mainFocusedIndex,
-                                isPreview = false,
-                                isCoverMode = true,
-                                inSidebar = false,
-                                interactive = true,
-                                store = store,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                        HorizontalPager(
+                            state = pagerState,
+                            pageSpacing = 10.dp,
+                            modifier = Modifier.fillMaxSize(),
+                        ) { pageIdx ->
+                            val pid = panelIds[pageIdx]
+                            val pv = snapshot.panel(pid)
+                            if (pv != null) {
+                                PanelCard(
+                                    panel = pv,
+                                    isFocused = !locus.focusInSidebar && pageIdx == locus.mainFocusedIndex,
+                                    isPreview = false,
+                                    isCoverMode = true,
+                                    inSidebar = false,
+                                    interactive = true,
+                                    store = store,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
                     }
                 } else {
@@ -190,7 +213,11 @@ private fun CoverLocusStage(
                     focusedIndex = locus.mainFocusedIndex,
                     snapshot = snapshot,
                     interactive = interactive,
-                    onSelect = { idx -> store.focusMainIndex(idx) },
+                    onSelect = { idx ->
+                        focusManager?.clearFocus()
+                        keyboardController?.hide()
+                        store.focusMainIndex(idx)
+                    },
                 )
             }
         }
@@ -201,6 +228,8 @@ private fun CoverLocusStage(
                 count = locus.sidebarCount,
                 interactive = interactive,
                 onOpen = {
+                    focusManager?.clearFocus()
+                    keyboardController?.hide()
                     store.setSidebarOpen(true)
                     store.focusSidebarRegion()
                 },
@@ -220,38 +249,23 @@ private fun CoverLocusStage(
                     .background(SuperappColors.Ink.copy(alpha = scrimAlpha))
                     .then(
                         if (interactive) {
-                            Modifier.clickable { store.setSidebarOpen(false) }
+                            Modifier.clickable {
+                                focusManager?.clearFocus()
+                                keyboardController?.hide()
+                                store.setSidebarOpen(false)
+                            }
                         } else {
                             Modifier
                         }
                     )
             )
 
-            var dragAccum by remember { mutableFloatStateOf(0f) }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
                         translationX = (1f - sidebarProgress) * fullWidthPx
                     }
-                    .then(
-                        if (interactive) {
-                            Modifier.pointerInput(locus.id) {
-                                detectHorizontalDragGestures(
-                                    onDragStart = { dragAccum = 0f },
-                                    onHorizontalDrag = { _, dragAmount -> dragAccum += dragAmount },
-                                    onDragEnd = {
-                                        if (dragAccum > 72f) {
-                                            store.setSidebarOpen(false)
-                                        }
-                                        dragAccum = 0f
-                                    },
-                                )
-                            }
-                        } else {
-                            Modifier
-                        }
-                    )
                     .background(SuperappColors.Canvas)
                     .padding(horizontal = pad, vertical = pad),
             ) {
@@ -261,15 +275,44 @@ private fun CoverLocusStage(
                     isCoverMode = true,
                     interactive = interactive,
                     store = store,
-                    onCloseCoverSidebar = { store.setSidebarOpen(false) },
+                    onCloseCoverSidebar = {
+                        focusManager?.clearFocus()
+                        keyboardController?.hide()
+                        store.setSidebarOpen(false)
+                    },
                 )
+
+                // Left-edge swipe strip to dismiss Cover Sidebar cleanly without fighting inner scrollables
+                if (interactive) {
+                    var edgeDrag by remember { mutableFloatStateOf(0f) }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .width(20.dp)
+                            .fillMaxHeight()
+                            .pointerInput(locus.id) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = { edgeDrag = 0f },
+                                    onHorizontalDrag = { _, d -> edgeDrag += d },
+                                    onDragEnd = {
+                                        if (edgeDrag > 48f) {
+                                            focusManager?.clearFocus()
+                                            keyboardController?.hide()
+                                            store.setSidebarOpen(false)
+                                        }
+                                        edgeDrag = 0f
+                                    },
+                                )
+                            },
+                    )
+                }
             }
         }
     }
 }
 
 // =============================================================================
-// Inner Screen Stage (2 × 4u Slots + Right-to-Left 4u Sidebar Push)
+// Inner Screen Stage (2 × 4u Slots + True Native Horizontal Scroll + 4u Sidebar Push)
 // =============================================================================
 
 @Composable
@@ -283,12 +326,17 @@ private fun InnerLocusStage(
 ) {
     val pad = SuperappDimens.OuterPadding
     val panelIds = locus.mainPanelIds
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val focusManager = if (interactive) LocalFocusManager.current else null
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
 
+    val sidebarOpen = locus.sidebarOpen && locus.sidebarInfo != null
     val sidebarProgress by animateFloatAsState(
-        targetValue = if (locus.sidebarOpen && locus.sidebarInfo != null) 1f else 0f,
+        targetValue = if (sidebarOpen) 1f else 0f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = 480f,
+            stiffness = 520f,
         ),
         label = "innerSidebarPush",
     )
@@ -302,59 +350,51 @@ private fun InnerLocusStage(
         val totalH = maxHeight
         val slotW = ((totalW - pad * 2 - hingeGap) / 2f).coerceAtLeast(220.dp)
         val stride = slotW + hingeGap
+        val stridePx = with(density) { stride.toPx() }
+        val padPx = with(density) { pad.toPx() }
+        val slotWPx = with(density) { slotW.toPx() }
 
-        // Compute leading Main slot index so Focused + Preview fit cleanly in the 2×4u slots,
-        // and when Sidebar opens into the right 4u slot, Focused glides cleanly into the left 4u slot!
-        val visibleMainSlots = if (locus.sidebarOpen && locus.sidebarInfo != null) 1 else 2
-        val targetLeading = when {
-            panelIds.isEmpty() -> 0
-            visibleMainSlots == 1 -> locus.mainFocusedIndex.coerceIn(0, panelIds.lastIndex)
-            locus.mainPreviewIndex != null && locus.mainPreviewIndex == locus.mainFocusedIndex + 1 ->
-                locus.mainFocusedIndex
-            panelIds.size >= 2 ->
-                (locus.mainFocusedIndex - 1).coerceIn(0, (panelIds.size - 2).coerceAtLeast(0))
-            else -> 0
+        // Main stage viewport width smoothly adapts as the 4u Sidebar slides right-to-left.
+        val mainViewportW = (totalW - (slotW + hingeGap + pad) * sidebarProgress).coerceAtLeast(0.dp)
+        val mainViewportOpenW = if (sidebarOpen) totalW - (slotW + hingeGap + pad) else totalW
+        val mainViewportOpenPx = with(density) { mainViewportOpenW.toPx() }
+
+        // Compute minimal camera scroll target ONLY to guarantee Focused (+ Preview when visible) fit on screen.
+        fun computeFocusVisibleScrollPx(currentScrollPx: Float): Int {
+            if (panelIds.isEmpty()) return 0
+            val focusedIdx = locus.mainFocusedIndex.coerceIn(0, panelIds.lastIndex)
+            var targetLeft = padPx + focusedIdx * stridePx
+            var targetRight = targetLeft + slotWPx
+
+            if (!sidebarOpen) {
+                val prevIdx = locus.mainPreviewIndex
+                if (prevIdx != null && prevIdx in panelIds.indices) {
+                    val pLeft = padPx + prevIdx * stridePx
+                    val pRight = pLeft + slotWPx
+                    targetLeft = minOf(targetLeft, pLeft)
+                    targetRight = maxOf(targetRight, pRight)
+                }
+            }
+
+            val visibleLeft = currentScrollPx + padPx
+            val visibleRight = currentScrollPx + mainViewportOpenPx - padPx
+            var desired = currentScrollPx
+            if (targetLeft < visibleLeft) {
+                desired = targetLeft - padPx
+            } else if (targetRight > visibleRight) {
+                desired = targetRight - (mainViewportOpenPx - padPx)
+            }
+            val maxScroll = (padPx * 2f + panelIds.size * slotWPx + (panelIds.size - 1).coerceAtLeast(0) * with(density) { hingeGap.toPx() } - mainViewportOpenPx)
+                .coerceAtLeast(0f)
+            return desired.coerceIn(0f, maxScroll).roundToInt()
         }
 
-        val targetCameraDp = stride * targetLeading
-        val animatedCameraDp by animateDpAsState(
-            targetValue = targetCameraDp,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = 480f,
-            ),
-            label = "innerMainCamera",
-        )
-
-        var dragAccum by remember { mutableFloatStateOf(0f) }
-
-        // 1. Main Stage Strip (clipped cleanly to the left of the sliding Sidebar!)
-        val mainClipWidth = totalW - (slotW + hingeGap + pad) * sidebarProgress
+        // 1. Main Stage Strip
         Box(
             modifier = Modifier
-                .width(mainClipWidth.coerceAtLeast(0.dp))
+                .width(mainViewportW)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(0.dp))
-                .then(
-                    if (interactive && panelIds.size > 1) {
-                        Modifier.pointerInput(locus.id, panelIds.size, locus.mainFocusedIndex) {
-                            detectHorizontalDragGestures(
-                                onDragStart = { dragAccum = 0f },
-                                onHorizontalDrag = { _, delta -> dragAccum += delta },
-                                onDragEnd = {
-                                    if (dragAccum < -64f && locus.mainFocusedIndex + 1 < panelIds.size) {
-                                        store.focusMainIndex(locus.mainFocusedIndex + 1)
-                                    } else if (dragAccum > 64f && locus.mainFocusedIndex > 0) {
-                                        store.focusMainIndex(locus.mainFocusedIndex - 1)
-                                    }
-                                    dragAccum = 0f
-                                },
-                            )
-                        }
-                    } else {
-                        Modifier
-                    }
-                ),
+                .clip(RoundedCornerShape(0.dp)),
         ) {
             if (panelIds.isEmpty()) {
                 Box(
@@ -368,41 +408,143 @@ private fun InnerLocusStage(
                         store = store,
                     )
                 }
+            } else if (interactive) {
+                // Native 1:1 touch horizontal scroll + fling momentum per Locus!
+                // NEVER steals focus when user drags right-to-left across 3+ columns, and NEVER snaps back!
+                key(locus.id) {
+                    val initialTarget = remember(locus.id) { computeFocusVisibleScrollPx(0f) }
+                    val mainScrollState = rememberScrollState(initial = initialTarget)
+
+                    // Only glide camera programmatically when focus, preview, sidebar state, or panel count changes!
+                    LaunchedEffect(
+                        locus.mainFocusedIndex,
+                        locus.mainPreviewIndex,
+                        sidebarOpen,
+                        panelIds.size,
+                    ) {
+                        val nextPx = computeFocusVisibleScrollPx(mainScrollState.value.toFloat())
+                        if (kotlin.math.abs(nextPx - mainScrollState.value) > 2) {
+                            mainScrollState.animateScrollTo(
+                                value = nextPx,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = 520f,
+                                ),
+                            )
+                        }
+                    }
+
+                    val effectivePanelW = if (panelIds.size == 1) {
+                        val fullSolo = totalW - pad * 2
+                        fullSolo + (slotW - fullSolo) * sidebarProgress
+                    } else {
+                        slotW
+                    }
+                    val panelH = (totalH - pad * 2 - if (panelIds.size > 2) 18.dp else 0.dp).coerceAtLeast(100.dp)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .horizontalScroll(mainScrollState)
+                            .padding(horizontal = pad, vertical = pad),
+                        horizontalArrangement = Arrangement.spacedBy(hingeGap),
+                    ) {
+                        for (idx in panelIds.indices) {
+                            val pid = panelIds[idx]
+                            val pv = snapshot.panel(pid) ?: continue
+                            val isFocused = !locus.focusInSidebar && idx == locus.mainFocusedIndex
+                            val isPreview = !locus.focusInSidebar && locus.mainPreviewIndex == idx
+
+                            PanelCard(
+                                panel = pv,
+                                isFocused = isFocused,
+                                isPreview = isPreview,
+                                isCoverMode = false,
+                                inSidebar = false,
+                                interactive = true,
+                                store = store,
+                                onActivatePanel = { store.focusPanel(pid) },
+                                modifier = Modifier
+                                    .width(effectivePanelW)
+                                    .height(panelH),
+                            )
+                        }
+                    }
+
+                    // Minimal chain dots when > 2 panels exist in Main on Inner screen (tapping glides & focuses!)
+                    if (panelIds.size > 2) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 4.dp),
+                        ) {
+                            MainChainDots(
+                                panelIds = panelIds,
+                                focusedIndex = locus.mainFocusedIndex,
+                                snapshot = snapshot,
+                                interactive = true,
+                                onSelect = { idx ->
+                                    focusManager?.clearFocus()
+                                    keyboardController?.hide()
+                                    store.focusMainIndex(idx)
+                                    val targetPx = (idx * stridePx).roundToInt()
+                                    scope.launch {
+                                        mainScrollState.animateScrollTo(
+                                            targetPx.coerceIn(0, mainScrollState.maxValue),
+                                            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
             } else {
-                // Render each panel at exact 4u `slotW` (if a solo panel has no preview and sidebar closed,
-                // keep crisp 4u or full? Keep exact 2×4u rhythm — when solo, center/fill comfortably up to
-                // `totalW - pad*2` only when single-panel & sidebar closed, morphing cleanly to 4u as sidebar opens!).
-                val effectivePanelW = if (panelIds.size == 1) {
-                    val fullSolo = totalW - pad * 2
-                    fullSolo + (slotW - fullSolo) * sidebarProgress
+                // Fast miniature non-interactive render for Overview / MRU Switcher (zero ScrollState!)
+                val targetLeading = when {
+                    sidebarOpen -> locus.mainFocusedIndex.coerceIn(0, panelIds.lastIndex)
+                    locus.mainPreviewIndex != null && locus.mainPreviewIndex == locus.mainFocusedIndex + 1 ->
+                        locus.mainFocusedIndex
+                    panelIds.size >= 2 ->
+                        (locus.mainFocusedIndex - 1).coerceIn(0, (panelIds.size - 2).coerceAtLeast(0))
+                    else -> 0
+                }
+                val visibleCount = if (sidebarOpen) 1 else 2
+                val effectivePanelW = if (panelIds.size == 1 && !sidebarOpen) {
+                    totalW - pad * 2
                 } else {
                     slotW
                 }
+                val panelH = (totalH - pad * 2 - if (panelIds.size > 2) 18.dp else 0.dp).coerceAtLeast(100.dp)
 
-                for (idx in panelIds.indices) {
-                    val pid = panelIds[idx]
-                    val pv = snapshot.panel(pid) ?: continue
-                    val xDp = pad + stride * idx - animatedCameraDp
-                    val isFocused = !locus.focusInSidebar && idx == locus.mainFocusedIndex
-                    val isPreview = !locus.focusInSidebar && locus.mainPreviewIndex == idx
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = pad, vertical = pad),
+                    horizontalArrangement = Arrangement.spacedBy(hingeGap),
+                ) {
+                    val endIdx = (targetLeading + visibleCount).coerceAtMost(panelIds.size)
+                    for (idx in targetLeading until endIdx) {
+                        val pid = panelIds[idx]
+                        val pv = snapshot.panel(pid) ?: continue
+                        val isFocused = !locus.focusInSidebar && idx == locus.mainFocusedIndex
+                        val isPreview = !locus.focusInSidebar && locus.mainPreviewIndex == idx
 
-                    PanelCard(
-                        panel = pv,
-                        isFocused = isFocused,
-                        isPreview = isPreview,
-                        isCoverMode = false,
-                        inSidebar = false,
-                        interactive = interactive,
-                        store = store,
-                        onActivatePanel = { store.focusPanel(pid) },
-                        modifier = Modifier
-                            .offset { IntOffset(xDp.roundToPx(), pad.roundToPx()) }
-                            .width(effectivePanelW)
-                            .height((totalH - pad * 2 - if (panelIds.size > 2) 18.dp else 0.dp).coerceAtLeast(100.dp)),
-                    )
+                        PanelCard(
+                            panel = pv,
+                            isFocused = isFocused,
+                            isPreview = isPreview,
+                            isCoverMode = false,
+                            inSidebar = false,
+                            interactive = false,
+                            store = store,
+                            modifier = Modifier
+                                .width(effectivePanelW)
+                                .height(panelH),
+                        )
+                    }
                 }
 
-                // Minimal chain dots when > 2 panels exist in Main on Inner screen
                 if (panelIds.size > 2) {
                     Box(
                         modifier = Modifier
@@ -413,8 +555,8 @@ private fun InnerLocusStage(
                             panelIds = panelIds,
                             focusedIndex = locus.mainFocusedIndex,
                             snapshot = snapshot,
-                            interactive = interactive,
-                            onSelect = { idx -> store.focusMainIndex(idx) },
+                            interactive = false,
+                            onSelect = {},
                         )
                     }
                 }
@@ -426,7 +568,11 @@ private fun InnerLocusStage(
             ClosedSidebarRightHandle(
                 count = locus.sidebarCount,
                 interactive = interactive,
-                onOpen = { store.setSidebarOpen(true) },
+                onOpen = {
+                    focusManager?.clearFocus()
+                    keyboardController?.hide()
+                    store.setSidebarOpen(true)
+                },
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = 2.dp),
@@ -472,6 +618,8 @@ private fun LiveSidebarContent(
     onCloseCoverSidebar: (() -> Unit)?,
 ) {
     val activePanel = snapshot.panel(sbInfo.activePanel)
+    val focusManager = if (interactive) LocalFocusManager.current else null
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
 
     Row(
         modifier = Modifier.fillMaxSize(),
@@ -499,7 +647,17 @@ private fun LiveSidebarContent(
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(SuperappColors.Surface)
                                 .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
-                                .then(if (interactive) Modifier.clickable { store.sidebarBack() } else Modifier)
+                                .then(
+                                    if (interactive) {
+                                        Modifier.clickable {
+                                            focusManager?.clearFocus()
+                                            keyboardController?.hide()
+                                            store.sidebarBack()
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -559,7 +717,17 @@ private fun LiveSidebarContent(
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(SuperappColors.Surface)
                                 .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
-                                .then(if (interactive) Modifier.clickable { store.sidebarForward() } else Modifier)
+                                .then(
+                                    if (interactive) {
+                                        Modifier.clickable {
+                                            focusManager?.clearFocus()
+                                            keyboardController?.hide()
+                                            store.sidebarForward()
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -573,7 +741,6 @@ private fun LiveSidebarContent(
                             )
                         }
                     } else {
-                        // Active sidebar hierarchy label subtly right-aligned
                         val activeTab = sbInfo.tabs.firstOrNull { it.isActive }
                         if (activeTab != null && sbInfo.tabs.size > 1) {
                             Text(
@@ -622,7 +789,11 @@ private fun LiveSidebarContent(
                             .clip(CircleShape)
                             .then(
                                 if (interactive) {
-                                    Modifier.clickable { store.selectSidebarHierarchy(tab.index) }
+                                    Modifier.clickable {
+                                        focusManager?.clearFocus()
+                                        keyboardController?.hide()
+                                        store.selectSidebarHierarchy(tab.index)
+                                    }
                                 } else {
                                     Modifier
                                 }
