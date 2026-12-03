@@ -2828,6 +2828,17 @@ impl Window {
     ) -> R {
         self.invalidator.debug_assert_paint();
 
+        let scale_x = if scale_x.is_finite() {
+            scale_x.clamp(0.01, 16.0)
+        } else {
+            1.0
+        };
+        let scale_y = if scale_y.is_finite() {
+            scale_y.clamp(0.01, 16.0)
+        } else {
+            1.0
+        };
+
         let scale_factor = self.scale_factor();
         let screen_clip = self.content_mask().bounds.scale(scale_factor);
         self.content_mask_stack.push(ContentMask {

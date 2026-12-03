@@ -129,7 +129,20 @@ impl Scene {
     }
 
     pub fn push_scale_transform(&mut self, transform: ScaleTransform) {
-        self.transform_stack.push(transform);
+        let composed = if let Some(parent) = self.transform_stack.last().copied() {
+            let dst_origin = parent.point(transform.dst_origin);
+            let screen_clip = parent.bounds(transform.screen_clip).intersect(&parent.screen_clip);
+            ScaleTransform {
+                src_origin: transform.src_origin,
+                dst_origin,
+                scale_x: transform.scale_x * parent.scale_x,
+                scale_y: transform.scale_y * parent.scale_y,
+                screen_clip,
+            }
+        } else {
+            transform
+        };
+        self.transform_stack.push(composed);
     }
 
     pub fn pop_scale_transform(&mut self) {

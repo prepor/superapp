@@ -44,8 +44,8 @@ impl Hierarchy {
         })
     }
 
-    pub fn root(&self) -> PanelId {
-        self.panels[0]
+    pub fn root(&self) -> Option<PanelId> {
+        self.panels.first().copied()
     }
 
     pub fn focused_panel(&self) -> Option<PanelId> {
@@ -106,16 +106,17 @@ impl Hierarchy {
         replaced
     }
 
-    /// Focuses `panel` inside this hierarchy. Focusing a previewed child promotes it.
+    /// Focuses `panel` inside this hierarchy. Focusing a different panel (including a
+    /// previewed child) promotes/switches focus and exits preview mode; refocusing the
+    /// already-focused panel preserves an active preview when a right child still exists.
     pub fn focus_panel(&mut self, panel: PanelId) -> bool {
         let Some(idx) = self.index_of(panel) else {
             return false;
         };
-        self.focused_index = idx;
-        if self.preview_active && self.focused_index + 1 >= self.panels.len() {
+        if idx != self.focused_index {
+            self.focused_index = idx;
             self.preview_active = false;
-        } else if self.preview_active {
-            // Moving focus explicitly clears preview mode unless re-entered.
+        } else if self.focused_index + 1 >= self.panels.len() {
             self.preview_active = false;
         }
         true
@@ -180,5 +181,64 @@ impl Hierarchy {
 
     pub fn is_empty(&self) -> bool {
         self.panels.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_child_from_middle_replaces_entire_downstream_subtree() {
+        let mut h = Hierarchy::new(HierarchyId(1), PanelId(1));
+        assert!(h.open_child(PanelId(1), PanelId(2), false).is_empty());
+        assert!(h.open_child(PanelId(2), PanelId(3), false).is_empty());
+        assert_eq!(h.panels, vec![PanelId(1), PanelId(2), PanelId(3)]);
+
+        let replaced = h.open_child(PanelId(1), PanelId(4), true);
+        assert_eq!(replaced, vec![PanelId(2), PanelId(3)]);
+        assert_eq!(h.panels, vec![PanelId(1), PanelId(4)]);
+        assert_eq!(h.focused_panel(), Some(PanelId(1)));
+        assert_eq!(h.preview_panel(), Some(PanelId(4)));
+    }
+
+    #[test]
+    fn refocusing_focused_panel_preserves_active_preview() {
+        let mut h = Hierarchy::new(HierarchyId(1), PanelId(1));
+        h.open_child(PanelId(1), PanelId(2), true);
+        assert!(h.preview_active);
+        assert_eq!(h.preview_panel(), Some(PanelId(2)));
+
+        // Refocusing the already-focused parent preserves Preview mode.
+        assert!(h.focus_panel(PanelId(1)));
+        assert!(h.preview_active);
+        assert_eq!(h.preview_panel(), Some(PanelId(2)));
+
+        // Focusing the preview child promotes it and clears preview_active.
+        assert!(h.focus_panel(PanelId(2)));
+        assert!(!h.preview_active);
+        assert_eq!(h.focused_panel(), Some(PanelId(2)));
+        assert_eq!(h.preview_panel(), None);
+    }
+
+    #[test]
+    fn detach_subtree_handles_root_middle_and_empty_root_safely() {
+        let mut h = Hierarchy::new(HierarchyId(1), PanelId(1));
+        h.open_child(PanelId(1), PanelId(2), false);
+        h.open_child(PanelId(2), PanelId(3), true);
+
+        let (detached_mid, still_non_empty) = h.detach_subtree(PanelId(2)).unwrap();
+        assert_eq!(detached_mid, vec![PanelId(2), PanelId(3)]);
+        assert!(still_non_empty);
+        assert_eq!(h.panels, vec![PanelId(1)]);
+        assert_eq!(h.focused_index, 0);
+        assert!(!h.preview_active);
+
+        let (detached_root, non_empty) = h.detach_subtree(PanelId(1)).unwrap();
+        assert_eq!(detached_root, vec![PanelId(1)]);
+        assert!(!non_empty);
+        assert!(h.is_empty());
+        assert_eq!(h.root(), None);
+        assert_eq!(h.focused_panel(), None);
     }
 }

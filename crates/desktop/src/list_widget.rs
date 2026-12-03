@@ -7,7 +7,7 @@
 //! - Dedicated "MARKED · HIDDEN BY FILTER" band
 
 use gpui::{AnyElement, FontWeight, SharedString, Window, div, prelude::*, px};
-use superapp_core::{ListViewModel, PanelId, ProjectedRow};
+use superapp_core::{ListViewModel, PanelId, ProjectedRow, Tone};
 
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 
@@ -168,6 +168,7 @@ where
                                             .text_color(theme.ink_inverse)
                                             .when(interactive, |d| {
                                                 d.cursor_pointer().on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
                                                     clear_marks_cb(
                                                         ListWidgetEvent::ClearMarks { panel_id },
                                                         window,
@@ -195,6 +196,7 @@ where
                                             .cursor_pointer()
                                             .hover(|s| s.text_color(theme.ink))
                                             .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
                                                 clear_cb(
                                                     ListWidgetEvent::ClearFilter { panel_id },
                                                     window,
@@ -210,7 +212,7 @@ where
                 .when(
                     interactive
                         && !vm.available_tags.is_empty()
-                        && (vm.filter_focused || !vm.filter_text.is_empty()),
+                        && ((vm.filter_focused && is_panel_focused) || !vm.filter_text.is_empty()),
                     |this| {
                         this.child(
                             div()
@@ -249,7 +251,12 @@ where
                     },
                 )
                 // Inline `@` autocomplete box
-                .when(interactive && !vm.autocomplete.is_empty() && vm.filter_focused, |this| {
+                .when(
+                    interactive
+                        && !vm.autocomplete.is_empty()
+                        && vm.filter_focused
+                        && is_panel_focused,
+                    |this| {
                     this.child(
                         div()
                             .rounded(px(8.0))
@@ -423,12 +430,11 @@ where
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .children(vm.rows.iter().enumerate().map(|(r_idx, row)| {
+                .children(vm.rows.iter().map(|row| {
                     if is_tabular {
                         render_tabular_row(
                             panel_id,
                             &bid,
-                            r_idx,
                             row,
                             is_panel_focused,
                             interactive,
@@ -440,7 +446,6 @@ where
                         render_standard_row(
                             panel_id,
                             &bid,
-                            r_idx,
                             row,
                             is_panel_focused,
                             has_preview_child,
@@ -469,7 +474,6 @@ where
 fn render_standard_row<F>(
     panel_id: PanelId,
     bid: &str,
-    row_idx: usize,
     row: &ProjectedRow,
     is_panel_focused: bool,
     has_preview_child: bool,
@@ -498,7 +502,7 @@ where
     };
 
     div()
-        .id(SharedString::from(format!("{}-r-{}", bid, row_idx)))
+        .id(SharedString::from(format!("{}-r-{}", bid, row.key)))
         .flex()
         .flex_row()
         .items_center()
@@ -676,17 +680,22 @@ where
                                     .text_color(theme.ink_secondary)
                                     .child(row.subtitle.clone()),
                             )
-                            .when_some(row.badge.clone(), |r, (label, _tone)| {
+                            .when_some(row.badge.clone(), |r, (label, tone)| {
+                                let (bg, fg) = if tone == Tone::Alert {
+                                    (theme.alert_soft, theme.alert)
+                                } else {
+                                    (theme.inset_bg, theme.ink_muted)
+                                };
                                 r.child(
                                     div()
                                         .flex_none()
                                         .px(px(5.5))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(theme.inset_bg)
+                                        .bg(bg)
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.ink_muted)
+                                        .text_color(fg)
                                         .child(label),
                                 )
                             }),
@@ -700,7 +709,6 @@ where
 fn render_tabular_row<F>(
     panel_id: PanelId,
     bid: &str,
-    row_idx: usize,
     row: &ProjectedRow,
     is_panel_focused: bool,
     interactive: bool,
@@ -728,7 +736,7 @@ where
     };
 
     div()
-        .id(SharedString::from(format!("{}-tr-{}", bid, row_idx)))
+        .id(SharedString::from(format!("{}-tr-{}", bid, row.key)))
         .flex()
         .flex_row()
         .items_center()

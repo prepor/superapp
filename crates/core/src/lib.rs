@@ -1,5 +1,5 @@
-//! Pure domain model, six-brick Universal UI Language, isolated effects, and
-//! headless E2E verification harness for Superapp v2.
+//! Pure platform- and UI-agnostic domain model, semantic Universal UI Language,
+//! isolated effects, and headless E2E verification harness for Superapp v2.
 
 pub mod apps;
 pub mod effects;
@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn builtin_headless_e2e_suite_passes_completely() {
         let report = run_builtin_headless_suite().expect("headless E2E suite failed");
-        assert_eq!(report.len(), 6);
+        assert_eq!(report.len(), 7);
     }
 
     #[test]

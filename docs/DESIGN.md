@@ -118,9 +118,9 @@ Superapp v2 uses a **minimal, semantic, composable UI language** — keeping the
 ## 4. Visual Identity, Chrome & Navigation Laws
 
 1. **True Monochrome Light Only** (dark mode intentionally omitted):
-   - Surfaces: `Canvas #F2F2F2`, `Surface #FFFFFF`, `SurfacePreview #FAFAFA`, `InsetBg #F4F4F4`, `CursorBg #EBEBEB`, `HoverBg #F7F7F7`, `FooterBg #FAFAFA`, `TagBg #EEEEEE`.
-   - Ink: `Ink #111111`, `InkSecondary #555555`, `InkMuted #8A8A8A`, `InkInverse #FFFFFF`.
-   - Hairlines: `Border #DCDCDC`, `BorderSubtle #EAEAEA`, `BorderFocused #111111`, `BorderPreview #C4C4C4`.
+   - Surfaces: `Canvas #F2F2F2`, `Surface #FFFFFF`, `SurfacePreview #FAFAFA`, `InsetBg #F5F5F5`, `CursorBg #EAEAEA`, `HoverBg #F7F7F7`, `FooterBg #F8F8F8`, `TagBg #EDEDED`.
+   - Ink: `Ink #111111`, `InkSecondary #525252`, `InkMuted #8A8A8A`, `InkInverse #FFFFFF`.
+   - Hairlines: `Border #E0E0E0`, `BorderSubtle #EBEBEB`, `BorderFocused #181818`, `BorderPreview #BCBCBC`.
    - Selection/mark bars/cursor wash MUST remain pure neutral monochrome — never colored!
 2. **Surgical Color Accents Only**:
    - **Vermilion (`#D9381E`)**: destructive actions, close-drop confirmation, filter syntax errors, urgent global alerts.
@@ -197,24 +197,24 @@ cargo run --release -p superapp-desktop -- --bench-overview   # verify >= 60 FPS
 ### Android Galaxy Fold 8 (100% Offline Local Cache)
 - **Pinned local versions**: JDK 21 (`/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home`), Android SDK (`compileSdk = 37`, `buildToolsVersion = "37.0.0"`, `minSdk = 31`, `targetSdk = 36`), NDK `28.2.13676358`, Gradle `9.8.1`, AGP `9.4.1`, Kotlin `2.4.21`, Compose `1.12.1`, Activity-Compose `1.13.0`, Lifecycle `2.11.0`, `androidx.window:window:1.5.0`, Coroutines & Serialization `1.11.0`.
 - **Target device**: Physical Samsung Galaxy Fold 8 (`SM_F971B`, `arm64-v8a`, serial `R3GL70B5D3N`).
-- **Build & deploy** (or `./android-v2.sh [build|run]`):
+- **Build, test & deploy** (or `./android-v2.sh [build|test|run]`):
   1. Cross-compile Rust JNI (runs inside sandbox):
      ```bash
-     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$HOME/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android29-clang \
+     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$HOME/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android31-clang \
        cargo build --release -p superapp-android-jni --target aarch64-linux-android --offline
      cp target/aarch64-linux-android/release/libsuperapp_android.so \
         android/app/src/main/jniLibs/arm64-v8a/libsuperapp_android.so
      ```
-  2. Assemble & deploy APK (requires host execution outside sandbox for `~/.gradle/native` and `adb` `tcp:5037`/USB):
+  2. Assemble, test & deploy APK (requires host execution outside sandbox for `~/.gradle/native` and `adb` `tcp:5037`/USB):
      ```bash
      JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home \
      ANDROID_HOME=$HOME/Library/Android/sdk \
-     gradle -p android :app:assembleDebug --offline --no-daemon
+     gradle -p android :app:testDebugUnitTest :app:assembleDebug --offline --no-daemon
      adb -s R3GL70B5D3N install -r android/app/build/outputs/apk/debug/app-debug.apk
      adb -s R3GL70B5D3N shell am start -W -S -n dev.superapp.v2/.MainActivity
      ```
 - **Foldable Screenshot Rule**: Never use `adb exec-out screencap -p` (multi-display warning text corrupts PNG stdout). Always use `adb shell screencap -p /sdcard/shot.png && adb pull /sdcard/shot.png`.
 - **Agent Sandbox Split Rule**: Keep `cargo test`, `cargo clippy`, `swift -module-cache-path /tmp/swift-mod-cache`, and Android Rust cross-compiles sandboxed; elevate ONLY Gradle, `adb`, GUI app launches, and `git add`/`git commit` (`.git/index.lock`).
 - **Pre-Finish Verification Bar**:
-  - Rust changes: `cargo test --workspace` + `--headless` pass with zero workspace warnings.
-  - Android changes: rebuild `.so` if Rust changed, `:app:assembleDebug --offline --no-daemon` compiles with zero Kotlin warnings, cold-launch verified on `R3GL70B5D3N`.
+  - Rust changes: `cargo test --workspace` + `cargo clippy --workspace --all-targets -- -D warnings` + `--headless` pass with zero workspace warnings.
+  - Android changes: rebuild `.so` if Rust changed, `:app:testDebugUnitTest :app:assembleDebug --offline --no-daemon` compiles with zero Kotlin warnings (`allWarningsAsErrors = true`), cold-launch verified on `R3GL70B5D3N` when attached.

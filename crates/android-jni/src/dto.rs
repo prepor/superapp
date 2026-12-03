@@ -1,0 +1,307 @@
+//! Serialized JSON snapshot DTOs consumed by Android Kotlin (`kotlinx.serialization`).
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSnapshot {
+    pub revision: u64,
+    pub active_locus: usize,
+    pub locus_mru: Vec<u64>,
+    pub overview_open: bool,
+    pub overlay: String,
+    pub launcher_query: String,
+    pub launcher_selected: usize,
+    pub launcher_items: Vec<LauncherItemDto>,
+    pub loci: Vec<LocusDto>,
+    pub panels: HashMap<String, PanelViewDto>,
+    pub focused_panel_id: Option<u64>,
+    pub preview_panel_id: Option<u64>,
+    pub footer: FooterSnapshotDto,
+    pub focused_context: Option<PanelContextDto>,
+    pub history: Vec<NavEntryDto>,
+    pub history_count: usize,
+    pub history_cursor: usize,
+    pub can_nav_back: bool,
+    pub can_nav_forward: bool,
+    pub effects_total: usize,
+    pub effects_failed: usize,
+    pub pending_effects: Vec<EffectDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocusDto {
+    pub id: u64,
+    pub index: usize,
+    pub main_title: String,
+    pub main_panel_ids: Vec<u64>,
+    pub main_focused_index: usize,
+    pub main_preview_index: Option<usize>,
+    pub sidebar_open: bool,
+    pub sidebar_count: usize,
+    pub focus_in_sidebar: bool,
+    pub sidebar_info: Option<SidebarViewInfoDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarTabDto {
+    pub id: u64,
+    pub index: usize,
+    pub label: String,
+    pub depth: usize,
+    pub is_active: bool,
+    pub active_panel_id: u64,
+    pub depth_index: usize,
+    pub left_parent_title: Option<String>,
+    pub right_child_title: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarViewInfoDto {
+    pub active_panel: u64,
+    pub active_hierarchy_id: u64,
+    pub is_focused: bool,
+    pub left_parent_id: Option<u64>,
+    pub left_parent_title: Option<String>,
+    pub right_child_id: Option<u64>,
+    pub right_child_title: Option<String>,
+    pub depth_index: usize,
+    pub depth_len: usize,
+    pub tabs: Vec<SidebarTabDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelViewDto {
+    pub id: u64,
+    pub kind: String,
+    pub arg: String,
+    pub kind_label: String,
+    pub eyebrow: String,
+    pub title: String,
+    pub about: String,
+    pub width_units: u8,
+    pub supports_local_undo: bool,
+    pub is_editable: bool,
+    pub bricks: Vec<BrickDto>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum BrickDto {
+    Header {
+        eyebrow: Option<String>,
+        title: String,
+        stats: Vec<InlineStatDto>,
+    },
+    ListView {
+        model: ListViewModelDto,
+    },
+    Meta {
+        entries: Vec<MetaEntryDto>,
+    },
+    Text {
+        blocks: Vec<TextBlockDto>,
+    },
+    Feed {
+        entries: Vec<FeedEntryDto>,
+    },
+    Editor {
+        label: String,
+        content: String,
+        placeholder: String,
+        status: String,
+        #[serde(rename = "canUndo")]
+        can_undo: bool,
+        #[serde(rename = "canRedo")]
+        can_redo: bool,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineStatDto {
+    pub label: String,
+    pub value: String,
+    pub tone: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavTargetDto {
+    pub kind: String,
+    pub arg: String,
+    pub label: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaEntryDto {
+    pub key: String,
+    pub value: String,
+    pub link: Option<NavTargetDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextBlockDto {
+    pub kind: String,
+    pub language: Option<String>,
+    pub caption: Option<String>,
+    pub tone: Option<String>,
+    pub content: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedEntryDto {
+    pub id: String,
+    pub author: String,
+    pub role: Option<String>,
+    pub timestamp: String,
+    pub body: String,
+    pub emphasized: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutocompleteDto {
+    pub display: String,
+    pub detail: String,
+    pub insert_text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedRowDto {
+    pub key: String,
+    pub title: String,
+    pub subtitle: String,
+    pub meta: String,
+    pub badge_label: Option<String>,
+    pub badge_tone: Option<String>,
+    pub unread: bool,
+    pub starred: bool,
+    pub checked: Option<bool>,
+    pub cells: Vec<String>,
+    pub has_target: bool,
+    pub is_cursor: bool,
+    pub is_marked: bool,
+    pub is_retained: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListViewModelDto {
+    pub id: String,
+    pub placeholder: String,
+    pub columns: Vec<String>,
+    pub filter_text: String,
+    pub filter_focused: bool,
+    pub filter_errors: Vec<String>,
+    pub autocomplete: Vec<AutocompleteDto>,
+    pub autocomplete_selected: usize,
+    pub total_count: usize,
+    pub matched_count: usize,
+    pub marked_count: usize,
+    pub rows: Vec<ProjectedRowDto>,
+    pub hidden_marked: Vec<ProjectedRowDto>,
+    pub available_tags: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelActionDto {
+    pub id: String,
+    pub label: String,
+    pub tone: String,
+    pub enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalAlertDto {
+    pub id: u64,
+    pub message: String,
+    pub tone: String,
+    pub action_label: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FooterSnapshotDto {
+    pub focused_actions: Vec<PanelActionDto>,
+    pub has_preview: bool,
+    pub preview_actions: Vec<PanelActionDto>,
+    pub global_alerts: Vec<GlobalAlertDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingMatchDto {
+    pub panel_id: u64,
+    pub locus_id: u64,
+    pub locus_index: usize,
+    pub in_sidebar: bool,
+    pub descendant_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherItemDto {
+    pub kind: String,
+    pub arg: String,
+    pub title: String,
+    pub kind_label: String,
+    pub subtitle: String,
+    pub existing: Option<ExistingMatchDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlQueryDto {
+    pub name: String,
+    pub sql: String,
+    pub rows_returned: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelContextDto {
+    pub panel_id: u64,
+    pub identity: String,
+    pub kind_label: String,
+    pub title: String,
+    pub about: String,
+    pub width_units: u8,
+    pub parent_title: Option<String>,
+    pub child_title: Option<String>,
+    pub child_is_preview: bool,
+    pub sql_queries: Vec<SqlQueryDto>,
+    pub markdown: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavEntryDto {
+    pub seq: u64,
+    pub kind_label: String,
+    pub locus_index: usize,
+    pub panel_id: u64,
+    pub title: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectDto {
+    pub kind: String,
+    pub label: String,
+    pub text: Option<String>,
+}

@@ -1,0 +1,212 @@
+//! Strongly typed JSON command contract sent from Android Kotlin UI into `superapp-core`.
+
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum RelocateDestination {
+    LocusMain,
+    LocusSidebar,
+    NewLocus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum LaunchDestination {
+    Main,
+    Sidebar,
+    NewLocus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum OverlayTarget {
+    None,
+    Launcher,
+    History,
+    ContextInspector,
+    Help,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum CoreCommand {
+    #[serde(rename_all = "camelCase")]
+    TapListRow {
+        panel_id: u64,
+        row_key: String,
+        open_focused: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToggleListMark {
+        panel_id: u64,
+        row_key: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetListFilter {
+        panel_id: u64,
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    FocusListFilter {
+        panel_id: u64,
+        focused: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ClearListFilter {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    InsertListTag {
+        panel_id: u64,
+        tag: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ApplyAutocomplete {
+        panel_id: u64,
+        index: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    ClearListMarks {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunPanelAction {
+        panel_id: u64,
+        action_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OpenNavTarget {
+        panel_id: u64,
+        kind: String,
+        arg: String,
+        label: String,
+        as_preview: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    FocusPanel {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    FocusMainIndex {
+        index: usize,
+    },
+    FocusMainRegion,
+    FocusSidebarRegion,
+    ToggleSidebar,
+    #[serde(rename_all = "camelCase")]
+    SetSidebarOpen {
+        open: bool,
+        #[serde(default)]
+        focus: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    SelectSidebarHierarchy {
+        index: usize,
+    },
+    SidebarBack,
+    SidebarForward,
+    #[serde(rename_all = "camelCase")]
+    FocusSidebarDepth {
+        index: usize,
+    },
+    MoveFocusedToSidebar,
+    MoveSidebarToMain,
+    ExtractFocusedToNewLocus,
+    #[serde(rename_all = "camelCase")]
+    ClosePanel {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    RelocatePanel {
+        panel_id: u64,
+        destination: RelocateDestination,
+        target_locus_id: Option<u64>,
+    },
+    ToggleOverview,
+    #[serde(rename_all = "camelCase")]
+    SetOverviewOpen {
+        open: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    SwitchLocusIndex {
+        index: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    SwitchLocusById {
+        locus_id: u64,
+    },
+    SwitchToRecentLocus,
+    #[serde(rename_all = "camelCase")]
+    StepActiveLocus {
+        forward: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetOverlay {
+        mode: OverlayTarget,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetLauncherQuery {
+        query: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    LaunchTemplate {
+        kind: String,
+        arg: String,
+        destination: LaunchDestination,
+        #[serde(default = "default_true")]
+        focus_sidebar: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    SwitchExistingPanel {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    MoveExistingToSidebar {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    ExtractExistingToNewLocus {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    EditFocusedText {
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    EditPanelText {
+        panel_id: u64,
+        text: String,
+    },
+    LocalUndo,
+    LocalRedo,
+    #[serde(rename_all = "camelCase")]
+    LocalUndoPanel {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    LocalRedoPanel {
+        panel_id: u64,
+    },
+    CopyFocusedContext,
+    NavBack,
+    NavForward,
+    #[serde(rename_all = "camelCase")]
+    NavJumpTo {
+        index: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    TriggerGlobalAlert {
+        alert_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    DismissGlobalAlert {
+        alert_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    OpenEffects {
+        in_sidebar: bool,
+    },
+    SimulateSyncError,
+}
+
+fn default_true() -> bool {
+    true
+}

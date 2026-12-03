@@ -158,10 +158,12 @@ pub struct EffectRecord {
     pub effect: Effect,
 }
 
+/// Maximum structured effect records retained in memory for the Effects system panel.
+const MAX_EFFECT_RECORDS: usize = 256;
+
 #[derive(Clone, Debug, Default)]
 pub struct EffectLog {
     pending: Vec<Effect>,
-    recorded: Vec<Effect>,
     records: Vec<EffectRecord>,
     next_id: u64,
 }
@@ -184,11 +186,22 @@ impl EffectLog {
             effect: effect.clone(),
         };
         self.records.push(record);
-        self.recorded.push(effect.clone());
+        if self.records.len() > MAX_EFFECT_RECORDS {
+            let overflow = self.records.len() - MAX_EFFECT_RECORDS;
+            self.records.drain(0..overflow);
+        }
         if !status.is_failed() {
             self.pending.push(effect);
         }
         id
+    }
+
+    pub fn mark_failed(&mut self, id: u64, reason: impl Into<String>) -> bool {
+        let Some(rec) = self.records.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        rec.status = EffectStatus::Failed(reason.into());
+        true
     }
 
     pub fn retry(&mut self, id: u64) -> Option<Effect> {
@@ -211,14 +224,25 @@ impl EffectLog {
         count
     }
 
+    /// Inspects pending effects without draining them (use with `clear_pending` after
+    /// serialization/delivery succeeds so failed FFI/JSON encoding never drops effects).
+    pub fn peek_pending(&self) -> &[Effect] {
+        &self.pending
+    }
+
+    /// Clears the pending effect queue after the host has safely accepted it.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
     /// Drains newly emitted effects for the host shell (macOS/Android/test runner) to execute.
     pub fn drain_pending(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.pending)
     }
 
-    /// Full raw history of every effect emitted during this session (for assertions & inspection).
-    pub fn recorded(&self) -> &[Effect] {
-        &self.recorded
+    /// Bounded history of raw effects emitted during this session (for assertions & inspection).
+    pub fn recorded(&self) -> Vec<Effect> {
+        self.records.iter().map(|r| r.effect.clone()).collect()
     }
 
     /// Structured history of all effects for the dedicated Effects system panel.
@@ -259,5 +283,48 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now_ms(&self) -> u64 {
         self.now_ms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_effects_skip_pending_and_retry_enqueues_once() {
+        let mut log = EffectLog::default();
+        let failed_id = log.push_with_status(
+            Effect::SyncWorkspace {
+                service: "sync".into(),
+                detail: "offline".into(),
+            },
+            EffectStatus::Failed("timeout".into()),
+        );
+        assert!(log.peek_pending().is_empty());
+        assert_eq!(log.failed_count(), 1);
+
+        assert!(log.retry(failed_id).is_some());
+        assert_eq!(log.failed_count(), 0);
+        assert_eq!(log.peek_pending().len(), 1);
+        log.clear_pending();
+        assert!(log.drain_pending().is_empty());
+
+        assert!(log.mark_failed(failed_id, "re-failed"));
+        assert_eq!(log.failed_count(), 1);
+        assert_eq!(log.retry_all_failed(), 1);
+        assert_eq!(log.failed_count(), 0);
+    }
+
+    #[test]
+    fn effect_log_caps_retained_records() {
+        let mut log = EffectLog::default();
+        for i in 0..(MAX_EFFECT_RECORDS + 32) {
+            log.push(Effect::CopyToClipboard {
+                label: format!("clip-{i}"),
+                text: "payload".into(),
+            });
+        }
+        assert_eq!(log.records().len(), MAX_EFFECT_RECORDS);
+        assert_eq!(log.records().first().unwrap().id, 33);
     }
 }

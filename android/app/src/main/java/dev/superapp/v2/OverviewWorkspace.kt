@@ -1,6 +1,5 @@
 /**
- * Unified continuous GPU zoom-out/zoom-in Overview (`UnifiedContinuousWorkspace`) and
- * live-preview MRU Quick-Switcher (`MruQuickSwitcherSheet`).
+ * Unified continuous GPU zoom-out/zoom-in Overview (`UnifiedContinuousWorkspace`).
  *
  * Renders each Locus in one animated hardware-clipped frame (`layout` + `placeWithLayer`
  * + matching `drawWithContent` border) with constant native child constraints so zoom
@@ -15,24 +14,19 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.wrapContentSize
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -42,7 +36,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,28 +70,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 
-private data class OverviewGridSpec(
-    val cols: Int,
-    val rows: Int,
-    val tileW: Dp,
-    val tileH: Dp,
-    val targetScale: Float,
-    val gap: Dp,
-    val originX: Dp,
-    val originY: Dp,
-    val maxScrollDp: Dp,
-)
-
-private sealed interface OverviewDropTarget {
-    data class LocusMain(val locusId: Long) : OverviewDropTarget
-    data class LocusSidebar(val locusId: Long) : OverviewDropTarget
-    data object NewLocus : OverviewDropTarget
-    data object ClosePanel : OverviewDropTarget
-}
-
 private data class OverviewDragSession(
     val panelId: Long,
-    val eyebrow: String,
     val title: String,
     val descendantCount: Int,
     val startX: Float,
@@ -109,121 +82,12 @@ private data class OverviewDragSession(
     val hoverTarget: OverviewDropTarget? = null,
 )
 
-private fun computeOverviewGridSpec(
-    locusCount: Int,
-    stageW: Dp,
-    stageH: Dp,
-    isCover: Boolean,
-): OverviewGridSpec {
-    val slotCount = locusCount + 1 // Loci + "+ New Locus" tile
-    val cols = when {
-        isCover -> 2
-        slotCount >= 5 -> 3
-        else -> 2
-    }
-    val rows = (slotCount + cols - 1) / cols
-    val padX = 14.dp
-    val padTop = 42.dp
-    val padBottom = 14.dp
-    val gap = 12.dp
-
-    val availW = (stageW - padX * 2 - gap * (cols - 1)).coerceAtLeast(160.dp)
-    val availH = (stageH - padTop - padBottom - gap * (rows - 1)).coerceAtLeast(160.dp)
-    val safeW = stageW.coerceAtLeast(1.dp)
-    val safeH = stageH.coerceAtLeast(1.dp)
-
-    val scaleByW = (availW / cols) / safeW
-    val scaleByH = if (rows <= 3) (availH / rows) / safeH else Float.MAX_VALUE
-    val targetScale = minOf(scaleByW, scaleByH).coerceIn(0.24f, 0.48f)
-
-    val tileW = safeW * targetScale
-    val tileH = safeH * targetScale
-    val gridW = tileW * cols + gap * (cols - 1)
-    val gridH = tileH * rows + gap * (rows - 1)
-
-    val originX = ((safeW - gridW) / 2f).coerceAtLeast(padX)
-    val visibleGridH = (safeH - padTop - padBottom).coerceAtLeast(120.dp)
-    val originY = if (gridH <= visibleGridH) {
-        padTop + (visibleGridH - gridH) / 2f
-    } else {
-        padTop
-    }
-    val maxScrollDp = (gridH - visibleGridH).coerceAtLeast(0.dp)
-
-    return OverviewGridSpec(
-        cols = cols,
-        rows = rows,
-        tileW = tileW,
-        tileH = tileH,
-        targetScale = targetScale,
-        gap = gap,
-        originX = originX,
-        originY = originY,
-        maxScrollDp = maxScrollDp,
-    )
-}
-
-/**
- * Resolves the exact panel visually sitting under `(localX, tileWPx)` inside an Overview Locus tile,
- * returning `(panelId, descendantCount)`.
- */
-private fun resolvePanelAtTileTouch(
-    locus: LocusDto,
-    isCover: Boolean,
-    localX: Float,
-    tileWPx: Float,
-): Pair<Long, Int>? {
-    val sbOpen = locus.sidebarOpen && locus.sidebarInfo != null
-    val mainIds = locus.mainPanelIds
-
-    if (isCover) {
-        if (sbOpen) {
-            val sb = locus.sidebarInfo
-            val desc = (sb.depthLen - 1 - sb.depthIndex).coerceAtLeast(0)
-            return sb.activePanel to desc
-        }
-        val idx = locus.mainFocusedIndex.coerceIn(0, (mainIds.size - 1).coerceAtLeast(0))
-        val pid = mainIds.getOrNull(idx) ?: return null
-        return pid to (mainIds.size - 1 - idx).coerceAtLeast(0)
-    }
-
-    // Inner screen (2×4u): left half = slot 0, right half = slot 1 (Sidebar if open, else 2nd Main panel)
-    val rightHalf = localX >= tileWPx * 0.5f
-    if (sbOpen) {
-        if (rightHalf) {
-            val sb = locus.sidebarInfo
-            val desc = (sb.depthLen - 1 - sb.depthIndex).coerceAtLeast(0)
-            return sb.activePanel to desc
-        }
-        val idx = locus.mainFocusedIndex.coerceIn(0, (mainIds.size - 1).coerceAtLeast(0))
-        val pid = mainIds.getOrNull(idx)
-            ?: return locus.sidebarInfo.activePanel to (locus.sidebarInfo.depthLen - 1 - locus.sidebarInfo.depthIndex).coerceAtLeast(0)
-        return pid to (mainIds.size - 1 - idx).coerceAtLeast(0)
-    }
-
-    if (mainIds.isEmpty()) {
-        val sb = locus.sidebarInfo ?: return null
-        return sb.activePanel to (sb.depthLen - 1 - sb.depthIndex).coerceAtLeast(0)
-    }
-    if (mainIds.size == 1) {
-        return mainIds[0] to 0
-    }
-
-    val leading = when {
-        locus.mainPreviewIndex != null && locus.mainPreviewIndex == locus.mainFocusedIndex + 1 ->
-            locus.mainFocusedIndex
-        else -> (locus.mainFocusedIndex - 1).coerceIn(0, (mainIds.size - 2).coerceAtLeast(0))
-    }
-    val chosenIdx = if (rightHalf && leading + 1 < mainIds.size) leading + 1 else leading
-    return mainIds[chosenIdx] to (mainIds.size - 1 - chosenIdx).coerceAtLeast(0)
-}
-
 /**
  * TRUE Continuous Live-Panel Spatial Workspace (1:1 Stage <-> Smooth GPU Zoom Overview):
  * - ZERO blur effects, ZERO crossfade, ZERO modal sheets for moving panels!
  * - Tapping a Locus tile zooms smoothly straight into that exact Locus.
  * - Holding directly on any panel inside a tile lifts it into direct 120Hz touch drag-and-drop
- *   onto any Locus's Main stage, right-edge Sidebar (`sb`) strip, or `+ New Locus`!
+ *   onto any Locus's Main stage, right-edge Sidebar (`sb`) strip, `+ New Locus`, or `× Close`!
  */
 @Composable
 fun UnifiedContinuousWorkspace(
@@ -239,7 +103,12 @@ fun UnifiedContinuousWorkspace(
     val haptics = LocalHapticFeedback.current
 
     val grid = remember(snapshot.loci.size, stageWidth, stageHeight, fold.isCover) {
-        computeOverviewGridSpec(snapshot.loci.size, stageWidth, stageHeight, fold.isCover)
+        computeOverviewGridMetrics(
+            locusCount = snapshot.loci.size,
+            stageW = stageWidth.value,
+            stageH = stageHeight.value,
+            isCover = fold.isCover,
+        )
     }
 
     val isZoomed by remember { derivedStateOf { overviewT.value > 0.002f } }
@@ -249,7 +118,7 @@ fun UnifiedContinuousWorkspace(
     var activeDrag by remember { mutableStateOf<OverviewDragSession?>(null) }
     var lastDragEndMs by remember { mutableLongStateOf(0L) }
 
-    val maxScrollPx = with(density) { grid.maxScrollDp.toPx() }
+    val maxScrollPx = with(density) { grid.maxScroll.dp.toPx() }
     LaunchedEffect(snapshot.overviewOpen) {
         if (!snapshot.overviewOpen) {
             activeDrag = null
@@ -265,64 +134,56 @@ fun UnifiedContinuousWorkspace(
 
     val stageWPx = with(density) { stageWidth.toPx() }
     val stageHPx = with(density) { stageHeight.toPx() }
-    val gapPx = with(density) { grid.gap.toPx() }
-    val originXPx = with(density) { grid.originX.toPx() }
-    val originYPx = with(density) { grid.originY.toPx() }
-    val tileWPx = with(density) { grid.tileW.toPx() }
-    val tileHPx = with(density) { grid.tileH.toPx() }
-
-    val latestSnapshot by rememberUpdatedState(snapshot)
-    val latestGrid by rememberUpdatedState(grid)
-    val latestScrollPx by rememberUpdatedState(overviewScrollPx)
+    val gapPx = with(density) { grid.gap.dp.toPx() }
+    val originXPx = with(density) { grid.originX.dp.toPx() }
+    val originYPx = with(density) { grid.originY.dp.toPx() }
+    val tileWPx = with(density) { grid.tileW.dp.toPx() }
+    val tileHPx = with(density) { grid.tileH.dp.toPx() }
+    val closeHalfWPx = with(density) { 120.dp.toPx() }
+    val closeBottomOffsetPx = with(density) { 78.dp.toPx() }
     val dragActivateSlopPx = with(density) { 12.dp.toPx() }
 
-    fun hitTestDropTarget(canvasX: Float, canvasY: Float): OverviewDropTarget? {
-        // Check bottom-center Close drop zone FIRST so it always wins cleanly over tiles behind it!
-        val closeHalfW = with(density) { 120.dp.toPx() }
-        val closeTop = stageHPx - with(density) { 78.dp.toPx() }
-        val centerX = stageWPx * 0.5f
-        if (canvasY >= closeTop && canvasX in (centerX - closeHalfW)..(centerX + closeHalfW)) {
-            return OverviewDropTarget.ClosePanel
-        }
-
-        val g = latestGrid
-        val scroll = latestScrollPx
-        val loci = latestSnapshot.loci
-        val oX = with(density) { g.originX.toPx() }
-        val oY = with(density) { g.originY.toPx() }
-        val tW = with(density) { g.tileW.toPx() }
-        val tH = with(density) { g.tileH.toPx() }
-        val gp = with(density) { g.gap.toPx() }
-
-        for (loc in loci) {
-            val col = loc.index % g.cols
-            val row = loc.index / g.cols
-            val left = oX + col * (tW + gp)
-            val top = oY + row * (tH + gp) - scroll
-            if (canvasX in left..(left + tW) && canvasY in top..(top + tH)) {
-                return if (canvasX >= left + tW * 0.68f) {
-                    OverviewDropTarget.LocusSidebar(loc.id)
-                } else {
-                    OverviewDropTarget.LocusMain(loc.id)
-                }
-            }
-        }
-        val newSlot = loci.size
-        val nCol = newSlot % g.cols
-        val nRow = newSlot / g.cols
-        val nLeft = oX + nCol * (tW + gp)
-        val nTop = oY + nRow * (tH + gp) - scroll
-        if (canvasX in nLeft..(nLeft + tW) && canvasY in nTop..(nTop + tH)) {
-            return OverviewDropTarget.NewLocus
-        }
-        return null
-    }
+    val latestSnapshot by rememberUpdatedState(snapshot)
+    val latestIsCover by rememberUpdatedState(fold.isCover)
+    val latestGrid by rememberUpdatedState(grid)
+    val latestScrollPx by rememberUpdatedState(overviewScrollPx)
+    val latestStageWPx by rememberUpdatedState(stageWPx)
+    val latestStageHPx by rememberUpdatedState(stageHPx)
+    val latestOriginXPx by rememberUpdatedState(originXPx)
+    val latestOriginYPx by rememberUpdatedState(originYPx)
+    val latestTileWPx by rememberUpdatedState(tileWPx)
+    val latestTileHPx by rememberUpdatedState(tileHPx)
+    val latestGapPx by rememberUpdatedState(gapPx)
+    val latestCloseHalfWPx by rememberUpdatedState(closeHalfWPx)
+    val latestCloseBottomOffsetPx by rememberUpdatedState(closeBottomOffsetPx)
 
     val activeIdx = snapshot.activeLocus.coerceIn(0, (snapshot.loci.size - 1).coerceAtLeast(0))
     val activeCol = activeIdx % grid.cols
     val activeRow = activeIdx / grid.cols
     val activeTargetXPx = originXPx + activeCol * (tileWPx + gapPx)
     val activeTargetYPx = originYPx + activeRow * (tileHPx + gapPx)
+    val latestActiveCol by rememberUpdatedState(activeCol)
+    val latestActiveRow by rememberUpdatedState(activeRow)
+    val latestActiveTargetXPx by rememberUpdatedState(activeTargetXPx)
+    val latestActiveTargetYPx by rememberUpdatedState(activeTargetYPx)
+
+    fun hitTestDropTarget(canvasX: Float, canvasY: Float): OverviewDropTarget? =
+        hitTestOverviewDropTarget(
+            canvasX = canvasX,
+            canvasY = canvasY,
+            stageWPx = latestStageWPx,
+            stageHPx = latestStageHPx,
+            closeHalfWPx = latestCloseHalfWPx,
+            closeBottomOffsetPx = latestCloseBottomOffsetPx,
+            loci = latestSnapshot.loci,
+            cols = latestGrid.cols,
+            originXPx = latestOriginXPx,
+            originYPx = latestOriginYPx,
+            tileWPx = latestTileWPx,
+            tileHPx = latestTileHPx,
+            gapPx = latestGapPx,
+            scrollPx = latestScrollPx,
+        )
 
     Box(
         modifier = modifier
@@ -341,17 +202,19 @@ fun UnifiedContinuousWorkspace(
                 }
             ),
     ) {
-        // Subtle Overview header (fades & settles cleanly once tiles clear the top strip)
+        // Subtle Overview header painted strictly above scrolled tiles (`zIndex(5f)`)
         if (isZoomed) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .zIndex(5f)
                     .graphicsLayer {
                         val headerAlpha = ((overviewT.value - 0.52f) / 0.48f).coerceIn(0f, 1f)
                         alpha = headerAlpha
                         translationY = -8.dp.toPx() * (1f - headerAlpha)
-                    },
+                    }
+                    .background(SuperappColors.Canvas.copy(alpha = 0.92f))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -366,12 +229,16 @@ fun UnifiedContinuousWorkspace(
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.sp,
                     color = if (activeDrag != null) SuperappColors.Ink else SuperappColors.InkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 if (activeDrag == null) {
                     Text(
                         text = "Hold & drag panel",
                         fontSize = 11.sp,
                         color = SuperappColors.InkMuted,
+                        maxLines = 1,
                     )
                 }
             }
@@ -380,12 +247,9 @@ fun UnifiedContinuousWorkspace(
         val dragging = activeDrag
         val fullWInt = stageWPx.roundToInt().coerceAtLeast(1)
         val fullHInt = stageHPx.roundToInt().coerceAtLeast(1)
-        val maxPillWidth = (grid.tileW - 16.dp).coerceAtLeast(96.dp)
+        val maxPillWidth = (grid.tileW.dp - 16.dp).coerceAtLeast(96.dp)
 
-        // 1. Unified Pixel-Locked Continuous GPU-Scaled Locus Frames:
-        //    Live scaled stage + hardware rounded clip + crisp 1:1 border + frosted title pill +
-        //    touch & drag-drop zones all share ONE exact animated frame `(wPx, hPx)` at `(tx, ty)`.
-        //    Active Locus stays mounted continuously -> zero teardown, zero border/title desync!
+        // 1. Unified Pixel-Locked Continuous GPU-Scaled Locus Frames
         for (locus in snapshot.loci) {
             val isActive = locus.index == activeIdx
             if (!isActive && !isZoomed) continue
@@ -399,8 +263,6 @@ fun UnifiedContinuousWorkspace(
             }
             val mainHovered = dragging?.hoverTarget == OverviewDropTarget.LocusMain(locus.id)
             val sbHovered = dragging?.hoverTarget == OverviewDropTarget.LocusSidebar(locus.id)
-            val tileLeftPx = originXPx + col * (tileWPx + gapPx)
-            val tileTopPx = originYPx + row * (tileHPx + gapPx) - overviewScrollPx
             val borderColor = if (mainHovered || sbHovered || isActive) {
                 SuperappColors.BorderFocused
             } else {
@@ -458,8 +320,6 @@ fun UnifiedContinuousWorkspace(
                         },
                 ) {
                     // Child A: Live Locus Stage — measured with CONSTANT native Constraints.fixed(fullW, fullH)
-                    // so Compose short-circuits re-measuring the Locus subtree on every animation frame,
-                    // then GPU-scaled to exact `targetW / fullW` for 0.00px edge lock with the frame border.
                     Box(
                         modifier = Modifier.layout { measurable, constraints ->
                             val placeable = measurable.measure(Constraints.fixed(fullWInt, fullHInt))
@@ -488,6 +348,7 @@ fun UnifiedContinuousWorkspace(
                     }
 
                     // Child B: Overview tap-to-zoom-in & direct hold-and-drag touch layer
+                    // Keyed solely on `locus.id` so scrolling or zoom animation never cancels an active drag!
                     if (overviewInteractive) {
                         Box(
                             modifier = Modifier
@@ -497,26 +358,38 @@ fun UnifiedContinuousWorkspace(
                                         store.switchLocusIndex(locus.index)
                                     }
                                 }
-                                .pointerInput(locus.id, fold.isCover, tileLeftPx, tileTopPx, tileWPx) {
+                                .pointerInput(locus.id) {
                                     detectDragGesturesAfterLongPress(
                                         onDragStart = { localOffset ->
-                                            val currentLocus = latestSnapshot.loci
+                                            val snap = latestSnapshot
+                                            val currentLocus = snap.loci
                                                 .firstOrNull { it.id == locus.id }
                                                 ?: return@detectDragGesturesAfterLongPress
+                                            val g = latestGrid
+                                            val t = overviewT.value.coerceIn(0f, 1f)
+                                            val scale = 1f + (g.targetScale - 1f) * t
+                                            val liveTileW = latestStageWPx * scale
+                                            val liveGap = latestGapPx * t
+                                            val strideX = liveTileW + liveGap
+                                            val strideY = latestStageHPx * scale + liveGap
+                                            val lCol = currentLocus.index % g.cols
+                                            val lRow = currentLocus.index / g.cols
+                                            val liveLeft = latestActiveTargetXPx * t + (lCol - latestActiveCol) * strideX
+                                            val liveTop = latestActiveTargetYPx * t + (lRow - latestActiveRow) * strideY - latestScrollPx * t
+
                                             val picked = resolvePanelAtTileTouch(
                                                 locus = currentLocus,
-                                                isCover = fold.isCover,
+                                                isCover = latestIsCover,
                                                 localX = localOffset.x,
-                                                tileWPx = tileWPx,
+                                                tileWPx = liveTileW,
                                             ) ?: return@detectDragGesturesAfterLongPress
                                             val (pid, descCount) = picked
-                                            val pv = latestSnapshot.panel(pid)
-                                            val px = tileLeftPx + localOffset.x
-                                            val py = tileTopPx + localOffset.y
+                                            val pv = snap.panel(pid)
+                                            val px = liveLeft + localOffset.x
+                                            val py = liveTop + localOffset.y
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                             activeDrag = OverviewDragSession(
                                                 panelId = pid,
-                                                eyebrow = pv?.eyebrow ?: "",
                                                 title = pv?.title ?: "Panel",
                                                 descendantCount = descCount,
                                                 startX = px,
@@ -626,8 +499,7 @@ fun UnifiedContinuousWorkspace(
                         }
                     }
 
-                    // Child D: Crisp 1:1 Frosted Title Pill — physically anchored to Alignment.BottomStart
-                    // of the LIVE animated Locus frame (never drifts, never re-wraps mid-zoom!)
+                    // Child D: Crisp 1:1 Frosted Title Pill + quiet `×` close badge
                     if (isZoomed) {
                         OverviewLocusTitlePill(
                             index = locus.index,
@@ -641,8 +513,6 @@ fun UnifiedContinuousWorkspace(
                                 .padding(8.dp),
                         )
 
-                        // Quick 1-tap frosted `×` close badge (closes this Locus's active panel;
-                        // removes the Locus if it was the last panel!). Hidden during drag.
                         if (dragging == null) {
                             val closeTargetId = if (locus.focusInSidebar && locus.sidebarInfo != null) {
                                 locus.sidebarInfo.activePanel
@@ -662,7 +532,7 @@ fun UnifiedContinuousWorkspace(
                                         .size(28.dp)
                                         .shadow(3.dp, CircleShape)
                                         .clip(CircleShape)
-                                        .background(Color(0xF2FFFFFF))
+                                        .background(SuperappColors.PillTranslucentLight)
                                         .border(1.dp, SuperappColors.Border, CircleShape)
                                         .then(
                                             if (overviewInteractive) {
@@ -788,7 +658,7 @@ fun UnifiedContinuousWorkspace(
                     .height(46.dp)
                     .shadow(8.dp, closeShape)
                     .clip(closeShape)
-                    .background(if (closeHovered) SuperappColors.Alert else Color(0xF6FFFFFF))
+                    .background(if (closeHovered) SuperappColors.Alert else SuperappColors.PillTranslucentLight)
                     .border(
                         width = if (closeHovered) 2.dp else 1.5.dp,
                         color = if (closeHovered) SuperappColors.Alert else SuperappColors.Alert.copy(alpha = 0.55f),
@@ -813,13 +683,18 @@ fun UnifiedContinuousWorkspace(
                 )
             }
 
-            // 4. Floating dragged panel card lifted directly above your finger (120Hz GPU translation!)
+            // 4. Floating dragged panel card lifted directly above your finger (no eyebrow per DESIGN.md §4.3)
             val cardW = 196.dp
             val cardWPx = with(density) { cardW.toPx() }
             val liftYPx = with(density) { 64.dp.toPx() }
             val padPx = with(density) { 8.dp.toPx() }
-            val cardHPx = with(density) { 68.dp.toPx() }
+            val cardHPx = with(density) { 60.dp.toPx() }
             val dragShape = RoundedCornerShape(12.dp)
+            val subHint = if (drag.descendantCount > 0) {
+                "+${drag.descendantCount} child · detach subtree"
+            } else {
+                "detach panel"
+            }
 
             Column(
                 modifier = Modifier
@@ -841,15 +716,14 @@ fun UnifiedContinuousWorkspace(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = drag.eyebrow.ifEmpty { "PANEL" }.uppercase(),
-                        fontFamily = SuperappColors.Mono,
-                        fontSize = 9.5.sp,
+                        text = drag.title,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = SuperappColors.InkMuted,
+                        color = SuperappColors.Ink,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -872,10 +746,10 @@ fun UnifiedContinuousWorkspace(
                     }
                 }
                 Text(
-                    text = drag.title,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SuperappColors.Ink,
+                    text = if (closeHovered) "release to close" else subHint,
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 10.sp,
+                    color = if (closeHovered) SuperappColors.Alert else SuperappColors.InkMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -907,7 +781,7 @@ private fun OverviewLocusTitlePill(
             }
             .shadow(3.dp, pillShape)
             .clip(pillShape)
-            .background(Color(0xF2FFFFFF))
+            .background(SuperappColors.PillTranslucentLight)
             .border(
                 width = 1.dp,
                 color = if (isActive) SuperappColors.BorderFocused else SuperappColors.Border,
@@ -947,174 +821,5 @@ private fun OverviewLocusTitlePill(
             fontSize = 9.5.sp,
             color = SuperappColors.InkMuted,
         )
-    }
-}
-
-// =============================================================================
-// Mobile MRU Quick-Switcher Sheet (Long-Press `1/3` — Touch Twin of Ctrl+Tab Hold!)
-// =============================================================================
-
-@Composable
-fun MruQuickSwitcherSheet(
-    snapshot: AppSnapshot,
-    fold: FoldGeometry,
-    stageWidth: Dp,
-    stageHeight: Dp,
-    store: CoreStore,
-    onDismiss: () -> Unit,
-) {
-    val mruLoci = remember(snapshot.locusMru, snapshot.loci) {
-        snapshot.locusMru.mapNotNull { lid -> snapshot.loci.firstOrNull { it.id == lid } }
-            .ifEmpty { snapshot.loci }
-    }
-    var selectedIdx by remember(mruLoci.size) {
-        mutableIntStateOf(if (mruLoci.size > 1) 1 else 0)
-    }
-    val highlighted = mruLoci.getOrNull(selectedIdx)
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(SuperappColors.Scrim)
-            .clickable(onClick = onDismiss)
-            .padding(16.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(SuperappColors.OverlayBg)
-                .border(1.dp, SuperappColors.BorderFocused, RoundedCornerShape(16.dp))
-                .clickable(enabled = false) {}
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                mruLoci.forEachIndexed { idx, locus ->
-                    val isSel = idx == selectedIdx
-                    val shape = RoundedCornerShape(9.dp)
-                    Row(
-                        modifier = Modifier
-                            .clip(shape)
-                            .background(if (isSel) SuperappColors.Ink else SuperappColors.InsetBg)
-                            .border(
-                                1.dp,
-                                if (isSel) SuperappColors.Ink else SuperappColors.BorderSubtle,
-                                shape,
-                            )
-                            .clickable {
-                                if (isSel) {
-                                    store.switchLocusById(locus.id)
-                                    onDismiss()
-                                } else {
-                                    selectedIdx = idx
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "${locus.index + 1}",
-                            fontFamily = SuperappColors.Mono,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isSel) SuperappColors.InkInverse.copy(alpha = 0.78f) else SuperappColors.InkMuted,
-                        )
-                        Text(
-                            text = locus.mainTitle,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isSel) SuperappColors.InkInverse else SuperappColors.Ink,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-
-            if (highlighted != null) {
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = if (fold.isCover) 360.dp else 440.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val maxPw = maxWidth
-                    val maxPh = if (fold.isCover) 340.dp else 420.dp
-                    val scale = minOf(
-                        maxPw / stageWidth.coerceAtLeast(1.dp),
-                        maxPh / stageHeight.coerceAtLeast(1.dp),
-                    ).coerceIn(0.22f, 0.75f)
-                    val pw = stageWidth * scale
-                    val ph = stageHeight * scale
-
-                    Box(
-                        modifier = Modifier
-                            .width(pw)
-                            .height(ph)
-                            .clip(RoundedCornerShape(12.dp))
-                            .border(1.dp, SuperappColors.BorderPreview, RoundedCornerShape(12.dp))
-                            .clickable {
-                                store.switchLocusById(highlighted.id)
-                                onDismiss()
-                            },
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .wrapContentSize(align = Alignment.TopStart, unbounded = true)
-                                .size(stageWidth, stageHeight)
-                                .graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                    transformOrigin = TransformOrigin(0f, 0f)
-                                    compositingStrategy = CompositingStrategy.Offscreen
-                                },
-                        ) {
-                            LocusLiveStage(
-                                snapshot = snapshot,
-                                locus = highlighted,
-                                fold = fold,
-                                interactive = false,
-                                store = store,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Tap pill to preview · tap again to switch",
-                    fontSize = 11.sp,
-                    color = SuperappColors.InkMuted,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MonochromePillButton(label = "Cancel", strong = false, onClick = onDismiss)
-                    if (highlighted != null) {
-                        MonochromePillButton(
-                            label = "Switch",
-                            strong = true,
-                            onClick = {
-                                store.switchLocusById(highlighted.id)
-                                onDismiss()
-                            },
-                        )
-                    }
-                }
-            }
-        }
     }
 }

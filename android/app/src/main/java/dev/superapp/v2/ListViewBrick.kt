@@ -1,0 +1,713 @@
+/**
+ * Universal `ListViewBrick` renderer: live IME filter bar, `@tag` chips & autocomplete,
+ * Vermilion filter diagnostics, Hidden Marks band, and zero-checkbox `3dp` monochrome
+ * ink-rail multi-selection (painted via `drawBehind` to avoid `IntrinsicSize.Min`).
+ */
+package dev.superapp.v2
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun ListViewBrick(
+    panelId: Long,
+    model: ListViewModelDto,
+    isPanelFocused: Boolean,
+    isCoverMode: Boolean,
+    inSidebar: Boolean,
+    interactive: Boolean,
+    panelScrollState: ScrollState?,
+    store: CoreStore,
+) {
+    val filterShape = RoundedCornerShape(10.dp)
+    val filterActive = interactive && isPanelFocused && model.filterFocused
+
+    // Fast miniature path for Overview / MRU Switcher thumbnails (minimal Compose nodes -> instant open!)
+    if (!interactive) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 42.dp)
+                    .clip(filterShape)
+                    .background(SuperappColors.InsetBg)
+                    .border(1.dp, SuperappColors.BorderSubtle, filterShape)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "/",
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SuperappColors.InkMuted,
+                )
+                Text(
+                    text = model.filterText.ifEmpty { model.placeholder },
+                    color = if (model.filterText.isEmpty()) SuperappColors.InkMuted else SuperappColors.Ink,
+                    fontSize = 13.sp,
+                    fontFamily = if (model.filterText.isEmpty()) SuperappColors.Sans else SuperappColors.Mono,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${model.matchedCount}/${model.totalCount}",
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 11.sp,
+                    color = SuperappColors.InkMuted,
+                )
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                for (row in model.rows.take(5)) {
+                    key(row.key) {
+                        ListRowItem(
+                            row = row,
+                            hasColumns = model.columns.isNotEmpty(),
+                            interactive = false,
+                            onTap = {},
+                            onLongPress = {},
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val haptics = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusRequester = remember(panelId) { FocusRequester() }
+    var textFieldValue by remember(panelId) {
+        mutableStateOf(TextFieldValue(model.filterText, TextRange(model.filterText.length)))
+    }
+    var hasLocalFocus by remember(panelId) { mutableStateOf(false) }
+
+    // Sync external Rust filter updates (e.g. tapping @tag chip, autocomplete, or Clear)
+    // outside composition to preserve Compose snapshot purity and IME state.
+    LaunchedEffect(panelId, model.filterText) {
+        if (textFieldValue.text != model.filterText) {
+            textFieldValue = TextFieldValue(model.filterText, TextRange(model.filterText.length))
+        }
+    }
+
+    // Bridge Rust `filterFocused` -> Compose FocusRequester + Android soft keyboard.
+    LaunchedEffect(panelId, filterActive) {
+        if (filterActive) {
+            panelScrollState?.scrollTo(0)
+            runCatching { focusRequester.requestFocus() }
+            keyboardController?.show()
+        } else if (hasLocalFocus) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+        }
+    }
+
+    val filterBorder = when {
+        model.filterErrors.isNotEmpty() -> SuperappColors.Alert
+        filterActive -> SuperappColors.BorderFocused
+        else -> SuperappColors.BorderSubtle
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Inline Filter bar (native Android IME BasicTextField)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 42.dp)
+                .clip(filterShape)
+                .background(SuperappColors.InsetBg)
+                .border(1.dp, filterBorder, filterShape)
+                .clickable {
+                    store.focusListFilter(panelId, true)
+                    runCatching { focusRequester.requestFocus() }
+                    keyboardController?.show()
+                }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "/",
+                fontFamily = SuperappColors.Mono,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (filterActive) SuperappColors.Ink else SuperappColors.InkMuted,
+            )
+            Box(modifier = Modifier.weight(1f)) {
+                if (model.filterText.isEmpty()) {
+                    Text(
+                        text = model.placeholder,
+                        color = SuperappColors.InkMuted,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = textFieldValue,
+                    onValueChange = { next ->
+                        textFieldValue = next
+                        if (next.text != model.filterText) {
+                            store.setListFilter(panelId, next.text)
+                        }
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = SuperappColors.Ink,
+                        fontSize = 13.sp,
+                        fontFamily = SuperappColors.Mono,
+                    ),
+                    cursorBrush = SolidColor(SuperappColors.Ink),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            store.focusListFilter(panelId, false)
+                        },
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { fs ->
+                            val prev = hasLocalFocus
+                            hasLocalFocus = fs.isFocused
+                            if (fs.isFocused && !model.filterFocused) {
+                                store.focusListFilter(panelId, true)
+                            } else if (!fs.isFocused && prev && model.filterFocused) {
+                                store.focusListFilter(panelId, false)
+                            }
+                        },
+                )
+            }
+            if (model.filterText.isNotEmpty() || filterActive) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(SuperappColors.CursorBg)
+                        .clickable {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            store.clearListFilter(panelId)
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "×",
+                        color = SuperappColors.Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            Text(
+                text = "${model.matchedCount}/${model.totalCount}",
+                fontFamily = SuperappColors.Mono,
+                fontSize = 11.sp,
+                color = SuperappColors.InkMuted,
+            )
+        }
+
+        // Quick-insert @tag chips ONLY while this panel's filter is actively focused!
+        if (filterActive && model.availableTags.isNotEmpty() && model.autocomplete.isEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (tag in model.availableTags) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(SuperappColors.TagBg)
+                            .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(6.dp))
+                            .clickable { store.insertListTag(panelId, tag) }
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = tag,
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 11.sp,
+                            color = SuperappColors.InkSecondary,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Live @tag autocomplete dropdown ONLY while this panel's filter is actively focused!
+        if (filterActive && model.autocomplete.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SuperappColors.Surface)
+                    .border(1.dp, SuperappColors.BorderFocused, RoundedCornerShape(10.dp))
+                    .padding(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                model.autocomplete.forEachIndexed { idx, item ->
+                    val active = idx == model.autocompleteSelected
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (active) SuperappColors.CursorBg else Color.Transparent)
+                            .clickable { store.applyAutocomplete(panelId, idx) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = item.display,
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SuperappColors.Ink,
+                        )
+                        Text(
+                            text = item.detail,
+                            fontSize = 11.sp,
+                            color = SuperappColors.InkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Non-blocking Vermilion filter diagnostics
+        for (err in model.filterErrors) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SuperappColors.AlertSoft)
+                    .border(1.dp, SuperappColors.Alert.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = err,
+                    color = SuperappColors.Alert,
+                    fontSize = 11.5.sp,
+                    fontFamily = SuperappColors.Mono,
+                )
+            }
+        }
+
+        // Selection banner (appears whenever rows are marked — zero checkboxes!)
+        if (model.markedCount > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SuperappColors.Ink)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${model.markedCount} marked · tap rows to toggle",
+                    color = SuperappColors.InkInverse,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
+                Text(
+                    text = "Clear",
+                    color = SuperappColors.InkInverse,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(SuperappColors.InkInverse.copy(alpha = 0.18f))
+                        .clickable { store.clearListMarks(panelId) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+
+        // Hidden Marks Band (marked rows hidden by active filter stay selected!)
+        if (model.hiddenMarked.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SuperappColors.InsetBg)
+                    .border(1.dp, SuperappColors.Border, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "${model.hiddenMarked.size} marked hidden by filter",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SuperappColors.InkSecondary,
+                    )
+                    Text(
+                        text = "Clear all",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = SuperappColors.Ink,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .clickable { store.clearListMarks(panelId) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                for (hm in model.hiddenMarked) {
+                    key(hm.key) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { store.toggleListMark(panelId, hm.key) }
+                                .padding(horizontal = 4.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = hm.title,
+                                fontSize = 12.sp,
+                                color = SuperappColors.InkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "unmark",
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 10.sp,
+                                color = SuperappColors.InkMuted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional multi-column table header (for SQL query results)
+        if (model.columns.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (col in model.columns) {
+                    Text(
+                        text = col.uppercase(),
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SuperappColors.InkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        // Empty state
+        if (model.rows.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "No matching items",
+                    color = SuperappColors.InkMuted,
+                    fontSize = 13.sp,
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                for (row in model.rows) {
+                    key(row.key) {
+                        ListRowItem(
+                            row = row,
+                            hasColumns = model.columns.isNotEmpty(),
+                            interactive = true,
+                            onTap = {
+                                if (filterActive || hasLocalFocus) {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                }
+                                if (model.markedCount > 0) {
+                                    store.toggleListMark(panelId, row.key)
+                                } else {
+                                    // On Cover screen (1x4u) or inside Sidebar: tap navigates straight to child.
+                                    // On Inner screen (2x4u): first tap updates right 4u Preview; tapping cursor row promotes!
+                                    val openFocused = isCoverMode || inSidebar || row.isCursor
+                                    store.tapListRow(panelId, row.key, openFocused)
+                                }
+                            },
+                            onLongPress = {
+                                if (filterActive || hasLocalFocus) {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                    store.focusListFilter(panelId, false)
+                                }
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                store.toggleListMark(panelId, row.key)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ListRowItem(
+    row: ProjectedRowDto,
+    hasColumns: Boolean,
+    interactive: Boolean,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+) {
+    val shape = RoundedCornerShape(9.dp)
+    val bg = when {
+        row.isCursor -> SuperappColors.CursorBg
+        row.isMarked -> SuperappColors.InsetBg
+        else -> Color.Transparent
+    }
+    val rowBorder = if (row.isCursor && row.isMarked) SuperappColors.BorderFocused else Color.Transparent
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(bg)
+            // 3dp solid monochrome ink rail painted directly in drawBehind (zero checkboxes, zero IntrinsicSize double-measure!)
+            .drawBehind {
+                if (row.isMarked) {
+                    val railW = 3.dp.toPx()
+                    val vPad = 4.dp.toPx()
+                    val radius = 2.dp.toPx()
+                    drawRoundRect(
+                        color = SuperappColors.Ink,
+                        topLeft = Offset(0f, vPad),
+                        size = Size(railW, (size.height - vPad * 2f).coerceAtLeast(0f)),
+                        cornerRadius = CornerRadius(radius, radius),
+                    )
+                }
+            }
+            .then(
+                if (rowBorder != Color.Transparent) {
+                    Modifier.border(1.dp, rowBorder, shape)
+                } else {
+                    Modifier
+                }
+            )
+            .then(
+                if (interactive) {
+                    Modifier.combinedClickable(
+                        onClick = onTap,
+                        onLongClick = onLongPress,
+                    )
+                } else {
+                    Modifier
+                }
+            )
+            .padding(start = 12.dp, end = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (hasColumns && row.cells.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (cell in row.cells) {
+                    Text(
+                        text = cell,
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 11.5.sp,
+                        color = SuperappColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (row.unread) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(SuperappColors.Signal),
+                        )
+                    }
+                    if (row.checked != null) {
+                        Text(
+                            text = if (row.checked) "✓" else "○",
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 13.sp,
+                            color = if (row.checked) SuperappColors.InkMuted else SuperappColors.Ink,
+                        )
+                    }
+                    if (row.starred) {
+                        Text(
+                            text = "★",
+                            fontSize = 11.sp,
+                            color = SuperappColors.Ink,
+                        )
+                    }
+                    Text(
+                        text = row.title,
+                        color = if (row.checked == true || row.isRetained) {
+                            SuperappColors.InkMuted
+                        } else {
+                            SuperappColors.Ink
+                        },
+                        fontSize = 14.sp,
+                        fontWeight = if (row.unread || row.isCursor) FontWeight.SemiBold else FontWeight.Medium,
+                        textDecoration = if (row.checked == true) TextDecoration.LineThrough else null,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (row.meta.isNotEmpty()) {
+                        Text(
+                            text = row.meta,
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 10.5.sp,
+                            color = SuperappColors.InkMuted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (row.subtitle.isNotEmpty() || row.badgeLabel != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = row.subtitle,
+                            color = SuperappColors.InkSecondary,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (row.badgeLabel != null) {
+                            val isAlert = row.badgeTone == "alert"
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(if (isAlert) SuperappColors.AlertSoft else SuperappColors.TagBg)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = row.badgeLabel,
+                                    fontFamily = SuperappColors.Mono,
+                                    fontSize = 10.sp,
+                                    color = if (isAlert) SuperappColors.Alert else SuperappColors.InkSecondary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

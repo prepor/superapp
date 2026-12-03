@@ -49,7 +49,7 @@ fun Text(
 }
 
 /**
- * Superapp v2 True Monochrome Light Visual Identity (matches desktop `theme.rs` pixel-for-pixel).
+ * Superapp v2 True Monochrome Light Visual Identity (matches desktop `theme.rs`).
  * Dark mode is intentionally omitted; surgical color is strictly reserved for Vermilion alerts
  * and Signal Blue unread dots.
  */
@@ -57,26 +57,24 @@ object SuperappColors {
     val Canvas = Color(0xFFF2F2F2)
     val Surface = Color(0xFFFFFFFF)
     val SurfacePreview = Color(0xFFFAFAFA)
-    val InsetBg = Color(0xFFF4F4F4)
-    val CursorBg = Color(0xFFEBEBEB)
-    val HoverBg = Color(0xFFF7F7F7)
+    val InsetBg = Color(0xFFF5F5F5)
+    val CursorBg = Color(0xFFEAEAEA)
 
     val Ink = Color(0xFF111111)
-    val InkSecondary = Color(0xFF555555)
+    val InkSecondary = Color(0xFF525252)
     val InkMuted = Color(0xFF8A8A8A)
     val InkInverse = Color(0xFFFFFFFF)
 
-    val Border = Color(0xFFDCDCDC)
-    val BorderSubtle = Color(0xFFEAEAEA)
-    val BorderFocused = Color(0xFF111111)
-    val BorderPreview = Color(0xFFC4C4C4)
+    val Border = Color(0xFFE0E0E0)
+    val BorderSubtle = Color(0xFFEBEBEB)
+    val BorderFocused = Color(0xFF181818)
+    val BorderPreview = Color(0xFFBCBCBC)
 
-    val FooterBg = Color(0xFFFAFAFA)
+    val FooterBg = Color(0xFFF8F8F8)
     val OverlayBg = Color(0xFFFFFFFF)
     val Scrim = Color(0x52111111)
-    val TagBg = Color(0xFFEEEEEE)
-    val PillTranslucentDark = Color(0xE8111111)
-    val PillTranslucentLight = Color(0xEEFFFFFF)
+    val TagBg = Color(0xFFEDEDED)
+    val PillTranslucentLight = Color(0xF2FFFFFF)
 
     // Surgical accents ONLY
     val Alert = Color(0xFFD9381E)

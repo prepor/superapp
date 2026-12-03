@@ -297,7 +297,7 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
         );
         decl.add_method(
             sel!(flagsChanged:),
-            handle_view_event as extern "C" fn(&Object, Sel, id),
+            handle_window_flags_changed as extern "C" fn(&Object, Sel, id),
         );
         decl.add_method(
             sel!(windowDidResize:),
@@ -1916,6 +1916,40 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
             _ => {}
         }
 
+        if let Some(mut callback) = lock.event_callback.take() {
+            drop(lock);
+            callback(event);
+            window_state.lock().event_callback = Some(callback);
+        }
+    }
+}
+
+/// Dedicated `NSWindow::flagsChanged:` handler for `GPUIWindow` / `GPUIPanel` that never
+/// calls `NSView`-only selectors (like `inputContext`) while preserving modifier delivery
+/// even if AppKit resets `firstResponder` to the window during borderless reconfiguration.
+extern "C" fn handle_window_flags_changed(this: &Object, _: Sel, native_event: id) {
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.as_ref().lock();
+    let window_height = lock.content_size().height;
+    let event = unsafe { PlatformInput::from_native(native_event, Some(window_height)) };
+
+    if let Some(
+        event @ PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers,
+            capslock,
+        }),
+    ) = event
+    {
+        if let Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers: prev_modifiers,
+            capslock: prev_capslock,
+        })) = &lock.previous_modifiers_changed_event
+            && *prev_modifiers == modifiers
+            && *prev_capslock == capslock
+        {
+            return;
+        }
+        lock.previous_modifiers_changed_event = Some(event.clone());
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
             callback(event);

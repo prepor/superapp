@@ -1,38 +1,40 @@
 /**
- * JNI bridge (`libsuperapp_android.so`), `@Serializable` snapshot DTOs, and
- * reactive `CoreStore` state holder wrapping the shared Rust `superapp-core` engine.
+ * JNI bridge (`libsuperapp_android.so`), `@Immutable` `@Serializable` snapshot DTOs,
+ * strongly typed `CoreCommand` wire contract, and reactive `CoreStore` state holder
+ * wrapping the shared Rust `superapp-core` engine.
  *
- * Dispatches JSON commands synchronously to `ShellState`, updates `State<AppSnapshot>`,
- * and executes drained OS effects (e.g., `CopyToClipboard`) on Android.
+ * Dispatches serialized JSON commands synchronously to `ShellState`, preserves the
+ * last known-good snapshot on decode/JNI errors, enforces monotonic revisions,
+ * commits state before flushing OS effects (e.g., `CopyToClipboard`), and logs
+ * any engine/FFI errors to Logcat.
  */
 package dev.superapp.v2
 
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.util.Log
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 object CoreBridge {
     init {
         System.loadLibrary("superapp_android")
     }
 
-    external fun nativeInit(): String
-    external fun nativeDispatch(commandJson: String): String
+    external fun nativeInit(): String?
+    external fun nativeDispatch(commandJson: String): String?
 }
 
 // =============================================================================
-// Snapshot DTOs (1:1 with `crates/android-jni/src/lib.rs`)
+// Snapshot DTOs (1:1 with `crates/android-jni/src/dto.rs`)
 // =============================================================================
 
+@Immutable
 @Serializable
 data class AppSnapshot(
     val revision: Long = 0,
@@ -50,17 +52,20 @@ data class AppSnapshot(
     val footer: FooterSnapshotDto = FooterSnapshotDto(),
     val focusedContext: PanelContextDto? = null,
     val history: List<NavEntryDto> = emptyList(),
+    val historyCount: Int = 0,
     val historyCursor: Int = 0,
     val canNavBack: Boolean = false,
     val canNavForward: Boolean = false,
     val effectsTotal: Int = 0,
     val effectsFailed: Int = 0,
     val pendingEffects: List<EffectDto> = emptyList(),
+    val lastError: String? = null,
 ) {
     fun currentLocus(): LocusDto? = loci.getOrNull(activeLocus)
     fun panel(id: Long?): PanelViewDto? = id?.let { panels[it.toString()] }
 }
 
+@Immutable
 @Serializable
 data class LocusDto(
     val id: Long,
@@ -75,6 +80,7 @@ data class LocusDto(
     val sidebarInfo: SidebarViewInfoDto? = null,
 )
 
+@Immutable
 @Serializable
 data class SidebarTabDto(
     val id: Long,
@@ -88,6 +94,7 @@ data class SidebarTabDto(
     val rightChildTitle: String? = null,
 )
 
+@Immutable
 @Serializable
 data class SidebarViewInfoDto(
     val activePanel: Long,
@@ -102,6 +109,7 @@ data class SidebarViewInfoDto(
     val tabs: List<SidebarTabDto>,
 )
 
+@Immutable
 @Serializable
 data class PanelViewDto(
     val id: Long,
@@ -115,11 +123,12 @@ data class PanelViewDto(
     val supportsLocalUndo: Boolean,
     val isEditable: Boolean,
     val bricks: List<BrickDto>,
-    val actions: List<PanelActionDto>,
 )
 
+@Immutable
 @Serializable
 sealed interface BrickDto {
+    @Immutable
     @Serializable
     @SerialName("header")
     data class Header(
@@ -128,30 +137,35 @@ sealed interface BrickDto {
         val stats: List<InlineStatDto> = emptyList(),
     ) : BrickDto
 
+    @Immutable
     @Serializable
     @SerialName("listView")
     data class ListView(
         val model: ListViewModelDto,
     ) : BrickDto
 
+    @Immutable
     @Serializable
     @SerialName("meta")
     data class Meta(
         val entries: List<MetaEntryDto>,
     ) : BrickDto
 
+    @Immutable
     @Serializable
     @SerialName("text")
     data class Text(
         val blocks: List<TextBlockDto>,
     ) : BrickDto
 
+    @Immutable
     @Serializable
     @SerialName("feed")
     data class Feed(
         val entries: List<FeedEntryDto>,
     ) : BrickDto
 
+    @Immutable
     @Serializable
     @SerialName("editor")
     data class Editor(
@@ -164,6 +178,7 @@ sealed interface BrickDto {
     ) : BrickDto
 }
 
+@Immutable
 @Serializable
 data class InlineStatDto(
     val label: String,
@@ -171,6 +186,7 @@ data class InlineStatDto(
     val tone: String,
 )
 
+@Immutable
 @Serializable
 data class NavTargetDto(
     val kind: String,
@@ -178,6 +194,7 @@ data class NavTargetDto(
     val label: String,
 )
 
+@Immutable
 @Serializable
 data class MetaEntryDto(
     val key: String,
@@ -185,6 +202,7 @@ data class MetaEntryDto(
     val link: NavTargetDto? = null,
 )
 
+@Immutable
 @Serializable
 data class TextBlockDto(
     val kind: String,
@@ -194,6 +212,7 @@ data class TextBlockDto(
     val content: String,
 )
 
+@Immutable
 @Serializable
 data class FeedEntryDto(
     val id: String,
@@ -204,6 +223,7 @@ data class FeedEntryDto(
     val emphasized: Boolean,
 )
 
+@Immutable
 @Serializable
 data class AutocompleteDto(
     val display: String,
@@ -211,6 +231,7 @@ data class AutocompleteDto(
     val insertText: String,
 )
 
+@Immutable
 @Serializable
 data class ProjectedRowDto(
     val key: String,
@@ -229,6 +250,7 @@ data class ProjectedRowDto(
     val isRetained: Boolean,
 )
 
+@Immutable
 @Serializable
 data class ListViewModelDto(
     val id: String,
@@ -247,15 +269,16 @@ data class ListViewModelDto(
     val availableTags: List<String> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class PanelActionDto(
     val id: String,
     val label: String,
     val tone: String,
     val enabled: Boolean,
-    val description: String = "",
 )
 
+@Immutable
 @Serializable
 data class GlobalAlertDto(
     val id: Long,
@@ -264,6 +287,7 @@ data class GlobalAlertDto(
     val actionLabel: String,
 )
 
+@Immutable
 @Serializable
 data class FooterSnapshotDto(
     val focusedActions: List<PanelActionDto> = emptyList(),
@@ -272,6 +296,7 @@ data class FooterSnapshotDto(
     val globalAlerts: List<GlobalAlertDto> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class ExistingMatchDto(
     val panelId: Long,
@@ -281,6 +306,7 @@ data class ExistingMatchDto(
     val descendantCount: Int,
 )
 
+@Immutable
 @Serializable
 data class LauncherItemDto(
     val kind: String,
@@ -291,6 +317,7 @@ data class LauncherItemDto(
     val existing: ExistingMatchDto? = null,
 )
 
+@Immutable
 @Serializable
 data class SqlQueryDto(
     val name: String,
@@ -298,6 +325,7 @@ data class SqlQueryDto(
     val rowsReturned: Int,
 )
 
+@Immutable
 @Serializable
 data class PanelContextDto(
     val panelId: Long,
@@ -313,6 +341,7 @@ data class PanelContextDto(
     val markdown: String,
 )
 
+@Immutable
 @Serializable
 data class NavEntryDto(
     val seq: Long,
@@ -322,6 +351,7 @@ data class NavEntryDto(
     val title: String,
 )
 
+@Immutable
 @Serializable
 data class EffectDto(
     val kind: String,
@@ -330,297 +360,367 @@ data class EffectDto(
 )
 
 // =============================================================================
+// Strongly Typed Command Contract (1:1 with `crates/android-jni/src/command.rs`)
+// =============================================================================
+
+@Serializable
+private sealed interface CoreCommand {
+    @Serializable
+    @SerialName("tapListRow")
+    data class TapListRow(val panelId: Long, val rowKey: String, val openFocused: Boolean) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleListMark")
+    data class ToggleListMark(val panelId: Long, val rowKey: String) : CoreCommand
+
+    @Serializable
+    @SerialName("setListFilter")
+    data class SetListFilter(val panelId: Long, val text: String) : CoreCommand
+
+    @Serializable
+    @SerialName("focusListFilter")
+    data class FocusListFilter(val panelId: Long, val focused: Boolean) : CoreCommand
+
+    @Serializable
+    @SerialName("clearListFilter")
+    data class ClearListFilter(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("insertListTag")
+    data class InsertListTag(val panelId: Long, val tag: String) : CoreCommand
+
+    @Serializable
+    @SerialName("applyAutocomplete")
+    data class ApplyAutocomplete(val panelId: Long, val index: Int) : CoreCommand
+
+    @Serializable
+    @SerialName("clearListMarks")
+    data class ClearListMarks(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("runPanelAction")
+    data class RunPanelAction(val panelId: Long, val actionId: String) : CoreCommand
+
+    @Serializable
+    @SerialName("openNavTarget")
+    data class OpenNavTarget(
+        val panelId: Long,
+        val kind: String,
+        val arg: String,
+        val label: String,
+        val asPreview: Boolean,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("focusPanel")
+    data class FocusPanel(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("focusMainIndex")
+    data class FocusMainIndex(val index: Int) : CoreCommand
+
+    @Serializable
+    @SerialName("focusSidebarRegion")
+    data object FocusSidebarRegion : CoreCommand
+
+    @Serializable
+    @SerialName("setSidebarOpen")
+    data class SetSidebarOpen(val open: Boolean, val focus: Boolean = false) : CoreCommand
+
+    @Serializable
+    @SerialName("selectSidebarHierarchy")
+    data class SelectSidebarHierarchy(val index: Int) : CoreCommand
+
+    @Serializable
+    @SerialName("sidebarBack")
+    data object SidebarBack : CoreCommand
+
+    @Serializable
+    @SerialName("sidebarForward")
+    data object SidebarForward : CoreCommand
+
+    @Serializable
+    @SerialName("focusSidebarDepth")
+    data class FocusSidebarDepth(val index: Int) : CoreCommand
+
+    @Serializable
+    @SerialName("moveFocusedToSidebar")
+    data object MoveFocusedToSidebar : CoreCommand
+
+    @Serializable
+    @SerialName("moveSidebarToMain")
+    data object MoveSidebarToMain : CoreCommand
+
+    @Serializable
+    @SerialName("extractFocusedToNewLocus")
+    data object ExtractFocusedToNewLocus : CoreCommand
+
+    @Serializable
+    @SerialName("closePanel")
+    data class ClosePanel(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("relocatePanel")
+    data class RelocatePanel(
+        val panelId: Long,
+        val destination: String,
+        val targetLocusId: Long? = null,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleOverview")
+    data object ToggleOverview : CoreCommand
+
+    @Serializable
+    @SerialName("setOverviewOpen")
+    data class SetOverviewOpen(val open: Boolean) : CoreCommand
+
+    @Serializable
+    @SerialName("switchLocusIndex")
+    data class SwitchLocusIndex(val index: Int) : CoreCommand
+
+    @Serializable
+    @SerialName("switchLocusById")
+    data class SwitchLocusById(val locusId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("switchToRecentLocus")
+    data object SwitchToRecentLocus : CoreCommand
+
+    @Serializable
+    @SerialName("stepActiveLocus")
+    data class StepActiveLocus(val forward: Boolean) : CoreCommand
+
+    @Serializable
+    @SerialName("setOverlay")
+    data class SetOverlay(val mode: String) : CoreCommand
+
+    @Serializable
+    @SerialName("setLauncherQuery")
+    data class SetLauncherQuery(val query: String) : CoreCommand
+
+    @Serializable
+    @SerialName("launchTemplate")
+    data class LaunchTemplate(
+        val kind: String,
+        val arg: String,
+        val destination: String,
+        val focusSidebar: Boolean = true,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("switchExistingPanel")
+    data class SwitchExistingPanel(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("moveExistingToSidebar")
+    data class MoveExistingToSidebar(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("extractExistingToNewLocus")
+    data class ExtractExistingToNewLocus(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("editPanelText")
+    data class EditPanelText(val panelId: Long, val text: String) : CoreCommand
+
+    @Serializable
+    @SerialName("localUndoPanel")
+    data class LocalUndoPanel(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("localRedoPanel")
+    data class LocalRedoPanel(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("copyFocusedContext")
+    data object CopyFocusedContext : CoreCommand
+
+    @Serializable
+    @SerialName("navBack")
+    data object NavBack : CoreCommand
+
+    @Serializable
+    @SerialName("navForward")
+    data object NavForward : CoreCommand
+
+    @Serializable
+    @SerialName("navJumpTo")
+    data class NavJumpTo(val index: Int) : CoreCommand
+
+    @Serializable
+    @SerialName("triggerGlobalAlert")
+    data class TriggerGlobalAlert(val alertId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("dismissGlobalAlert")
+    data class DismissGlobalAlert(val alertId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("openEffects")
+    data class OpenEffects(val inSidebar: Boolean) : CoreCommand
+
+    @Serializable
+    @SerialName("simulateSyncError")
+    data object SimulateSyncError : CoreCommand
+}
+
+// =============================================================================
 // Reactive Store wrapping Rust CoreBridge + Android Clipboard Effects
 // =============================================================================
 
 class CoreStore(private val appContext: Context) {
     private val json = Json {
         ignoreUnknownKeys = true
+        encodeDefaults = true
         classDiscriminator = "type"
     }
 
-    private val _snapshot = mutableStateOf(decodeSnapshot(CoreBridge.nativeInit()))
+    private val _snapshot = mutableStateOf(AppSnapshot())
     val snapshot: State<AppSnapshot> = _snapshot
 
-    private fun decodeSnapshot(raw: String): AppSnapshot {
-        val snap = json.decodeFromString(AppSnapshot.serializer(), raw)
-        flushEffects(snap.pendingEffects)
-        return snap
+    init {
+        val raw = runCatching { CoreBridge.nativeInit() }
+            .onFailure { Log.e(TAG, "nativeInit failed", it) }
+            .getOrNull()
+        val initial = decodeSnapshot(raw, fallback = AppSnapshot())
+        _snapshot.value = initial
+        flushEffectsSafely(initial.pendingEffects)
     }
 
-    private fun flushEffects(effects: List<EffectDto>) {
-        for (eff in effects) {
-            if (eff.kind == "copyToClipboard" && eff.text != null) {
-                val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText(eff.label, eff.text))
+    private fun decodeSnapshot(raw: String?, fallback: AppSnapshot): AppSnapshot {
+        if (raw.isNullOrBlank()) {
+            Log.e(TAG, "Native bridge returned null/empty snapshot JSON")
+            return fallback
+        }
+        val decoded = runCatching {
+            json.decodeFromString(AppSnapshot.serializer(), raw)
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to decode AppSnapshot JSON", err)
+        }.getOrNull() ?: return fallback
+
+        if (decoded.lastError != null) {
+            Log.w(TAG, "Core command reported error: ${decoded.lastError}")
+        }
+        if (decoded.revision < fallback.revision) {
+            Log.w(TAG, "Ignoring stale snapshot revision ${decoded.revision} < ${fallback.revision}")
+            return fallback
+        }
+        return decoded
+    }
+
+    private fun flushEffectsSafely(effects: List<EffectDto>) {
+        if (effects.isEmpty()) return
+        runCatching {
+            for (eff in effects) {
+                if (eff.kind == "copyToClipboard" && eff.text != null) {
+                    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText(eff.label, eff.text))
+                }
             }
+        }.onFailure { err ->
+            Log.e(TAG, "Failed to flush OS effects", err)
         }
     }
 
-    private fun dispatch(obj: JsonObject) {
-        val raw = CoreBridge.nativeDispatch(obj.toString())
-        _snapshot.value = decodeSnapshot(raw)
+    private fun dispatch(command: CoreCommand) {
+        val payload = json.encodeToString(CoreCommand.serializer(), command)
+        val raw = runCatching { CoreBridge.nativeDispatch(payload) }
+            .onFailure { Log.e(TAG, "nativeDispatch failed for $payload", it) }
+            .getOrNull()
+        val next = decodeSnapshot(raw, fallback = _snapshot.value)
+        _snapshot.value = next
+        flushEffectsSafely(next.pendingEffects)
     }
 
-    fun tapListRow(panelId: Long, rowKey: String, openFocused: Boolean) = dispatch(
-        buildJsonObject {
-            put("type", "tapListRow")
-            put("panelId", panelId)
-            put("rowKey", rowKey)
-            put("openFocused", openFocused)
-        }
-    )
+    fun tapListRow(panelId: Long, rowKey: String, openFocused: Boolean) =
+        dispatch(CoreCommand.TapListRow(panelId, rowKey, openFocused))
 
-    fun toggleListMark(panelId: Long, rowKey: String) = dispatch(
-        buildJsonObject {
-            put("type", "toggleListMark")
-            put("panelId", panelId)
-            put("rowKey", rowKey)
-        }
-    )
+    fun toggleListMark(panelId: Long, rowKey: String) =
+        dispatch(CoreCommand.ToggleListMark(panelId, rowKey))
 
-    fun setListFilter(panelId: Long, text: String) = dispatch(
-        buildJsonObject {
-            put("type", "setListFilter")
-            put("panelId", panelId)
-            put("text", text)
-        }
-    )
+    fun setListFilter(panelId: Long, text: String) =
+        dispatch(CoreCommand.SetListFilter(panelId, text))
 
-    fun focusListFilter(panelId: Long, focused: Boolean) = dispatch(
-        buildJsonObject {
-            put("type", "focusListFilter")
-            put("panelId", panelId)
-            put("focused", focused)
-        }
-    )
+    fun focusListFilter(panelId: Long, focused: Boolean) =
+        dispatch(CoreCommand.FocusListFilter(panelId, focused))
 
-    fun clearListFilter(panelId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "clearListFilter")
-            put("panelId", panelId)
-        }
-    )
+    fun clearListFilter(panelId: Long) =
+        dispatch(CoreCommand.ClearListFilter(panelId))
 
-    fun insertListTag(panelId: Long, tag: String) = dispatch(
-        buildJsonObject {
-            put("type", "insertListTag")
-            put("panelId", panelId)
-            put("tag", tag)
-        }
-    )
+    fun insertListTag(panelId: Long, tag: String) =
+        dispatch(CoreCommand.InsertListTag(panelId, tag))
 
-    fun applyAutocomplete(panelId: Long, index: Int) = dispatch(
-        buildJsonObject {
-            put("type", "applyAutocomplete")
-            put("panelId", panelId)
-            put("index", index)
-        }
-    )
+    fun applyAutocomplete(panelId: Long, index: Int) =
+        dispatch(CoreCommand.ApplyAutocomplete(panelId, index))
 
-    fun clearListMarks(panelId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "clearListMarks")
-            put("panelId", panelId)
-        }
-    )
+    fun clearListMarks(panelId: Long) =
+        dispatch(CoreCommand.ClearListMarks(panelId))
 
-    fun runPanelAction(panelId: Long, actionId: String) = dispatch(
-        buildJsonObject {
-            put("type", "runPanelAction")
-            put("panelId", panelId)
-            put("actionId", actionId)
-        }
-    )
+    fun runPanelAction(panelId: Long, actionId: String) =
+        dispatch(CoreCommand.RunPanelAction(panelId, actionId))
 
-    fun openNavTarget(panelId: Long, target: NavTargetDto, asPreview: Boolean) = dispatch(
-        buildJsonObject {
-            put("type", "openNavTarget")
-            put("panelId", panelId)
-            put("kind", target.kind)
-            put("arg", target.arg)
-            put("label", target.label)
-            put("asPreview", asPreview)
-        }
-    )
+    fun openNavTarget(panelId: Long, target: NavTargetDto, asPreview: Boolean) =
+        dispatch(CoreCommand.OpenNavTarget(panelId, target.kind, target.arg, target.label, asPreview))
 
-    fun focusPanel(panelId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "focusPanel")
-            put("panelId", panelId)
-        }
-    )
+    fun focusPanel(panelId: Long) =
+        dispatch(CoreCommand.FocusPanel(panelId))
 
-    fun focusMainIndex(index: Int) = dispatch(
-        buildJsonObject {
-            put("type", "focusMainIndex")
-            put("index", index)
-        }
-    )
+    fun focusMainIndex(index: Int) =
+        dispatch(CoreCommand.FocusMainIndex(index))
 
-    fun focusMainRegion() = dispatch(buildJsonObject { put("type", "focusMainRegion") })
-    fun focusSidebarRegion() = dispatch(buildJsonObject { put("type", "focusSidebarRegion") })
-    fun toggleSidebar() = dispatch(buildJsonObject { put("type", "toggleSidebar") })
+    fun focusSidebarRegion() =
+        dispatch(CoreCommand.FocusSidebarRegion)
 
-    fun setSidebarOpen(open: Boolean) = dispatch(
-        buildJsonObject {
-            put("type", "setSidebarOpen")
-            put("open", open)
-        }
-    )
+    fun setSidebarOpen(open: Boolean, focus: Boolean = false) =
+        dispatch(CoreCommand.SetSidebarOpen(open, focus))
 
-    fun selectSidebarHierarchy(index: Int) = dispatch(
-        buildJsonObject {
-            put("type", "selectSidebarHierarchy")
-            put("index", index)
-        }
-    )
+    fun selectSidebarHierarchy(index: Int) =
+        dispatch(CoreCommand.SelectSidebarHierarchy(index))
 
-    fun sidebarBack() = dispatch(buildJsonObject { put("type", "sidebarBack") })
-    fun sidebarForward() = dispatch(buildJsonObject { put("type", "sidebarForward") })
-    fun focusSidebarDepth(index: Int) = dispatch(buildJsonObject {
-        put("type", "focusSidebarDepth")
-        put("index", index)
-    })
-    fun moveFocusedToSidebar() = dispatch(buildJsonObject { put("type", "moveFocusedToSidebar") })
-    fun moveSidebarToMain() = dispatch(buildJsonObject { put("type", "moveSidebarToMain") })
-    fun extractFocusedToNewLocus() = dispatch(buildJsonObject { put("type", "extractFocusedToNewLocus") })
+    fun sidebarBack() = dispatch(CoreCommand.SidebarBack)
+    fun sidebarForward() = dispatch(CoreCommand.SidebarForward)
+    fun focusSidebarDepth(index: Int) = dispatch(CoreCommand.FocusSidebarDepth(index))
+    fun moveFocusedToSidebar() = dispatch(CoreCommand.MoveFocusedToSidebar)
+    fun moveSidebarToMain() = dispatch(CoreCommand.MoveSidebarToMain)
+    fun extractFocusedToNewLocus() = dispatch(CoreCommand.ExtractFocusedToNewLocus)
 
-    fun closePanel(panelId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "closePanel")
-            put("panelId", panelId)
-        }
-    )
+    fun closePanel(panelId: Long) =
+        dispatch(CoreCommand.ClosePanel(panelId))
 
-    fun relocatePanel(panelId: Long, destination: String, targetLocusId: Long? = null) = dispatch(
-        buildJsonObject {
-            put("type", "relocatePanel")
-            put("panelId", panelId)
-            put("destination", destination)
-            if (targetLocusId != null) {
-                put("targetLocusId", targetLocusId)
-            } else {
-                put("targetLocusId", JsonPrimitive(null as String?))
-            }
-        }
-    )
+    fun relocatePanel(panelId: Long, destination: String, targetLocusId: Long? = null) =
+        dispatch(CoreCommand.RelocatePanel(panelId, destination, targetLocusId))
 
-    fun toggleOverview() = dispatch(buildJsonObject { put("type", "toggleOverview") })
+    fun toggleOverview() = dispatch(CoreCommand.ToggleOverview)
+    fun setOverviewOpen(open: Boolean) = dispatch(CoreCommand.SetOverviewOpen(open))
+    fun switchLocusIndex(index: Int) = dispatch(CoreCommand.SwitchLocusIndex(index))
+    fun switchLocusById(locusId: Long) = dispatch(CoreCommand.SwitchLocusById(locusId))
+    fun switchToRecentLocus() = dispatch(CoreCommand.SwitchToRecentLocus)
+    fun stepActiveLocus(forward: Boolean) = dispatch(CoreCommand.StepActiveLocus(forward))
+    fun setOverlay(mode: String) = dispatch(CoreCommand.SetOverlay(mode))
+    fun setLauncherQuery(query: String) = dispatch(CoreCommand.SetLauncherQuery(query))
 
-    fun setOverviewOpen(open: Boolean) = dispatch(
-        buildJsonObject {
-            put("type", "setOverviewOpen")
-            put("open", open)
-        }
-    )
+    fun launchTemplate(kind: String, arg: String, destination: String, focusSidebar: Boolean = true) =
+        dispatch(CoreCommand.LaunchTemplate(kind, arg, destination, focusSidebar))
 
-    fun switchLocusIndex(index: Int) = dispatch(
-        buildJsonObject {
-            put("type", "switchLocusIndex")
-            put("index", index)
-        }
-    )
+    fun switchExistingPanel(panelId: Long) = dispatch(CoreCommand.SwitchExistingPanel(panelId))
+    fun moveExistingToSidebar(panelId: Long) = dispatch(CoreCommand.MoveExistingToSidebar(panelId))
+    fun extractExistingToNewLocus(panelId: Long) = dispatch(CoreCommand.ExtractExistingToNewLocus(panelId))
 
-    fun switchLocusById(locusId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "switchLocusById")
-            put("locusId", locusId)
-        }
-    )
+    fun editPanelText(panelId: Long, text: String) = dispatch(CoreCommand.EditPanelText(panelId, text))
+    fun localUndoPanel(panelId: Long) = dispatch(CoreCommand.LocalUndoPanel(panelId))
+    fun localRedoPanel(panelId: Long) = dispatch(CoreCommand.LocalRedoPanel(panelId))
 
-    fun switchToRecentLocus() = dispatch(buildJsonObject { put("type", "switchToRecentLocus") })
+    fun copyFocusedContext() = dispatch(CoreCommand.CopyFocusedContext)
+    fun navBack() = dispatch(CoreCommand.NavBack)
+    fun navForward() = dispatch(CoreCommand.NavForward)
+    fun navJumpTo(index: Int) = dispatch(CoreCommand.NavJumpTo(index))
+    fun triggerGlobalAlert(alertId: Long) = dispatch(CoreCommand.TriggerGlobalAlert(alertId))
+    fun dismissGlobalAlert(alertId: Long) = dispatch(CoreCommand.DismissGlobalAlert(alertId))
+    fun openEffects(inSidebar: Boolean) = dispatch(CoreCommand.OpenEffects(inSidebar))
+    fun simulateSyncError() = dispatch(CoreCommand.SimulateSyncError)
 
-    fun stepActiveLocus(forward: Boolean) = dispatch(
-        buildJsonObject {
-            put("type", "stepActiveLocus")
-            put("forward", forward)
-        }
-    )
-
-    fun setOverlay(mode: String) = dispatch(
-        buildJsonObject {
-            put("type", "setOverlay")
-            put("mode", mode)
-        }
-    )
-
-    fun setLauncherQuery(query: String) = dispatch(
-        buildJsonObject {
-            put("type", "setLauncherQuery")
-            put("query", query)
-        }
-    )
-
-    fun launchTemplate(kind: String, arg: String, destination: String) = dispatch(
-        buildJsonObject {
-            put("type", "launchTemplate")
-            put("kind", kind)
-            put("arg", arg)
-            put("destination", destination)
-        }
-    )
-
-    fun switchExistingPanel(panelId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "switchExistingPanel")
-            put("panelId", panelId)
-        }
-    )
-
-    fun moveExistingToSidebar(panelId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "moveExistingToSidebar")
-            put("panelId", panelId)
-        }
-    )
-
-    fun extractExistingToNewLocus(panelId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "extractExistingToNewLocus")
-            put("panelId", panelId)
-        }
-    )
-
-    fun editFocusedText(text: String) = dispatch(
-        buildJsonObject {
-            put("type", "editFocusedText")
-            put("text", text)
-        }
-    )
-
-    fun localUndo() = dispatch(buildJsonObject { put("type", "localUndo") })
-    fun localRedo() = dispatch(buildJsonObject { put("type", "localRedo") })
-    fun copyFocusedContext() = dispatch(buildJsonObject { put("type", "copyFocusedContext") })
-    fun navBack() = dispatch(buildJsonObject { put("type", "navBack") })
-    fun navForward() = dispatch(buildJsonObject { put("type", "navForward") })
-    fun navJumpTo(index: Int) = dispatch(
-        buildJsonObject {
-            put("type", "navJumpTo")
-            put("index", index)
-        }
-    )
-
-    fun triggerGlobalAlert(alertId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "triggerGlobalAlert")
-            put("alertId", alertId)
-        }
-    )
-
-    fun dismissGlobalAlert(alertId: Long) = dispatch(
-        buildJsonObject {
-            put("type", "dismissGlobalAlert")
-            put("alertId", alertId)
-        }
-    )
-
-    fun openEffects(inSidebar: Boolean) = dispatch(
-        buildJsonObject {
-            put("type", "openEffects")
-            put("inSidebar", inSidebar)
-        }
-    )
-
-    fun simulateSyncError() = dispatch(buildJsonObject { put("type", "simulateSyncError") })
+    private companion object {
+        const val TAG = "SuperappCoreStore"
+    }
 }

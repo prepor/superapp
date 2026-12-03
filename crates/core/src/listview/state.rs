@@ -1,208 +1,13 @@
-//! Universal reusable ListView brick engine.
-//!
-//! Powers every collection in Superapp v2: Mail, Files, Contacts, Notes,
-//! Backlinks, Roadmap, Checklists (via `checked: Option<bool>`), SQL Tables,
-//! SQL Query Rows (via `columns` + `cells`), and Agent Sessions.
-//!
-//! Capabilities:
-//! - Free-text + structured `@tag` / `@tag:value` / `@not:tag` filtering
-//! - Live `@` autocomplete & non-destructive error diagnostics
-//! - Stable-key cursor with retained-row support
-//! - Keyboard-complete multi-selection & deselection:
-//!   - `Space` toggles mark on cursor row (mark & unmark!)
-//!   - `Shift+↑/↓` anchor-based range selection (reversing direction deselects!)
-//!   - `Cmd+A` toggles mark-all / deselect-all on matching rows
-//!   - `Esc` clears all marks immediately
-//! - Hidden-marked-rows band (marked items hidden by active filter stay selected)
-//! - Automatic live Preview on cursor movement & row selection
+//! Stateful `ListView` cursor, anchor range marking, post-mutation retention,
+//! directional removal advance, and row projection.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
-use crate::ui::{NavTarget, Tone};
+use crate::ui::NavTarget;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TagKind {
-    Bool,
-    Valued { suggestions: Vec<String> },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct FilterTagDef {
-    pub name: String,
-    pub description: String,
-    pub kind: TagKind,
-}
-
-impl FilterTagDef {
-    pub fn boolean(name: impl Into<String>, description: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            description: description.into(),
-            kind: TagKind::Bool,
-        }
-    }
-
-    pub fn valued(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        suggestions: Vec<String>,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            description: description.into(),
-            kind: TagKind::Valued { suggestions },
-        }
-    }
-}
-
-/// Source row fed into `ListState::project(...)`. Supports standard 2-line rows,
-/// checkable rows (`checked: Some(...)`), and tabular multi-column rows (`cells`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ListRow {
-    pub key: String,
-    pub title: String,
-    pub subtitle: String,
-    pub meta: String,
-    pub badge: Option<(String, Tone)>,
-    pub unread: bool,
-    pub starred: bool,
-    /// Optional completion state (unifies Checklists right into ListView!).
-    pub checked: Option<bool>,
-    /// Optional multi-column cells (unifies SQL/Data Tables right into ListView!).
-    pub cells: Vec<String>,
-    pub target: Option<NavTarget>,
-    pub search_blob: String,
-    pub bool_tags: Vec<String>,
-    pub field_tags: HashMap<String, Vec<String>>,
-}
-
-impl ListRow {
-    pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
-        Self {
-            key: key.into(),
-            title: title.into(),
-            subtitle: String::new(),
-            meta: String::new(),
-            badge: None,
-            unread: false,
-            starred: false,
-            checked: None,
-            cells: Vec::new(),
-            target: None,
-            search_blob: String::new(),
-            bool_tags: Vec::new(),
-            field_tags: HashMap::new(),
-        }
-    }
-
-    pub fn subtitle(mut self, s: impl Into<String>) -> Self {
-        self.subtitle = s.into();
-        self
-    }
-
-    pub fn meta(mut self, m: impl Into<String>) -> Self {
-        self.meta = m.into();
-        self
-    }
-
-    pub fn badge(mut self, label: impl Into<String>, tone: Tone) -> Self {
-        self.badge = Some((label.into(), tone));
-        self
-    }
-
-    pub fn unread(mut self, unread: bool) -> Self {
-        self.unread = unread;
-        self
-    }
-
-    pub fn starred(mut self, starred: bool) -> Self {
-        self.starred = starred;
-        self
-    }
-
-    pub fn checked(mut self, done: bool) -> Self {
-        self.checked = Some(done);
-        self
-    }
-
-    pub fn cells(mut self, cells: Vec<String>) -> Self {
-        self.cells = cells;
-        self
-    }
-
-    pub fn target(mut self, target: NavTarget) -> Self {
-        self.target = Some(target);
-        self
-    }
-
-    pub fn search_blob(mut self, blob: impl Into<String>) -> Self {
-        self.search_blob = blob.into();
-        self
-    }
-
-    pub fn with_bool_tag(mut self, tag: impl Into<String>, active: bool) -> Self {
-        if active {
-            self.bool_tags.push(tag.into().to_lowercase());
-        }
-        self
-    }
-
-    pub fn with_field_tag(mut self, tag: impl Into<String>, value: impl Into<String>) -> Self {
-        self.field_tags
-            .entry(tag.into().to_lowercase())
-            .or_default()
-            .push(value.into());
-        self
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct AutocompleteItem {
-    pub display: String,
-    pub detail: String,
-    pub replacement_prefix: String,
-    pub insert_text: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ProjectedRow {
-    pub key: String,
-    pub title: String,
-    pub subtitle: String,
-    pub meta: String,
-    pub badge: Option<(String, Tone)>,
-    pub unread: bool,
-    pub starred: bool,
-    pub checked: Option<bool>,
-    pub cells: Vec<String>,
-    pub target: Option<NavTarget>,
-    pub is_cursor: bool,
-    pub is_marked: bool,
-    pub is_retained: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ListViewModel {
-    pub id: String,
-    pub placeholder: String,
-    pub columns: Vec<String>,
-    pub filter_text: String,
-    pub filter_focused: bool,
-    pub filter_errors: Vec<String>,
-    pub autocomplete: Vec<AutocompleteItem>,
-    pub autocomplete_selected: usize,
-    pub total_count: usize,
-    pub matched_count: usize,
-    pub marked_count: usize,
-    pub rows: Vec<ProjectedRow>,
-    pub hidden_marked: Vec<ProjectedRow>,
-    pub available_tags: Vec<String>,
-}
+use super::autocomplete::compute_autocomplete_items;
+use super::model::{AutocompleteItem, FilterTagDef, ListRow, ListViewModel, ProjectedRow, TagKind};
+use super::query::parse_filter;
 
 /// Reusable state owned by any list / table / checklist panel.
 #[derive(Clone, Debug)]
@@ -216,12 +21,12 @@ pub struct ListState {
     pub cursor_key: Option<String>,
     pub cursor_index: usize,
     /// Last movement direction in this list (`+1` = downward, `-1` = upward).
-    /// Used when an item is archived/removed to advance cursor & preview in the user's travel direction.
+    /// Used when an item is archived/removed to advance cursor & preview in travel direction.
     pub last_move_dir: i8,
     pub retained_key: Option<String>,
     pub marks: BTreeSet<String>,
     /// Anchor key & base marks before an active Shift+Arrow range walk so
-    /// reversing direction shrinks and deselects cleanly!
+    /// reversing direction shrinks and deselects cleanly.
     pub range_anchor_key: Option<String>,
     range_base_marks: Option<BTreeSet<String>>,
 }
@@ -260,27 +65,32 @@ impl ListState {
         self.autocomplete_selected = 0;
     }
 
+    fn reset_after_filter_change(&mut self) {
+        self.retained_key = None;
+        self.cursor_index = 0;
+        self.autocomplete_selected = 0;
+        self.range_anchor_key = None;
+        self.range_base_marks = None;
+    }
+
     pub fn set_filter(&mut self, next: String) {
         if self.filter_text != next {
             self.filter_text = next;
-            self.retained_key = None;
-            self.cursor_index = 0;
-            self.autocomplete_selected = 0;
-            self.range_anchor_key = None;
-            self.range_base_marks = None;
+            self.reset_after_filter_change();
         }
     }
 
     pub fn push_filter_str(&mut self, text: &str) {
-        self.filter_text.push_str(text);
-        self.retained_key = None;
-        self.autocomplete_selected = 0;
+        if !text.is_empty() {
+            self.filter_text.push_str(text);
+            self.reset_after_filter_change();
+        }
     }
 
     pub fn pop_filter_char(&mut self) {
-        self.filter_text.pop();
-        self.retained_key = None;
-        self.autocomplete_selected = 0;
+        if self.filter_text.pop().is_some() {
+            self.reset_after_filter_change();
+        }
     }
 
     pub fn clear_filter(&mut self) {
@@ -289,6 +99,10 @@ impl ListState {
 
     pub fn marked_count(&self) -> usize {
         self.marks.len()
+    }
+
+    pub fn live_marked_count(&self, rows: &[ListRow]) -> usize {
+        rows.iter().filter(|r| self.marks.contains(&r.key)).count()
     }
 
     pub fn has_marks(&self) -> bool {
@@ -315,13 +129,17 @@ impl ListState {
         }
     }
 
+    /// Resolves action target keys: live marked rows when any marked row still exists,
+    /// otherwise falls back cleanly to the current cursor row (preventing ghost marks
+    /// from blocking single-row actions).
     pub fn action_target_keys(&self, rows: &[ListRow], tags: &[FilterTagDef]) -> Vec<String> {
-        if !self.marks.is_empty() {
-            return rows
-                .iter()
-                .filter(|r| self.marks.contains(&r.key))
-                .map(|r| r.key.clone())
-                .collect();
+        let live_marked: Vec<String> = rows
+            .iter()
+            .filter(|r| self.marks.contains(&r.key))
+            .map(|r| r.key.clone())
+            .collect();
+        if !live_marked.is_empty() {
+            return live_marked;
         }
         let view = self.project(rows, tags);
         view.rows
@@ -336,32 +154,37 @@ impl ListState {
     pub fn toggle_mark_all_matching(&mut self, rows: &[ListRow], tags: &[FilterTagDef]) -> (bool, usize) {
         self.range_base_marks = None;
         let view = self.project(rows, tags);
-        let all_visible_marked = !view.rows.is_empty()
-            && view.rows.iter().all(|r| self.marks.contains(&r.key));
+        let all_visible_marked =
+            !view.rows.is_empty() && view.rows.iter().all(|r| self.marks.contains(&r.key));
         if all_visible_marked {
             for r in &view.rows {
                 self.marks.remove(&r.key);
             }
-            (false, self.marks.len())
+            (false, self.live_marked_count(rows))
         } else {
             for r in &view.rows {
                 self.marks.insert(r.key.clone());
             }
-            (true, self.marks.len())
+            (true, self.live_marked_count(rows))
         }
     }
 
-    /// Toggles mark on the current cursor row (`Space`: marks if unmarked, unmarks if marked!).
-    pub fn toggle_mark_cursor(&mut self, rows: &[ListRow], tags: &[FilterTagDef]) -> Option<(String, bool)> {
+    /// Toggles mark on the current cursor row (`Space`: marks if unmarked, unmarks if marked).
+    pub fn toggle_mark_cursor(
+        &mut self,
+        rows: &[ListRow],
+        tags: &[FilterTagDef],
+    ) -> Option<(String, bool)> {
         let view = self.project(rows, tags);
         let cur = view.rows.iter().find(|r| r.is_cursor)?;
         let key = cur.key.clone();
+        self.cursor_key = Some(key.clone());
         let added = self.toggle_mark_key(&key);
         Some((key, added))
     }
 
     /// Moves cursor by `delta`. With `extend_marks` (`Shift+Arrow`), performs true
-    /// anchor-based range marking so reversing back over the anchor deselects rows!
+    /// anchor-based range marking so reversing back over the anchor deselects rows.
     pub fn step_cursor(
         &mut self,
         delta: isize,
@@ -379,7 +202,8 @@ impl ListState {
         } else if delta < 0 {
             self.last_move_dir = -1;
         }
-        let next_idx = (cur_idx as isize + delta).clamp(0, (view.rows.len() - 1) as isize) as usize;
+        let max_idx = (view.rows.len() - 1) as isize;
+        let next_idx = (cur_idx as isize).saturating_add(delta).clamp(0, max_idx) as usize;
 
         if extend_marks {
             if self.range_base_marks.is_none() {
@@ -498,7 +322,6 @@ impl ListState {
             return None;
         }
 
-        // Anchor from the removed item (if cursor is among removed) or current cursor index.
         let anchor_idx = self
             .cursor_key
             .as_deref()
@@ -516,11 +339,17 @@ impl ListState {
             })
             .unwrap_or(self.cursor_index.min(view.rows.len() - 1));
 
-        // If the cursor itself wasn't removed, stay on it.
+        let post_removal_index = |pre_idx: usize| -> usize {
+            (0..pre_idx)
+                .filter(|&i| !removed.contains(view.rows[i].key.as_str()))
+                .count()
+        };
+
+        // If the cursor itself wasn't removed, stay on it with updated post-removal index.
         if !removed.contains(view.rows[anchor_idx].key.as_str()) {
             let stay = &view.rows[anchor_idx];
             self.cursor_key = Some(stay.key.clone());
-            self.cursor_index = anchor_idx;
+            self.cursor_index = post_removal_index(anchor_idx);
             return stay.target.clone();
         }
 
@@ -543,7 +372,7 @@ impl ListState {
         if let Some(ni) = next_idx {
             let landing = &view.rows[ni];
             self.cursor_key = Some(landing.key.clone());
-            self.cursor_index = ni;
+            self.cursor_index = post_removal_index(ni);
             landing.target.clone()
         } else {
             self.cursor_key = None;
@@ -574,81 +403,28 @@ impl ListState {
         }
     }
 
+    /// Retains the active cursor row (resolving initial row 0 even before the first
+    /// arrow/click movement) when a filter is active and an in-place mutation occurs.
+    pub fn retain_cursor_for(&mut self, rows: &[ListRow], tags: &[FilterTagDef]) {
+        if self.filter_text.trim().is_empty() {
+            return;
+        }
+        if self.cursor_key.is_none() {
+            self.cursor_key = self.cursor_key_resolved(rows, tags);
+        }
+        self.retain_cursor();
+    }
+
+    /// Retains a specific key (e.g. a thread mutated from its Preview/child panel)
+    /// when a filter is active so it doesn't vanish abruptly before cursor movement.
+    pub fn retain_key(&mut self, key: &str) {
+        if !self.filter_text.trim().is_empty() {
+            self.retained_key = Some(key.to_string());
+        }
+    }
+
     pub fn autocomplete_items(&self, tags: &[FilterTagDef]) -> Vec<AutocompleteItem> {
-        if !self.filter_focused {
-            return Vec::new();
-        }
-        let token = trailing_token(&self.filter_text);
-        if !token.starts_with('@') {
-            return Vec::new();
-        }
-        let body = &token[1..];
-        let mut out = Vec::new();
-
-        if let Some(neg_prefix) = body.strip_prefix("not:") {
-            let needle = neg_prefix.to_lowercase();
-            for def in tags {
-                if def.name.to_lowercase().starts_with(&needle) {
-                    out.push(AutocompleteItem {
-                        display: format!("@not:{}", def.name),
-                        detail: format!("Exclude {}", def.description.to_lowercase()),
-                        replacement_prefix: token.to_string(),
-                        insert_text: format!("@not:{} ", def.name),
-                    });
-                }
-            }
-            return out.into_iter().take(8).collect();
-        }
-
-        if let Some((tag_name, val_part)) = body.split_once(':') {
-            let tag_lower = tag_name.to_lowercase();
-            let val_lower = val_part.trim_matches('"').to_lowercase();
-            if let Some(def) = tags.iter().find(|t| t.name.to_lowercase() == tag_lower)
-                && let TagKind::Valued { suggestions } = &def.kind
-            {
-                for s in suggestions {
-                    if val_lower.is_empty() || s.to_lowercase().contains(&val_lower) {
-                        let formatted = if s.contains(' ') {
-                            format!("@{}:\"{}\" ", def.name, s)
-                        } else {
-                            format!("@{}:{} ", def.name, s)
-                        };
-                        out.push(AutocompleteItem {
-                            display: format!("@{}:{}", def.name, s),
-                            detail: def.description.clone(),
-                            replacement_prefix: token.to_string(),
-                            insert_text: formatted,
-                        });
-                    }
-                }
-            }
-            return out.into_iter().take(8).collect();
-        }
-
-        let needle = body.to_lowercase();
-        for def in tags {
-            if needle.is_empty() || def.name.to_lowercase().starts_with(&needle) {
-                let (display, insert) = match &def.kind {
-                    TagKind::Bool => (format!("@{}", def.name), format!("@{} ", def.name)),
-                    TagKind::Valued { .. } => (format!("@{}:", def.name), format!("@{}:", def.name)),
-                };
-                out.push(AutocompleteItem {
-                    display,
-                    detail: def.description.clone(),
-                    replacement_prefix: token.to_string(),
-                    insert_text: insert,
-                });
-            }
-        }
-        if needle.is_empty() || "not".starts_with(&needle) {
-            out.push(AutocompleteItem {
-                display: "@not:".into(),
-                detail: "Negate a tag".into(),
-                replacement_prefix: token.to_string(),
-                insert_text: "@not:".into(),
-            });
-        }
-        out.into_iter().take(8).collect()
+        compute_autocomplete_items(&self.filter_text, self.filter_focused, tags)
     }
 
     pub fn step_autocomplete(&mut self, delta: isize, tags: &[FilterTagDef]) -> bool {
@@ -656,8 +432,10 @@ impl ListState {
         if items.is_empty() {
             return false;
         }
-        let next = (self.autocomplete_selected as isize + delta)
-            .clamp(0, (items.len() - 1) as isize) as usize;
+        let max_idx = (items.len() - 1) as isize;
+        let next = (self.autocomplete_selected as isize)
+            .saturating_add(delta)
+            .clamp(0, max_idx) as usize;
         self.autocomplete_selected = next;
         true
     }
@@ -671,11 +449,12 @@ impl ListState {
             .unwrap_or(self.autocomplete_selected)
             .min(items.len() - 1);
         let pick = &items[idx];
-        if let Some(prefix_start) = self.filter_text.len().checked_sub(pick.replacement_prefix.len()) {
+        if let Some(prefix_start) = self.filter_text.len().checked_sub(pick.replacement_prefix.len())
+            && self.filter_text.is_char_boundary(prefix_start)
+        {
             self.filter_text.truncate(prefix_start);
             self.filter_text.push_str(&pick.insert_text);
-            self.autocomplete_selected = 0;
-            self.retained_key = None;
+            self.reset_after_filter_change();
             return true;
         }
         false
@@ -748,7 +527,7 @@ impl ListState {
             })
             .collect();
 
-        let live_marks = rows.iter().filter(|r| self.marks.contains(&r.key)).count();
+        let live_marks = self.live_marked_count(rows);
         let autocomplete = self.autocomplete_items(tags);
         let ac_sel = self
             .autocomplete_selected
@@ -777,180 +556,6 @@ impl ListState {
                 .collect(),
         }
     }
-}
-
-#[derive(Clone, Debug)]
-enum FilterTerm {
-    Text(String),
-    BoolTag { name: String, negated: bool },
-    FieldTag { name: String, needle: String, negated: bool },
-}
-
-impl FilterTerm {
-    fn matches(&self, row: &ListRow) -> bool {
-        match self {
-            FilterTerm::Text(q) => {
-                row.title.to_lowercase().contains(q)
-                    || row.subtitle.to_lowercase().contains(q)
-                    || row.meta.to_lowercase().contains(q)
-                    || row.search_blob.to_lowercase().contains(q)
-                    || row.cells.iter().any(|c| c.to_lowercase().contains(q))
-            }
-            FilterTerm::BoolTag { name, negated } => {
-                let present = row.bool_tags.iter().any(|t| t == name);
-                if *negated { !present } else { present }
-            }
-            FilterTerm::FieldTag {
-                name,
-                needle,
-                negated,
-            } => {
-                let matched = row
-                    .field_tags
-                    .get(name)
-                    .map(|vals| vals.iter().any(|v| v.to_lowercase().contains(needle)))
-                    .unwrap_or(false);
-                if *negated { !matched } else { matched }
-            }
-        }
-    }
-}
-
-struct ParsedFilter {
-    terms: Vec<FilterTerm>,
-    errors: Vec<String>,
-}
-
-fn parse_filter(input: &str, tags: &[FilterTagDef], is_typing: bool) -> ParsedFilter {
-    let tokens = tokenize_filter(input);
-    let mut terms = Vec::new();
-    let mut errors = Vec::new();
-    let token_count = tokens.len();
-
-    for (idx, raw) in tokens.into_iter().enumerate() {
-        let is_last_unfinished = is_typing && idx + 1 == token_count && !input.ends_with(' ');
-        if let Some(rest) = raw.strip_prefix('@') {
-            if rest.is_empty() {
-                if !is_last_unfinished {
-                    errors.push("Incomplete `@` tag".into());
-                }
-                continue;
-            }
-            if let Some(neg_rest) = rest.strip_prefix("not:") {
-                if neg_rest.is_empty() {
-                    if !is_last_unfinished {
-                        errors.push("Expected tag after `@not:`".into());
-                    }
-                    continue;
-                }
-                if let Some((tag_name, val)) = neg_rest.split_once(':') {
-                    let name = tag_name.to_lowercase();
-                    if is_known_tag(&name, tags) {
-                        terms.push(FilterTerm::FieldTag {
-                            name,
-                            needle: val.trim_matches('"').to_lowercase(),
-                            negated: true,
-                        });
-                    } else if !is_last_unfinished {
-                        errors.push(format!("Unknown tag `@{}`", tag_name));
-                    }
-                } else {
-                    let name = neg_rest.to_lowercase();
-                    if is_known_tag(&name, tags) {
-                        terms.push(FilterTerm::BoolTag {
-                            name,
-                            negated: true,
-                        });
-                    } else if !is_last_unfinished {
-                        errors.push(format!("Unknown tag `@{}`", neg_rest));
-                    }
-                }
-                continue;
-            }
-
-            if let Some((tag_name, val)) = rest.split_once(':') {
-                let name = tag_name.to_lowercase();
-                let needle = val.trim_matches('"').to_lowercase();
-                if needle.is_empty() {
-                    if !is_last_unfinished {
-                        errors.push(format!("Expected value after `@{}:`", tag_name));
-                    }
-                    continue;
-                }
-                if is_known_tag(&name, tags) {
-                    terms.push(FilterTerm::FieldTag {
-                        name,
-                        needle,
-                        negated: false,
-                    });
-                } else if !is_last_unfinished {
-                    errors.push(format!("Unknown tag `@{}`", tag_name));
-                }
-            } else {
-                let name = rest.to_lowercase();
-                if let Some(def) = tags.iter().find(|t| t.name.to_lowercase() == name) {
-                    match def.kind {
-                        TagKind::Bool => terms.push(FilterTerm::BoolTag {
-                            name,
-                            negated: false,
-                        }),
-                        TagKind::Valued { .. } => {
-                            if !is_last_unfinished {
-                                errors.push(format!("`@{}` requires a value", def.name));
-                            }
-                        }
-                    }
-                } else if !is_last_unfinished {
-                    errors.push(format!("Unknown tag `@{}`", rest));
-                }
-            }
-        } else {
-            let clean = raw.trim_matches('"').to_lowercase();
-            if !clean.is_empty() {
-                terms.push(FilterTerm::Text(clean));
-            }
-        }
-    }
-
-    ParsedFilter { terms, errors }
-}
-
-fn is_known_tag(name: &str, tags: &[FilterTagDef]) -> bool {
-    tags.iter().any(|t| t.name.to_lowercase() == name)
-}
-
-fn tokenize_filter(input: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    for ch in input.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                cur.push(ch);
-            }
-            c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn trailing_token(input: &str) -> &str {
-    if input.ends_with(char::is_whitespace) {
-        return "";
-    }
-    input
-        .rsplit_once(char::is_whitespace)
-        .map(|(_, tail)| tail)
-        .unwrap_or(input)
 }
 
 #[cfg(test)]
@@ -989,23 +594,19 @@ mod tests {
         let rows = sample_rows();
         let mut ls = ListState::new("test", "Filter...");
 
-        // Start at r1, Shift+Down twice selects r1, r2, r3
         ls.step_cursor(1, true, &rows, &tags);
         assert_eq!(ls.marks.len(), 2);
         ls.step_cursor(1, true, &rows, &tags);
         assert_eq!(ls.marks.len(), 3);
 
-        // Shift+Up reverses toward anchor r1 -> deselects r3!
         ls.step_cursor(-1, true, &rows, &tags);
         assert_eq!(ls.marks.len(), 2);
         assert!(!ls.marks.contains("r3"));
 
-        // Space toggles current cursor (r2) off!
         ls.toggle_mark_cursor(&rows, &tags);
         assert!(!ls.marks.contains("r2"));
         assert!(ls.marks.contains("r1"));
 
-        // Cmd+A marks all, second Cmd+A deselects all!
         let (all_on, count) = ls.toggle_mark_all_matching(&rows, &tags);
         assert!(all_on && count == 3);
         let (all_on_2, count_2) = ls.toggle_mark_all_matching(&rows, &tags);
@@ -1018,7 +619,6 @@ mod tests {
         let rows = sample_rows();
         let mut ls = ListState::new("test", "Filter...");
 
-        // Starting from 0 marks: Shift+Down marks r1 & r2, Shift+Up returns to 0 marks!
         ls.step_cursor(1, true, &rows, &tags);
         assert_eq!(ls.marks.len(), 2);
         ls.step_cursor(-1, true, &rows, &tags);
@@ -1032,12 +632,10 @@ mod tests {
         let rows = sample_rows();
         let mut ls = ListState::new("test", "Filter...");
 
-        // Cmd+Click marks r1 and r2
         ls.select_by_key("r1", false, true, &rows, &tags);
         ls.select_by_key("r2", false, true, &rows, &tags);
         assert_eq!(ls.marks.len(), 2);
 
-        // Plain click on r3 clears prior multi-selection marks and leaves only r3 as cursor!
         ls.select_by_key("r3", false, false, &rows, &tags);
         assert_eq!(ls.marks.len(), 0);
         let vm = ls.project(&rows, &tags);
@@ -1045,7 +643,6 @@ mod tests {
         assert!(vm.rows.iter().find(|r| r.key == "r3").unwrap().is_cursor);
         assert!(!vm.rows.iter().find(|r| r.key == "r1").unwrap().is_marked);
 
-        // Shift+Click extends from anchor r3 to r1, then shrinks cleanly to r2..=r3
         ls.select_by_key("r1", true, false, &rows, &tags);
         assert_eq!(ls.marks.len(), 3);
         ls.select_by_key("r2", true, false, &rows, &tags);
@@ -1075,17 +672,45 @@ mod tests {
     }
 
     #[test]
-    fn directional_advance_past_removed_respects_last_move_dir() {
+    fn ghost_marks_fall_back_to_cursor_in_action_target_keys() {
+        let tags = sample_tags();
+        let rows = sample_rows();
+        let mut ls = ListState::new("test", "Filter...");
+
+        ls.toggle_mark_key("deleted-ghost-key");
+        assert_eq!(ls.live_marked_count(&rows), 0);
+        let targets = ls.action_target_keys(&rows, &tags);
+        assert_eq!(targets, vec!["r1".to_string()]);
+    }
+
+    #[test]
+    fn retain_cursor_for_works_on_initial_row_before_movement() {
+        let tags = sample_tags();
+        let mut rows = sample_rows();
+        let mut ls = ListState::new("test", "Filter...");
+        ls.set_filter("@unread".into());
+
+        // Cursor starts at row 0 with cursor_key == None
+        ls.retain_cursor_for(&rows, &tags);
+        // Simulate marking r1 as read
+        rows[0].bool_tags.retain(|t| t != "unread");
+        let vm = ls.project(&rows, &tags);
+        assert!(vm.rows.iter().any(|r| r.key == "r1" && r.is_retained));
+    }
+
+    #[test]
+    fn directional_advance_past_removed_updates_post_removal_index() {
         let tags = sample_tags();
         let rows = sample_rows(); // r1, r2, r3
         let mut ls = ListState::new("test", "Filter...");
 
-        // Moving down to r2 -> archiving r2 advances DOWN to r3
+        // Moving down to r2 -> archiving r2 advances DOWN to r3 (post-removal index = 1!)
         ls.step_cursor(1, false, &rows, &tags);
         assert_eq!(ls.cursor_key.as_deref(), Some("r2"));
         assert_eq!(ls.last_move_dir, 1);
         ls.advance_past_removed(&["r2".into()], &rows, &tags);
         assert_eq!(ls.cursor_key.as_deref(), Some("r3"));
+        assert_eq!(ls.cursor_index, 1);
 
         // Moving up from r3 to r2 -> archiving r2 advances UP to r1
         ls.step_cursor(-1, false, &rows, &tags);
@@ -1093,9 +718,33 @@ mod tests {
         assert_eq!(ls.last_move_dir, -1);
         ls.advance_past_removed(&["r2".into()], &rows, &tags);
         assert_eq!(ls.cursor_key.as_deref(), Some("r1"));
+        assert_eq!(ls.cursor_index, 0);
 
         // At top edge moving up -> archiving r1 falls back forward to r2
         ls.advance_past_removed(&["r1".into()], &rows, &tags);
         assert_eq!(ls.cursor_key.as_deref(), Some("r2"));
+        assert_eq!(ls.cursor_index, 0);
+
+        // Removing every row clears cursor cleanly
+        ls.advance_past_removed(&["r1".into(), "r2".into(), "r3".into()], &rows, &tags);
+        assert_eq!(ls.cursor_key, None);
+        assert_eq!(ls.cursor_index, 0);
+    }
+
+    #[test]
+    fn push_and_pop_filter_match_set_filter_reset_parity() {
+        let tags = sample_tags();
+        let rows = sample_rows();
+        let mut ls = ListState::new("test", "Filter...");
+        ls.step_cursor(1, true, &rows, &tags);
+        assert!(ls.range_anchor_key.is_some());
+
+        ls.push_filter_str("v2");
+        assert!(ls.range_anchor_key.is_none());
+        assert_eq!(ls.cursor_index, 0);
+
+        ls.step_cursor(1, true, &rows, &tags);
+        ls.pop_filter_char();
+        assert!(ls.range_anchor_key.is_none());
     }
 }

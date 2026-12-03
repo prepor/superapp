@@ -1,7 +1,7 @@
 /**
- * Monochrome modal sheets for Fold 8: `LauncherSheet`, `SystemHelpSheet` (System
- * panels, structural moves, Fold 8 touch guide), `ContextInspectorSheet`, and
- * `NavHistorySheet`.
+ * Monochrome modal sheets for Fold 8: `LauncherSheet` (with auto-focused IME search),
+ * `SystemHelpSheet` (System panels, structural moves, Fold 8 touch guide),
+ * `ContextInspectorSheet`, and `HistorySheet`.
  */
 package dev.superapp.v2
 
@@ -9,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,15 +23,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,11 +71,24 @@ private fun SheetBackdrop(
     onDismiss: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    fun dismissCleanly() {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        onDismiss()
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(SuperappColors.Scrim)
-            .clickable(onClick = onDismiss)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = ::dismissCleanly,
+            )
             .padding(horizontal = if (fold.isCover) 12.dp else 48.dp, vertical = 18.dp),
         contentAlignment = if (fold.isCover) Alignment.BottomCenter else Alignment.Center,
     ) {
@@ -75,7 +99,12 @@ private fun SheetBackdrop(
                 .clip(RoundedCornerShape(16.dp))
                 .background(SuperappColors.OverlayBg)
                 .border(1.dp, SuperappColors.BorderFocused, RoundedCornerShape(16.dp))
-                .clickable(enabled = false) {},
+                // Consume touches on the sheet surface so taps on non-clickable areas never dismiss the modal.
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
         ) {
             content()
         }
@@ -93,6 +122,19 @@ private fun LauncherSheet(
     store: CoreStore,
 ) {
     val mainIsEmpty = snapshot.currentLocus()?.mainPanelIds?.isEmpty() == true
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+        keyboardController?.show()
+    }
+
+    fun hideIme() {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
 
     SheetBackdrop(fold = fold, onDismiss = { store.setOverlay("None") }) {
         Column(
@@ -104,7 +146,7 @@ private fun LauncherSheet(
             // Header row + quick jump to System/Help tools
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -114,17 +156,26 @@ private fun LauncherSheet(
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.sp,
                     color = SuperappColors.InkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     MonochromePillButton(
                         label = "System & Tools",
                         strong = false,
-                        onClick = { store.setOverlay("Help") },
+                        onClick = {
+                            hideIme()
+                            store.setOverlay("Help")
+                        },
                     )
                     MonochromePillButton(
                         label = "Close",
                         strong = false,
-                        onClick = { store.setOverlay("None") },
+                        onClick = {
+                            hideIme()
+                            store.setOverlay("None")
+                        },
                     )
                 }
             }
@@ -153,6 +204,8 @@ private fun LauncherSheet(
                             text = "Launch panel, switch existing, or open tool...",
                             color = SuperappColors.InkMuted,
                             fontSize = 13.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     BasicTextField(
@@ -165,7 +218,26 @@ private fun LauncherSheet(
                             fontFamily = SuperappColors.Sans,
                         ),
                         cursorBrush = SolidColor(SuperappColors.Ink),
-                        modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                val first = snapshot.launcherItems.firstOrNull()
+                                hideIme()
+                                if (first != null) {
+                                    val ex = first.existing
+                                    if (ex != null) {
+                                        store.switchExistingPanel(ex.panelId)
+                                    } else if (mainIsEmpty) {
+                                        store.launchTemplate(first.kind, first.arg, "Main")
+                                    } else {
+                                        store.launchTemplate(first.kind, first.arg, "Sidebar")
+                                    }
+                                }
+                            },
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester),
                     )
                 }
                 if (snapshot.launcherQuery.isNotEmpty()) {
@@ -176,7 +248,7 @@ private fun LauncherSheet(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .clickable { store.setLauncherQuery("") }
-                            .padding(horizontal = 4.dp),
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
             }
@@ -191,90 +263,111 @@ private fun LauncherSheet(
             ) {
                 for (item in snapshot.launcherItems) {
                     val existing = item.existing
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(SuperappColors.InsetBg)
-                            .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(10.dp))
-                            .padding(11.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.title,
-                                    color = SuperappColors.Ink,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = item.subtitle,
-                                    color = SuperappColors.InkSecondary,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Text(
-                                text = item.kindLabel.uppercase(),
-                                fontFamily = SuperappColors.Mono,
-                                fontSize = 9.5.sp,
-                                color = SuperappColors.InkMuted,
-                            )
-                        }
-
-                        Row(
+                    key(item.kind, item.arg, existing?.panelId) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SuperappColors.InsetBg)
+                                .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(10.dp))
+                                .padding(11.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (existing != null) {
-                                val loc = if (existing.inSidebar) {
-                                    "Locus ${existing.locusIndex + 1} Sidebar"
-                                } else {
-                                    "Locus ${existing.locusIndex + 1}"
-                                }
-                                MonochromePillButton(
-                                    label = "Switch ($loc)",
-                                    strong = true,
-                                    onClick = { store.switchExistingPanel(existing.panelId) },
-                                )
-                                MonochromePillButton(
-                                    label = "Move → Sidebar",
-                                    strong = false,
-                                    onClick = { store.moveExistingToSidebar(existing.panelId) },
-                                )
-                                MonochromePillButton(
-                                    label = "Extract Locus",
-                                    strong = false,
-                                    onClick = { store.extractExistingToNewLocus(existing.panelId) },
-                                )
-                            } else {
-                                if (mainIsEmpty) {
-                                    MonochromePillButton(
-                                        label = "Open Main",
-                                        strong = true,
-                                        onClick = { store.launchTemplate(item.kind, item.arg, "Main") },
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.title,
+                                        color = SuperappColors.Ink,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = item.subtitle,
+                                        color = SuperappColors.InkSecondary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                MonochromePillButton(
-                                    label = "Sidebar",
-                                    strong = !mainIsEmpty,
-                                    onClick = { store.launchTemplate(item.kind, item.arg, "Sidebar") },
+                                Text(
+                                    text = item.kindLabel.uppercase(),
+                                    fontFamily = SuperappColors.Mono,
+                                    fontSize = 9.5.sp,
+                                    color = SuperappColors.InkMuted,
+                                    maxLines = 1,
                                 )
-                                MonochromePillButton(
-                                    label = "+ New Locus",
-                                    strong = false,
-                                    onClick = { store.launchTemplate(item.kind, item.arg, "NewLocus") },
-                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (existing != null) {
+                                    val loc = if (existing.inSidebar) {
+                                        "Locus ${existing.locusIndex + 1} Sidebar"
+                                    } else {
+                                        "Locus ${existing.locusIndex + 1}"
+                                    }
+                                    MonochromePillButton(
+                                        label = "Switch ($loc)",
+                                        strong = true,
+                                        onClick = {
+                                            hideIme()
+                                            store.switchExistingPanel(existing.panelId)
+                                        },
+                                    )
+                                    MonochromePillButton(
+                                        label = "Move → Sidebar",
+                                        strong = false,
+                                        onClick = {
+                                            hideIme()
+                                            store.moveExistingToSidebar(existing.panelId)
+                                        },
+                                    )
+                                    MonochromePillButton(
+                                        label = "Extract Locus",
+                                        strong = false,
+                                        onClick = {
+                                            hideIme()
+                                            store.extractExistingToNewLocus(existing.panelId)
+                                        },
+                                    )
+                                } else {
+                                    if (mainIsEmpty) {
+                                        MonochromePillButton(
+                                            label = "Open Main",
+                                            strong = true,
+                                            onClick = {
+                                                hideIme()
+                                                store.launchTemplate(item.kind, item.arg, "Main")
+                                            },
+                                        )
+                                    }
+                                    MonochromePillButton(
+                                        label = "Sidebar",
+                                        strong = !mainIsEmpty,
+                                        onClick = {
+                                            hideIme()
+                                            store.launchTemplate(item.kind, item.arg, "Sidebar")
+                                        },
+                                    )
+                                    MonochromePillButton(
+                                        label = "+ New Locus",
+                                        strong = false,
+                                        onClick = {
+                                            hideIme()
+                                            store.launchTemplate(item.kind, item.arg, "NewLocus")
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -305,10 +398,10 @@ private fun SystemHelpSheet(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "SYSTEM · GALAXY FOLD 8",
                         fontFamily = SuperappColors.Mono,
@@ -316,6 +409,8 @@ private fun SystemHelpSheet(
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = 1.sp,
                         color = SuperappColors.InkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = if (fold.isInner) {
@@ -326,6 +421,8 @@ private fun SystemHelpSheet(
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Light,
                         color = SuperappColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 MonochromePillButton(
@@ -369,7 +466,7 @@ private fun SystemHelpSheet(
                         },
                     )
                     MonochromePillButton(
-                        label = "History (${snapshot.history.size})",
+                        label = "History (${snapshot.historyCount})",
                         strong = false,
                         onClick = { store.setOverlay("History") },
                     )
@@ -574,7 +671,7 @@ private fun ContextInspectorSheet(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
@@ -584,6 +681,8 @@ private fun ContextInspectorSheet(
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = SuperappColors.InkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = ctx?.title ?: "No focused panel",
@@ -705,7 +804,7 @@ private fun HistorySheet(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -714,6 +813,9 @@ private fun HistorySheet(
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = SuperappColors.InkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     MonochromePillButton(
@@ -746,49 +848,51 @@ private fun HistorySheet(
                 snapshot.history.asReversed().forEachIndexed { revIdx, entry ->
                     val realIdx = snapshot.history.size - 1 - revIdx
                     val isCurrent = realIdx == snapshot.historyCursor
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(if (isCurrent) SuperappColors.Ink else SuperappColors.InsetBg)
-                            .border(
-                                1.dp,
-                                if (isCurrent) SuperappColors.Ink else SuperappColors.BorderSubtle,
-                                RoundedCornerShape(9.dp),
-                            )
-                            .clickable { store.navJumpTo(realIdx) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = entry.title,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isCurrent) SuperappColors.InkInverse else SuperappColors.Ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${entry.kindLabel} · Locus ${entry.locusIndex + 1}",
-                                fontFamily = SuperappColors.Mono,
-                                fontSize = 10.5.sp,
-                                color = if (isCurrent) {
-                                    SuperappColors.InkInverse.copy(alpha = 0.72f)
-                                } else {
-                                    SuperappColors.InkMuted
-                                },
-                            )
-                        }
-                        if (isCurrent) {
-                            Text(
-                                text = "NOW",
-                                fontFamily = SuperappColors.Mono,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SuperappColors.InkInverse,
-                            )
+                    key(entry.seq) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (isCurrent) SuperappColors.Ink else SuperappColors.InsetBg)
+                                .border(
+                                    1.dp,
+                                    if (isCurrent) SuperappColors.Ink else SuperappColors.BorderSubtle,
+                                    RoundedCornerShape(9.dp),
+                                )
+                                .clickable { store.navJumpTo(realIdx) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.title,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isCurrent) SuperappColors.InkInverse else SuperappColors.Ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${entry.kindLabel} · Locus ${entry.locusIndex + 1}",
+                                    fontFamily = SuperappColors.Mono,
+                                    fontSize = 10.5.sp,
+                                    color = if (isCurrent) {
+                                        SuperappColors.InkInverse.copy(alpha = 0.72f)
+                                    } else {
+                                        SuperappColors.InkMuted
+                                    },
+                                )
+                            }
+                            if (isCurrent) {
+                                Text(
+                                    text = "NOW",
+                                    fontFamily = SuperappColors.Mono,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SuperappColors.InkInverse,
+                                )
+                            }
                         }
                     }
                 }

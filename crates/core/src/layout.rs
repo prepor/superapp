@@ -59,14 +59,33 @@ pub fn compute_stage_layout(
     ensure_focus_visible: bool,
     cfg: LayoutConfig,
 ) -> StageLayout {
-    let viewport_width = viewport_width.max(360.0);
+    let viewport_width = if viewport_width.is_finite() {
+        viewport_width.max(360.0)
+    } else {
+        1280.0
+    };
+    let gap = if cfg.gap.is_finite() {
+        cfg.gap.max(0.0)
+    } else {
+        12.0
+    };
+    let padding_x = if cfg.padding_x.is_finite() {
+        cfg.padding_x.max(0.0)
+    } else {
+        16.0
+    };
+    let current_camera_x = if current_camera_x.is_finite() {
+        current_camera_x
+    } else {
+        0.0
+    };
     let sidebar_width = if sidebar_open {
         (viewport_width / 3.0).round()
     } else {
         0.0
     };
     let stage_width = (viewport_width - sidebar_width).max(240.0);
-    let usable_stage = (stage_width - cfg.padding_x * 2.0).max(200.0);
+    let usable_stage = (stage_width - padding_x * 2.0).max(200.0);
 
     if panel_widths.is_empty() {
         return StageLayout {
@@ -80,12 +99,14 @@ pub fn compute_stage_layout(
         };
     }
 
+    let focused_idx = focused_index.min(panel_widths.len() - 1);
+
     // Adapt the 12-unit grid directly to `usable_stage` (when the right 1/3 sidebar is
     // open, EVERY panel adapts uniformly to the remaining 2/3 width!).
     // Sizing each unit off `(usable_stage - gap) / 12.0` guarantees that any parent + child
     // pair summing to <= 12u fits cleanly WITHOUT preview-only squishing — so clicking a
     // preview panel to focus it causes ZERO relayout or width jumps!
-    let unit_px = ((usable_stage - cfg.gap).max(160.0)) / 12.0;
+    let unit_px = ((usable_stage - gap).max(160.0)) / 12.0;
 
     let mut widths: Vec<f32> = panel_widths
         .iter()
@@ -101,22 +122,26 @@ pub fn compute_stage_layout(
 
     // Overflow fallback ONLY if the user explicitly widened focused + preview past 12u total.
     if let Some(prev_idx) = preview_index
-        && focused_index < widths.len()
         && prev_idx < widths.len()
-        && prev_idx != focused_index
+        && prev_idx != focused_idx
     {
-        let available_pair = (usable_stage - cfg.gap).max(160.0);
-        let pair_sum = widths[focused_index] + widths[prev_idx];
+        let available_pair = (usable_stage - gap).max(160.0);
+        let pair_sum = widths[focused_idx] + widths[prev_idx];
         if pair_sum > available_pair + 0.5 {
             let scale = available_pair / pair_sum;
-            let w_focus = (widths[focused_index] * scale).floor();
-            let w_preview = (available_pair - w_focus).max(80.0);
-            widths[focused_index] = w_focus;
+            let min_side = (available_pair * 0.35).min(80.0).floor();
+            let mut w_focus = (widths[focused_idx] * scale).floor().max(min_side);
+            let mut w_preview = (available_pair - w_focus).floor();
+            if w_preview < min_side {
+                w_preview = min_side;
+                w_focus = (available_pair - w_preview).max(0.0);
+            }
+            widths[focused_idx] = w_focus;
             widths[prev_idx] = w_preview;
         }
     }
 
-    let mut x = cfg.padding_x;
+    let mut x = padding_x;
     let mut placements = Vec::with_capacity(widths.len());
     for (idx, (&width, &pw)) in widths.iter().zip(panel_widths.iter()).enumerate() {
         placements.push(PanelPlacement {
@@ -124,21 +149,20 @@ pub fn compute_stage_layout(
             x,
             width,
             requested_units: pw.units(),
-            is_focused: idx == focused_index,
-            is_preview: preview_index == Some(idx),
+            is_focused: idx == focused_idx,
+            is_preview: preview_index == Some(idx) && idx != focused_idx,
         });
         x += width;
         if idx + 1 < widths.len() {
-            x += cfg.gap;
+            x += gap;
         }
     }
 
-    let content_width = (x + cfg.padding_x).max(stage_width);
+    let content_width = (x + padding_x).max(stage_width);
     let max_scroll = (content_width - stage_width).max(0.0);
     let mut camera_x = current_camera_x.clamp(0.0, max_scroll);
 
     if ensure_focus_visible {
-        let focused_idx = focused_index.min(placements.len() - 1);
         let mut target_left = placements[focused_idx].x;
         let mut target_right = placements[focused_idx].x + placements[focused_idx].width;
 
@@ -149,13 +173,13 @@ pub fn compute_stage_layout(
             target_right = target_right.max(placements[prev_idx].x + placements[prev_idx].width);
         }
 
-        let visible_left = camera_x + cfg.padding_x;
-        let visible_right = camera_x + stage_width - cfg.padding_x;
+        let visible_left = camera_x + padding_x;
+        let visible_right = camera_x + stage_width - padding_x;
 
         if target_left < visible_left {
-            camera_x = target_left - cfg.padding_x;
+            camera_x = target_left - padding_x;
         } else if target_right > visible_right {
-            camera_x = target_right - (stage_width - cfg.padding_x);
+            camera_x = target_right - (stage_width - padding_x);
         }
         camera_x = camera_x.clamp(0.0, max_scroll);
     }
@@ -213,8 +237,17 @@ pub fn compute_fold_stage_layout(
     hinge_gap: f32,
     padding_x: f32,
 ) -> FoldStageLayout {
-    let vw = viewport_width.max(320.0);
-    let inner_w = (vw - padding_x * 2.0).max(280.0);
+    let vw = if viewport_width.is_finite() {
+        viewport_width.max(320.0)
+    } else {
+        412.0
+    };
+    let padding_x = if padding_x.is_finite() {
+        padding_x.clamp(0.0, vw * 0.25)
+    } else {
+        12.0
+    };
+    let inner_w = (vw - padding_x * 2.0).max(200.0);
     match posture {
         FoldPosture::CoverSingleSlot => {
             let leading = if main_panel_count == 0 {
@@ -232,8 +265,12 @@ pub fn compute_fold_stage_layout(
             }
         }
         FoldPosture::InnerDualSlot => {
-            let gap = hinge_gap.max(8.0);
-            let slot_w = ((inner_w - gap) / 2.0).max(200.0);
+            let gap = if hinge_gap.is_finite() {
+                hinge_gap.clamp(8.0, (inner_w * 0.25).max(8.0))
+            } else {
+                12.0
+            };
+            let slot_w = ((inner_w - gap) * 0.5).max(1.0);
             let visible_main_slots = if sidebar_open { 1 } else { 2 };
             let leading = if main_panel_count == 0 {
                 0
@@ -395,5 +432,67 @@ mod tests {
         assert!((before.placements[1].x - after.placements[1].x).abs() < 0.01);
         assert!((before.placements[1].width - after.placements[1].width).abs() < 0.01);
         assert!((before.camera_x - after.camera_x).abs() < 0.01);
+    }
+
+    #[test]
+    fn narrow_viewport_with_wide_preview_pair_stays_within_stage() {
+        let cfg = LayoutConfig::default();
+        let layout = compute_stage_layout(
+            360.0,
+            true,
+            &[PanelWidth::new(12), PanelWidth::new(4)],
+            0,
+            Some(1),
+            0.0,
+            true,
+            cfg,
+        );
+        let p0 = &layout.placements[0];
+        let p1 = &layout.placements[1];
+        assert!(p0.width + p1.width + cfg.gap <= layout.stage_width - cfg.padding_x * 2.0 + 0.5);
+        assert!(p1.x + p1.width <= layout.camera_x + layout.stage_width - cfg.padding_x + 0.5);
+    }
+
+    #[test]
+    fn non_finite_inputs_and_oob_focus_produce_valid_layout() {
+        let layout = compute_stage_layout(
+            f32::NAN,
+            false,
+            &[PanelWidth::new(6)],
+            99,
+            None,
+            f32::INFINITY,
+            true,
+            LayoutConfig::default(),
+        );
+        assert!(layout.viewport_width.is_finite());
+        assert!(layout.camera_x.is_finite());
+        assert!(layout.placements[0].is_focused);
+
+        let empty = compute_stage_layout(
+            f32::INFINITY,
+            true,
+            &[],
+            0,
+            None,
+            f32::NAN,
+            true,
+            LayoutConfig::default(),
+        );
+        assert!(empty.placements.is_empty());
+        assert!(empty.camera_x.is_finite());
+
+        let fold = compute_fold_stage_layout(
+            320.0,
+            FoldPosture::InnerDualSlot,
+            false,
+            0,
+            5,
+            None,
+            12.0,
+            12.0,
+        );
+        assert!(fold.slot_width * 2.0 + 12.0 <= 320.0);
+        assert_eq!(fold.leading_main_index, 0);
     }
 }

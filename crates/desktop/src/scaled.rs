@@ -21,6 +21,14 @@ pub struct ScaledSubtree {
     scale_y: f32,
 }
 
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.05, 4.0)
+    } else {
+        1.0
+    }
+}
+
 impl ScaledSubtree {
     pub fn new(
         child: impl IntoElement,
@@ -31,8 +39,8 @@ impl ScaledSubtree {
         Self {
             child: child.into_any_element(),
             source_size,
-            scale_x: scale_x.max(0.05),
-            scale_y: scale_y.max(0.05),
+            scale_x: sanitize_scale(scale_x),
+            scale_y: sanitize_scale(scale_y),
         }
     }
 }
@@ -121,5 +129,19 @@ impl Element for ScaledSubtree {
                 self.child.paint(window, cx);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_scale_clamps_non_finite_and_extreme_values() {
+        assert_eq!(sanitize_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_scale(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_scale(-2.0), 0.05);
+        assert_eq!(sanitize_scale(99.0), 4.0);
+        assert!((sanitize_scale(0.35) - 0.35).abs() < 1e-6);
     }
 }

@@ -171,4 +171,67 @@ impl NavHistory {
             None
         }
     }
+
+    /// Updates the currently selected history entry's live panel/location metadata
+    /// (e.g. when reopening or reusing an existing panel for a previously closed entry).
+    pub fn update_current_location(
+        &mut self,
+        locus_id: LocusId,
+        locus_index: usize,
+        hierarchy_id: HierarchyId,
+        panel_id: PanelId,
+    ) {
+        if let Some(entry) = self.entries.get_mut(self.cursor) {
+            entry.locus_id = locus_id;
+            entry.locus_index = locus_index;
+            entry.hierarchy_id = hierarchy_id;
+            entry.panel_id = panel_id;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_forward_branch_truncation_and_capacity_eviction() {
+        let mut hist = NavHistory::new();
+        for i in 1..=130_u64 {
+            hist.record(
+                NavEventKind::OpenedPanel,
+                LocusId(1),
+                0,
+                HierarchyId(1),
+                PanelId(i),
+                PanelKey::new("mail.thread", format!("thr-{i}")),
+                format!("Thread {i}"),
+            );
+        }
+        assert_eq!(hist.entries().len(), 120);
+        assert_eq!(hist.cursor(), 119);
+        assert!(hist.can_back());
+        assert!(!hist.can_forward());
+
+        let prev = hist.back().unwrap();
+        assert_eq!(prev.panel_id, PanelId(129));
+        assert!(hist.can_forward());
+        let fwd = hist.forward().unwrap();
+        assert_eq!(fwd.panel_id, PanelId(130));
+
+        // Recording after stepping back truncates forward branch.
+        hist.back();
+        hist.back();
+        hist.record(
+            NavEventKind::OpenedPanel,
+            LocusId(1),
+            0,
+            HierarchyId(1),
+            PanelId(999),
+            PanelKey::new("notes.doc", "n1"),
+            "New branch",
+        );
+        assert!(!hist.can_forward());
+        assert_eq!(hist.current().unwrap().panel_id, PanelId(999));
+    }
 }

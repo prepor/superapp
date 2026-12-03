@@ -34,8 +34,19 @@ impl PanelKey {
 /// Panel maximum width in 12-unit screen space. Always clamped to `4..=12`
 /// (minimum 1/3 screen, maximum full screen).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PanelWidth(u8);
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PanelWidth {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = <u8 as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(Self::new(raw))
+    }
+}
 
 impl PanelWidth {
     pub const MIN: u8 = 4;
@@ -181,13 +192,21 @@ impl PanelContext {
             out.push_str("_No actions._\n");
         } else {
             for act in &self.available_actions {
-                let key = act
-                    .shortcut
-                    .as_deref()
-                    .map(|s| format!(" [`{}`]", s))
-                    .unwrap_or_default();
+                let key = match (act.shortcut.as_deref(), act.preview_shortcut.as_deref()) {
+                    (Some(s), Some(p)) => format!(" [`{}` / preview `{}`]", s, p),
+                    (Some(s), None) => format!(" [`{}`]", s),
+                    (None, Some(p)) => format!(" [preview `{}`]", p),
+                    (None, None) => String::new(),
+                };
                 let state = if act.enabled { "" } else { " (disabled)" };
-                out.push_str(&format!("- **{}**{}{}: {}\n", act.label, key, state, act.description));
+                if act.description.is_empty() {
+                    out.push_str(&format!("- **{}**{}{}\n", act.label, key, state));
+                } else {
+                    out.push_str(&format!(
+                        "- **{}**{}{}: {}\n",
+                        act.label, key, state, act.description
+                    ));
+                }
             }
         }
         out
@@ -283,4 +302,57 @@ pub struct PanelView {
     pub sql_queries: Vec<SqlQuery>,
     pub supports_local_undo: bool,
     pub is_editable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_undo_stack_caps_history_and_clears_redo_on_commit() {
+        let mut stack = LocalUndoStack::new(0_usize);
+        stack.commit(0); // no-op duplicate
+        assert!(!stack.can_undo());
+
+        for i in 1..=80 {
+            stack.commit(i);
+        }
+        assert_eq!(stack.undo_depth(), 64);
+        assert_eq!(*stack.current(), 80);
+
+        assert!(stack.undo());
+        assert_eq!(*stack.current(), 79);
+        assert!(stack.can_redo());
+
+        stack.commit(999);
+        assert!(!stack.can_redo());
+        assert_eq!(*stack.current(), 999);
+    }
+
+    #[test]
+    fn panel_context_markdown_omits_dangling_colon_and_includes_preview_shortcut() {
+        let ctx = PanelContext {
+            panel_id: PanelId(1),
+            key: PanelKey::new("mail.thread", "thr-101"),
+            kind_label: "Mail Thread".into(),
+            title: "Design Review".into(),
+            about: "Conversation".into(),
+            width_units: 6,
+            parent: None,
+            child: None,
+            sql_queries: Vec::new(),
+            available_actions: vec![
+                PanelAction::new("thread.archive", "Archive")
+                    .shortcut("e")
+                    .preview_shortcut("⇧E"),
+                PanelAction::new("thread.reply", "Reply")
+                    .shortcut("r")
+                    .description("Compose reply"),
+            ],
+        };
+        let md = ctx.to_markdown();
+        assert!(md.contains("- **Archive** [`e` / preview `⇧E`]\n"));
+        assert!(!md.contains("Archive`]:"));
+        assert!(md.contains("- **Reply** [`r`]: Compose reply\n"));
+    }
 }

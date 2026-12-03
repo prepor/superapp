@@ -1,6 +1,6 @@
-//! Renderer for the 6 minimal, composable bricks of Superapp v2.
+//! Renderer for the composable semantic UI bricks of Superapp v2.
 //!
-//! Bricks: `Header`, `ListView`, `Meta`, `Text`, `Feed`, `Editor`.
+//! Current bricks: `Header`, `ListView`, `Meta`, `Text`, `Feed`, `Editor`.
 //! True monochrome palette + default multi-line text selection everywhere.
 
 use gpui::{AnyElement, FontWeight, SharedString, div, prelude::*, px, relative};
@@ -228,8 +228,9 @@ where
                             .text_color(theme.ink)
                             .underline()
                             .when(interactive, |d| {
-                                d.cursor_pointer().hover(|s| s.opacity(0.7)).on_click(
-                                    move |_, window, cx| {
+                                d.cursor_pointer()
+                                    .when(allow_hover, |d| d.hover(|s| s.opacity(0.7)))
+                                    .on_click(move |_, window, cx| {
                                         on_event(
                                             BlockEvent::OpenLink {
                                                 panel_id,
@@ -238,8 +239,7 @@ where
                                             window,
                                             cx,
                                         );
-                                    },
-                                )
+                                    })
                             })
                             .child(format!("{} ↗", entry.value)),
                     );
@@ -433,7 +433,9 @@ where
                                     .gap(px(7.0))
                                     .child(
                                         div()
-                                            .flex_none()
+                                            .flex_shrink()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.ink)
@@ -486,7 +488,11 @@ where
         } => {
             let on_event = on_event.clone();
             let display_text = if content.is_empty() {
-                placeholder.clone()
+                if is_editing_active && interactive {
+                    "▏".into()
+                } else {
+                    placeholder.clone()
+                }
             } else if is_editing_active && interactive {
                 format!("{}▏", content)
             } else {
@@ -558,7 +564,7 @@ where
                         .min_h(px(220.0))
                         .text_size(px(14.0))
                         .line_height(relative(1.62))
-                        .text_color(if content.is_empty() {
+                        .text_color(if content.is_empty() && !(is_editing_active && interactive) {
                             theme.ink_muted
                         } else {
                             theme.ink

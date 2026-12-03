@@ -1,0 +1,250 @@
+/**
+ * Monochrome `PanelCard` (with an isolated scroll-aware top-right `×` close button
+ * aligned with the header corner, zero header bar) and `HeaderBrick` renderer.
+ */
+package dev.superapp.v2
+
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * Renders any Superapp v2 panel inside its clean monochrome card using the 6 composable bricks:
+ * Header, ListView, Meta, Text, Feed, Editor. Zero redundant per-panel titlebars!
+ */
+@Composable
+fun PanelCard(
+    panel: PanelViewDto,
+    isFocused: Boolean,
+    isPreview: Boolean,
+    isCoverMode: Boolean,
+    inSidebar: Boolean,
+    interactive: Boolean,
+    store: CoreStore,
+    onActivatePanel: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val bg = if (isPreview) SuperappColors.SurfacePreview else SuperappColors.Surface
+    val borderColor = when {
+        isFocused -> SuperappColors.BorderFocused
+        isPreview -> SuperappColors.BorderPreview
+        else -> SuperappColors.Border
+    }
+    val borderWidth = if (isFocused) 1.5.dp else 1.dp
+    val shape = RoundedCornerShape(SuperappDimens.CardCorner)
+    val scrollState: ScrollState? = if (interactive) rememberScrollState() else null
+    val focusManager = if (interactive) LocalFocusManager.current else null
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
+    val haptics = if (interactive) LocalHapticFeedback.current else null
+
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .border(borderWidth, borderColor, shape)
+            .then(
+                if (interactive && !isFocused && onActivatePanel != null) {
+                    Modifier.clickable {
+                        focusManager?.clearFocus()
+                        keyboardController?.hide()
+                        onActivatePanel()
+                    }
+                } else {
+                    Modifier
+                }
+            ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (scrollState != null) Modifier.verticalScroll(scrollState) else Modifier)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            for (brick in panel.bricks) {
+                when (brick) {
+                    is BrickDto.Header -> HeaderBrick(brick, interactive = interactive)
+                    is BrickDto.ListView -> ListViewBrick(
+                        panelId = panel.id,
+                        model = brick.model,
+                        isPanelFocused = isFocused,
+                        isCoverMode = isCoverMode,
+                        inSidebar = inSidebar,
+                        interactive = interactive,
+                        panelScrollState = scrollState,
+                        store = store,
+                    )
+                    is BrickDto.Meta -> MetaBrick(
+                        panelId = panel.id,
+                        entries = brick.entries,
+                        isCoverMode = isCoverMode,
+                        inSidebar = inSidebar,
+                        interactive = interactive,
+                        store = store,
+                    )
+                    is BrickDto.Text -> TextBrick(brick.blocks, interactive = interactive)
+                    is BrickDto.Feed -> FeedBrick(brick.entries, interactive = interactive)
+                    is BrickDto.Editor -> EditorBrick(
+                        panelId = panel.id,
+                        editor = brick,
+                        interactive = interactive,
+                        store = store,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
+        // Whisper-quiet 1-tap panel close button isolated in its own recomposition scope so
+        // scrolling the panel body at 120Hz never recomposes PanelCard or its bricks.
+        if (interactive) {
+            PanelCloseButton(
+                scrollState = scrollState,
+                cardBg = bg,
+                onClick = {
+                    focusManager?.clearFocus()
+                    keyboardController?.hide()
+                    haptics?.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    store.closePanel(panel.id)
+                },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 2.dp, end = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PanelCloseButton(
+    scrollState: ScrollState?,
+    cardBg: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scrolled by remember(scrollState) {
+        derivedStateOf { (scrollState?.value ?: 0) > 6 }
+    }
+
+    Box(
+        modifier = modifier
+            .size(SuperappDimens.TouchMin)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(if (scrolled) cardBg.copy(alpha = 0.92f) else Color.Transparent)
+                .then(
+                    if (scrolled) {
+                        Modifier.border(1.dp, SuperappColors.BorderSubtle, CircleShape)
+                    } else {
+                        Modifier
+                    }
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "×",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Light,
+                color = SuperappColors.InkMuted,
+            )
+        }
+    }
+}
+
+// =============================================================================
+// 1. Header Brick (Windows Phone light display typography + stats; no category eyebrow)
+// =============================================================================
+
+@Composable
+internal fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = header.title,
+            color = SuperappColors.Ink,
+            fontSize = 30.sp,
+            lineHeight = 34.sp,
+            fontWeight = FontWeight.Light,
+            letterSpacing = (-0.6).sp,
+            modifier = if (interactive) Modifier.padding(end = 36.dp) else Modifier,
+        )
+        if (header.stats.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+                    .then(if (interactive) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (stat in header.stats) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (stat.tone == "signal") {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(SuperappColors.Signal),
+                            )
+                        }
+                        Text(
+                            text = stat.value,
+                            color = if (stat.tone == "alert") SuperappColors.Alert else SuperappColors.Ink,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (stat.label.isNotEmpty()) {
+                            Text(
+                                text = stat.label,
+                                color = SuperappColors.InkMuted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

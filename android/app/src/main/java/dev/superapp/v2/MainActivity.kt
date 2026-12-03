@@ -1,5 +1,5 @@
 /**
- * Galaxy Fold 8 entry point and root Compose host.
+ * Galaxy Fold 8 entry point, pure predictive Back priority resolver, and root Compose host.
  *
  * Sets up edge-to-edge monochrome system bars, `FoldPosture` observation, the
  * predictive Android Back priority chain, the shared `overviewT` GPU zoom spring,
@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +38,44 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+
+enum class BackAction {
+    DismissMruSwitcher,
+    DismissOverlay,
+    ExitOverview,
+    BlurListFilter,
+    ClearListMarks,
+    CloseCoverSidebar,
+    StepCoverMainBack,
+    NavBack,
+    PassToSystem,
+}
+
+/**
+ * Pure Fold 8 predictive Back priority chain (matching `docs/DESIGN.md` §2).
+ * Extracted so JVM unit tests can assert every priority edge directly.
+ */
+fun resolveBackAction(
+    showMruSwitcher: Boolean,
+    overlay: String,
+    overviewOpen: Boolean,
+    focusedFilterActive: Boolean,
+    focusedHasMarks: Boolean,
+    isCover: Boolean,
+    sidebarOpen: Boolean,
+    mainFocusedIndex: Int,
+    canNavBack: Boolean,
+): BackAction = when {
+    showMruSwitcher -> BackAction.DismissMruSwitcher
+    overlay != "None" -> BackAction.DismissOverlay
+    overviewOpen -> BackAction.ExitOverview
+    focusedFilterActive -> BackAction.BlurListFilter
+    focusedHasMarks -> BackAction.ClearListMarks
+    isCover && sidebarOpen -> BackAction.CloseCoverSidebar
+    isCover && mainFocusedIndex > 0 -> BackAction.StepCoverMainBack
+    canNavBack -> BackAction.NavBack
+    else -> BackAction.PassToSystem
+}
 
 class MainActivity : ComponentActivity() {
     private lateinit var store: CoreStore
@@ -72,6 +111,16 @@ private fun SuperappFoldShell(
     val keyboardController = LocalSoftwareKeyboardController.current
     var showMruSwitcher by remember { mutableStateOf(false) }
 
+    // Auto-dismiss local MRU Quick-Switcher whenever an overlay/Overview opens or Locus changes.
+    LaunchedEffect(snapshot.overlay, snapshot.overviewOpen) {
+        if (snapshot.overlay != "None" || snapshot.overviewOpen) {
+            showMruSwitcher = false
+        }
+    }
+    LaunchedEffect(snapshot.activeLocus) {
+        showMruSwitcher = false
+    }
+
     val activeLocus = snapshot.currentLocus()
     val focusedPanel = snapshot.panel(snapshot.focusedPanelId)
     val focusedFilterActive = focusedPanel?.bricks?.any {
@@ -81,31 +130,47 @@ private fun SuperappFoldShell(
         it is BrickDto.ListView && it.model.markedCount > 0
     } == true
 
-    // Predictive Android Back handling tailored for Galaxy Fold 8
-    val canHandleBack = showMruSwitcher ||
-        snapshot.overlay != "None" ||
-        snapshot.overviewOpen ||
-        focusedFilterActive ||
-        focusedHasMarks ||
-        (fold.isCover && activeLocus?.sidebarOpen == true) ||
-        (fold.isCover && (activeLocus?.mainFocusedIndex ?: 0) > 0) ||
-        snapshot.canNavBack
+    val backAction = resolveBackAction(
+        showMruSwitcher = showMruSwitcher,
+        overlay = snapshot.overlay,
+        overviewOpen = snapshot.overviewOpen,
+        focusedFilterActive = focusedFilterActive,
+        focusedHasMarks = focusedHasMarks,
+        isCover = fold.isCover,
+        sidebarOpen = activeLocus?.sidebarOpen == true,
+        mainFocusedIndex = activeLocus?.mainFocusedIndex ?: 0,
+        canNavBack = snapshot.canNavBack,
+    )
 
-    BackHandler(enabled = canHandleBack) {
-        when {
-            showMruSwitcher -> showMruSwitcher = false
-            snapshot.overlay != "None" -> store.setOverlay("None")
-            snapshot.overviewOpen -> store.setOverviewOpen(false)
-            focusedFilterActive -> {
+    BackHandler(enabled = backAction != BackAction.PassToSystem) {
+        when (backAction) {
+            BackAction.DismissMruSwitcher -> showMruSwitcher = false
+            BackAction.DismissOverlay -> {
                 focusManager.clearFocus()
                 keyboardController?.hide()
-                store.focusListFilter(focusedPanel.id, false)
+                store.setOverlay("None")
             }
-            focusedHasMarks -> store.clearListMarks(focusedPanel.id)
-            fold.isCover && activeLocus?.sidebarOpen == true -> store.setSidebarOpen(false)
-            fold.isCover && activeLocus != null && activeLocus.mainFocusedIndex > 0 ->
-                store.focusMainIndex(activeLocus.mainFocusedIndex - 1)
-            snapshot.canNavBack -> store.navBack()
+            BackAction.ExitOverview -> store.setOverviewOpen(false)
+            BackAction.BlurListFilter -> {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+                if (focusedPanel != null) {
+                    store.focusListFilter(focusedPanel.id, false)
+                }
+            }
+            BackAction.ClearListMarks -> {
+                if (focusedPanel != null) {
+                    store.clearListMarks(focusedPanel.id)
+                }
+            }
+            BackAction.CloseCoverSidebar -> store.setSidebarOpen(false)
+            BackAction.StepCoverMainBack -> {
+                if (activeLocus != null && activeLocus.mainFocusedIndex > 0) {
+                    store.focusMainIndex(activeLocus.mainFocusedIndex - 1)
+                }
+            }
+            BackAction.NavBack -> store.navBack()
+            BackAction.PassToSystem -> Unit
         }
     }
 

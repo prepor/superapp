@@ -1,0 +1,398 @@
+//! Focus transitions, Sidebar in-place navigation, child opening, and panel closing.
+
+use crate::hierarchy::HierarchyId;
+use crate::history::NavEventKind;
+use crate::locus::FocusRegion;
+use crate::panel::{PanelId, PanelKey};
+use crate::ui::NavTarget;
+
+use super::{OverlayMode, ShellState};
+
+impl ShellState {
+    pub fn toggle_overview(&mut self) {
+        self.blur_all_list_filters(None);
+        self.overview_open = !self.overview_open;
+        if self.overview_open {
+            self.overlay = OverlayMode::None;
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        let next = !self.current_locus().sidebar_open;
+        self.set_sidebar_open(next);
+    }
+
+    pub fn set_sidebar_open(&mut self, open: bool) {
+        self.blur_all_list_filters(None);
+        let l = self.current_locus_mut();
+        if !open && l.main.is_empty() && !l.sidebar.is_empty() {
+            // Locus survival invariant: never trap the user on an empty blank stage.
+            l.sidebar_open = true;
+            l.focus_region = FocusRegion::Sidebar;
+            return;
+        }
+        l.sidebar_open = open;
+        if !l.sidebar_open {
+            l.focus_region = FocusRegion::Main;
+        } else if l.main.is_empty() && !l.sidebar.is_empty() {
+            l.focus_region = FocusRegion::Sidebar;
+        }
+    }
+
+    pub fn toggle_sidebar_focus(&mut self) {
+        self.blur_all_list_filters(None);
+        let l = self.current_locus_mut();
+        if !l.sidebar_open || l.sidebar.is_empty() {
+            l.focus_region = FocusRegion::Main;
+            return;
+        }
+        if l.main.is_empty() {
+            l.focus_region = FocusRegion::Sidebar;
+            return;
+        }
+        l.focus_region = match l.focus_region {
+            FocusRegion::Main => FocusRegion::Sidebar,
+            FocusRegion::Sidebar => FocusRegion::Main,
+        };
+        self.record_current_nav(NavEventKind::FocusedPanel);
+    }
+
+    pub fn focus_sidebar(&mut self) {
+        let can = self.current_locus().sidebar_open && !self.current_locus().sidebar.is_empty();
+        if can {
+            self.blur_all_list_filters(None);
+            self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.record_current_nav(NavEventKind::FocusedPanel);
+        }
+    }
+
+    pub fn activate_sidebar_hierarchy_id(&mut self, id: HierarchyId) {
+        let activated = {
+            let l = self.current_locus_mut();
+            if l.activate_sidebar_id(id) {
+                l.sidebar_open = true;
+                l.focus_region = FocusRegion::Sidebar;
+                true
+            } else {
+                false
+            }
+        };
+        if activated {
+            self.blur_all_list_filters(None);
+            self.record_current_nav(NavEventKind::SwitchedHierarchy);
+        }
+    }
+
+    pub fn activate_sidebar_index(&mut self, idx: usize) {
+        let activated = {
+            let l = self.current_locus_mut();
+            if l.activate_sidebar_index(idx) {
+                l.sidebar_open = true;
+                l.focus_region = FocusRegion::Sidebar;
+                true
+            } else {
+                false
+            }
+        };
+        if activated {
+            self.blur_all_list_filters(None);
+            self.record_current_nav(NavEventKind::SwitchedHierarchy);
+        }
+    }
+
+    pub fn cycle_sidebar_hierarchy(&mut self, delta: isize) {
+        if self.current_locus_mut().cycle_sidebar_hierarchy(delta) {
+            self.blur_all_list_filters(None);
+            self.current_locus_mut().sidebar_open = true;
+            self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.record_current_nav(NavEventKind::SwitchedHierarchy);
+        }
+    }
+
+    /// Steps horizontally through the active Sidebar hierarchy's parent <-> child chain
+    /// (used by desktop trackpad horizontal swipe / `Shift+Wheel` gesture over Sidebar).
+    /// Preserves Main focus if Main is currently focused; focuses the stepped panel if Sidebar is focused.
+    pub fn step_sidebar_depth(&mut self, forward: bool) -> bool {
+        let was_in_sidebar = self.is_focus_in_sidebar();
+        let target_pid = {
+            let locus = self.current_locus();
+            if !locus.sidebar_open {
+                return false;
+            }
+            let Some(h) = locus.active_sidebar_hierarchy() else {
+                return false;
+            };
+            let Some(active_pid) = h.focused_panel() else {
+                return false;
+            };
+            if forward {
+                h.child_of(active_pid).map(|(cid, _)| cid)
+            } else {
+                h.parent_of(active_pid)
+            }
+        };
+
+        let Some(pid) = target_pid else {
+            return false;
+        };
+
+        if was_in_sidebar {
+            self.focus_panel(pid);
+        } else if let Some(h) = self.current_locus_mut().active_sidebar_hierarchy_mut() {
+            h.focus_panel(pid);
+        }
+        true
+    }
+
+    /// Jumps directly to panel index `depth_idx` inside the active Sidebar hierarchy
+    /// (used when clicking/tapping the top depth dots inside the Sidebar).
+    pub fn focus_sidebar_depth(&mut self, depth_idx: usize) -> bool {
+        let pid = self
+            .current_locus()
+            .active_sidebar_hierarchy()
+            .and_then(|h| h.panels.get(depth_idx).copied());
+        if let Some(pid) = pid {
+            self.focus_panel(pid);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn focus_panel(&mut self, panel_id: PanelId) {
+        self.focus_panel_internal(panel_id, true);
+    }
+
+    pub(super) fn focus_panel_internal(&mut self, panel_id: PanelId, record_nav: bool) {
+        let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
+            return;
+        };
+        self.blur_all_list_filters(Some(panel_id));
+        self.active_locus = l_idx;
+        let locus = &mut self.loci[l_idx];
+        match side {
+            None => {
+                locus.focus_region = FocusRegion::Main;
+                locus.main.focus_panel(panel_id);
+            }
+            Some(s_idx) => {
+                locus.sidebar_open = true;
+                locus.active_sidebar = s_idx;
+                locus.focus_region = FocusRegion::Sidebar;
+                locus.sidebar[s_idx].focus_panel(panel_id);
+            }
+        }
+        self.touch_active_locus_mru();
+        if record_nav {
+            self.record_current_nav(NavEventKind::FocusedPanel);
+        }
+    }
+
+    pub fn focus_left(&mut self) {
+        if self.is_focus_in_sidebar() {
+            let stepped = self
+                .current_locus_mut()
+                .active_sidebar_hierarchy_mut()
+                .and_then(|h| h.focus_left())
+                .is_some();
+            if stepped {
+                self.blur_all_list_filters(None);
+                self.record_current_nav(NavEventKind::FocusedPanel);
+            } else if !self.current_locus().main.is_empty() {
+                // At leftmost root of sidebar -> cross back into Main Stage.
+                self.blur_all_list_filters(None);
+                self.current_locus_mut().focus_region = FocusRegion::Main;
+                self.record_current_nav(NavEventKind::FocusedPanel);
+            }
+            return;
+        }
+        if self.current_locus_mut().main.focus_left().is_some() {
+            self.blur_all_list_filters(None);
+            self.record_current_nav(NavEventKind::FocusedPanel);
+        }
+    }
+
+    pub fn focus_right(&mut self) {
+        if self.is_focus_in_sidebar() {
+            if self
+                .current_locus_mut()
+                .active_sidebar_hierarchy_mut()
+                .and_then(|h| h.focus_right())
+                .is_some()
+            {
+                self.blur_all_list_filters(None);
+                self.record_current_nav(NavEventKind::FocusedPanel);
+            }
+            return;
+        }
+
+        let was_preview = self.main_hierarchy().preview_active;
+        if self.current_locus_mut().main.focus_right().is_some() {
+            self.blur_all_list_filters(None);
+            self.record_current_nav(if was_preview {
+                NavEventKind::PromotedPreview
+            } else {
+                NavEventKind::FocusedPanel
+            });
+        } else if self.current_locus().sidebar_open && !self.current_locus().sidebar.is_empty() {
+            // Past rightmost panel of Main -> enter Sidebar.
+            self.blur_all_list_filters(None);
+            self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.record_current_nav(NavEventKind::FocusedPanel);
+        }
+    }
+
+    pub fn promote_preview(&mut self) -> bool {
+        if self.is_focus_in_sidebar() {
+            return false;
+        }
+        if self.current_locus_mut().main.promote_preview().is_some() {
+            self.blur_all_list_filters(None);
+            self.record_current_nav(NavEventKind::PromotedPreview);
+            return true;
+        }
+        false
+    }
+
+    /// Opens a child panel from `parent_id`.
+    /// - If `parent_id` lives in **Main**, opens beside it (either Preview or Focused).
+    /// - If `parent_id` lives in **Sidebar**, opens RIGHT INSIDE THE SAME SIDEBAR
+    ///   (moving focus immediately into the child since Sidebar shows 1 panel at a time).
+    pub fn open_child_from(&mut self, parent_id: PanelId, target: NavTarget, as_preview: bool) {
+        let Some((l_idx, side, parent_p_idx)) = self.locate_panel(parent_id) else {
+            return;
+        };
+        let in_sidebar = side.is_some();
+        // Sidebar displays 1 panel at a time -> opening a child inside Sidebar always navigates in-place.
+        let effective_preview = if in_sidebar { false } else { as_preview };
+
+        // Avoid respawning if identical child is already immediately linked.
+        let existing_match = self
+            .hierarchy_at(l_idx, side)
+            .and_then(|h| h.child_of(parent_id))
+            .and_then(|(cid, is_prev)| {
+                let inst = self.panels.get(&cid)?;
+                (inst.key.kind == target.kind && inst.key.arg == target.arg)
+                    .then_some((cid, is_prev))
+            });
+
+        if let Some((cid, is_prev)) = existing_match {
+            if !effective_preview {
+                self.blur_all_list_filters(None);
+                self.active_locus = l_idx;
+                let promoted = if is_prev && side.is_none() {
+                    let locus = &mut self.loci[l_idx];
+                    locus.focus_region = FocusRegion::Main;
+                    locus.main.promote_preview().is_some()
+                } else {
+                    false
+                };
+                if promoted {
+                    self.touch_active_locus_mru();
+                    self.record_current_nav(NavEventKind::PromotedPreview);
+                } else {
+                    self.focus_panel(cid);
+                }
+            } else if !is_prev && side.is_none() {
+                // Re-activate preview mode on an already-linked adjacent child.
+                let locus = &mut self.loci[l_idx];
+                locus.main.focused_index = parent_p_idx;
+                locus.main.preview_active = true;
+            }
+            return;
+        }
+
+        if !effective_preview {
+            self.blur_all_list_filters(None);
+        }
+
+        let child_id = self.spawn_panel(PanelKey::new(target.kind, target.arg));
+        let replaced = match side {
+            None => {
+                let replaced = self.loci[l_idx]
+                    .main
+                    .open_child(parent_id, child_id, effective_preview);
+                if !effective_preview {
+                    self.loci[l_idx].focus_region = FocusRegion::Main;
+                    self.active_locus = l_idx;
+                    self.touch_active_locus_mru();
+                }
+                replaced
+            }
+            Some(s_idx) => {
+                self.loci[l_idx].sidebar_open = true;
+                self.loci[l_idx].active_sidebar = s_idx;
+                self.loci[l_idx].focus_region = FocusRegion::Sidebar;
+                self.active_locus = l_idx;
+                self.touch_active_locus_mru();
+                self.loci[l_idx].sidebar[s_idx].open_child(parent_id, child_id, false)
+            }
+        };
+
+        for dead in replaced {
+            self.panels.remove(&dead);
+        }
+
+        if effective_preview {
+            let locus_id = self.loci[l_idx].id;
+            let main_hid = self.loci[l_idx].main.id;
+            if let Some(inst) = self.panels.get(&child_id) {
+                let key = inst.key.clone();
+                let title = inst.title(&self.store, &self.effects);
+                self.history.record(
+                    NavEventKind::PreviewedPanel,
+                    locus_id,
+                    l_idx,
+                    main_hid,
+                    child_id,
+                    key,
+                    title,
+                );
+            }
+        } else {
+            self.record_current_nav(NavEventKind::OpenedPanel);
+        }
+    }
+
+    pub fn close_panel(&mut self, panel_id: PanelId) {
+        let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
+            return;
+        };
+
+        self.blur_all_list_filters(None);
+        let locus_id = self.loci[l_idx].id;
+        match side {
+            Some(s_idx) => {
+                let Some((detached, survives)) =
+                    self.loci[l_idx].sidebar[s_idx].close_panel(panel_id)
+                else {
+                    return;
+                };
+                for id in detached {
+                    self.panels.remove(&id);
+                }
+                if !survives {
+                    let hid = self.loci[l_idx].sidebar[s_idx].id;
+                    self.loci[l_idx].remove_sidebar_hierarchy(hid);
+                }
+            }
+            None => {
+                let Some((detached, _survives)) = self.loci[l_idx].main.close_panel(panel_id)
+                else {
+                    return;
+                };
+                for id in detached {
+                    self.panels.remove(&id);
+                }
+            }
+        }
+        self.cleanup_locus_after_detach(locus_id);
+        self.record_current_nav(NavEventKind::ClosedPanel);
+    }
+
+    pub fn close_focused_panel(&mut self) {
+        if let Some(pid) = self.focused_panel_id() {
+            self.close_panel(pid);
+        }
+    }
+}

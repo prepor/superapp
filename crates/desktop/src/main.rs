@@ -1,8 +1,9 @@
-//! Superapp v2 Desktop Prototype (GPUI).
+//! Superapp v2 Desktop Shell (GPUI).
 //!
 //! - Borderless non-native fullscreen over the active display's visible frame
-//! - Custom monochrome Dock/Cmd+Tab application icon
-//! - `--headless` mode running deterministic E2E verification without a window
+//! - Custom monochrome Spatial Cascade Dock/Cmd+Tab application icon
+//! - `--headless` deterministic E2E verification suite (no window required)
+//! - `--bench-overview`, `--bench-sidebar`, and `SUPERAPP_PERF=1` frame-budget profiling
 
 mod list_widget;
 mod macos;

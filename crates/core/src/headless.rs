@@ -4,11 +4,23 @@
 //! isolated `Effect` outputs, reusable `ListView` filtering/marks/deselect,
 //! live Sidebar in-place child navigation, manual horizontal scrolling,
 //! zoom-out Overview drag-and-drop, local undo, and navigational history — all
-//! completely without a GUI window.
+//! completely without a GUI window and without panicking on assertion failures.
+
+use std::collections::HashSet;
 
 use crate::effects::{Clock, Effect, FakeClock};
+use crate::locus::LocusId;
+use crate::panel::PanelKey;
 use crate::spring::Spring;
 use crate::state::{DropDestination, ShellState};
+
+macro_rules! check {
+    ($cond:expr, $($arg:tt)+) => {
+        if !$cond {
+            return Err(format!($($arg)+));
+        }
+    };
+}
 
 pub struct HeadlessSession {
     pub state: ShellState,
@@ -29,7 +41,64 @@ impl HeadlessSession {
         }
     }
 
+    /// Checks structural shell invariants: zero leaked/orphaned panels, zero duplicate
+    /// panel IDs across chains, non-empty Loci, and exact `locus_mru` consistency.
+    pub fn assert_shell_invariants(&self) -> Result<(), String> {
+        check!(!self.state.loci.is_empty(), "ShellState has zero Loci");
+        check!(
+            self.state.active_locus < self.state.loci.len(),
+            "active_locus {} out of bounds (len={})",
+            self.state.active_locus,
+            self.state.loci.len()
+        );
+        check!(
+            self.state.locus_mru.len() == self.state.loci.len(),
+            "locus_mru len {} != loci len {}",
+            self.state.locus_mru.len(),
+            self.state.loci.len()
+        );
+        let active_id = self.state.current_locus().id;
+        check!(
+            self.state.locus_mru.first().copied() == Some(active_id),
+            "locus_mru[0] {:?} != active locus {:?}",
+            self.state.locus_mru.first(),
+            active_id
+        );
+
+        let mut attached = HashSet::new();
+        for locus in &self.state.loci {
+            check!(
+                !locus.is_completely_empty(),
+                "Locus {:?} is completely empty",
+                locus.id
+            );
+            for (_, h) in locus.all_hierarchies() {
+                for &pid in &h.panels {
+                    check!(
+                        self.state.panels.contains_key(&pid),
+                        "Dangling panel {:?} in hierarchy {:?}",
+                        pid,
+                        h.id
+                    );
+                    check!(
+                        attached.insert(pid),
+                        "Duplicate panel {:?} attached in multiple hierarchies",
+                        pid
+                    );
+                }
+            }
+        }
+        check!(
+            attached.len() == self.state.panels.len(),
+            "Leaked panels detected: {} in HashMap vs {} attached",
+            self.state.panels.len(),
+            attached.len()
+        );
+        Ok(())
+    }
+
     pub fn assert_layout_invariants(&self) -> Result<(), String> {
+        self.assert_shell_invariants()?;
         let layout = self.state.compute_layout(self.viewport_width, false);
         let sidebar_open = self.state.current_locus().sidebar_open;
         if sidebar_open {
@@ -41,7 +110,6 @@ impl HeadlessSession {
                 ));
             }
         }
-        // Zero overlapping panels in main stage
         for win in layout.placements.windows(2) {
             if win[0].x + win[0].width > win[1].x + 0.01 {
                 return Err(format!(
@@ -62,8 +130,12 @@ impl HeadlessSession {
             return Ok(());
         }
         let f_idx = self.state.main_hierarchy().focused_index;
-        let p = &layout.placements[f_idx];
-        if p.x < layout.camera_x - 0.5 || p.x + p.width > layout.camera_x + layout.stage_width + 0.5 {
+        let p = layout
+            .placements
+            .get(f_idx)
+            .ok_or_else(|| format!("Focused index {} out of bounds", f_idx))?;
+        if p.x < layout.camera_x - 0.5 || p.x + p.width > layout.camera_x + layout.stage_width + 0.5
+        {
             return Err(format!(
                 "Focused panel {} [{}, {}] outside viewport [{}, {}]",
                 f_idx,
@@ -74,7 +146,10 @@ impl HeadlessSession {
             ));
         }
         if let Some(prev_idx) = self.state.main_hierarchy().preview_index() {
-            let pr = &layout.placements[prev_idx];
+            let pr = layout
+                .placements
+                .get(prev_idx)
+                .ok_or_else(|| format!("Preview index {} out of bounds", prev_idx))?;
             if pr.x < layout.camera_x - 0.5
                 || pr.x + pr.width > layout.camera_x + layout.stage_width + 0.5
             {
@@ -114,56 +189,60 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         h.assert_layout_invariants()?;
         h.assert_focus_and_preview_visible()?;
 
-        // Starting from 0 marks: Shift+Down selects 2, Shift+Up shrinks back cleanly to 0 marks!
-        h.state.move_focused_selection(1, true);
-        let inbox_id = h.state.focused_panel_id().unwrap();
-        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 2);
-        h.state.move_focused_selection(-1, true);
-        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 0);
+        let inbox_id = h.state.focused_panel_id().ok_or("Missing focused inbox")?;
+        let marks_of = |s: &ShellState| -> Result<usize, String> {
+            Ok(s.panels
+                .get(&inbox_id)
+                .and_then(|p| p.list_state())
+                .ok_or("Missing inbox list state")?
+                .marked_count())
+        };
 
-        // Mark row 0 with Space, extend down with Shift+Down, reverse with Shift+Up to deselect row 1!
+        h.state.move_focused_selection(1, true);
+        check!(marks_of(&h.state)? == 2, "Expected 2 marks after Shift+Down");
+        h.state.move_focused_selection(-1, true);
+        check!(marks_of(&h.state)? == 0, "Expected 0 marks after Shift+Up to anchor");
+
         h.state.trigger_space_action();
         h.state.move_focused_selection(1, true);
         h.state.move_focused_selection(-1, true);
-        // Toggle row 0 off with Space -> 0 marks left!
         h.state.trigger_space_action();
-        let marks = h.state.panels[&inbox_id].list_state().unwrap().marked_count();
-        if marks != 0 {
-            return Err(format!("Expected 0 marks after keyboard deselect, got {}", marks));
-        }
-
-        // Plain clicking another row clears prior marks and moves cursor cleanly (only 1 cursor row!)
-        h.state.trigger_space_action();
-        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 1);
-        h.state.click_listview_row(inbox_id, "thr-102", false, false, false);
-        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 0);
-        assert_eq!(
-            h.state.panels[&inbox_id]
-                .list_state()
-                .unwrap()
-                .cursor_key
-                .as_deref(),
-            Some("thr-102")
+        check!(
+            marks_of(&h.state)? == 0,
+            "Expected 0 marks after keyboard deselect"
         );
-        h.state.click_listview_row(inbox_id, "thr-101", false, false, false);
 
-        // Cmd+A marks all, second Cmd+A deselects all
-        h.state.toggle_mark_all_in_focused_list();
-        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 5);
-        h.state.toggle_mark_all_in_focused_list();
-        assert_eq!(h.state.panels[&inbox_id].list_state().unwrap().marked_count(), 0);
+        h.state.trigger_space_action();
+        check!(marks_of(&h.state)? == 1, "Expected 1 mark after Space");
+        h.state
+            .click_listview_row(inbox_id, "thr-102", false, false, false);
+        check!(marks_of(&h.state)? == 0, "Plain click must clear marks");
+        let cur_key = h
+            .state
+            .panels
+            .get(&inbox_id)
+            .and_then(|p| p.list_state())
+            .and_then(|ls| ls.cursor_key.as_deref());
+        check!(cur_key == Some("thr-102"), "Expected cursor on thr-102");
+        h.state
+            .click_listview_row(inbox_id, "thr-101", false, false, false);
 
-        // Mark 2 items, batch archive -> verify isolated Effect::ArchiveThreads emitted
+        h.state.toggle_mark_all_in_focused_list();
+        check!(marks_of(&h.state)? == 5, "Expected 5 marks after Cmd+A");
+        h.state.toggle_mark_all_in_focused_list();
+        check!(marks_of(&h.state)? == 0, "Expected 0 marks after second Cmd+A");
+
         h.state.trigger_space_action();
         h.state.move_focused_selection(1, true);
         h.state.run_panel_action(inbox_id, "inbox.batch_archive");
         let pending = h.state.effects.drain_pending();
-        if !pending
-            .iter()
-            .any(|e| matches!(e, Effect::ArchiveThreads { thread_ids } if thread_ids.len() == 2))
-        {
-            return Err("Expected isolated ArchiveThreads(2) effect".into());
-        }
+        check!(
+            pending
+                .iter()
+                .any(|e| matches!(e, Effect::ArchiveThreads { thread_ids } if thread_ids.len() == 2)),
+            "Expected isolated ArchiveThreads(2) effect"
+        );
+        h.assert_shell_invariants()?;
         report.push("PASS listview_multiselect_deselect_and_isolated_effects".into());
     }
 
@@ -175,245 +254,377 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         h.assert_layout_invariants()?;
         h.assert_focus_and_preview_visible()?;
 
-        // Focus sidebar: initial sidebar chain is Contacts -> Elena (focused on Elena, so left_parent = Contacts!)
         h.state.focus_sidebar();
         let info = h.state.sidebar_view_info().ok_or("Sidebar info missing")?;
-        if info.left_parent.is_none() || info.tabs.len() < 2 {
-            return Err("Sidebar missing left parent indicator or hierarchy tabs".into());
-        }
+        check!(
+            info.left_parent.is_some() && info.tabs.len() >= 2,
+            "Sidebar missing left parent indicator or hierarchy tabs"
+        );
 
-        // Step left to Contacts -> now right_child = Elena!
         h.state.focus_left();
         let info2 = h.state.sidebar_view_info().ok_or("Sidebar info2 missing")?;
-        if info2.left_parent.is_some() || info2.right_child.is_none() {
-            return Err("Sidebar failed to step left and show right child indicator".into());
-        }
+        check!(
+            info2.left_parent.is_none() && info2.right_child.is_some(),
+            "Sidebar failed to step left and show right child indicator"
+        );
 
-        // Open a child directly from Contacts inside the sidebar -> opens IN-PLACE in sidebar!
-        h.state.move_focused_selection(1, false); // Marcus Chen
+        h.state.move_focused_selection(1, false);
         h.state.trigger_primary_open();
         let info3 = h.state.sidebar_view_info().ok_or("Sidebar info3 missing")?;
-        if !h.state.is_focus_in_sidebar() || info3.depth_index != 1 {
-            return Err("Opening child from sidebar did not stay in-place inside sidebar".into());
-        }
+        check!(
+            h.state.is_focus_in_sidebar() && info3.depth_index == 1,
+            "Opening child from sidebar did not stay in-place inside sidebar"
+        );
 
-        // Cycle to second sidebar hierarchy (Draft)
         h.state.cycle_sidebar_hierarchy(1);
         let info4 = h.state.sidebar_view_info().ok_or("Sidebar info4 missing")?;
-        if info4.tabs.iter().position(|t| t.is_active) != Some(1) {
-            return Err("Failed to switch sidebar hierarchy".into());
-        }
+        check!(
+            info4.tabs.iter().position(|t| t.is_active) == Some(1),
+            "Failed to switch sidebar hierarchy"
+        );
+        h.assert_shell_invariants()?;
         report.push("PASS sidebar_inplace_children_indicators_and_switching".into());
     }
 
     // 3. Horizontal scrolling works freely in Main area without snapping back
     {
         let mut h = HeadlessSession::new(1200.0);
-        // Locus 2 (notes & spec) has 3 panels (4u + 7u + 4u = 15u > 12u) -> scrollable!
         h.state.switch_locus_index(1);
         h.state.ensure_focus_visible(h.viewport_width);
         let before = h.state.current_locus().camera_x;
         let scrolled = h.state.scroll_stage_by(-180.0, h.viewport_width);
         let after_render = h.state.compute_layout(h.viewport_width, false).camera_x;
-        if (scrolled - after_render).abs() > 0.5 || (before - after_render).abs() < 10.0 {
-            return Err(format!(
-                "Horizontal scroll snapped back: before={}, scrolled={}, after_render={}",
-                before, scrolled, after_render
-            ));
-        }
+        check!(
+            (scrolled - after_render).abs() <= 0.5 && (before - after_render).abs() >= 10.0,
+            "Horizontal scroll snapped back: before={}, scrolled={}, after_render={}",
+            before,
+            scrolled,
+            after_render
+        );
+        h.assert_shell_invariants()?;
         report.push("PASS main_stage_manual_horizontal_scroll".into());
     }
 
-    // 4. Smooth zoom-out Overview spring + DnD subtree relocation + isolated clipboard Context
+    // 4. Smooth zoom-out Overview spring + DnD subtree relocation + invalid-drop safety + Context
     {
         let mut h = HeadlessSession::new(1440.0);
         h.state.toggle_overview();
         let frames = h.step_overview_spring_to_settle();
-        if frames == 0 || (h.overview_spring.value - 1.0).abs() > 0.01 {
-            return Err("Overview zoom-out spring failed to animate cleanly".into());
-        }
+        check!(
+            frames > 0 && (h.overview_spring.value - 1.0).abs() <= 0.01,
+            "Overview zoom-out spring failed to animate cleanly"
+        );
 
-        // Drag Note Manifesto (+ Backlinks child) from Locus 2 into Locus 1 Sidebar!
         let target_locus = h.state.loci[0].id;
-        let manifesto_id = h.state.loci[1].main.panels[1];
-        assert!(h
+        let manifesto_id = *h
             .state
-            .relocate_panel(manifesto_id, DropDestination::LocusSidebar(target_locus)));
-        assert!(h.state.loci[0]
-            .sidebar
-            .iter()
-            .any(|sh| sh.panels.len() == 2 && sh.panels[0] == manifesto_id));
+            .loci
+            .get(1)
+            .and_then(|l| l.main.panels.get(1))
+            .ok_or("Missing manifesto panel")?;
+        check!(
+            h.state
+                .relocate_panel(manifesto_id, DropDestination::LocusSidebar(target_locus)),
+            "Failed to relocate Manifesto into Locus 1 Sidebar"
+        );
+        check!(
+            h.state.loci[0]
+                .sidebar
+                .iter()
+                .any(|sh| sh.panels.len() == 2 && sh.panels[0] == manifesto_id),
+            "Relocated subtree did not carry Backlinks child"
+        );
 
-        // Moving the root/parent panel of a Locus (even with an EMPTY sidebar!) from Main to
-        // its own Sidebar MUST NOT close the Locus or lose the moved panels!
+        // Invalid destination must fail cleanly with zero panel leaks
+        check!(
+            !h.state
+                .relocate_panel(manifesto_id, DropDestination::LocusSidebar(LocusId(99_999))),
+            "Invalid locus relocation should return false"
+        );
+        h.assert_shell_invariants()?;
+
+        // Moving root panel of a Locus with an empty Sidebar from Main -> Sidebar keeps Locus open
         let loci_before = h.state.loci.len();
-        h.state.launch_into_new_locus(crate::PanelKey::new("notes.index", "all"));
-        assert_eq!(h.state.loci.len(), loci_before + 1);
+        h.state
+            .launch_into_new_locus(PanelKey::new("notes.index", "all"));
+        check!(
+            h.state.loci.len() == loci_before + 1,
+            "Expected new Locus count {}",
+            loci_before + 1
+        );
         let fresh_idx = h.state.active_locus;
         let fresh_id = h.state.loci[fresh_idx].id;
-        let fresh_root = h.state.loci[fresh_idx].main.panels[0];
-        assert!(h.state.loci[fresh_idx].sidebar.is_empty());
-
-        // Move parent panel from Main -> same Locus's Sidebar
-        assert!(h.state.move_panel_to_current_sidebar(fresh_root));
-        assert_eq!(
-            h.state.loci.len(),
-            loci_before + 1,
-            "Moving parent panel from main to sidebar must NOT close the locus"
+        let fresh_root = h.state.loci[fresh_idx]
+            .main
+            .root()
+            .ok_or("Fresh locus missing root")?;
+        check!(
+            h.state.loci[fresh_idx].sidebar.is_empty(),
+            "Fresh locus should start with empty sidebar"
         );
-        assert_eq!(h.state.loci[fresh_idx].id, fresh_id);
-        assert!(h.state.loci[fresh_idx].main.is_empty());
-        assert_eq!(h.state.loci[fresh_idx].sidebar.len(), 1);
-        assert_eq!(h.state.loci[fresh_idx].sidebar[0].panels, vec![fresh_root]);
-        assert!(h.state.loci[fresh_idx].sidebar_open);
-        assert!(h.state.is_focus_in_sidebar());
+
+        check!(
+            h.state.move_panel_to_current_sidebar(fresh_root),
+            "Failed to move fresh root to sidebar"
+        );
+        check!(
+            h.state.loci.len() == loci_before + 1,
+            "Moving parent panel from main to sidebar must NOT close locus"
+        );
+        check!(h.state.loci[fresh_idx].id == fresh_id, "Locus ID changed");
+        check!(h.state.loci[fresh_idx].main.is_empty(), "Main should be empty");
+        check!(
+            h.state.loci[fresh_idx].sidebar.len() == 1
+                && h.state.loci[fresh_idx].sidebar[0].panels == vec![fresh_root],
+            "Sidebar should contain moved root"
+        );
+        check!(
+            h.state.loci[fresh_idx].sidebar_open && h.state.is_focus_in_sidebar(),
+            "Sidebar must auto-open and focus when Main empties"
+        );
         h.assert_layout_invariants()?;
 
         // Moving it back to Main restores Main cleanly without pushing an empty sidebar hierarchy
-        assert!(h.state.move_panel_to_current_main(fresh_root));
-        assert_eq!(h.state.loci[fresh_idx].main.panels, vec![fresh_root]);
-        assert!(h.state.loci[fresh_idx].sidebar.is_empty());
-        assert!(!h.state.is_focus_in_sidebar());
+        check!(
+            h.state.move_panel_to_current_main(fresh_root),
+            "Failed to move panel back to Main"
+        );
+        check!(
+            h.state.loci[fresh_idx].main.panels == vec![fresh_root]
+                && h.state.loci[fresh_idx].sidebar.is_empty()
+                && !h.state.is_focus_in_sidebar(),
+            "Moving back to Main left unexpected sidebar state"
+        );
 
-        // Dropping root onto its own Main lane is a safe no-op (never closes locus)
-        assert!(h.state.relocate_panel(fresh_root, DropDestination::LocusMain(fresh_id)));
-        assert_eq!(h.state.loci.len(), loci_before + 1);
-        assert_eq!(h.state.loci[fresh_idx].main.panels, vec![fresh_root]);
+        // Dropping root onto its own Main lane is a safe no-op
+        check!(
+            h.state
+                .relocate_panel(fresh_root, DropDestination::LocusMain(fresh_id)),
+            "Identity Main drop should succeed as no-op"
+        );
+        check!(
+            h.state.loci.len() == loci_before + 1
+                && h.state.loci[fresh_idx].main.panels == vec![fresh_root],
+            "Identity drop mutated Locus unexpectedly"
+        );
 
-        // Copy Panel Context emits isolated CopyToClipboard effect
         h.state.copy_focused_context_effect();
         let effs = h.state.effects.drain_pending();
-        if !effs
-            .iter()
-            .any(|e| matches!(e, Effect::CopyToClipboard { text, .. } if text.contains("SQL Queries")))
-        {
-            return Err("Panel Context copy effect not emitted".into());
-        }
-        if h.clock.now_ms() == 0 {
-            return Err("Virtual clock did not advance during spring test".into());
-        }
+        check!(
+            effs.iter()
+                .any(|e| matches!(e, Effect::CopyToClipboard { text, .. } if text.contains("SQL Queries"))),
+            "Panel Context copy effect not emitted"
+        );
+        check!(
+            h.clock.now_ms() > 0,
+            "Virtual clock did not advance during spring test"
+        );
+        h.assert_shell_invariants()?;
         report.push("PASS zoom_overview_spring_dnd_and_context_effect".into());
     }
 
-    // 5. Dedicated Effects system panel, actionable global error alerts, and clean single-row footer
+    // 5. Dedicated Effects system panel, actionable global error alerts, and Ctrl+Tab MRU switcher
     {
         let mut h = HeadlessSession::new(1440.0);
-        // Clean boot has zero text-toast clutter or global errors
-        let snap0 = h.state.footer_snapshot();
-        if !snap0.global_alerts.is_empty() {
-            return Err("Expected zero global alerts on clean boot".into());
-        }
-        // Closed sidebar holds live hierarchies (driving the right-edge sidebar visual cue)
-        if h.state.current_locus().sidebar_open || h.state.current_locus().sidebar.is_empty() {
-            return Err("Expected Locus 1 to boot with closed non-empty sidebar".into());
-        }
+        check!(
+            h.state.footer_snapshot().global_alerts.is_empty(),
+            "Expected zero global alerts on clean boot"
+        );
+        check!(
+            !h.state.current_locus().sidebar_open && !h.state.current_locus().sidebar.is_empty(),
+            "Expected Locus 1 to boot with closed non-empty sidebar"
+        );
 
-        // Emit a normal effect -> recorded in Effects panel, NEVER spams footer alerts
         h.state.copy_focused_context_effect();
-        if !h.state.footer_snapshot().global_alerts.is_empty() {
-            return Err("Informational effect should not create a global footer alert".into());
-        }
-        if h.state.effects.records().len() != 1 {
-            return Err("Expected 1 structured EffectRecord after copy".into());
-        }
+        check!(
+            h.state.footer_snapshot().global_alerts.is_empty(),
+            "Informational effect should not create a global footer alert"
+        );
+        check!(
+            h.state.effects.records().len() == 1,
+            "Expected 1 structured EffectRecord after copy"
+        );
 
-        // Simulate global sync error -> raises actionable alert in footer
         let failed_id = h.state.simulate_sync_error();
         let snap_err = h.state.footer_snapshot();
-        if snap_err.global_alerts.len() != 1 {
-            return Err("Expected 1 actionable global error alert in footer".into());
-        }
+        check!(
+            snap_err.global_alerts.len() == 1,
+            "Expected 1 actionable global error alert in footer"
+        );
         let alert_id = snap_err.global_alerts[0].id;
 
-        // Triggering the footer alert opens Effects panel directly to the failed EffectDetail
         h.state.trigger_global_alert(alert_id);
-        let detail_pid = h.state.focused_panel_id().ok_or("No focused panel after alert trigger")?;
-        let detail_view = h.state.panel_view(detail_pid).ok_or("Missing EffectDetail view")?;
-        if detail_view.key.kind != "system.effect_detail"
-            || detail_view.key.arg != failed_id.to_string()
-        {
-            return Err(format!("Expected system.effect_detail:{}, got {:?}", failed_id, detail_view.key));
-        }
+        let detail_pid = h
+            .state
+            .focused_panel_id()
+            .ok_or("No focused panel after alert trigger")?;
+        let detail_view = h
+            .state
+            .panel_view(detail_pid)
+            .ok_or("Missing EffectDetail view")?;
+        check!(
+            detail_view.key.kind == "system.effect_detail"
+                && detail_view.key.arg == failed_id.to_string(),
+            "Expected system.effect_detail:{}, got {:?}",
+            failed_id,
+            detail_view.key
+        );
 
-        // Retrying the failed effect marks it Applied and clears failed count + alerts
         h.state.run_panel_action(detail_pid, "effect.retry");
-        if h.state.effects.failed_count() != 0 || !h.state.footer_snapshot().global_alerts.is_empty()
-        {
-            return Err("Retry did not clear failed effect or global error alert".into());
-        }
-        // Verify Ctrl+Tab MRU Locus switcher semantics (exact macOS Cmd+Tab behavior)
+        check!(
+            h.state.effects.failed_count() == 0
+                && h.state.footer_snapshot().global_alerts.is_empty(),
+            "Retry did not clear failed effect or global error alert"
+        );
+
         {
             let mut h2 = HeadlessSession::new(1440.0);
             let l1 = h2.state.loci[0].id;
             let l2 = h2.state.loci[1].id;
             let l3 = h2.state.loci[2].id;
-            // Visit Locus 3 so MRU becomes [L3, L1, L2]
             h2.state.switch_locus_index(2);
-            assert_eq!(h2.state.locus_mru, vec![l3, l1, l2]);
-            // First Ctrl+Tab highlights L1 (most recent) WITHOUT switching yet!
+            check!(
+                h2.state.locus_mru == vec![l3, l1, l2],
+                "Unexpected MRU after switching to L3"
+            );
             h2.state.step_locus_switcher(false);
-            assert_eq!(h2.state.current_locus().id, l3);
-            assert_eq!(h2.state.locus_switcher.as_ref().unwrap().selected, 1);
-            // Release Ctrl -> commits switch to L1, MRU becomes [L1, L3, L2]
-            assert!(h2.state.commit_locus_switcher());
-            assert_eq!(h2.state.current_locus().id, l1);
-            assert_eq!(h2.state.locus_mru, vec![l1, l3, l2]);
-            // Quick Ctrl+Tab -> Ctrl+Tab cycles to L2; Shift+Tab steps back to L3; Esc cancels!
+            check!(
+                h2.state.current_locus().id == l3
+                    && h2.state.locus_switcher.as_ref().map(|s| s.selected) == Some(1),
+                "First Ctrl+Tab should highlight L1 without switching yet"
+            );
+            check!(
+                h2.state.commit_locus_switcher()
+                    && h2.state.current_locus().id == l1
+                    && h2.state.locus_mru == vec![l1, l3, l2],
+                "Commit switcher did not switch to L1"
+            );
             h2.state.step_locus_switcher(false);
             h2.state.step_locus_switcher(false);
-            assert_eq!(h2.state.locus_switcher.as_ref().unwrap().selected, 2);
+            check!(
+                h2.state.locus_switcher.as_ref().map(|s| s.selected) == Some(2),
+                "Second step should highlight L2"
+            );
             h2.state.step_locus_switcher(true);
-            assert_eq!(h2.state.locus_switcher.as_ref().unwrap().selected, 1);
-            assert!(h2.state.cancel_locus_switcher());
-            assert_eq!(h2.state.current_locus().id, l1);
-            // Locus main titles are populated for Overview overlays
-            assert_eq!(h2.state.locus_main_title(0), "inbox");
-            assert_eq!(h2.state.locus_main_title(1), "notes");
+            check!(
+                h2.state.locus_switcher.as_ref().map(|s| s.selected) == Some(1),
+                "Reverse step should highlight L3"
+            );
+            check!(
+                h2.state.cancel_locus_switcher() && h2.state.current_locus().id == l1,
+                "Cancel switcher should keep L1 active"
+            );
+            check!(
+                h2.state.locus_main_title(0) == "inbox" && h2.state.locus_main_title(1) == "notes",
+                "Unexpected locus main titles"
+            );
+            h2.assert_shell_invariants()?;
         }
 
+        h.assert_shell_invariants()?;
         report.push("PASS effects_system_panel_and_actionable_global_alerts".into());
     }
 
-    // 7. Directional Mail archive auto-advance (both downward & upward, from Inbox & Preview Thread!)
+    // 6. Directional Mail archive auto-advance (both downward & upward, from Inbox & Preview Thread)
     {
         let mut h = HeadlessSession::new(1440.0);
         let inbox_id = h.state.focused_panel_id().ok_or("Missing inbox")?;
-        // Initial threads order: thr-101, thr-102, thr-103, thr-104, ...
-        // Move DOWN to thr-102 -> Preview opens thr-102, last_move_dir = +1
         h.state.move_focused_selection(1, false);
-        let prev1 = h.state.preview_panel_id().ok_or("Expected preview on thr-102")?;
-        if h.state.panels[&prev1].key.arg != "thr-102" {
-            return Err("Expected preview to be thr-102".into());
-        }
-        // Archive from Preview (`Shift+E` -> `thread.archive`) -> advances DOWN to thr-103!
+        let prev1 = h
+            .state
+            .preview_panel_id()
+            .ok_or("Expected preview on thr-102")?;
+        check!(
+            h.state.panels.get(&prev1).map(|p| p.key.arg.as_str()) == Some("thr-102"),
+            "Expected preview to be thr-102"
+        );
         h.state.run_panel_action(prev1, "thread.archive");
-        let prev2 = h.state.preview_panel_id().ok_or("Expected preview after downward archive")?;
-        if h.state.panels[&prev2].key.arg != "thr-103" {
-            return Err(format!(
-                "Expected downward archive to advance preview to thr-103, got {}",
-                h.state.panels[&prev2].key.arg
-            ));
-        }
+        let prev2 = h
+            .state
+            .preview_panel_id()
+            .ok_or("Expected preview after downward archive")?;
+        check!(
+            h.state.panels.get(&prev2).map(|p| p.key.arg.as_str()) == Some("thr-103"),
+            "Expected downward archive to advance preview to thr-103"
+        );
 
-        // Move DOWN to thr-104, then move UP back to thr-103 -> last_move_dir = -1!
         h.state.move_focused_selection(1, false);
         h.state.move_focused_selection(-1, false);
-        // Archive from Inbox (`e` -> `inbox.batch_archive`) -> advances UP to thr-101!
         h.state.run_panel_action(inbox_id, "inbox.batch_archive");
-        let prev3 = h.state.preview_panel_id().ok_or("Expected preview after upward archive")?;
-        if h.state.panels[&prev3].key.arg != "thr-101" {
-            return Err(format!(
-                "Expected upward archive to advance preview to thr-101, got {}",
-                h.state.panels[&prev3].key.arg
-            ));
-        }
+        let prev3 = h
+            .state
+            .preview_panel_id()
+            .ok_or("Expected preview after upward archive")?;
+        check!(
+            h.state.panels.get(&prev3).map(|p| p.key.arg.as_str()) == Some("thr-101"),
+            "Expected upward archive to advance preview to thr-101"
+        );
 
-        // Verify macOS menu bar context helper reports root app + focused panel name cleanly
         let (root_app, focused_name) = h.state.active_menu_bar_context();
-        if root_app != "Mail" || focused_name != "inbox" {
-            return Err(format!("Unexpected menu bar context: ({}, {})", root_app, focused_name));
-        }
+        check!(
+            root_app == "Mail" && focused_name == "inbox",
+            "Unexpected menu bar context: ({}, {})",
+            root_app,
+            focused_name
+        );
+        h.assert_shell_invariants()?;
         report.push("PASS directional_mail_archive_and_menu_bar_context".into());
+    }
+
+    // 7. Filter blur lifecycle, Preview survival across filter/marks, and NavHistory Back/Forward
+    {
+        let mut h = HeadlessSession::new(1440.0);
+        let inbox_id = h.state.focused_panel_id().ok_or("Missing inbox")?;
+        check!(h.state.preview_panel_id().is_some(), "Expected initial preview");
+
+        // Focusing filter or toggling a mark on Inbox preserves Preview
+        check!(h.state.focus_list_filter(inbox_id), "focus_list_filter failed");
+        check!(
+            h.state.preview_panel_id().is_some() && h.state.footer_snapshot().has_preview,
+            "Preview disappeared when focusing Inbox filter"
+        );
+        h.state.toggle_listview_mark_key(inbox_id, "thr-101");
+        check!(
+            !h.state.is_focused_filter_active() && h.state.preview_panel_id().is_some(),
+            "Mark toggle must blur filter and preserve Preview"
+        );
+
+        // Moving to Sidebar blurs filter cleanly
+        check!(h.state.focus_list_filter(inbox_id), "focus_list_filter failed");
+        h.state.set_sidebar_open(true);
+        h.state.focus_sidebar();
+        check!(
+            !h.state
+                .panels
+                .get(&inbox_id)
+                .is_some_and(|p| p.is_filter_focused()),
+            "Main filter remained focused after switching to Sidebar"
+        );
+
+        // NavHistory Back/Forward preserves trail even after panel relocation
+        h.state.switch_locus_index(1);
+        let note_pid = h.state.focused_panel_id().ok_or("Missing note")?;
+        let l1_id = h.state.loci[0].id;
+        check!(
+            h.state
+                .relocate_panel(note_pid, DropDestination::LocusSidebar(l1_id)),
+            "Relocate note failed"
+        );
+        h.state.switch_locus_index(2);
+        let cur_before = h.state.history.cursor();
+        h.state.nav_back();
+        check!(
+            h.state.history.can_forward() && h.state.history.cursor() + 1 == cur_before,
+            "nav_back corrupted forward history after relocation"
+        );
+        h.state.nav_forward();
+        check!(
+            h.state.history.cursor() == cur_before,
+            "nav_forward failed to restore cursor"
+        );
+
+        h.assert_shell_invariants()?;
+        report.push("PASS filter_lifecycle_preview_survival_and_nav_history".into());
     }
 
     Ok(report)

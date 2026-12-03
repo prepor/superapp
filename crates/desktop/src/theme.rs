@@ -40,10 +40,15 @@ pub struct Theme {
     pub ink_muted: Hsla,
     pub ink_inverse: Hsla,
 
-    // Monochrome selection & keycaps
+    // Monochrome selection, keycaps & Overview surfaces
     pub text_selection_bg: Hsla,
     pub keycap_bg: Hsla,
     pub keycap_border: Hsla,
+    pub drop_highlight_bg: Hsla,
+    pub drop_zone_bg: Hsla,
+    pub drop_zone_hover_bg: Hsla,
+    pub frosted_surface_bg: Hsla,
+    pub switcher_border_subtle: Hsla,
 
     // Surgical accents ONLY
     pub alert: Hsla,
@@ -85,6 +90,11 @@ impl Theme {
             text_selection_bg: rgba(0x11111124).into(),
             keycap_bg: rgb(0xededed).into(),
             keycap_border: rgb(0xd8d8d8).into(),
+            drop_highlight_bg: rgb(0xe7e7e7).into(),
+            drop_zone_bg: rgba(0xebebebd4).into(),
+            drop_zone_hover_bg: rgb(0xe2e2e2).into(),
+            frosted_surface_bg: rgba(0xfffffff0).into(),
+            switcher_border_subtle: rgba(0x11111126).into(),
 
             alert: rgb(0xd9381e).into(),
             alert_soft: rgba(0xd9381e14).into(),

@@ -649,14 +649,16 @@ fragment float4 monochrome_sprite_fragment(
     MonochromeSpriteFragmentInput input [[stage_in]],
     constant MonochromeSprite *sprites [[buffer(SpriteInputIndex_Sprites)]],
     texture2d<float> atlas_texture [[texture(SpriteInputIndex_AtlasTexture)]]) {
+  // Compute quad-group derivatives in uniform control flow BEFORE any clip early-return.
+  float2 dx = dfdx(input.tile_position);
+  float2 dy = dfdy(input.tile_position);
+
   if (any(input.clip_distance < float4(0.0))) {
     return float4(0.0);
   }
 
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
-  float2 dx = dfdx(input.tile_position);
-  float2 dy = dfdy(input.tile_position);
   float2 tex_size = float2((float)atlas_texture.get_width(),
                            (float)atlas_texture.get_height());
   float foot = max(length(dx * tex_size), length(dy * tex_size));

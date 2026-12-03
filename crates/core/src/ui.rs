@@ -91,11 +91,11 @@ pub struct FeedEntry {
     pub emphasized: bool,
 }
 
-/// The 6 minimal, composable bricks of the Superapp v2 Universal UI Language.
+/// Semantic, composable bricks of the Superapp v2 Universal UI Language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Brick {
-    /// 1. Typography-led panel title (eyebrow + Windows Phone light display title + optional inline stats).
+    /// 1. Typography-led panel title (Windows Phone light display title + optional inline stats).
     Header {
         eyebrow: Option<String>,
         title: String,

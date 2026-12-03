@@ -182,6 +182,7 @@ impl Element for SelectableText {
                         sel.dragging = false;
                         sel.selected_text = text[word].to_string();
                     } else if event.modifiers.shift && sel.active_block.as_deref() == Some(&block_id) {
+                        sel.anchor = clamp_char_boundary(&text, sel.anchor);
                         sel.head = idx;
                         sel.dragging = true;
                         let s = sel.anchor.min(sel.head);
@@ -213,6 +214,7 @@ impl Element for SelectableText {
                             Ok(i) | Err(i) => i,
                         };
                         let idx = clamp_char_boundary(&text, raw_idx);
+                        sel.anchor = clamp_char_boundary(&text, sel.anchor);
                         if sel.head != idx {
                             sel.head = idx;
                             let s = sel.anchor.min(sel.head);
@@ -278,4 +280,29 @@ fn word_bounds_at(text: &str, index: usize) -> Range<usize> {
         }
     }
     start..end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_char_boundary_handles_multibyte_utf8_and_shrunk_text() {
+        let s = "hello ▏ café";
+        // Byte index inside the 3-byte `▏` cursor char (starts at 6, ends at 9)
+        assert_eq!(clamp_char_boundary(s, 7), 6);
+        assert_eq!(clamp_char_boundary(s, 8), 6);
+        assert_eq!(clamp_char_boundary(s, 9), 9);
+        // Past end of shrunk text
+        assert_eq!(clamp_char_boundary("hi", 42), 2);
+        assert_eq!(clamp_char_boundary("", 5), 0);
+    }
+
+    #[test]
+    fn word_bounds_handles_empty_and_unicode() {
+        assert_eq!(word_bounds_at("", 0), 0..0);
+        let s = "alpha café_123 beta";
+        let b = word_bounds_at(s, 8);
+        assert_eq!(&s[b], "café_123");
+    }
 }

@@ -1,11 +1,12 @@
 /**
  * Single-row thumb-friendly Bottom Action Bar — the ONLY persistent bar on Fold 8.
  *
- * Left: scrollable panel action pills (omits desktop-only `list.open` and width resize).
- * Right thumb cluster: Global Alerts (actionable/errors only), Sidebar dots toggle,
- * `1/N` Locus/Overview pill (`0ms` tap without double-click delay, long-press MRU
- * preview, swipe-up instant MRU ping-pong, swipe left/right sibling Loci), and `+`
- * Launcher / long-press System sheet.
+ * Left: scrollable panel action pills (omits desktop-only `list.open` and width resize;
+ * disabled while a modal overlay is open).
+ * Right thumb cluster: Global Alerts (actionable/errors with message & dismiss `×`),
+ * Sidebar dots toggle, `1/N` Locus/Overview pill (`0ms` tap, long-press MRU preview,
+ * swipe-up instant MRU ping-pong, horizontal swipe sibling Loci), and `+` Launcher /
+ * long-press System sheet.
  */
 package dev.superapp.v2
 
@@ -24,20 +25,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -47,21 +51,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 
-/**
- * Single-Row Thumb-Friendly Bottom Action Bar (the ONLY persistent chrome in Superapp v2).
- *
- * - Left: horizontally scrollable panel actions (Focused only on Cover 1×4u; Focused › Preview on Inner 2×4u).
- *   Zero duplicated panel titles, zero desktop keycap clutter!
- * - Right thumb cluster:
- *   1. Global Alert badge (strictly ONLY when global errors/actionable alerts exist — never text toasts!)
- *   2. Sidebar toggle pill (with live hierarchy dot indicators)
- *   3. `1/3` Locus/Overview pill & right-dock gestures:
- *      - Tap = Overview live GPU zoom grid (`0ms`, no `onDoubleClick` delay)
- *      - Long-press = MRU Quick-Switcher with live preview
- *      - Swipe up on right dock = Instant MRU recent Locus ping-pong (touch twin of single Ctrl+Tab!)
- *      - Swipe left/right on right dock = Step adjacent Locus
- *   4. `+` Launcher / System button (Tap = Launcher, Long-press = System/Help)
- */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BottomActionBar(
@@ -71,6 +60,7 @@ fun BottomActionBar(
     onOpenMruSwitcher: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -78,6 +68,7 @@ fun BottomActionBar(
     val footer = snapshot.footer
     val focusedId = snapshot.focusedPanelId
     val previewId = snapshot.previewPanelId
+    val modalOpen = snapshot.overlay != "None"
 
     // Omit desktop-only actions on touch mobile:
     // - `list.open` ("Open" / "Query" / "Inspect") is redundant with tapping any list row.
@@ -94,10 +85,20 @@ fun BottomActionBar(
     }
     val showPreviewActions = fold.isInner && footer.hasPreview && previewActions.isNotEmpty() && locus?.sidebarOpen != true
 
+    val actionsScrollState = rememberScrollState()
+    LaunchedEffect(focusedId, snapshot.overviewOpen) {
+        actionsScrollState.scrollTo(0)
+    }
+
     fun dismissSoftInput() {
         focusManager.clearFocus()
         keyboardController?.hide()
     }
+
+    val latestDismissSoftInput by rememberUpdatedState(::dismissSoftInput)
+    val latestModalOpen by rememberUpdatedState(modalOpen)
+    val swipeThresholdPx = with(density) { 28.dp.toPx() }
+    val latestSwipeThresholdPx by rememberUpdatedState(swipeThresholdPx)
 
     Box(
         modifier = modifier
@@ -125,29 +126,32 @@ fun BottomActionBar(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(actionsScrollState),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (snapshot.overviewOpen) {
-                    ActionPillChip(
+                    MonochromePillButton(
                         label = "Done",
-                        tone = "strong",
-                        enabled = true,
+                        strong = true,
+                        enabled = !modalOpen,
                         onClick = { store.setOverviewOpen(false) },
+                        modifier = Modifier.height(36.dp),
                     )
-                    ActionPillChip(
+                    MonochromePillButton(
                         label = "+ New Locus",
-                        tone = "neutral",
-                        enabled = true,
+                        strong = false,
+                        enabled = !modalOpen,
                         onClick = { store.setOverlay("Launcher") },
+                        modifier = Modifier.height(36.dp),
                     )
                 } else {
                     for (act in focusedActions) {
-                        ActionPillChip(
+                        MonochromePillButton(
                             label = act.label,
-                            tone = act.tone,
-                            enabled = act.enabled,
+                            strong = act.tone == "strong",
+                            alert = act.tone == "alert",
+                            enabled = act.enabled && !modalOpen,
                             onClick = {
                                 if (act.id == "list.filter") {
                                     keyboardController?.show()
@@ -158,6 +162,7 @@ fun BottomActionBar(
                                     store.runPanelAction(focusedId, act.id)
                                 }
                             },
+                            modifier = Modifier.height(36.dp),
                         )
                     }
                     if (showPreviewActions) {
@@ -175,10 +180,11 @@ fun BottomActionBar(
                             modifier = Modifier.padding(end = 2.dp),
                         )
                         for (act in previewActions) {
-                            ActionPillChip(
+                            MonochromePillButton(
                                 label = act.label,
-                                tone = act.tone,
-                                enabled = act.enabled,
+                                strong = act.tone == "strong",
+                                alert = act.tone == "alert",
+                                enabled = act.enabled && !modalOpen,
                                 onClick = {
                                     if (act.id == "list.filter") {
                                         keyboardController?.show()
@@ -189,6 +195,7 @@ fun BottomActionBar(
                                         store.runPanelAction(previewId, act.id)
                                     }
                                 },
+                                modifier = Modifier.height(36.dp),
                             )
                         }
                     }
@@ -209,7 +216,7 @@ fun BottomActionBar(
             var dockDragX by remember { mutableFloatStateOf(0f) }
             var dockDragY by remember { mutableFloatStateOf(0f) }
             Row(
-                modifier = Modifier.pointerInput(snapshot.activeLocus, snapshot.loci.size) {
+                modifier = Modifier.pointerInput(Unit) {
                     detectDragGestures(
                         onDragStart = {
                             dockDragX = 0f
@@ -220,19 +227,28 @@ fun BottomActionBar(
                             dockDragY += dragAmount.y
                         },
                         onDragEnd = {
-                            if (dockDragY < -36f && abs(dockDragY) > abs(dockDragX)) {
-                                dismissSoftInput()
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                store.switchToRecentLocus()
-                            } else if (dockDragX < -36f) {
-                                dismissSoftInput()
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                store.stepActiveLocus(forward = true)
-                            } else if (dockDragX > 36f) {
-                                dismissSoftInput()
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                store.stepActiveLocus(forward = false)
+                            val thresh = latestSwipeThresholdPx
+                            if (!latestModalOpen) {
+                                val absX = abs(dockDragX)
+                                val absY = abs(dockDragY)
+                                if (dockDragY < -thresh && absY > absX) {
+                                    latestDismissSoftInput()
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    store.switchToRecentLocus()
+                                } else if (dockDragX < -thresh && absX > absY) {
+                                    latestDismissSoftInput()
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    store.stepActiveLocus(forward = true)
+                                } else if (dockDragX > thresh && absX > absY) {
+                                    latestDismissSoftInput()
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    store.stepActiveLocus(forward = false)
+                                }
                             }
+                            dockDragX = 0f
+                            dockDragY = 0f
+                        },
+                        onDragCancel = {
                             dockDragX = 0f
                             dockDragY = 0f
                         },
@@ -256,28 +272,63 @@ fun BottomActionBar(
                                 if (isErr) SuperappColors.Alert.copy(alpha = 0.45f) else SuperappColors.Border,
                                 alertShape,
                             )
-                            .clickable { store.triggerGlobalAlert(alert.id) }
-                            .padding(horizontal = 9.dp),
+                            .padding(start = 8.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
+                        Row(
+                            modifier = Modifier
+                                .clickable {
+                                    dismissSoftInput()
+                                    store.triggerGlobalAlert(alert.id)
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isErr) SuperappColors.Alert else SuperappColors.Ink),
+                            )
+                            if (fold.isInner) {
+                                Text(
+                                    text = alert.message,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (isErr) SuperappColors.Alert else SuperappColors.Ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 140.dp),
+                                )
+                            }
+                            Text(
+                                text = if (footer.globalAlerts.size > 1) {
+                                    "${alert.actionLabel} (${footer.globalAlerts.size})"
+                                } else {
+                                    alert.actionLabel
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isErr) SuperappColors.Alert else SuperappColors.Ink,
+                                maxLines = 1,
+                            )
+                        }
                         Box(
                             modifier = Modifier
-                                .size(6.dp)
+                                .size(26.dp)
                                 .clip(CircleShape)
-                                .background(if (isErr) SuperappColors.Alert else SuperappColors.Ink),
-                        )
-                        Text(
-                            text = if (footer.globalAlerts.size > 1) {
-                                "${alert.actionLabel} (${footer.globalAlerts.size})"
-                            } else {
-                                alert.actionLabel
-                            },
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isErr) SuperappColors.Alert else SuperappColors.Ink,
-                            maxLines = 1,
-                        )
+                                .clickable { store.dismissGlobalAlert(alert.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "×",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (isErr) SuperappColors.Alert else SuperappColors.InkMuted,
+                            )
+                        }
                     }
                 }
 
@@ -297,16 +348,13 @@ fun BottomActionBar(
                                 sbShape,
                             )
                             .clickable {
-                            dismissSoftInput()
-                            if (sbOpen) {
-                                store.setSidebarOpen(false)
-                            } else {
-                                store.setSidebarOpen(true)
-                                if (fold.isCover) {
-                                    store.focusSidebarRegion()
+                                dismissSoftInput()
+                                if (sbOpen) {
+                                    store.setSidebarOpen(open = false, focus = false)
+                                } else {
+                                    store.setSidebarOpen(open = true, focus = fold.isCover)
                                 }
                             }
-                        }
                             .padding(horizontal = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -368,16 +416,15 @@ fun BottomActionBar(
                 }
 
                 // 4. `+` Launcher / `?` System Sheet Button
-                val plusActive = snapshot.overlay != "None"
                 val plusShape = RoundedCornerShape(8.dp)
                 Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(plusShape)
-                        .background(if (plusActive) SuperappColors.Ink else SuperappColors.InsetBg)
+                        .background(if (modalOpen) SuperappColors.Ink else SuperappColors.InsetBg)
                         .border(
                             1.dp,
-                            if (plusActive) SuperappColors.Ink else SuperappColors.Border,
+                            if (modalOpen) SuperappColors.Ink else SuperappColors.Border,
                             plusShape,
                         )
                         .combinedClickable(
@@ -397,60 +444,10 @@ fun BottomActionBar(
                         text = "+",
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Medium,
-                        color = if (plusActive) SuperappColors.InkInverse else SuperappColors.Ink,
+                        color = if (modalOpen) SuperappColors.InkInverse else SuperappColors.Ink,
                     )
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ActionPillChip(
-    label: String,
-    tone: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    val isAlert = tone == "alert"
-    val isStrong = tone == "strong"
-    val shape = RoundedCornerShape(8.dp)
-    val bg = when {
-        !enabled -> Color.Transparent
-        isAlert -> SuperappColors.AlertSoft
-        isStrong -> SuperappColors.Ink
-        else -> SuperappColors.InsetBg
-    }
-    val border = when {
-        !enabled -> SuperappColors.BorderSubtle
-        isAlert -> SuperappColors.Alert.copy(alpha = 0.35f)
-        isStrong -> SuperappColors.Ink
-        else -> SuperappColors.Border
-    }
-    val fg = when {
-        !enabled -> SuperappColors.InkMuted.copy(alpha = 0.45f)
-        isAlert -> SuperappColors.Alert
-        isStrong -> SuperappColors.InkInverse
-        else -> SuperappColors.Ink
-    }
-
-    Box(
-        modifier = Modifier
-            .height(36.dp)
-            .clip(shape)
-            .background(bg)
-            .border(1.dp, border, shape)
-            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 11.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.5.sp,
-            fontWeight = if (isStrong || isAlert) FontWeight.SemiBold else FontWeight.Medium,
-            color = fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
