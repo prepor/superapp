@@ -294,10 +294,13 @@ impl ShellState {
                     self.focus_panel(cid);
                 }
             } else if !is_prev && side.is_none() {
-                // Re-activate preview mode on an already-linked adjacent child.
+                // Re-activate preview mode on an already-linked adjacent child and align focus.
+                self.active_locus = l_idx;
                 let locus = &mut self.loci[l_idx];
+                locus.focus_region = FocusRegion::Main;
                 locus.main.focused_index = parent_p_idx;
                 locus.main.preview_active = true;
+                self.touch_active_locus_mru();
             }
             return;
         }
@@ -312,11 +315,9 @@ impl ShellState {
                 let replaced = self.loci[l_idx]
                     .main
                     .open_child(parent_id, child_id, effective_preview);
-                if !effective_preview {
-                    self.loci[l_idx].focus_region = FocusRegion::Main;
-                    self.active_locus = l_idx;
-                    self.touch_active_locus_mru();
-                }
+                self.loci[l_idx].focus_region = FocusRegion::Main;
+                self.active_locus = l_idx;
+                self.touch_active_locus_mru();
                 replaced
             }
             Some(s_idx) => {

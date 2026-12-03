@@ -1,6 +1,6 @@
 /**
  * JVM unit tests verifying the exact Fold 8 predictive Back priority chain
- * specified in `docs/DESIGN.md` §2.
+ * specified in `docs/DESIGN.md` §2, including the empty-Main Cover Sidebar guard.
  */
 package dev.superapp.v2
 
@@ -20,6 +20,7 @@ class BackPriorityChainTest {
                 focusedHasMarks = true,
                 isCover = true,
                 sidebarOpen = true,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = true,
             ),
@@ -34,6 +35,7 @@ class BackPriorityChainTest {
                 focusedHasMarks = true,
                 isCover = true,
                 sidebarOpen = true,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = true,
             ),
@@ -48,6 +50,7 @@ class BackPriorityChainTest {
                 focusedHasMarks = true,
                 isCover = true,
                 sidebarOpen = true,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = true,
             ),
@@ -62,6 +65,7 @@ class BackPriorityChainTest {
                 focusedHasMarks = true,
                 isCover = true,
                 sidebarOpen = true,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = true,
             ),
@@ -76,6 +80,7 @@ class BackPriorityChainTest {
                 focusedHasMarks = true,
                 isCover = true,
                 sidebarOpen = true,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = true,
             ),
@@ -90,8 +95,41 @@ class BackPriorityChainTest {
                 focusedHasMarks = false,
                 isCover = true,
                 sidebarOpen = true,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = true,
+            ),
+        )
+        // Regression test: when Main is empty, core refuses to close Sidebar; Back must
+        // skip CloseCoverSidebar (avoiding a deadlock) and fall through cleanly to NavBack / PassToSystem.
+        assertEquals(
+            BackAction.NavBack,
+            resolveBackAction(
+                showMruSwitcher = false,
+                overlay = "None",
+                overviewOpen = false,
+                focusedFilterActive = false,
+                focusedHasMarks = false,
+                isCover = true,
+                sidebarOpen = true,
+                mainHasPanels = false,
+                mainFocusedIndex = 0,
+                canNavBack = true,
+            ),
+        )
+        assertEquals(
+            BackAction.PassToSystem,
+            resolveBackAction(
+                showMruSwitcher = false,
+                overlay = "None",
+                overviewOpen = false,
+                focusedFilterActive = false,
+                focusedHasMarks = false,
+                isCover = true,
+                sidebarOpen = true,
+                mainHasPanels = false,
+                mainFocusedIndex = 0,
+                canNavBack = false,
             ),
         )
         assertEquals(
@@ -104,6 +142,7 @@ class BackPriorityChainTest {
                 focusedHasMarks = false,
                 isCover = true,
                 sidebarOpen = false,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = true,
             ),
@@ -119,6 +158,7 @@ class BackPriorityChainTest {
                 focusedHasMarks = false,
                 isCover = false,
                 sidebarOpen = true,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = true,
             ),
@@ -133,6 +173,7 @@ class BackPriorityChainTest {
                 focusedHasMarks = false,
                 isCover = false,
                 sidebarOpen = true,
+                mainHasPanels = true,
                 mainFocusedIndex = 2,
                 canNavBack = false,
             ),

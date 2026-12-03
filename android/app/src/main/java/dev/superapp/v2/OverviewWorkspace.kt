@@ -117,6 +117,8 @@ fun UnifiedContinuousWorkspace(
     var overviewScrollPx by remember { mutableFloatStateOf(0f) }
     var activeDrag by remember { mutableStateOf<OverviewDragSession?>(null) }
     var lastDragEndMs by remember { mutableLongStateOf(0L) }
+    // Plain non-state map updated from InnerLocusStage snapshotFlow (0 recompositions/frame).
+    val liveInnerScrollCols = remember { mutableMapOf<Long, Float>() }
 
     val maxScrollPx = with(density) { grid.maxScroll.dp.toPx() }
     LaunchedEffect(snapshot.overviewOpen) {
@@ -343,6 +345,11 @@ fun UnifiedContinuousWorkspace(
                             fold = fold,
                             interactive = isActive,
                             store = store,
+                            onInnerScrollColsChanged = if (isActive) {
+                                { lid, cols -> liveInnerScrollCols[lid] = cols }
+                            } else {
+                                null
+                            },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -377,11 +384,17 @@ fun UnifiedContinuousWorkspace(
                                             val liveLeft = latestActiveTargetXPx * t + (lCol - latestActiveCol) * strideX
                                             val liveTop = latestActiveTargetYPx * t + (lRow - latestActiveRow) * strideY - latestScrollPx * t
 
+                                            val liveCols = if (currentLocus.index == snap.activeLocus) {
+                                                liveInnerScrollCols[currentLocus.id]
+                                            } else {
+                                                null
+                                            }
                                             val picked = resolvePanelAtTileTouch(
                                                 locus = currentLocus,
                                                 isCover = latestIsCover,
                                                 localX = localOffset.x,
                                                 tileWPx = liveTileW,
+                                                liveMainScrollCols = liveCols,
                                             ) ?: return@detectDragGesturesAfterLongPress
                                             val (pid, descCount) = picked
                                             val pv = snap.panel(pid)

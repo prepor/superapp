@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,6 +39,7 @@ import androidx.compose.ui.unit.sp
 internal fun EditorBrick(
     panelId: Long,
     editor: BrickDto.Editor,
+    isEditable: Boolean,
     interactive: Boolean,
     store: CoreStore,
 ) {
@@ -45,9 +47,9 @@ internal fun EditorBrick(
         mutableStateOf(TextFieldValue(editor.content, TextRange(editor.content.length)))
     }
 
-    // Reconcile external updates (e.g. panel-local Undo/Redo or Send/Save state changes)
-    // without disturbing IME composition when text matches what we just dispatched.
-    LaunchedEffect(panelId, editor.content) {
+    // Reconcile external updates (e.g. panel-local Undo/Redo, Send locking the draft, or
+    // rejected edits) without disturbing IME composition when text matches what we dispatched.
+    LaunchedEffect(panelId, editor.content, isEditable) {
         if (fieldValue.text != editor.content) {
             val clampedCursor = fieldValue.selection.end.coerceIn(0, editor.content.length)
             fieldValue = TextFieldValue(editor.content, TextRange(clampedCursor))
@@ -75,7 +77,7 @@ internal fun EditorBrick(
                 fontWeight = FontWeight.SemiBold,
                 color = SuperappColors.InkMuted,
             )
-            if (interactive) {
+            if (interactive && isEditable) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -110,7 +112,7 @@ internal fun EditorBrick(
                     fontSize = 14.sp,
                 )
             }
-            if (interactive) {
+            if (interactive && isEditable) {
                 BasicTextField(
                     value = fieldValue,
                     onValueChange = { next ->
@@ -128,6 +130,15 @@ internal fun EditorBrick(
                     cursorBrush = SolidColor(SuperappColors.Ink),
                     modifier = Modifier.fillMaxWidth(),
                 )
+            } else if (interactive) {
+                SelectionContainer {
+                    Text(
+                        text = editor.content,
+                        color = SuperappColors.InkSecondary,
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp,
+                    )
+                }
             } else {
                 Text(
                     text = editor.content,

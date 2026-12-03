@@ -546,4 +546,54 @@ mod tests {
             .any(|e| matches!(e, Effect::ArchiveThreads { thread_ids } if thread_ids.len() == 1)));
         assert_global_invariants(&state);
     }
+
+    #[test]
+    fn trigger_primary_open_does_not_promote_stale_preview_when_filter_matches_zero_rows() {
+        let mut state = ShellState::demo();
+        let inbox = state.focused_panel_id().unwrap();
+        assert!(state.preview_panel_id().is_some());
+
+        // Filter Inbox to zero matches -> Enter must NOT promote the unrelated stale preview
+        state.set_list_filter_text(inbox, "zzzz-no-such-thread".into());
+        state.trigger_primary_open();
+        assert_eq!(state.focused_panel_id(), Some(inbox));
+        assert_global_invariants(&state);
+    }
+
+    #[test]
+    fn park_in_sidebar_preserves_active_sidebar_and_skips_spurious_nav_history() {
+        let mut state = ShellState::demo();
+        state.set_sidebar_open(true);
+        state.focus_sidebar();
+        let focused_sb_before = state.focused_panel_id().unwrap();
+        let active_sb_idx_before = state.current_locus().active_sidebar;
+        let nav_len_before = state.history.entries().len();
+
+        // Park a new panel in Sidebar without switching focus
+        state.launch_into_sidebar(PanelKey::new("contacts.list", "all"), false);
+        assert_eq!(state.focused_panel_id(), Some(focused_sb_before));
+        assert_eq!(state.current_locus().active_sidebar, active_sb_idx_before);
+        assert_eq!(state.history.entries().len(), nav_len_before);
+        assert_global_invariants(&state);
+    }
+
+    #[test]
+    fn open_child_from_preview_aligns_focus_region_and_active_locus() {
+        let mut state = ShellState::demo();
+        let inbox = state.loci[0].main.panels[0];
+        state.set_sidebar_open(true);
+        state.focus_sidebar();
+        assert!(state.is_focus_in_sidebar());
+
+        // Opening a preview from a Main panel while focus is in Sidebar aligns focus to Main
+        state.open_child_from(
+            inbox,
+            NavTarget::new("mail.thread", "thr-102", "Thread 102"),
+            true,
+        );
+        assert!(!state.is_focus_in_sidebar());
+        assert_eq!(state.focused_panel_id(), Some(inbox));
+        assert!(state.preview_panel_id().is_some());
+        assert_global_invariants(&state);
+    }
 }

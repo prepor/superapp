@@ -85,16 +85,20 @@ fun computeOverviewGridMetrics(
 
 /**
  * Resolves the exact panel visually sitting under `(localX, tileWPx)` inside an Overview Locus tile,
- * returning `(panelId, descendantCount)`.
+ * honoring `liveMainScrollCols` (the live Inner `horizontalScroll` offset in column strides) when
+ * provided so manually scrolled active Inner tiles pick the exact panel under the finger.
+ * Returns `(panelId, descendantCount)`.
  */
 fun resolvePanelAtTileTouch(
     locus: LocusDto,
     isCover: Boolean,
     localX: Float,
     tileWPx: Float,
+    liveMainScrollCols: Float? = null,
 ): Pair<Long, Int>? {
     val sbOpen = locus.sidebarOpen && locus.sidebarInfo != null
     val mainIds = locus.mainPanelIds
+    val safeTileW = tileWPx.coerceAtLeast(1f)
 
     if (isCover) {
         if (sbOpen) {
@@ -108,17 +112,24 @@ fun resolvePanelAtTileTouch(
     }
 
     // Inner screen (2×4u): left half = slot 0, right half = slot 1 (Sidebar if open, else 2nd Main panel)
-    val rightHalf = localX >= tileWPx * 0.5f
+    val rightHalf = localX >= safeTileW * 0.5f
     if (sbOpen) {
         if (rightHalf) {
             val sb = locus.sidebarInfo
             val desc = (sb.depthLen - 1 - sb.depthIndex).coerceAtLeast(0)
             return sb.activePanel to desc
         }
-        val idx = locus.mainFocusedIndex.coerceIn(0, (mainIds.size - 1).coerceAtLeast(0))
-        val pid = mainIds.getOrNull(idx)
-            ?: return locus.sidebarInfo.activePanel to (locus.sidebarInfo.depthLen - 1 - locus.sidebarInfo.depthIndex).coerceAtLeast(0)
-        return pid to (mainIds.size - 1 - idx).coerceAtLeast(0)
+        if (mainIds.isEmpty()) {
+            val sb = locus.sidebarInfo
+            return sb.activePanel to (sb.depthLen - 1 - sb.depthIndex).coerceAtLeast(0)
+        }
+        val idx = if (liveMainScrollCols != null && liveMainScrollCols.isFinite()) {
+            val leftFrac = (localX / (safeTileW * 0.5f)).coerceIn(0f, 0.999f)
+            kotlin.math.floor(liveMainScrollCols + leftFrac).toInt().coerceIn(0, mainIds.lastIndex)
+        } else {
+            locus.mainFocusedIndex.coerceIn(0, mainIds.lastIndex)
+        }
+        return mainIds[idx] to (mainIds.size - 1 - idx).coerceAtLeast(0)
     }
 
     if (mainIds.isEmpty()) {
@@ -129,12 +140,17 @@ fun resolvePanelAtTileTouch(
         return mainIds[0] to 0
     }
 
-    val leading = when {
-        locus.mainPreviewIndex != null && locus.mainPreviewIndex == locus.mainFocusedIndex + 1 ->
-            locus.mainFocusedIndex
-        else -> (locus.mainFocusedIndex - 1).coerceIn(0, (mainIds.size - 2).coerceAtLeast(0))
+    val chosenIdx = if (liveMainScrollCols != null && liveMainScrollCols.isFinite()) {
+        val u = (localX / safeTileW).coerceIn(0f, 0.999f)
+        kotlin.math.floor(liveMainScrollCols + u * 2f).toInt().coerceIn(0, mainIds.lastIndex)
+    } else {
+        val leading = when {
+            locus.mainPreviewIndex != null && locus.mainPreviewIndex == locus.mainFocusedIndex + 1 ->
+                locus.mainFocusedIndex
+            else -> (locus.mainFocusedIndex - 1).coerceIn(0, (mainIds.size - 2).coerceAtLeast(0))
+        }
+        if (rightHalf && leading + 1 < mainIds.size) leading + 1 else leading
     }
-    val chosenIdx = if (rightHalf && leading + 1 < mainIds.size) leading + 1 else leading
     return mainIds[chosenIdx] to (mainIds.size - 1 - chosenIdx).coerceAtLeast(0)
 }
 

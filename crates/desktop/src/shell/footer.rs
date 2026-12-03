@@ -202,13 +202,19 @@ impl SuperappShell {
                                 window.focus(&this.focus_handle);
                                 this.state.overview_open = false;
                                 this.overview_spring.set_target(0.0);
-                                this.state.overlay = if this.state.overlay == OverlayMode::Help {
-                                    OverlayMode::None
+                                let blurred = if this.state.overlay == OverlayMode::Help {
+                                    this.state.overlay = OverlayMode::None;
+                                    false
                                 } else {
                                     this.help_scroll.set_offset(point(px(0.0), px(0.0)));
-                                    OverlayMode::Help
+                                    this.state.overlay = OverlayMode::Help;
+                                    this.state.blur_all_list_filters(None)
                                 };
-                                this.notify_ui_only_changed(cx);
+                                if blurred {
+                                    this.notify_state_changed(cx);
+                                } else {
+                                    this.notify_ui_only_changed(cx);
+                                }
                             }))
                             .child("?"),
                     ),

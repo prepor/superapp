@@ -31,6 +31,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +53,7 @@ internal fun InnerLocusStage(
     hingeGap: Dp,
     interactive: Boolean,
     store: CoreStore,
+    onInnerScrollColsChanged: ((Long, Float) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val pad = SuperappDimens.OuterPadding
@@ -148,6 +151,17 @@ internal fun InnerLocusStage(
                 key(locus.id) {
                     val initialTarget = remember(locus.id) { computeFocusVisibleScrollPx(0f) }
                     val mainScrollState = rememberScrollState(initial = initialTarget)
+                    val latestScrollCallback by rememberUpdatedState(onInnerScrollColsChanged)
+
+                    // Report live horizontal scroll offset (in column strides) without triggering
+                    // recompositions so Overview touch hit-testing stays 100% aligned with scrolled tiles.
+                    LaunchedEffect(locus.id, mainScrollState, stridePx) {
+                        snapshotFlow {
+                            if (stridePx > 1f) mainScrollState.value.toFloat() / stridePx else 0f
+                        }.collect { cols ->
+                            latestScrollCallback?.invoke(locus.id, cols)
+                        }
+                    }
 
                     // Only glide camera programmatically when focus, preview, sidebar state,
                     // panel count, or viewport/slot geometry changes!

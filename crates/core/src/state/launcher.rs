@@ -70,14 +70,20 @@ impl ShellState {
         let h_id = self.alloc_hierarchy_id();
         let h = Hierarchy::new(h_id, pid);
         let locus = self.current_locus_mut();
-        locus.push_sidebar_hierarchy(h, true);
+        let was_empty = locus.sidebar.is_empty();
+        // When parking (`focus_sidebar == false`), preserve the active sidebar hierarchy so
+        // focus is never stolen if the user is currently working in the Sidebar.
+        let activate = focus_sidebar || was_empty;
+        locus.push_sidebar_hierarchy(h, activate);
         locus.sidebar_open = true;
         if focus_sidebar {
             locus.focus_region = FocusRegion::Sidebar;
         }
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
-        self.record_current_nav(NavEventKind::OpenedPanel);
+        if focus_sidebar {
+            self.record_current_nav(NavEventKind::OpenedPanel);
+        }
         pid
     }
 

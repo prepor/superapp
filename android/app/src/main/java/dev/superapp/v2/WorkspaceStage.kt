@@ -22,6 +22,7 @@ fun LocusLiveStage(
     fold: FoldGeometry,
     interactive: Boolean,
     store: CoreStore,
+    onInnerScrollColsChanged: ((Long, Float) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     // On Inner (2×4u) the user can keep focus in Main while Sidebar sits open beside it;
@@ -48,6 +49,7 @@ fun LocusLiveStage(
             hingeGap = fold.hingeGapDp,
             interactive = interactive,
             store = store,
+            onInnerScrollColsChanged = onInnerScrollColsChanged,
             modifier = modifier,
         )
     }

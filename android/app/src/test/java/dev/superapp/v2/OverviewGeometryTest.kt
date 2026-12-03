@@ -94,6 +94,41 @@ class OverviewGeometryTest {
         assertEquals(99L to 1, resolvePanelAtTileTouch(innerWithSidebar, isCover = false, localX = 160f, tileWPx = 200f))
         // On Cover with Sidebar open, the Sidebar sheet occupies the full tile.
         assertEquals(99L to 1, resolvePanelAtTileTouch(innerWithSidebar, isCover = true, localX = 20f, tileWPx = 200f))
+
+        // Live manually-scrolled active Inner tile (focused=0, but scrolled to panels [2, 3])
+        val scrolledInner = sampleLocus(
+            id = 3L,
+            index = 0,
+            mainPanelIds = listOf(100L, 101L, 102L, 103L),
+            mainFocusedIndex = 0,
+            mainPreviewIndex = 1,
+            sidebarOpen = false,
+        )
+        assertEquals(
+            102L to 1,
+            resolvePanelAtTileTouch(scrolledInner, isCover = false, localX = 40f, tileWPx = 200f, liveMainScrollCols = 2.0f),
+        )
+        assertEquals(
+            103L to 0,
+            resolvePanelAtTileTouch(scrolledInner, isCover = false, localX = 160f, tileWPx = 200f, liveMainScrollCols = 2.0f),
+        )
+        // Live scrolled Inner tile with Sidebar open (left half shows panel index 1)
+        val scrolledWithSb = sampleLocus(
+            id = 4L,
+            index = 0,
+            mainPanelIds = listOf(200L, 201L, 202L),
+            mainFocusedIndex = 0,
+            sidebarOpen = true,
+            sidebarActivePanel = 300L,
+        )
+        assertEquals(
+            201L to 1,
+            resolvePanelAtTileTouch(scrolledWithSb, isCover = false, localX = 40f, tileWPx = 200f, liveMainScrollCols = 1.0f),
+        )
+        assertEquals(
+            300L to 1,
+            resolvePanelAtTileTouch(scrolledWithSb, isCover = false, localX = 160f, tileWPx = 200f, liveMainScrollCols = 1.0f),
+        )
     }
 
     @Test

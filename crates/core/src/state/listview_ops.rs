@@ -8,15 +8,18 @@ use crate::panel::PanelId;
 use super::ShellState;
 
 impl ShellState {
-    pub fn blur_all_list_filters(&mut self, except: Option<PanelId>) {
+    pub fn blur_all_list_filters(&mut self, except: Option<PanelId>) -> bool {
+        let mut blurred = false;
         for (&pid, panel) in &mut self.panels {
             if Some(pid) != except
                 && let Some(ls) = panel.list_state_mut()
                 && ls.filter_focused
             {
                 ls.blur_filter();
+                blurred = true;
             }
         }
+        blurred
     }
 
     pub fn blur_list_filter(&mut self, panel_id: PanelId) -> bool {
@@ -256,17 +259,22 @@ impl ShellState {
         let Some(pid) = self.focused_panel_id() else {
             return;
         };
+        let is_list_panel = self
+            .panels
+            .get(&pid)
+            .is_some_and(|p| p.list_state().is_some());
         let target = self
             .panels
             .get(&pid)
             .and_then(|p| p.current_selection_target(&self.store, &self.effects));
 
         // Only promote an existing Preview if it matches the list's current cursor target
-        // (or if this panel is not a list with a different active cursor target, e.g. after filtering).
+        // (or if this panel is NOT a list panel, e.g. a Meta panel that spawned a preview).
+        // When a list is filtered to 0 matches (`target == None`), never promote a stale preview.
         if let Some(prev_id) = self.preview_panel_id() {
             let preview_matches = match (&target, self.panels.get(&prev_id)) {
                 (Some(t), Some(inst)) => inst.key.kind == t.kind && inst.key.arg == t.arg,
-                (None, _) => true,
+                (None, _) => !is_list_panel,
                 _ => false,
             };
             if preview_matches && self.promote_preview() {

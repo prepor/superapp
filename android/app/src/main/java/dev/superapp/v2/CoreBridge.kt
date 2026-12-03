@@ -583,28 +583,30 @@ class CoreStore(private val appContext: Context) {
         val raw = runCatching { CoreBridge.nativeInit() }
             .onFailure { Log.e(TAG, "nativeInit failed", it) }
             .getOrNull()
-        val initial = decodeSnapshot(raw, fallback = AppSnapshot())
-        _snapshot.value = initial
-        flushEffectsSafely(initial.pendingEffects)
+        val initial = decodeSnapshot(raw, currentRevision = 0L)
+        if (initial != null) {
+            _snapshot.value = initial
+            flushEffectsSafely(initial.pendingEffects)
+        }
     }
 
-    private fun decodeSnapshot(raw: String?, fallback: AppSnapshot): AppSnapshot {
+    private fun decodeSnapshot(raw: String?, currentRevision: Long): AppSnapshot? {
         if (raw.isNullOrBlank()) {
             Log.e(TAG, "Native bridge returned null/empty snapshot JSON")
-            return fallback
+            return null
         }
         val decoded = runCatching {
             json.decodeFromString(AppSnapshot.serializer(), raw)
         }.onFailure { err ->
             Log.e(TAG, "Failed to decode AppSnapshot JSON", err)
-        }.getOrNull() ?: return fallback
+        }.getOrNull() ?: return null
 
         if (decoded.lastError != null) {
             Log.w(TAG, "Core command reported error: ${decoded.lastError}")
         }
-        if (decoded.revision < fallback.revision) {
-            Log.w(TAG, "Ignoring stale snapshot revision ${decoded.revision} < ${fallback.revision}")
-            return fallback
+        if (decoded.revision < currentRevision) {
+            Log.w(TAG, "Ignoring stale snapshot revision ${decoded.revision} < $currentRevision")
+            return null
         }
         return decoded
     }
@@ -628,7 +630,7 @@ class CoreStore(private val appContext: Context) {
         val raw = runCatching { CoreBridge.nativeDispatch(payload) }
             .onFailure { Log.e(TAG, "nativeDispatch failed for $payload", it) }
             .getOrNull()
-        val next = decodeSnapshot(raw, fallback = _snapshot.value)
+        val next = decodeSnapshot(raw, currentRevision = _snapshot.value.revision) ?: return
         _snapshot.value = next
         flushEffectsSafely(next.pendingEffects)
     }

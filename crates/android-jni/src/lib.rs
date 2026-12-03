@@ -59,6 +59,7 @@ pub(crate) fn lock_runtime_with(
             let mut guard = poisoned.into_inner();
             let next_rev = guard.revision.wrapping_add(1).max(1);
             *guard = BridgeRuntime::fresh(next_rev);
+            mutex.clear_poison();
             (
                 guard,
                 Some("Recovered native runtime after internal error; workspace reset.".into()),

@@ -31,10 +31,17 @@ pub fn compute_overview_grid(locus_count: usize, vw: f32, stage_h: f32) -> Overv
     let pad_x = 28.0_f32;
     let pad_y = 24.0_f32;
     let gap = 20.0_f32;
+    let min_scale = 0.18_f32;
+    let max_scale = 0.48_f32;
+
+    // Cap column count so even at `min_scale`, `grid_w` never exceeds `vw`
+    // (Overview scrolls vertically, never clips right-edge columns horizontally).
+    let max_cols = (((vw - pad_x * 2.0 + gap) / (vw * min_scale + gap)).floor() as usize).max(1);
+    let col_limit = total_slots.min(max_cols);
 
     let mut best_cols = 1usize;
     let mut best_scale = 0.0_f32;
-    for cols in 1..=total_slots {
+    for cols in 1..=col_limit {
         let rows = total_slots.div_ceil(cols);
         let avail_w = (vw - pad_x * 2.0 - gap * (cols.saturating_sub(1) as f32)).max(120.0);
         let avail_h = (stage_h - pad_y * 2.0 - gap * (rows.saturating_sub(1) as f32)).max(120.0);
@@ -45,7 +52,7 @@ pub fn compute_overview_grid(locus_count: usize, vw: f32, stage_h: f32) -> Overv
         }
     }
 
-    let target_scale = best_scale.clamp(0.18, 0.48);
+    let target_scale = best_scale.clamp(min_scale, max_scale);
     let rows = total_slots.div_ceil(best_cols);
     let tile_w_full = vw * target_scale;
     let tile_h_full = stage_h * target_scale;
@@ -146,10 +153,17 @@ mod tests {
         assert!((tile_ratio - vw / sh).abs() < 1e-4);
         assert!(g.cols >= 2);
 
-        // Many loci should stay above min scale and expose scrollable content_height
-        let big = compute_overview_grid(20, vw, sh);
+        // Many loci (e.g. 25 at 1440x800) must stay above min scale, never clip horizontally,
+        // and grow vertically into scrollable rows.
+        let big = compute_overview_grid(25, vw, 800.0);
         assert!(big.target_scale >= 0.18);
-        assert!(big.content_height > sh);
+        let big_grid_w =
+            big.cols as f32 * big.tile_w_full + (big.cols.saturating_sub(1) as f32) * big.gap;
+        assert!(
+            big_grid_w <= vw,
+            "Overview grid_w ({big_grid_w}) must fit horizontally within vw ({vw})"
+        );
+        assert!(big.content_height > 800.0);
 
         // Non-finite inputs stay finite
         let safe = compute_overview_grid(0, f32::NAN, f32::INFINITY);

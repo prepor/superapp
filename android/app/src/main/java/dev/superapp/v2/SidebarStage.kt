@@ -95,7 +95,7 @@ internal fun LiveSidebarContent(
             )
             val scope = rememberCoroutineScope()
             var isRailDragging by remember { mutableStateOf(false) }
-            var snapJob by remember { mutableStateOf<Job?>(null) }
+            var animJob by remember { mutableStateOf<Job?>(null) }
             var lastDetentPage by remember { mutableIntStateOf(activeTabIdx) }
             val latestActiveTabIdx by rememberUpdatedState(activeTabIdx)
             val latestTabCount by rememberUpdatedState(sbInfo.tabs.size)
@@ -106,13 +106,16 @@ internal fun LiveSidebarContent(
                 if (!isRailDragging && activeTabIdx < sbInfo.tabs.size) {
                     val off = abs(sbPagerState.currentPageOffsetFraction)
                     if (sbPagerState.currentPage != activeTabIdx || off > 0.005f) {
-                        sbPagerState.animateScrollToPage(
-                            page = activeTabIdx,
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = 460f,
-                            ),
-                        )
+                        animJob?.cancel()
+                        animJob = scope.launch {
+                            sbPagerState.animateScrollToPage(
+                                page = activeTabIdx,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = 460f,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -137,7 +140,7 @@ internal fun LiveSidebarContent(
                 // content scrolls normally; driven 1:1 ONLY by the right-edge vertical dots rail!)
                 VerticalPager(
                     state = sbPagerState,
-                    key = { idx -> sbInfo.tabs.getOrNull(idx)?.id ?: idx.toLong() },
+                    key = { idx -> sbInfo.tabs.getOrNull(idx)?.id ?: -(idx.toLong() + 1L) },
                     userScrollEnabled = false,
                     pageSpacing = 10.dp,
                     modifier = Modifier
@@ -178,8 +181,8 @@ internal fun LiveSidebarContent(
                             .coerceIn(0f, maxTabF)
                     },
                     onDragStarted = {
-                        snapJob?.cancel()
-                        snapJob = null
+                        animJob?.cancel()
+                        animJob = null
                         isRailDragging = true
                         lastDetentPage = latestActiveTabIdx
                         focusManager?.clearFocus()
@@ -199,8 +202,8 @@ internal fun LiveSidebarContent(
                             haptics?.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             store.selectSidebarHierarchy(targetPage)
                         } else {
-                            snapJob?.cancel()
-                            snapJob = scope.launch {
+                            animJob?.cancel()
+                            animJob = scope.launch {
                                 try {
                                     sbPagerState.animateScrollToPage(
                                         page = targetPage,
@@ -216,8 +219,8 @@ internal fun LiveSidebarContent(
                         }
                     },
                     onSelectTab = { tabIdx ->
-                        snapJob?.cancel()
-                        snapJob = null
+                        animJob?.cancel()
+                        animJob = null
                         isRailDragging = false
                         focusManager?.clearFocus()
                         keyboardController?.hide()

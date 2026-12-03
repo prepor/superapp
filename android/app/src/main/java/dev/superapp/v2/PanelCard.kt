@@ -118,6 +118,7 @@ fun PanelCard(
                     is BrickDto.Editor -> EditorBrick(
                         panelId = panel.id,
                         editor = brick,
+                        isEditable = panel.isEditable,
                         interactive = interactive,
                         store = store,
                     )

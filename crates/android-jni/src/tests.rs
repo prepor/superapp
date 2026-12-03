@@ -297,10 +297,22 @@ fn poisoned_mutex_recovers_cleanly_to_fresh_workspace() {
     }));
     assert!(mtx.is_poisoned());
 
-    let (guard, recovery_err) = lock_runtime_with(&mtx);
+    let (mut guard, recovery_err) = lock_runtime_with(&mtx);
     assert!(recovery_err.is_some());
     assert_eq!(guard.revision, 43);
     assert_eq!(guard.state.loci.len(), 3);
+    assert!(
+        !mtx.is_poisoned(),
+        "poison flag must be cleared after recovery"
+    );
+    // Subsequent lock after recovery must NOT reset the workspace again
+    guard.state.switch_locus_index(1);
+    drop(guard);
+
+    let (guard2, recovery_err2) = lock_runtime_with(&mtx);
+    assert!(recovery_err2.is_none());
+    assert_eq!(guard2.state.active_locus, 1);
+    assert_eq!(guard2.revision, 43);
 }
 
 #[test]

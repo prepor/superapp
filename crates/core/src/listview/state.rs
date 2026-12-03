@@ -403,16 +403,17 @@ impl ListState {
         }
     }
 
-    /// Retains the active cursor row (resolving initial row 0 even before the first
-    /// arrow/click movement) when a filter is active and an in-place mutation occurs.
+    /// Retains the active visible cursor row (resolving initial row 0 OR a fallback
+    /// row when the previous `cursor_key` was hidden by a new filter) so an in-place
+    /// mutation keeps the acted-on row gently visible until the cursor moves.
     pub fn retain_cursor_for(&mut self, rows: &[ListRow], tags: &[FilterTagDef]) {
         if self.filter_text.trim().is_empty() {
             return;
         }
-        if self.cursor_key.is_none() {
-            self.cursor_key = self.cursor_key_resolved(rows, tags);
+        if let Some(resolved) = self.cursor_key_resolved(rows, tags) {
+            self.cursor_key = Some(resolved.clone());
+            self.retained_key = Some(resolved);
         }
-        self.retain_cursor();
     }
 
     /// Retains a specific key (e.g. a thread mutated from its Preview/child panel)
@@ -746,5 +747,21 @@ mod tests {
         ls.step_cursor(1, true, &rows, &tags);
         ls.pop_filter_char();
         assert!(ls.range_anchor_key.is_none());
+    }
+
+    #[test]
+    fn retain_cursor_for_resolves_hidden_stale_cursor_to_visible_fallback() {
+        let tags = sample_tags();
+        let rows = sample_rows(); // r1 (unread), r2 (read), r3 (unread)
+        let mut ls = ListState::new("test", "Filter...");
+
+        // Move cursor onto r2 (unstarred), then apply @starred so r2 is hidden and visible cursor falls back to r1
+        ls.step_cursor(1, false, &rows, &tags);
+        assert_eq!(ls.cursor_key.as_deref(), Some("r2"));
+        ls.set_filter("@starred".to_string());
+
+        ls.retain_cursor_for(&rows, &tags);
+        assert_eq!(ls.cursor_key.as_deref(), Some("r1"));
+        assert_eq!(ls.retained_key.as_deref(), Some("r1"));
     }
 }

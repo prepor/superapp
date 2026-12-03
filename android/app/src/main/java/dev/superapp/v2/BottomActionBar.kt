@@ -335,6 +335,7 @@ fun BottomActionBar(
                 // 2. Sidebar Toggle Pill (with live hierarchy dot indicators)
                 val sbCount = locus?.sidebarCount ?: 0
                 val sbOpen = locus?.sidebarOpen == true
+                val canToggleSidebar = !sbOpen || locus.mainPanelIds.isNotEmpty()
                 if (sbCount > 0 || sbOpen) {
                     val sbShape = RoundedCornerShape(8.dp)
                     Row(
@@ -347,24 +348,32 @@ fun BottomActionBar(
                                 if (sbOpen) SuperappColors.Ink else SuperappColors.Border,
                                 sbShape,
                             )
-                            .clickable {
-                                dismissSoftInput()
-                                if (sbOpen) {
-                                    store.setSidebarOpen(open = false, focus = false)
+                            .then(
+                                if (canToggleSidebar) {
+                                    Modifier.clickable {
+                                        dismissSoftInput()
+                                        if (sbOpen) {
+                                            store.setSidebarOpen(open = false, focus = false)
+                                        } else {
+                                            store.setSidebarOpen(open = true, focus = fold.isCover)
+                                        }
+                                    }
                                 } else {
-                                    store.setSidebarOpen(open = true, focus = fold.isCover)
+                                    Modifier
                                 }
-                            }
+                            )
                             .padding(horizontal = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text(
-                            text = if (sbOpen) "›" else "‹",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (sbOpen) SuperappColors.InkInverse else SuperappColors.Ink,
-                        )
+                        if (canToggleSidebar) {
+                            Text(
+                                text = if (sbOpen) "›" else "‹",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (sbOpen) SuperappColors.InkInverse else SuperappColors.Ink,
+                            )
+                        }
                         repeat(sbCount.coerceIn(1, 3)) {
                             Box(
                                 modifier = Modifier

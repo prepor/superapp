@@ -142,7 +142,7 @@ internal fun CoverLocusStage(
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         HorizontalPager(
                             state = pagerState,
-                            key = { idx -> panelIds.getOrNull(idx) ?: idx.toLong() },
+                            key = { idx -> panelIds.getOrNull(idx) ?: -(idx.toLong() + 1L) },
                             pageSpacing = 10.dp,
                             modifier = Modifier.fillMaxSize(),
                         ) { pageIdx ->
@@ -233,6 +233,7 @@ internal fun CoverLocusStage(
 
         // 3. Full-width Right-to-Left Slide-In Sidebar Sheet on Cover screen
         val sbInfo = locus.sidebarInfo
+        val canCloseCoverSidebar = panelIds.isNotEmpty()
         if (sbInfo != null && showSidebarSheet) {
             Box(
                 modifier = Modifier
@@ -242,7 +243,7 @@ internal fun CoverLocusStage(
                         drawRect(SuperappColors.Ink.copy(alpha = scrimAlpha))
                     }
                     .then(
-                        if (interactive) {
+                        if (interactive && canCloseCoverSidebar) {
                             Modifier.clickable {
                                 focusManager?.clearFocus()
                                 keyboardController?.hide()
@@ -280,17 +281,21 @@ internal fun CoverLocusStage(
                         isCoverMode = true,
                         interactive = interactive,
                         store = store,
-                        onCloseCoverSidebar = {
-                            focusManager?.clearFocus()
-                            keyboardController?.hide()
-                            store.setSidebarOpen(open = false, focus = false)
+                        onCloseCoverSidebar = if (canCloseCoverSidebar) {
+                            {
+                                focusManager?.clearFocus()
+                                keyboardController?.hide()
+                                store.setSidebarOpen(open = false, focus = false)
+                            }
+                        } else {
+                            null
                         },
                     )
                 }
 
                 // Flush outer left-edge swipe strip (0..14dp) outside padded content so it
                 // never blocks `‹ Main` or list rows inside the Sidebar.
-                if (interactive) {
+                if (interactive && canCloseCoverSidebar) {
                     var edgeDrag by remember { mutableFloatStateOf(0f) }
                     Box(
                         modifier = Modifier

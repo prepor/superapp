@@ -104,8 +104,9 @@ impl ShellState {
 
     /// `Ctrl+Tab` / `Ctrl+Shift+Tab`: opens the MRU Locus switcher (highlighting the most recent
     /// Locus) or steps selection forward/backward while `Ctrl` stays held.
-    pub fn step_locus_switcher(&mut self, reverse: bool) {
-        self.blur_all_list_filters(None);
+    /// Returns `true` if any panel's `ListView` filter was blurred (so host shells can invalidate caches).
+    pub fn step_locus_switcher(&mut self, reverse: bool) -> bool {
+        let blurred = self.blur_all_list_filters(None);
         self.touch_active_locus_mru();
         if let Some(sw) = &mut self.locus_switcher {
             let len = sw.order.len().max(1);
@@ -117,7 +118,7 @@ impl ShellState {
         } else {
             let order = self.locus_mru.clone();
             if order.is_empty() {
-                return;
+                return blurred;
             }
             let selected = if order.len() <= 1 {
                 0
@@ -130,6 +131,7 @@ impl ShellState {
             self.overview_open = false;
             self.locus_switcher = Some(LocusSwitcherState { order, selected });
         }
+        blurred
     }
 
     /// Commits the highlighted Locus when `Ctrl` is released (or clicked).

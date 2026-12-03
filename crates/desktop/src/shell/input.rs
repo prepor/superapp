@@ -137,9 +137,14 @@ impl SuperappShell {
                 self.sidebar_hscroll_in_momentum = false;
             }
             TouchPhase::Ended => {
+                let was_horizontal =
+                    self.sidebar_hscroll_locked || self.sidebar_hscroll_accum.abs() > 0.5;
                 self.sidebar_hscroll_accum = 0.0;
                 self.sidebar_hscroll_in_momentum = true;
                 self.sidebar_hscroll_last_at = now;
+                if was_horizontal {
+                    cx.stop_propagation();
+                }
                 return;
             }
             TouchPhase::Moved => {}
@@ -245,7 +250,7 @@ impl SuperappShell {
                 self.switcher_return_to_overview = self.state.overview_open;
             }
             self.overview_spring.set_target(0.0);
-            self.state.step_locus_switcher(shift);
+            let blurred = self.state.step_locus_switcher(shift);
             if was_open {
                 // Second Tab while holding Ctrl -> reveal HUD immediately!
                 self.switcher_hud_visible = true;
@@ -274,7 +279,11 @@ impl SuperappShell {
                 })
                 .detach();
             }
-            return KeyOutcome::HandledUiOnly;
+            return if blurred {
+                KeyOutcome::Handled
+            } else {
+                KeyOutcome::HandledUiOnly
+            };
         }
 
         if self.state.locus_switcher.is_some() {
@@ -328,15 +337,21 @@ impl SuperappShell {
                 "k" => {
                     self.state.overview_open = false;
                     self.overview_spring.set_target(0.0);
-                    if self.state.overlay == OverlayMode::Launcher {
+                    let blurred = if self.state.overlay == OverlayMode::Launcher {
                         self.state.overlay = OverlayMode::None;
                         self.state.launcher_query.clear();
+                        false
                     } else {
                         self.state.launcher_selected = 0;
                         self.state.overlay = OverlayMode::Launcher;
-                    }
+                        self.state.blur_all_list_filters(None)
+                    };
                     self.editing_panel = None;
-                    return KeyOutcome::HandledUiOnly;
+                    return if blurred {
+                        KeyOutcome::Handled
+                    } else {
+                        KeyOutcome::HandledUiOnly
+                    };
                 }
                 "o" | "0" => {
                     let next = !self.state.overview_open;
@@ -346,25 +361,37 @@ impl SuperappShell {
                 "y" => {
                     self.state.overview_open = false;
                     self.overview_spring.set_target(0.0);
-                    self.state.overlay = if self.state.overlay == OverlayMode::History {
-                        OverlayMode::None
+                    let blurred = if self.state.overlay == OverlayMode::History {
+                        self.state.overlay = OverlayMode::None;
+                        false
                     } else {
-                        OverlayMode::History
+                        self.state.overlay = OverlayMode::History;
+                        self.state.blur_all_list_filters(None)
                     };
                     self.editing_panel = None;
-                    return KeyOutcome::HandledUiOnly;
+                    return if blurred {
+                        KeyOutcome::Handled
+                    } else {
+                        KeyOutcome::HandledUiOnly
+                    };
                 }
                 "/" | "?" => {
                     self.state.overview_open = false;
                     self.overview_spring.set_target(0.0);
-                    self.state.overlay = if self.state.overlay == OverlayMode::Help {
-                        OverlayMode::None
+                    let blurred = if self.state.overlay == OverlayMode::Help {
+                        self.state.overlay = OverlayMode::None;
+                        false
                     } else {
                         self.help_scroll.set_offset(point(px(0.0), px(0.0)));
-                        OverlayMode::Help
+                        self.state.overlay = OverlayMode::Help;
+                        self.state.blur_all_list_filters(None)
                     };
                     self.editing_panel = None;
-                    return KeyOutcome::HandledUiOnly;
+                    return if blurred {
+                        KeyOutcome::Handled
+                    } else {
+                        KeyOutcome::HandledUiOnly
+                    };
                 }
                 "l" if shift => {
                     self.editing_panel = None;
@@ -380,20 +407,28 @@ impl SuperappShell {
                     if shift {
                         self.state.overview_open = false;
                         self.overview_spring.set_target(0.0);
-                        self.state.overlay = if self.state.overlay == OverlayMode::ContextInspector
-                        {
-                            OverlayMode::None
+                        let blurred = if self.state.overlay == OverlayMode::ContextInspector {
+                            self.state.overlay = OverlayMode::None;
+                            false
                         } else {
-                            OverlayMode::ContextInspector
+                            self.state.overlay = OverlayMode::ContextInspector;
+                            self.state.blur_all_list_filters(None)
                         };
-                    } else {
-                        self.state.copy_focused_context_effect();
+                        return if blurred {
+                            KeyOutcome::Handled
+                        } else {
+                            KeyOutcome::HandledUiOnly
+                        };
                     }
-                    return KeyOutcome::HandledUiOnly;
+                    self.state.copy_focused_context_effect();
+                    return KeyOutcome::Handled;
                 }
                 "c" => {
-                    let _ = self.copy_selected_text(cx);
-                    return KeyOutcome::HandledUiOnly;
+                    return if self.copy_selected_text(cx) {
+                        KeyOutcome::Handled
+                    } else {
+                        KeyOutcome::HandledUiOnly
+                    };
                 }
                 "v" => {
                     if let Some(pasted) = cx.read_from_clipboard().and_then(|c| c.text()) {
@@ -869,13 +904,21 @@ impl SuperappShell {
                 self.help_scroll.set_offset(point(px(0.0), px(0.0)));
                 self.state.overlay = OverlayMode::Help;
                 self.editing_panel = None;
-                KeyOutcome::HandledUiOnly
+                if self.state.blur_all_list_filters(None) {
+                    KeyOutcome::Handled
+                } else {
+                    KeyOutcome::HandledUiOnly
+                }
             }
             "/" if shift => {
                 self.help_scroll.set_offset(point(px(0.0), px(0.0)));
                 self.state.overlay = OverlayMode::Help;
                 self.editing_panel = None;
-                KeyOutcome::HandledUiOnly
+                if self.state.blur_all_list_filters(None) {
+                    KeyOutcome::Handled
+                } else {
+                    KeyOutcome::HandledUiOnly
+                }
             }
             "/" => {
                 if let Some(fid) = self.state.focused_panel_id() {

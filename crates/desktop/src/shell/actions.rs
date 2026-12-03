@@ -174,7 +174,6 @@ impl SuperappShell {
             }
             OverlayAction::CopyContextMarkdown => {
                 self.state.copy_focused_context_effect();
-                ui_only = true;
             }
             OverlayAction::JumpHistory(idx) => {
                 self.state.nav_jump_to(idx);
@@ -199,13 +198,13 @@ impl SuperappShell {
                 self.state.overview_open = false;
                 self.overview_spring.set_target(0.0);
                 self.state.overlay = OverlayMode::History;
-                ui_only = true;
+                ui_only = !self.state.blur_all_list_filters(None);
             }
             OverlayAction::OpenContextInspector => {
                 self.state.overview_open = false;
                 self.overview_spring.set_target(0.0);
                 self.state.overlay = OverlayMode::ContextInspector;
-                ui_only = true;
+                ui_only = !self.state.blur_all_list_filters(None);
             }
             OverlayAction::HoverLocusSwitcher(lid) => {
                 if self.pointer_hover_enabled && self.state.select_locus_switcher_id(lid) {

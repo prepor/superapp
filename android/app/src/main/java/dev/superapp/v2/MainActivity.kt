@@ -63,6 +63,7 @@ fun resolveBackAction(
     focusedHasMarks: Boolean,
     isCover: Boolean,
     sidebarOpen: Boolean,
+    mainHasPanels: Boolean,
     mainFocusedIndex: Int,
     canNavBack: Boolean,
 ): BackAction = when {
@@ -71,7 +72,8 @@ fun resolveBackAction(
     overviewOpen -> BackAction.ExitOverview
     focusedFilterActive -> BackAction.BlurListFilter
     focusedHasMarks -> BackAction.ClearListMarks
-    isCover && sidebarOpen -> BackAction.CloseCoverSidebar
+    // Only dismiss Cover Sidebar when Main has panels; core keeps Sidebar open if Main is empty.
+    isCover && sidebarOpen && mainHasPanels -> BackAction.CloseCoverSidebar
     isCover && mainFocusedIndex > 0 -> BackAction.StepCoverMainBack
     canNavBack -> BackAction.NavBack
     else -> BackAction.PassToSystem
@@ -138,6 +140,7 @@ private fun SuperappFoldShell(
         focusedHasMarks = focusedHasMarks,
         isCover = fold.isCover,
         sidebarOpen = activeLocus?.sidebarOpen == true,
+        mainHasPanels = activeLocus?.mainPanelIds?.isNotEmpty() == true,
         mainFocusedIndex = activeLocus?.mainFocusedIndex ?: 0,
         canNavBack = snapshot.canNavBack,
     )

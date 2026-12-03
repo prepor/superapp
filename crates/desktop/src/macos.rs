@@ -93,6 +93,7 @@ unsafe fn find_primary_gpui_window(app: cocoa::base::id) -> cocoa::base::id {
                     }
                 }
             }
+            return nil;
         }
         NSArray::objectAtIndex(windows, 0)
     }
@@ -134,6 +135,7 @@ unsafe fn find_gpui_view(win: cocoa::base::id) -> cocoa::base::id {
                     }
                 }
             }
+            return nil;
         }
         NSArray::objectAtIndex(subviews, 0)
     }
