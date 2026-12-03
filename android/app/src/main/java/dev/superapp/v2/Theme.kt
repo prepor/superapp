@@ -1,3 +1,8 @@
+/**
+ * True neutral monochrome light visual tokens (`SuperappColors`, `SuperappDimens`)
+ * matching desktop `theme.rs`, plus a lightweight `BasicText`-backed `Text` wrapper
+ * so the Android app stays completely free of Material3 dependencies.
+ */
 package dev.superapp.v2
 
 import androidx.compose.foundation.text.BasicText

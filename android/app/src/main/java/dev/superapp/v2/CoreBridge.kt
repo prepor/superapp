@@ -1,3 +1,10 @@
+/**
+ * JNI bridge (`libsuperapp_android.so`), `@Serializable` snapshot DTOs, and
+ * reactive `CoreStore` state holder wrapping the shared Rust `superapp-core` engine.
+ *
+ * Dispatches JSON commands synchronously to `ShellState`, updates `State<AppSnapshot>`,
+ * and executes drained OS effects (e.g., `CopyToClipboard`) on Android.
+ */
 package dev.superapp.v2
 
 import android.content.ClipData

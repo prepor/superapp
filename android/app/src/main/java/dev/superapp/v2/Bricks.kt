@@ -1,3 +1,9 @@
+/**
+ * Monochrome `PanelCard` (with quiet top-right `×` close button aligned with the eyebrow,
+ * zero header bar) and native Compose renderers for all 6 Universal UI bricks:
+ * `Header`, `ListView` (no checkboxes, `3dp` ink mark rail, IME filter + tags), `Meta`,
+ * `Text`, `Feed`, and `Editor`. Uses a fast truncated miniature path when `interactive = false`.
+ */
 package dev.superapp.v2
 
 import androidx.compose.foundation.ExperimentalFoundationApi

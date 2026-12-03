@@ -1,5 +1,6 @@
-//! Lightweight true-monochrome sheets for Launcher, Context Inspector, and Nav History.
-//! (Overview is no longer a modal — it lives in `overview.rs` as a smooth zoom-out canvas.)
+//! Lightweight true-monochrome sheets for Launcher, Ctrl+Tab MRU Locus Switcher,
+//! Context Inspector, Nav History, and Help modal.
+//! (Overview is not a modal — it runs in `shell.rs` as a continuous GPU zoom-out canvas.)
 
 use gpui::{AnyElement, FontWeight, ScrollHandle, SharedString, Window, div, prelude::*, px, relative};
 use superapp_core::{LocusId, PanelId, PanelKey, ShellState, Tone};

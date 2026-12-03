@@ -1,5 +1,6 @@
-//! 12-unit responsive panel geometry, right 1/3 sidebar adaptation, and
-//! non-fighting horizontal camera scroll + focus/preview visibility guarantees.
+//! Responsive panel geometry for both Desktop (12-unit strip + right 1/3 sidebar +
+//! non-fighting horizontal camera scroll) and Galaxy Fold 8 (`FoldPosture`: Cover
+//! `1 × 4u` / Inner `2 × 4u` across hinge).
 
 use crate::panel::PanelWidth;
 

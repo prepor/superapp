@@ -1,3 +1,9 @@
+/**
+ * Galaxy Fold 8 posture detection via Jetpack WindowManager (`androidx.window`).
+ *
+ * Maps live `FoldingFeature` / window width to `FoldGeometry`: Cover (`1 × 4u`) vs
+ * Inner (`2 × 4u` straddling the physical hinge width).
+ */
 package dev.superapp.v2
 
 import android.app.Activity

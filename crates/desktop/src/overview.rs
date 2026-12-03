@@ -1,8 +1,5 @@
-//! Drag payload for zoomed-out Overview drag-and-drop.
-//!
-//! Because Overview now zooms THE EXACT SAME live panels directly inside
-//! `shell.rs`, this module only defines the crisp floating drag ghost that
-//! follows the pointer while relocating a panel (+ its child hierarchy).
+//! Multi-column 2D aspect-ratio Overview grid solver (`compute_overview_grid`)
+//! and crisp floating drag ghost (`DragPanelSubtree`) for live Overview drag-and-drop.
 
 use gpui::{Context, FontWeight, Half, Pixels, Point, Render, Window, div, prelude::*, px, size};
 use superapp_core::PanelId;

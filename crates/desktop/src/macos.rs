@@ -3,7 +3,9 @@
 //! macOS native window and app-icon helpers:
 //! - Installs the embedded Superapp v2 icon onto NSApplication (Dock & Cmd+Tab).
 //! - Applies non-native borderless fullscreen over the active display's visible
-//!   frame (zero window decorations, zero native macOS Spaces fullscreen transition).
+//!   frame (zero decorations, zero Spaces transition) and restores `firstResponder`
+//!   to `GPUIView` so `flagsChanged:` never drops after `setStyleMask:`.
+//! - Exposes `is_control_key_currently_pressed()` as a live modifier failsafe for `Ctrl+Tab`.
 
 #[cfg(target_os = "macos")]
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon_512.png");

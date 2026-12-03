@@ -1,3 +1,12 @@
+/**
+ * Unified continuous GPU zoom-out/zoom-in Overview (`UnifiedContinuousWorkspace`) and
+ * live-preview MRU Quick-Switcher (`MruQuickSwitcherSheet`).
+ *
+ * Renders each Locus in one animated hardware-clipped frame (`layout` + `placeWithLayer`
+ * + matching `drawWithContent` border) with constant native child constraints so zoom
+ * runs with zero recompositions/relayouts per frame. Supports 1-tap tile `×` close and
+ * 120Hz hold-and-drag onto Main, right-edge Sidebar (`sb`), `+ New Locus`, or bottom `× Close`.
+ */
 package dev.superapp.v2
 
 import android.os.SystemClock

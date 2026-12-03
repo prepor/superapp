@@ -1,3 +1,14 @@
+/**
+ * Live per-Locus spatial stage for Galaxy Fold 8, reused both at 1:1 and GPU-scaled
+ * inside Overview & MRU Quick-Switcher.
+ *
+ * - Cover (`1 × 4u`): `HorizontalPager` across Main panels + right-to-left Sidebar sheet.
+ * - Inner (`2 × 4u`): hinge-straddling dual slots with native 1:1 `horizontalScroll`
+ *   (no focus stealing or snap-back) + right-to-left Sidebar push.
+ * - Sidebar: `VerticalPager(userScrollEnabled = false)` driven 1:1 exclusively by the
+ *   flush right-edge `28dp` vertical dots rail.
+ * - `MainChainDots`: live 120Hz scroll-tracked & spring-animated dots-only indicator.
+ */
 package dev.superapp.v2
 
 import androidx.compose.animation.core.Spring

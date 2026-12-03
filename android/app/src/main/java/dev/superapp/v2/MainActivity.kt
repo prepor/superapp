@@ -1,3 +1,11 @@
+/**
+ * Galaxy Fold 8 entry point and root Compose host.
+ *
+ * Sets up edge-to-edge monochrome system bars, `FoldPosture` observation, the
+ * predictive Android Back priority chain, the shared `overviewT` GPU zoom spring,
+ * and composes `UnifiedContinuousWorkspace`, `MruQuickSwitcherSheet`, `OverlayHost`,
+ * and `BottomActionBar`.
+ */
 package dev.superapp.v2
 
 import android.graphics.Color as AndroidColor

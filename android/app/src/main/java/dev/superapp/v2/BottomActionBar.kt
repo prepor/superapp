@@ -1,3 +1,12 @@
+/**
+ * Single-row thumb-friendly Bottom Action Bar — the ONLY persistent bar on Fold 8.
+ *
+ * Left: scrollable panel action pills (omits desktop-only `list.open` and width resize).
+ * Right thumb cluster: Global Alerts (actionable/errors only), Sidebar dots toggle,
+ * `1/N` Locus/Overview pill (`0ms` tap without double-click delay, long-press MRU
+ * preview, swipe-up instant MRU ping-pong, swipe left/right sibling Loci), and `+`
+ * Launcher / long-press System sheet.
+ */
 package dev.superapp.v2
 
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -46,11 +55,11 @@ import kotlin.math.abs
  * - Right thumb cluster:
  *   1. Global Alert badge (strictly ONLY when global errors/actionable alerts exist — never text toasts!)
  *   2. Sidebar toggle pill (with live hierarchy dot indicators)
- *   3. `1/3` Locus/Overview pill:
- *      - Tap = Overview live grid
- *      - Double-tap = Instant MRU recent Locus ping-pong (touch twin of single Ctrl+Tab!)
+ *   3. `1/3` Locus/Overview pill & right-dock gestures:
+ *      - Tap = Overview live GPU zoom grid (`0ms`, no `onDoubleClick` delay)
  *      - Long-press = MRU Quick-Switcher with live preview
- *      - Horizontal swipe left/right on right dock = step adjacent Locus
+ *      - Swipe up on right dock = Instant MRU recent Locus ping-pong (touch twin of single Ctrl+Tab!)
+ *      - Swipe left/right on right dock = Step adjacent Locus
  *   4. `+` Launcher / System button (Tap = Launcher, Long-press = System/Help)
  */
 @OptIn(ExperimentalFoundationApi::class)

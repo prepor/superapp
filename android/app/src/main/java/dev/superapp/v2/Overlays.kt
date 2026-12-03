@@ -1,3 +1,8 @@
+/**
+ * Monochrome modal sheets for Fold 8: `LauncherSheet`, `SystemHelpSheet` (System
+ * panels, structural moves, Fold 8 touch guide), `ContextInspectorSheet`, and
+ * `NavHistorySheet`.
+ */
 package dev.superapp.v2
 
 import androidx.compose.foundation.background
