@@ -1,4 +1,4 @@
-//! Prototype applications built strictly from the 6 minimal Universal UI bricks.
+//! Prototype applications built from Superapp v2's semantic Universal UI bricks.
 //!
 //! Every collection (Mail, Files, Contacts, Notes, Backlinks, Roadmap, Milestones,
 //! SQL Tables, SQL Query Results, Agents) reuses the single universal `ListView`.

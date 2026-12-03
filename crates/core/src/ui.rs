@@ -1,8 +1,8 @@
-//! Minimal Universal UI Language for Superapp v2 — 6 Composable UI Bricks.
+//! Minimal Universal Semantic UI Language for Superapp v2 — Composable UI Bricks.
 //!
-//! Every application in Superapp v2 is expressed strictly by combining these
-//! six reusable bricks:
-//! 1. `Header`   — Windows Phone light display heading + eyebrow + optional inline stats
+//! Applications compose a small, semantic set of reusable bricks (extensible
+//! whenever a genuine general-purpose need arises). Current core bricks:
+//! 1. `Header`   — Windows Phone light display heading + optional inline stats
 //! 2. `ListView` — The universal collection brick (lists, tables, checklists, search, marks, preview)
 //! 3. `Meta`     — Structured key/value attributes with optional navigable child links
 //! 4. `Text`     — Unified selectable text brick (prose, subheadings, quotes, code/SQL, callouts)
