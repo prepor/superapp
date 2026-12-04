@@ -159,6 +159,9 @@ run_fast_gate() {
   run_step "Layer 1: superapp-storage unit tests (unified SQLite, read-only guard, schema validator)" \
     run_cargo_test_nonempty "superapp-storage" -p superapp-storage
 
+  run_step "Layer 1/2: superapp-sync unit & adversarial convergence suite" \
+    run_cargo_test_nonempty "superapp-sync" -p superapp-sync
+
   run_step "Layer 1: superapp-mail unit tests (HTML/SSRF/DB/MIME)" \
     run_cargo_test_nonempty "superapp-mail --lib" -p superapp-mail --lib
 
@@ -187,12 +190,12 @@ run_fast_gate() {
     run_cargo_test_nonempty "superapp-desktop --test suite" -p superapp-desktop --test suite --features test-harness
 
   run_step "Static gate: cargo clippy (production non-test-harness default)" \
-    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-mail -p superapp-custom-panels -p superapp-agents -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
+    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-mail -p superapp-custom-panels -p superapp-agents -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
 
   run_step "Static gate: cargo clippy (all targets + test-harness + mail-test-support)" \
     bash -c '
       set -euo pipefail
-      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-agents -p mail-test-support --all-targets --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-agents -p mail-test-support --all-targets --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-custom-panels --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-mail --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-desktop --all-targets --features test-harness --offline --locked -- -D warnings

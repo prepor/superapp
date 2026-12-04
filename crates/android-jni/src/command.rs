@@ -356,18 +356,18 @@ pub enum CoreCommand {
     #[serde(rename_all = "camelCase")]
     ToggleAgentThinking {
         panel_id: u64,
-        turn_id: i64,
+        turn_id: String,
     },
     #[serde(rename_all = "camelCase")]
     ToggleAgentCall {
         panel_id: u64,
-        call_id: i64,
+        call_id: String,
     },
     #[serde(rename_all = "camelCase")]
     ResolveAgentApproval {
-        chat_id: i64,
-        run_id: i64,
-        call_id: i64,
+        chat_id: String,
+        run_id: String,
+        call_id: String,
         allow: bool,
     },
     #[serde(rename_all = "camelCase")]

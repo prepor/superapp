@@ -19,6 +19,7 @@ mod mail_ops;
 mod mru;
 mod navigation;
 mod relocate;
+mod sync_ops;
 mod types;
 mod views;
 
@@ -98,7 +99,7 @@ pub struct ShellState {
     /// Optimistic UI deduplication guards preventing double-sends (`panel_id -> effect_id`)
     /// and duplicate/conflicting approval resolutions (`call_id -> allow`) before hydration lands.
     pub(super) pending_agent_sends: HashMap<PanelId, u64>,
-    pub(super) pending_approval_calls: HashMap<i64, bool>,
+    pub(super) pending_approval_calls: HashMap<String, bool>,
     /// True on Galaxy Fold 8 mobile clients where panels render in fixed `4u` slots (Cover 4u / Inner 2×4u).
     pub mobile_compact_slots: bool,
 }
@@ -195,9 +196,12 @@ impl ShellState {
 
         let p_agent_settings = s.spawn_panel(PanelKey::new("agent.settings", "anthropic"));
         let h_agent_settings = Hierarchy::new(s.alloc_hierarchy_id(), p_agent_settings);
+        let p_sync = s.spawn_panel(PanelKey::new("system.sync", "overview"));
+        let h_sync = Hierarchy::new(s.alloc_hierarchy_id(), p_sync);
 
         let mut l_system = Locus::new(s.alloc_locus_id(), h_system);
         l_system.push_sidebar_hierarchy(h_agent_settings, true);
+        l_system.push_sidebar_hierarchy(h_sync, false);
 
         s.loci = vec![l_mail, l_data, l_system];
         s.active_locus = 0;

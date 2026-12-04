@@ -691,6 +691,8 @@ fn convert_tool_call(c: ToolCallCardView) -> ToolCallCardViewDto {
         status: c.status.as_str().into(),
         writes: c.writes,
         expanded: c.expanded,
+        allow_enabled: c.allow_enabled,
+        remote_decision_note: c.remote_decision_note,
     }
 }
 
@@ -725,6 +727,9 @@ fn convert_conversation(c: ConversationView) -> ConversationViewDto {
         error_banner: c.error_banner,
         api_key_missing: c.api_key_missing,
         empty_hint: c.empty_hint,
+        active_run_is_remote: c.active_run_is_remote,
+        active_origin_device_name: c.active_origin_device_name,
+        sync_excluded: c.sync_excluded,
     }
 }
 

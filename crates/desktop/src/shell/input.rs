@@ -393,6 +393,13 @@ impl SuperappShell {
                         ..
                     }) => &["client_id", "client_secret"],
                     Some(superapp_core::PanelState::AgentSettings { .. }) => &["api_key"],
+                    Some(superapp_core::PanelState::SystemSync { .. }) => {
+                        if self.state.store.sync.configured {
+                            &["device_name", "pairing_token"]
+                        } else {
+                            &["device_name", "relay_url", "relay_token", "pairing_token"]
+                        }
+                    }
                     _ => &[],
                 };
                 if let Some(pos) = order.iter().position(|f| *f == field_id.as_str()) {
@@ -444,12 +451,22 @@ impl SuperappShell {
                 return Some(KeyOutcome::HandledUiOnly);
             }
 
+            let is_sync_secret = matches!(
+                self.state.panels.get(&fpid).map(|p| &p.state),
+                Some(superapp_core::PanelState::SystemSync { .. })
+            ) && matches!(field_id.as_str(), "relay_token" | "pairing_token");
+            let mut ephemeral_kill_ring = String::new();
             let outcome = {
                 let mut cur = self.form_cursor.borrow_mut();
+                let ring = if is_sync_secret {
+                    &mut ephemeral_kill_ring
+                } else {
+                    &mut self.text_kill_ring
+                };
                 apply_macos_text_key(
                     &mut text,
                     &mut cur,
-                    &mut self.text_kill_ring,
+                    ring,
                     text_key_input(ks, is_multiline, clipboard_owned.as_deref()),
                 )
             };
@@ -463,7 +480,7 @@ impl SuperappShell {
                     self.state
                         .set_custom_panel_input(fpid, input_gen, &field_id, text, on_change);
                 } else {
-                    self.state.set_panel_form_field(fpid, &field_id, text);
+                    self.set_form_field_or_secret(fpid, &field_id, text);
                     let now_ms = self.now_ms(cx);
                     self.state.note_draft_edited(now_ms);
                 }
@@ -472,7 +489,9 @@ impl SuperappShell {
                 }
             }
             if let Some(copied) = outcome.copy_to_clipboard {
-                self.state.emit_copy_text(copied);
+                if !is_sync_secret {
+                    self.state.emit_copy_text(copied);
+                }
                 return Some(KeyOutcome::Handled);
             }
             if outcome.text_changed {

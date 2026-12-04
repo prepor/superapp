@@ -13,6 +13,7 @@ use superapp_agents::AgentEngine;
 use superapp_core::ShellState;
 use superapp_custom_panels::CustomPanelEngine;
 use superapp_mail::MailEngine;
+use superapp_sync::{SyncEngine, SyncEvent};
 
 use crate::macos;
 
@@ -63,6 +64,19 @@ pub enum CustomPanelRuntimeMode {
     Disabled,
 }
 
+/// How `SuperappShell` acquires its `SyncEngine` runtime.
+pub enum SyncRuntimeMode {
+    /// Start the real user `SyncEngine` against unified `superapp.db` & macOS Keychain.
+    Production,
+    /// Use a caller-constructed `SyncEngine` (e.g. temp dir + `InMemoryTransport`).
+    Injected {
+        engine: Arc<SyncEngine>,
+        event_rx: smol::channel::Receiver<SyncEvent>,
+    },
+    /// Do not start or attach any `SyncEngine` (pure UI / scroll / mail-only tests).
+    Disabled,
+}
+
 /// Platform OS side-effect boundary (every `crate::macos::*` call used by `SuperappShell`).
 pub trait OsHooks: Send + Sync + 'static {
     fn open_url(&self, url: &str);
@@ -71,6 +85,8 @@ pub trait OsHooks: Send + Sync + 'static {
     fn pick_attachment_dialog(&self) -> Option<PathBuf>;
     fn drain_pending_mailto_urls(&self) -> Vec<String>;
     fn is_control_key_currently_pressed(&self) -> Option<bool>;
+    fn copy_sensitive_local_only(&self, text: &str) -> Result<Vec<u8>, String>;
+    fn clear_clipboard_if_sha256_matches(&self, expected_sha256: &[u8]);
 }
 
 /// Default live macOS platform implementation.
@@ -100,6 +116,14 @@ impl OsHooks for ProductionOsHooks {
     fn is_control_key_currently_pressed(&self) -> Option<bool> {
         macos::is_control_key_currently_pressed()
     }
+
+    fn copy_sensitive_local_only(&self, text: &str) -> Result<Vec<u8>, String> {
+        macos::copy_sensitive_local_only(text)
+    }
+
+    fn clear_clipboard_if_sha256_matches(&self, expected_sha256: &[u8]) {
+        macos::clear_clipboard_if_sha256_matches(expected_sha256);
+    }
 }
 
 /// Recording mock OS hooks for deterministic desktop tests (zero dialogs, zero browser launches).
@@ -112,6 +136,8 @@ pub struct RecordingOsHooks {
     pub pending_mailto: std::sync::Mutex<Vec<String>>,
     pub picked_attachment: std::sync::Mutex<Option<PathBuf>>,
     pub control_pressed: std::sync::atomic::AtomicBool,
+    pub sensitive_copy_digests: std::sync::Mutex<Vec<Vec<u8>>>,
+    pub sensitive_cleared_digests: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 #[cfg(feature = "test-harness")]
@@ -158,6 +184,20 @@ impl OsHooks for RecordingOsHooks {
     fn is_control_key_currently_pressed(&self) -> Option<bool> {
         Some(self.control_pressed.load(std::sync::atomic::Ordering::Relaxed))
     }
+
+    fn copy_sensitive_local_only(&self, text: &str) -> Result<Vec<u8>, String> {
+        let digest = superapp_storage::sync_meta::sha256_bytes(text.as_bytes()).to_vec();
+        if let Ok(mut g) = self.sensitive_copy_digests.lock() {
+            g.push(digest.clone());
+        }
+        Ok(digest)
+    }
+
+    fn clear_clipboard_if_sha256_matches(&self, expected_sha256: &[u8]) {
+        if let Ok(mut g) = self.sensitive_cleared_digests.lock() {
+            g.push(expected_sha256.to_vec());
+        }
+    }
 }
 
 /// Complete dependency bundle injected into `SuperappShell::new_with_deps`.
@@ -166,6 +206,7 @@ pub struct ShellDeps {
     pub mail_mode: MailRuntimeMode,
     pub agent_mode: AgentRuntimeMode,
     pub custom_panel_mode: CustomPanelRuntimeMode,
+    pub sync_mode: SyncRuntimeMode,
     pub os_hooks: Arc<dyn OsHooks>,
     pub anim_mode: AnimMode,
     pub bench_overview: bool,
@@ -192,6 +233,11 @@ impl ShellDeps {
             } else {
                 CustomPanelRuntimeMode::Production
             },
+            sync_mode: if bench_overview || bench_sidebar {
+                SyncRuntimeMode::Disabled
+            } else {
+                SyncRuntimeMode::Production
+            },
             os_hooks: Arc::new(ProductionOsHooks),
             anim_mode: AnimMode::Smooth,
             bench_overview,
@@ -207,6 +253,7 @@ impl ShellDeps {
             mail_mode,
             agent_mode: AgentRuntimeMode::Disabled,
             custom_panel_mode: CustomPanelRuntimeMode::Disabled,
+            sync_mode: SyncRuntimeMode::Disabled,
             os_hooks: RecordingOsHooks::new(),
             anim_mode: AnimMode::Instant,
             bench_overview: false,
@@ -224,6 +271,12 @@ impl ShellDeps {
     #[cfg(feature = "test-harness")]
     pub fn with_custom_panel_mode(mut self, custom_panel_mode: CustomPanelRuntimeMode) -> Self {
         self.custom_panel_mode = custom_panel_mode;
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_sync_mode(mut self, sync_mode: SyncRuntimeMode) -> Self {
+        self.sync_mode = sync_mode;
         self
     }
 }

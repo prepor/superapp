@@ -121,6 +121,13 @@ fn build_launch_catalog(
             default_width: PanelWidth::new(6),
         },
         LaunchTemplate {
+            key: PanelKey::new("system.sync", "overview"),
+            title: "Device Sync".into(),
+            kind_label: "System".into(),
+            subtitle: "E2EE multi-device sync · pair devices, rotate key, status".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
             key: PanelKey::new("system.effects", "all"),
             title: "Effects".into(),
             kind_label: "System".into(),

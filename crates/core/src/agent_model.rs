@@ -178,7 +178,7 @@ pub struct AgentSendPill {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FrozenContextPill {
-    pub id: i64,
+    pub id: String,
     pub key: PanelKey,
     pub title: String,
     pub about: String,
@@ -191,8 +191,8 @@ pub struct FrozenContextPill {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AgentToolCallRecord {
-    pub id: i64,
-    pub run_id: i64,
+    pub id: String,
+    pub run_id: String,
     pub tool_use_id: String,
     pub action_name: String,
     pub input_json: String,
@@ -203,14 +203,25 @@ pub struct AgentToolCallRecord {
     pub summary_label: String,
     pub output_preview: Option<String>,
     pub writes: bool,
+    /// True iff this device owns the call's run (so `Allow` is permitted here).
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub allow_enabled: bool,
+    /// Optional provenance note (e.g. remote refusal requested, or executed before remote refusal synced).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub remote_decision_note: Option<String>,
+}
+
+#[cfg(feature = "serde")]
+fn default_true() -> bool {
+    true
 }
 
 /// One visible turn in an Agent conversation transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AgentTurnRecord {
-    pub id: i64,
-    pub run_id: Option<i64>,
+    pub id: String,
+    pub run_id: Option<String>,
     pub seq: i64,
     /// `"user"` or `"assistant"`.
     pub role: String,
@@ -231,7 +242,7 @@ pub struct AgentTurnRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AgentChatSummary {
-    pub id: i64,
+    pub id: String,
     pub title: String,
     pub model: String,
     pub status: AgentRunStatus,
@@ -241,13 +252,19 @@ pub struct AgentChatSummary {
     pub turn_count: usize,
     pub awaiting_approval: bool,
     pub last_error: Option<String>,
+    /// True when excluded from sync via "Join & Download Only" (`agent_chat_sync_scope`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sync_excluded: bool,
+    /// Display name of the remote device owning a currently live/waiting run, if not this device.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_origin_label: Option<String>,
 }
 
 /// Live streaming tail while an Anthropic SSE response is arriving.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AgentStreamTail {
-    pub run_id: i64,
+    pub run_id: String,
     pub thinking: String,
     pub text: String,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -259,12 +276,20 @@ pub struct AgentStreamTail {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AgentChatDetail {
     pub summary: AgentChatSummary,
-    pub active_run_id: Option<i64>,
+    pub active_run_id: Option<String>,
     pub active_status: AgentRunStatus,
     pub active_stop_reason: Option<String>,
     pub active_error: Option<String>,
     pub turns: Vec<AgentTurnRecord>,
     pub stream_tail: Option<AgentStreamTail>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_run_is_remote: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_origin_device_name: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sync_excluded: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub remote_cancel_requested: bool,
 }
 
 /// Full Agents cache hydrated from `superapp.db` into `DemoStore`.
@@ -277,6 +302,8 @@ pub struct AgentHydration {
     pub api_key_source: String,
     pub default_model: String,
     pub settings_status: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub local_device_id: String,
 }
 
 /// Unified context inspector payload (supports focused panel, live composer pill, or frozen sent pill).

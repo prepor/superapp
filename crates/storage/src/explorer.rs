@@ -11,14 +11,15 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
-use superapp_core::AppRegistry;
 use superapp_core::apps::{
     SqlColumnInfo, SqlExplorerSnapshot, SqlForeignKeyInfo, SqlIndexInfo, SqlRowDetail,
     SqlRowFieldDetail, SqlRowLocator, SqlScalar, SqlTableData, SqlTablePageData, SqlTriggerInfo,
     SqlValueType,
 };
+use superapp_core::{AppRegistry, SyncTablePolicy};
 
-use crate::{StorageResult, open_ro};
+use crate::query::{is_unconditionally_denied_table, open_guarded_ro};
+use crate::{StorageError, StorageResult};
 
 pub const EXPLORER_PAGE_SIZE: usize = 100;
 const EXPLORER_CELL_MAX_CHARS: usize = 200;
@@ -57,7 +58,7 @@ pub fn load_sql_explorer_snapshot(
     db_path: &Path,
     registry: &AppRegistry,
 ) -> StorageResult<SqlExplorerSnapshot> {
-    let conn = open_ro(db_path)?;
+    let (conn, _guard) = open_guarded_ro(db_path).map_err(StorageError::Message)?;
     load_sql_explorer_from_conn(&conn, registry)
 }
 
@@ -84,7 +85,7 @@ pub fn load_sql_explorer_from_conn(
     }
 
     let mut stmt = conn.prepare(
-        "SELECT name, COALESCE(sql, '') FROM sqlite_master
+        "SELECT name, COALESCE(sql, '') FROM main.sqlite_master
          WHERE type = 'table'
            AND name NOT LIKE 'sqlite_%'
          ORDER BY name ASC",
@@ -135,7 +136,7 @@ pub fn load_sql_explorer_from_conn(
         let is_shadow = tl_info
             .map(|i| i.kind == "shadow")
             .unwrap_or_else(|| is_fallback_shadow_table(&name));
-        if is_shadow {
+        if is_shadow || is_unconditionally_denied_table(&name) {
             continue;
         }
 
@@ -419,7 +420,7 @@ pub fn load_sql_table_page(
     db_path: &Path,
     req: &SqlPageRequest,
 ) -> StorageResult<Option<SqlTablePageData>> {
-    let conn = open_ro(db_path)?;
+    let (conn, _guard) = open_guarded_ro(db_path).map_err(StorageError::Message)?;
     load_sql_table_page_from_conn(&conn, req)
 }
 
@@ -454,7 +455,7 @@ pub fn load_sql_row_detail(
     db_path: &Path,
     req: &SqlRowDetailRequest,
 ) -> StorageResult<Option<SqlRowDetail>> {
-    let conn = open_ro(db_path)?;
+    let (conn, _guard) = open_guarded_ro(db_path).map_err(StorageError::Message)?;
     load_sql_row_detail_from_conn(&conn, req)
 }
 
@@ -739,9 +740,10 @@ pub fn verify_schema_parity(
             ));
             continue;
         }
-        match table_column_names(conn, tbl.name) {
-            Ok(live_cols) => {
-                let live_set: BTreeSet<String> = live_cols.into_iter().collect();
+        match table_column_infos(conn, tbl.name) {
+            Ok(live_infos) => {
+                let live_set: BTreeSet<String> =
+                    live_infos.iter().map(|c| c.name.clone()).collect();
                 let decl_set: BTreeSet<String> =
                     tbl.columns.iter().map(|c| c.name.to_string()).collect();
                 for extra in live_set.difference(&decl_set) {
@@ -756,6 +758,7 @@ pub fn verify_schema_parity(
                         tbl.name, stale
                     ));
                 }
+                verify_sync_policy_invariants(tbl.name, tbl.sync, &live_infos, &mut errors);
             }
             Err(e) => errors.push(format!("failed PRAGMA table_info({}): {e}", tbl.name)),
         }
@@ -780,6 +783,111 @@ pub fn verify_schema_parity(
 // =============================================================================
 // Internal SQLite Introspection, Storage Size, Pagination, Live Search, DDL
 // =============================================================================
+
+struct TableColInfo {
+    name: String,
+    sql_type: String,
+    notnull: bool,
+    has_default: bool,
+    pk: i64,
+}
+
+fn table_column_infos(conn: &Connection, table: &str) -> StorageResult<Vec<TableColInfo>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote_ident(table)))?;
+    let cols = stmt
+        .query_map([], |r| {
+            let dflt: Option<rusqlite::types::Value> = r.get(4)?;
+            Ok(TableColInfo {
+                name: r.get(1)?,
+                sql_type: r.get(2)?,
+                notnull: r.get::<_, i64>(3)? != 0,
+                has_default: dflt.is_some(),
+                pk: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols)
+}
+
+fn verify_sync_policy_invariants(
+    table_name: &str,
+    policy: SyncTablePolicy,
+    live_infos: &[TableColInfo],
+    errors: &mut Vec<String>,
+) {
+    let (pk_col, listed_cols, required_cols, soft_delete_col): (
+        &str,
+        &[&str],
+        &[&str],
+        Option<&str>,
+    ) = match policy {
+        SyncTablePolicy::LocalOnly => return,
+        SyncTablePolicy::AppendOnly { pk, columns } => (pk, columns, &[], None),
+        SyncTablePolicy::LwwColumns {
+            pk,
+            columns,
+            required_for_insert,
+            soft_delete_col,
+        } => (pk, columns, required_for_insert, soft_delete_col),
+    };
+
+    // 1. Single TEXT primary key matching declared `pk`.
+    let pks: Vec<&TableColInfo> = live_infos.iter().filter(|c| c.pk > 0).collect();
+    if pks.len() != 1 {
+        errors.push(format!(
+            "synced table '{table_name}' must have a single TEXT PRIMARY KEY (found {} PK columns)",
+            pks.len()
+        ));
+    } else {
+        let live_pk = pks[0];
+        if live_pk.name != pk_col {
+            errors.push(format!(
+                "synced table '{table_name}' declares sync pk '{pk_col}' but SQLite PK is '{}'",
+                live_pk.name
+            ));
+        }
+        if !live_pk.sql_type.eq_ignore_ascii_case("TEXT") {
+            errors.push(format!(
+                "synced table '{table_name}' PK '{}' must be TEXT (found '{}')",
+                live_pk.name, live_pk.sql_type
+            ));
+        }
+    }
+
+    // 2. Every listed sync column (and required_for_insert / soft_delete_col) exists in SQLite.
+    let live_names: BTreeSet<&str> = live_infos.iter().map(|c| c.name.as_str()).collect();
+    for &col in listed_cols {
+        if !live_names.contains(col) {
+            errors.push(format!(
+                "synced table '{table_name}' sync policy column '{col}' does not exist in SQLite"
+            ));
+        }
+    }
+    for &col in required_cols {
+        if !live_names.contains(col) {
+            errors.push(format!(
+                "synced table '{table_name}' required_for_insert column '{col}' does not exist in SQLite"
+            ));
+        }
+    }
+    if let Some(del) = soft_delete_col
+        && !live_names.contains(del)
+    {
+        errors.push(format!(
+            "synced table '{table_name}' soft_delete_col '{del}' does not exist in SQLite"
+        ));
+    }
+
+    // 3. Every non-PK column must accept NULL or define an explicit SQL DEFAULT.
+    for col in live_infos {
+        if col.pk == 0 && col.notnull && !col.has_default {
+            errors.push(format!(
+                "synced table '{table_name}' non-PK column '{}' is NOT NULL without a DEFAULT (required for forward-compatible partial sync)",
+                col.name
+            ));
+        }
+    }
+}
 
 struct LiveTableMeta {
     cols: Vec<LivePragmaCol>,
@@ -1042,7 +1150,10 @@ fn detect_unshadowed_rowid_alias(
 }
 
 fn validate_live_table(conn: &Connection, table_name: &str) -> StorageResult<Option<LiveTableMeta>> {
-    if table_name.is_empty() || table_name.starts_with("sqlite_") {
+    if table_name.is_empty()
+        || table_name.starts_with("sqlite_")
+        || is_unconditionally_denied_table(table_name)
+    {
         return Ok(None);
     }
     let tl_map = query_table_list(conn);
@@ -1107,16 +1218,6 @@ fn table_pragma_xcolumns(conn: &Connection, table_name: &str) -> StorageResult<V
         .into_iter()
         .filter(|c| c.hidden != 1)
         .collect();
-    Ok(cols)
-}
-
-fn table_column_names(conn: &Connection, table_name: &str) -> StorageResult<Vec<String>> {
-    // `table_info` returns normal visible columns (matching `TableSchemaDoc` declarations).
-    let pragma = format!("PRAGMA table_info({})", quote_ident(table_name));
-    let mut stmt = conn.prepare(&pragma)?;
-    let cols: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(cols)
 }
 
@@ -2814,5 +2915,72 @@ mod tests {
             plan.contains("USING INDEX") || plan.contains("SEARCH"),
             "TEXT PK lookup must use index, got: {plan}"
         );
+    }
+
+    #[test]
+    fn sql_explorer_hides_soft_deleted_agent_chats_and_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("explorer_privacy.db");
+        let conn = crate::open_rw(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_chats (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                deleted_ms INTEGER
+             );
+             CREATE TABLE agent_runs (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL
+             );
+             CREATE TABLE agent_turns (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                text_preview TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE agent_calls (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE agent_turn_contexts (
+                id TEXT PRIMARY KEY,
+                turn_id TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO agent_chats VALUES ('c-live', 'Live Chat', NULL);
+             INSERT INTO agent_chats VALUES ('c-del', 'SECRET DELETED CHAT', 1700000000000);
+             INSERT INTO agent_runs VALUES ('r-live', 'c-live');
+             INSERT INTO agent_runs VALUES ('r-del', 'c-del');
+             INSERT INTO agent_turns VALUES ('t-live', 'c-live', 'hello live');
+             INSERT INTO agent_turns VALUES ('t-del', 'c-del', 'SECRET DELETED TURN');
+             INSERT INTO agent_calls VALUES ('cl-live', 'r-live', 'live call');
+             INSERT INTO agent_calls VALUES ('cl-del', 'r-del', 'SECRET DELETED CALL');
+             INSERT INTO agent_turn_contexts VALUES ('ctx-live', 't-live', 'live ctx');
+             INSERT INTO agent_turn_contexts VALUES ('ctx-del', 't-del', 'SECRET DELETED CTX');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let snap = load_sql_explorer_snapshot(&db_path, default_registry()).unwrap();
+        for tbl_name in [
+            "agent_chats",
+            "agent_runs",
+            "agent_turns",
+            "agent_calls",
+            "agent_turn_contexts",
+        ] {
+            let tbl = snap
+                .tables
+                .iter()
+                .find(|t| t.name == tbl_name)
+                .unwrap_or_else(|| panic!("missing table {tbl_name}"));
+            assert_eq!(tbl.row_count, 1, "{tbl_name} should report only live row");
+            assert_eq!(tbl.rows.len(), 1, "{tbl_name} should return only live row");
+            let joined = tbl.rows[0].join(" ");
+            assert!(
+                !joined.contains("SECRET") && !joined.contains("-del"),
+                "{tbl_name} leaked deleted data: {joined}"
+            );
+        }
     }
 }

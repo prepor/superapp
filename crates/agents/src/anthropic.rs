@@ -11,7 +11,7 @@
 //! - Injects native Anthropic `image` and `document` (PDF) blocks for attachments within a
 //!   bounded per-request media budget (never storing raw base64 in SQLite).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
@@ -121,30 +121,86 @@ pub async fn verify_api_key(base_url: &str, api_key: &str) -> Result<(), String>
     ))
 }
 
+/// Options controlling run-grouped turn projection and preserved-thinking prefix safety
+/// for [`build_messages_for_request`] (`docs/SYNC_SPEC.md` §6.5).
+#[derive(Clone, Debug)]
+pub struct BuildMessagesOpts<'a> {
+    pub active_run_id: Option<&'a str>,
+    pub frozen_prior_run_ids: Option<&'a HashSet<String>>,
+    pub pause_turn_turn_id: Option<&'a str>,
+    pub mode: ToolWireMode,
+    pub strip_prior_thinking: bool,
+}
+
+impl Default for BuildMessagesOpts<'_> {
+    fn default() -> Self {
+        Self {
+            active_run_id: None,
+            frozen_prior_run_ids: None,
+            pause_turn_turn_id: None,
+            mode: ToolWireMode::AnthropicDeferredSearch,
+            strip_prior_thinking: false,
+        }
+    }
+}
+
 /// Builds the Anthropic `messages` array from persisted `agent_turns` + `agent_turn_contexts`
 /// + sticky oldest-first bounded media references on `agent_calls`.
 ///
-/// Preserved-thinking prefix safety (Claude 5.5):
-/// - Media budget is allocated **sticky oldest-first** so earlier `tool_result` blocks never mutate
-///   when newer attachments are opened (keeping prompt cache + thinking signatures valid).
-/// - If an earlier cached attachment vanished from disk, or if fallback switched `ToolWireMode`
-///   and stripped prior `server_tool_use`/`tool_search_tool_result` blocks, or if `strip_prior_thinking`
-///   is set on a recovery retry, stale `thinking`/`redacted_thinking` blocks at or after the prefix
-///   mutation point are dropped so Anthropic's preserved-thinking prefix check never 400s the chat.
+/// Multi-device & Claude 5.5 safety (`docs/SYNC_SPEC.md` §6.5–§6.6):
+/// - Freezes prior `run_id`s at active run start so concurrent/late offline runs never mutate
+///   the active run's prompt prefix mid-tool-loop.
+/// - Enforces per-turn `thinking_invalid_up_to_hlc` watermark while exempting the active run's
+///   own open tool-loop turns (unless `strip_prior_thinking` is set on 400 self-heal).
+/// - Normalizes concurrent offline runs, deduplicates duplicate client `tool_result`s, drops
+///   orphans, synthesizes in-memory `tool_result(is_error: true)` for unresolved remote `tool_use`s,
+///   preserves matching `pause_turn` trailing assistant turns, keeps `tool_results` strictly
+///   `tool_result`-only after unresolved `server_tool_use`, and orders `tool_result` blocks first
+///   when coalescing pure client-tool boundaries.
 pub fn build_messages_for_request(
     db: &AgentDb,
-    chat_id: i64,
-    mode: ToolWireMode,
-    strip_prior_thinking: bool,
+    chat_id: &str,
+    opts: &BuildMessagesOpts<'_>,
 ) -> Result<Vec<Value>, String> {
-    let turns = db.turns_for_chat(chat_id).map_err(|e| e.to_string())?;
+    let all_turns = db.turns_for_chat(chat_id).map_err(|e| e.to_string())?;
+    let watermark = db.thinking_watermark_for_chat(chat_id);
 
-    // Map tool_use_id -> StoredMediaRef list across this chat's calls.
+    // 1. Freeze active-run prefix: include frozen prior runs first, then strictly append
+    //    `active_run_id`'s own turns at the tail (§6.5).
+    let turns: Vec<crate::db::StoredTurnRow> = if let Some(active_rid) = opts.active_run_id
+        && let Some(prior_set) = opts.frozen_prior_run_ids
+    {
+        let active_run_hlc = db
+            .get_run_meta(active_rid)
+            .ok()
+            .flatten()
+            .map(|r| r.created_hlc)
+            .unwrap_or(i64::MAX);
+        let mut prefix = Vec::with_capacity(all_turns.len());
+        let mut active_tail = Vec::new();
+        for t in all_turns {
+            if t.run_id.as_deref() == Some(active_rid) {
+                active_tail.push(t);
+            } else if let Some(ref rid) = t.run_id {
+                if prior_set.contains(rid) {
+                    prefix.push(t);
+                }
+            } else if t.created_hlc < active_run_hlc {
+                prefix.push(t);
+            }
+        }
+        prefix.extend(active_tail);
+        prefix
+    } else {
+        all_turns
+    };
+
+    // Map tool_use_id -> StoredMediaRef list across this chat's included runs.
     let mut media_by_tool_use_id: HashMap<String, Vec<StoredMediaRef>> = HashMap::new();
-    let mut run_ids: Vec<i64> = turns.iter().filter_map(|t| t.run_id).collect();
+    let mut run_ids: Vec<String> = turns.iter().filter_map(|t| t.run_id.clone()).collect();
     run_ids.sort_unstable();
     run_ids.dedup();
-    for rid in run_ids {
+    for rid in &run_ids {
         if let Ok(calls) = db.calls_for_run(rid) {
             for c in calls {
                 if let Ok(refs) = serde_json::from_str::<Vec<StoredMediaRef>>(&c.media_refs_json)
@@ -158,7 +214,7 @@ pub fn build_messages_for_request(
 
     // Track the earliest turn index where prior history/wire format mutated so we drop any
     // bound thinking blocks from that point onward (Anthropic preserved-thinking prefix rule).
-    let mut first_mutated_turn_idx: Option<usize> = if strip_prior_thinking {
+    let mut first_mutated_turn_idx: Option<usize> = if opts.strip_prior_thinking {
         Some(0)
     } else {
         None
@@ -166,7 +222,7 @@ pub fn build_messages_for_request(
 
     // If we switched to MetaFourToolFallback mid-chat, system/tools changed and any prior
     // server_tool_use / tool_search_tool_result blocks will be stripped — drop bound thinking.
-    if mode == ToolWireMode::MetaFourToolFallback {
+    if opts.mode == ToolWireMode::MetaFourToolFallback {
         for (idx, t) in turns.iter().enumerate() {
             if t.role == "assistant"
                 && (t.content_json.contains("\"server_tool_use\"")
@@ -186,6 +242,7 @@ pub fn build_messages_for_request(
     let mut used_items = 0usize;
     let mut used_bytes = 0usize;
 
+    let mut seen_media_tids: HashSet<String> = HashSet::new();
     for (turn_idx, t) in turns.iter().enumerate() {
         if t.role != "tool_results" {
             continue;
@@ -195,12 +252,29 @@ pub fn build_messages_for_request(
             let Some(tid) = b.get("tool_use_id").and_then(Value::as_str) else {
                 continue;
             };
+            if !seen_media_tids.insert(tid.to_string()) {
+                continue;
+            }
             let Some(refs) = media_by_tool_use_id.get(tid) else {
                 continue;
             };
             for mref in refs {
-                if !Path::new(&mref.path).exists() {
-                    // Cached attachment vanished from disk after an earlier turn may have seen it.
+                // Cross-device attachment lookup: if synced `path` was stripped to `""`, check
+                // this device's local Mail `attachments.local_path` by `(message_id, attachment_id)`.
+                let resolved_path: Option<String> = if !mref.path.is_empty()
+                    && Path::new(&mref.path).exists()
+                {
+                    Some(mref.path.clone())
+                } else if let (Some(mid), Some(aid)) =
+                    (mref.message_id.as_deref(), mref.attachment_id.as_deref())
+                {
+                    db.lookup_mail_attachment_local_path(mid, aid)
+                        .filter(|p| Path::new(p).exists())
+                } else {
+                    None
+                };
+
+                let Some(local_path) = resolved_path else {
                     first_mutated_turn_idx =
                         Some(first_mutated_turn_idx.map_or(turn_idx, |m| m.min(turn_idx)));
                     missing_media
@@ -208,9 +282,12 @@ pub fn build_messages_for_request(
                         .or_default()
                         .push(mref.filename.clone());
                     continue;
-                }
+                };
+
+                let mut effective_ref = mref.clone();
+                effective_ref.path = local_path;
                 if used_items < MAX_MEDIA_ITEMS_PER_REQUEST
-                    && let Some((block, raw_len)) = encode_media_block(mref)
+                    && let Some((block, raw_len)) = encode_media_block(&effective_ref)
                     && used_bytes + raw_len <= MAX_MEDIA_BYTES_PER_REQUEST
                 {
                     used_items += 1;
@@ -226,14 +303,100 @@ pub fn build_messages_for_request(
         }
     }
 
-    let mut messages: Vec<Value> = Vec::new();
+    struct BuiltMsg {
+        role: &'static str,
+        content: Vec<Value>,
+        /// True when this `user` message carries `tool_result`s directly following an assistant
+        /// turn with unresolved `server_tool_use` — MUST stay strictly `tool_result`-only!
+        strict_tool_result_only: bool,
+    }
+
+    let mut built: Vec<BuiltMsg> = Vec::new();
+    let mut pending_client_tool_ids: Vec<String> = Vec::new();
+    let mut prev_asst_unresolved_server_tool = false;
+    let mut synthetic_mutation_occurred = false;
+
+    let synth_cancelled_blocks = |ids: &[String]| -> Vec<Value> {
+        ids.iter()
+            .map(|id| {
+                json!({
+                    "type": "tool_result",
+                    "tool_use_id": id,
+                    "is_error": true,
+                    "content": "Cancelled: round interrupted",
+                })
+            })
+            .collect()
+    };
+
+    let push_user_blocks = |built: &mut Vec<BuiltMsg>,
+                            new_blocks: Vec<Value>,
+                            is_tool_result_msg: bool,
+                            strict_only: bool| {
+        if new_blocks.is_empty() {
+            return;
+        }
+        if let Some(last) = built.last_mut()
+            && last.role == "user"
+        {
+            if last.strict_tool_result_only || strict_only {
+                // Never coalesce ordinary user text into a strict `tool_result`-only message
+                // following an unresolved `server_tool_use`!
+                built.push(BuiltMsg {
+                    role: "assistant",
+                    content: vec![json!({ "type": "text", "text": "(Continuing.)" })],
+                    strict_tool_result_only: false,
+                });
+                built.push(BuiltMsg {
+                    role: "user",
+                    content: new_blocks,
+                    strict_tool_result_only: strict_only,
+                });
+            } else if is_tool_result_msg {
+                // Place all `tool_result` blocks FIRST before any existing text blocks!
+                let mut combined = new_blocks;
+                combined.append(&mut last.content);
+                last.content = combined;
+            } else {
+                // Existing `last.content` already has any `tool_result`s first; append user text after!
+                last.content.extend(new_blocks);
+            }
+        } else {
+            built.push(BuiltMsg {
+                role: "user",
+                content: new_blocks,
+                strict_tool_result_only: strict_only,
+            });
+        }
+    };
+
     for (turn_idx, t) in turns.iter().enumerate() {
         let raw_blocks: Vec<Value> = serde_json::from_str(&t.content_json).unwrap_or_default();
-        let drop_thinking = first_mutated_turn_idx.is_some_and(|m| turn_idx >= m);
+        let is_active_run_turn =
+            opts.active_run_id.is_some() && t.run_id.as_deref() == opts.active_run_id;
+        // Per-turn thinking watermark: drop thinking for turns <= watermark or at/after mutation,
+        // ALWAYS exempting the active run's own open turns unless `strip_prior_thinking` is set!
+        let drop_thinking = opts.strip_prior_thinking
+            || (!is_active_run_turn
+                && ((watermark > 0 && t.created_hlc > 0 && t.created_hlc <= watermark)
+                    || synthetic_mutation_occurred
+                    || first_mutated_turn_idx.is_some_and(|m| turn_idx >= m)));
+
         match t.role.as_str() {
             "user" => {
+                if !pending_client_tool_ids.is_empty() {
+                    let synth = synth_cancelled_blocks(&pending_client_tool_ids);
+                    pending_client_tool_ids.clear();
+                    let strict = prev_asst_unresolved_server_tool;
+                    prev_asst_unresolved_server_tool = false;
+                    synthetic_mutation_occurred = true;
+                    push_user_blocks(&mut built, synth, true, strict);
+                } else {
+                    prev_asst_unresolved_server_tool = false;
+                }
+
                 let mut content: Vec<Value> = Vec::new();
-                if let Ok(ctxs) = db.contexts_for_turn(t.id) {
+                if let Ok(ctxs) = db.contexts_for_turn(&t.id) {
                     for ctx in ctxs {
                         content.push(json!({
                             "type": "text",
@@ -247,23 +410,27 @@ pub fn build_messages_for_request(
                 if content.is_empty() {
                     content.push(json!({ "type": "text", "text": t.text_preview }));
                 }
-                messages.push(json!({
-                    "role": "user",
-                    "content": content,
-                }));
+                push_user_blocks(&mut built, content, false, false);
             }
             "assistant" => {
+                if !pending_client_tool_ids.is_empty() {
+                    let synth = synth_cancelled_blocks(&pending_client_tool_ids);
+                    pending_client_tool_ids.clear();
+                    let strict = prev_asst_unresolved_server_tool;
+                    prev_asst_unresolved_server_tool = false;
+                    synthetic_mutation_occurred = true;
+                    push_user_blocks(&mut built, synth, true, strict);
+                }
+
                 let filtered: Vec<Value> = raw_blocks
                     .into_iter()
                     .filter(|b| {
                         let ty = b.get("type").and_then(Value::as_str).unwrap_or("");
                         match ty {
                             "server_tool_use" | "tool_search_tool_result" => {
-                                mode == ToolWireMode::AnthropicDeferredSearch
+                                opts.mode == ToolWireMode::AnthropicDeferredSearch
                             }
                             "thinking" => {
-                                // Anthropic requires `signature` on replayed thinking blocks, and
-                                // rejects stale thinking blocks if an earlier prefix mutated.
                                 !drop_thinking
                                     && b.get("signature")
                                         .and_then(Value::as_str)
@@ -279,74 +446,145 @@ pub fn build_messages_for_request(
                         }
                     })
                     .collect();
+
                 if !filtered.is_empty() {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": filtered,
-                    }));
+                    let unresolved_server = assistant_has_unresolved_server_tool(&filtered);
+                    let client_uses: Vec<String> = filtered
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                        .filter_map(|b| b.get("id").and_then(Value::as_str).map(String::from))
+                        .collect();
+
+                    if built.last().is_some_and(|m| m.role == "assistant") {
+                        built.push(BuiltMsg {
+                            role: "user",
+                            content: vec![json!({ "type": "text", "text": "Continue." })],
+                            strict_tool_result_only: false,
+                        });
+                    }
+                    built.push(BuiltMsg {
+                        role: "assistant",
+                        content: filtered,
+                        strict_tool_result_only: false,
+                    });
+                    pending_client_tool_ids = client_uses;
+                    prev_asst_unresolved_server_tool = unresolved_server;
                 }
             }
             "tool_results" => {
+                if pending_client_tool_ids.is_empty() {
+                    // Orphan `tool_results` turn with no preceding client `tool_use` -> drop cleanly!
+                    synthetic_mutation_occurred = true;
+                    continue;
+                }
+                let expected_set: HashSet<&str> =
+                    pending_client_tool_ids.iter().map(String::as_str).collect();
+                let mut seen_ids: HashSet<String> = HashSet::new();
                 let mut content: Vec<Value> = Vec::new();
+
                 for mut b in raw_blocks {
-                    if let Some(tid) = b
+                    if b.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    let Some(tid) = b
                         .get("tool_use_id")
                         .and_then(Value::as_str)
                         .map(|s| s.to_string())
-                    {
-                        let media_blocks = allowed_media.remove(&tid).unwrap_or_default();
-                        let evicted = evicted_media.remove(&tid).unwrap_or_default();
-                        let missing = missing_media.remove(&tid).unwrap_or_default();
-                        if !media_blocks.is_empty() || !evicted.is_empty() || !missing.is_empty() {
-                            let existing_text = b
-                                .get("content")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let mut parts = Vec::new();
-                            if !existing_text.is_empty() {
-                                parts.push(json!({ "type": "text", "text": existing_text }));
-                            }
-                            for mb in media_blocks {
-                                parts.push(mb);
-                            }
-                            if !evicted.is_empty() {
-                                parts.push(json!({
-                                    "type": "text",
-                                    "text": format!(
-                                        "Attachment(s) ({}) exceeded this chat's media budget ({} items / {} MiB); start a new chat to inspect additional attachments.",
-                                        evicted.join(", "),
-                                        MAX_MEDIA_ITEMS_PER_REQUEST,
-                                        MAX_MEDIA_BYTES_PER_REQUEST / (1024 * 1024)
-                                    ),
-                                }));
-                            }
-                            if !missing.is_empty() {
-                                parts.push(json!({
-                                    "type": "text",
-                                    "text": format!(
-                                        "Cached attachment(s) ({}) are no longer on disk; call mail.read_attachment again if needed.",
-                                        missing.join(", ")
-                                    ),
-                                }));
-                            }
-                            if let Some(m) = b.as_object_mut() {
-                                m.insert("content".into(), Value::Array(parts));
-                            }
+                    else {
+                        continue;
+                    };
+                    // Drop orphan or duplicate `tool_result` blocks!
+                    if !expected_set.contains(tid.as_str()) || !seen_ids.insert(tid.clone()) {
+                        synthetic_mutation_occurred = true;
+                        continue;
+                    }
+
+                    let media_blocks = allowed_media.remove(&tid).unwrap_or_default();
+                    let evicted = evicted_media.remove(&tid).unwrap_or_default();
+                    let missing = missing_media.remove(&tid).unwrap_or_default();
+                    if !media_blocks.is_empty() || !evicted.is_empty() || !missing.is_empty() {
+                        let existing_text = b
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let mut parts = Vec::new();
+                        if !existing_text.is_empty() {
+                            parts.push(json!({ "type": "text", "text": existing_text }));
+                        }
+                        for mb in media_blocks {
+                            parts.push(mb);
+                        }
+                        if !evicted.is_empty() {
+                            parts.push(json!({
+                                "type": "text",
+                                "text": format!(
+                                    "Attachment(s) ({}) exceeded this chat's media budget ({} items / {} MiB); start a new chat to inspect additional attachments.",
+                                    evicted.join(", "),
+                                    MAX_MEDIA_ITEMS_PER_REQUEST,
+                                    MAX_MEDIA_BYTES_PER_REQUEST / (1024 * 1024)
+                                ),
+                            }));
+                        }
+                        if !missing.is_empty() {
+                            parts.push(json!({
+                                "type": "text",
+                                "text": format!(
+                                    "Cached attachment(s) ({}) are no longer on disk; call mail.read_attachment again if needed.",
+                                    missing.join(", ")
+                                ),
+                            }));
+                        }
+                        if let Some(m) = b.as_object_mut() {
+                            m.insert("content".into(), Value::Array(parts));
                         }
                     }
                     content.push(b);
                 }
-                if !content.is_empty() {
-                    messages.push(json!({
-                        "role": "user",
-                        "content": content,
-                    }));
+
+                // Synthesize missing `tool_result`s for any unresolved client `tool_use` from the same turn.
+                let missing_ids: Vec<String> = pending_client_tool_ids
+                    .iter()
+                    .filter(|id| !seen_ids.contains(*id))
+                    .cloned()
+                    .collect();
+                if !missing_ids.is_empty() {
+                    synthetic_mutation_occurred = true;
+                    content.extend(synth_cancelled_blocks(&missing_ids));
                 }
+
+                let strict = prev_asst_unresolved_server_tool;
+                pending_client_tool_ids.clear();
+                prev_asst_unresolved_server_tool = false;
+                push_user_blocks(&mut built, content, true, strict);
             }
             _ => {}
         }
     }
+
+    // Preserve a matching trailing `pause_turn` assistant turn verbatim; otherwise settle any
+    // dangling client `tool_use` IDs in-memory before sending!
+    let is_matching_pause_turn_tail = opts.pause_turn_turn_id.is_some()
+        && turns.last().is_some_and(|last| {
+            last.role == "assistant"
+                && Some(last.id.as_str()) == opts.pause_turn_turn_id
+                && last.stop_reason.as_deref() == Some("pause_turn")
+        });
+    if !is_matching_pause_turn_tail && !pending_client_tool_ids.is_empty() {
+        let synth = synth_cancelled_blocks(&pending_client_tool_ids);
+        let strict = prev_asst_unresolved_server_tool;
+        push_user_blocks(&mut built, synth, true, strict);
+    }
+
+    let mut messages: Vec<Value> = built
+        .into_iter()
+        .map(|m| {
+            json!({
+                "role": m.role,
+                "content": m.content,
+            })
+        })
+        .collect();
 
     // Place an ephemeral prompt-cache breakpoint on the final message block so multi-turn
     // tool loops cache the growing conversation prefix automatically.
@@ -363,6 +601,27 @@ pub fn build_messages_for_request(
     Ok(messages)
 }
 
+fn assistant_has_unresolved_server_tool(blocks: &[Value]) -> bool {
+    let mut server_use_ids: HashSet<&str> = HashSet::new();
+    let mut server_res_ids: HashSet<&str> = HashSet::new();
+    for b in blocks {
+        match b.get("type").and_then(Value::as_str) {
+            Some("server_tool_use") => {
+                if let Some(id) = b.get("id").and_then(Value::as_str) {
+                    server_use_ids.insert(id);
+                }
+            }
+            Some("tool_search_tool_result") => {
+                if let Some(id) = b.get("tool_use_id").and_then(Value::as_str) {
+                    server_res_ids.insert(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    server_use_ids.iter().any(|id| !server_res_ids.contains(id))
+}
+
 /// Streams one Anthropic Messages API turn over SSE, invoking `on_tail` with live thinking/text
 /// deltas and returning the complete parsed content blocks, stop_reason, and token usage.
 #[allow(clippy::too_many_arguments)]
@@ -371,7 +630,7 @@ pub async fn stream_messages_turn<F>(
     base_url: &str,
     api_key: &str,
     model: &str,
-    run_id: i64,
+    run_id: &str,
     registry: &AppRegistry,
     mode: ToolWireMode,
     messages: Vec<Value>,
@@ -465,7 +724,7 @@ where
     }
 
     let mut resp = resp;
-    let mut parser = SseStreamAccumulator::new(run_id);
+    let mut parser = SseStreamAccumulator::new(run_id.to_string());
     // Buffer raw bytes until complete `\n`-terminated SSE lines so multibyte UTF-8 characters
     // (Cyrillic, CJK, emoji) split across HTTP chunks are NEVER corrupted into U+FFFD.
     let mut raw_buf: Vec<u8> = Vec::new();
@@ -607,7 +866,7 @@ enum ActiveBlock {
 }
 
 struct SseStreamAccumulator {
-    run_id: i64,
+    run_id: String,
     /// `(index, block, received_content_block_stop)`
     blocks: Vec<(usize, ActiveBlock, bool)>,
     stop_reason: Option<String>,
@@ -619,7 +878,7 @@ struct SseStreamAccumulator {
 }
 
 impl SseStreamAccumulator {
-    fn new(run_id: i64) -> Self {
+    fn new(run_id: String) -> Self {
         Self {
             run_id,
             blocks: Vec::new(),
@@ -634,7 +893,7 @@ impl SseStreamAccumulator {
 
     fn snapshot_tail(&self) -> AgentStreamTail {
         AgentStreamTail {
-            run_id: self.run_id,
+            run_id: self.run_id.clone(),
             thinking: self.tail_thinking.clone(),
             text: self.tail_text.clone(),
             server_searches: self.tail_searches.clone(),

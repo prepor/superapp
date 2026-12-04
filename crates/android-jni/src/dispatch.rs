@@ -529,10 +529,10 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             state.send_agent_composer(PanelId(panel_id));
         }
         CoreCommand::ToggleAgentThinking { panel_id, turn_id } => {
-            state.toggle_agent_thinking(PanelId(panel_id), turn_id);
+            state.toggle_agent_thinking(PanelId(panel_id), &turn_id);
         }
         CoreCommand::ToggleAgentCall { panel_id, call_id } => {
-            state.toggle_agent_call_card(PanelId(panel_id), call_id);
+            state.toggle_agent_call_card(PanelId(panel_id), &call_id);
         }
         CoreCommand::ResolveAgentApproval {
             chat_id,
@@ -553,7 +553,7 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             rendered_markdown,
         } => {
             state.inspect_frozen_pill_context(superapp_core::FrozenContextPill {
-                id: 0,
+                id: String::new(),
                 key: PanelKey::new(kind, arg),
                 title,
                 about,

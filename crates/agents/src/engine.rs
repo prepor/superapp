@@ -1,9 +1,11 @@
 //! Background `AgentEngine` runtime hosting Anthropic Messages SSE streaming, progressive
 //! tool discovery (`tool_search_tool_regex` + automatic 4-tool fallback), read-only SQLite
-//! tools, mail attachment reading, CoreShell action round-trips, and Allow/Refuse approval gates.
+//! tools, mail attachment reading, CoreShell action round-trips, off-UI-thread Mail draft
+//! persistence, single-owner-per-run approval gates, and multi-device sync reconciliation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,12 +22,15 @@ use superapp_storage::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::anthropic::{
-    AnthropicError, DEFAULT_ANTHROPIC_BASE_URL, build_messages_for_request, stream_messages_turn,
-    verify_api_key,
+    AnthropicError, BuildMessagesOpts, DEFAULT_ANTHROPIC_BASE_URL, build_messages_for_request,
+    stream_messages_turn, verify_api_key,
 };
 use crate::attachments::read_mail_attachment;
 use crate::credentials::AgentCredentialStore;
-use crate::db::{AgentDb, ApprovalMeta, StoredMediaRef};
+use crate::db::{
+    AgentDb, ApprovalClaimOutcome, ApprovalMeta, DEFAULT_FTS_PROJECTOR_CHUNK, StoredMediaRef,
+    migrate_agents_schema_at_startup,
+};
 use crate::prompt::{ToolWireMode, freeze_context_pill};
 
 const MAX_TOOL_ROUNDS_PER_RUN: usize = 20;
@@ -35,6 +40,10 @@ pub struct AgentEngineConfig {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub anthropic_base_url: String,
+    /// When `true` (configured sync account before initial pull finishes), startup defers
+    /// durable `sweep_interrupted_runs` until `notify_sync_catchup_complete()` is called
+    /// (`docs/SYNC_SPEC.md` §5.5 / §6.4).
+    pub defer_startup_sweep: bool,
 }
 
 impl AgentEngineConfig {
@@ -50,6 +59,7 @@ impl AgentEngineConfig {
             data_dir: base,
             cache_dir: cache,
             anthropic_base_url: DEFAULT_ANTHROPIC_BASE_URL.to_string(),
+            defer_startup_sweep: false,
         }
     }
 
@@ -58,6 +68,7 @@ impl AgentEngineConfig {
             data_dir,
             cache_dir,
             anthropic_base_url: DEFAULT_ANTHROPIC_BASE_URL.to_string(),
+            defer_startup_sweep: false,
         }
     }
 
@@ -66,6 +77,7 @@ impl AgentEngineConfig {
             data_dir,
             cache_dir,
             anthropic_base_url,
+            defer_startup_sweep: false,
         }
     }
 }
@@ -74,30 +86,30 @@ impl AgentEngineConfig {
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     Hydrated(AgentHydration),
-    /// Emitted when sending in a blank `agent.session(new)` panel creates a persisted chat id,
-    /// telling `ShellState` to re-key that panel from `new` -> `chat:<id>`.
+    /// Emitted when sending in a blank `agent.session(new)` panel creates a persisted chat UUIDv7,
+    /// telling `ShellState` to re-key that panel from `new` -> `chat:<uuid>`.
     ChatCreated {
         panel_id: u64,
-        chat_id: i64,
+        chat_id: String,
     },
     /// Throttled live streaming thinking/text delta while Claude is responding.
     StreamDelta {
-        chat_id: i64,
+        chat_id: String,
         tail: AgentStreamTail,
     },
     /// Requests the host UI thread to execute a synchronous `CoreShell` action (`panels.*`,
     /// `mail.archive`, `mail.create_draft`, `mail.send_draft`, etc.) on `ShellState` and reply
     /// via `Effect::AgentCoreActionResult`.
     ExecuteCoreAction {
-        chat_id: i64,
-        run_id: i64,
-        call_id: i64,
+        chat_id: String,
+        run_id: String,
+        call_id: String,
         action_name: String,
         input_json: String,
     },
     /// Emitted when an agent tool creates, updates, rolls back, toggles, or deletes a custom panel.
     CustomPanelsChanged {
-        chat_id: i64,
+        chat_id: String,
         reload_slug: Option<String>,
         closed_slug: Option<String>,
         /// Optional `panels.open` JSON payload to open a newly created custom panel beside chat.
@@ -105,7 +117,7 @@ pub enum AgentEvent {
     },
     /// Emitted when `custom_panels.open_transient` opens or updates an ephemeral in-memory panel.
     OpenTransientCustomPanel {
-        chat_id: i64,
+        chat_id: String,
         spec: superapp_core::TransientCustomPanelSpec,
         open_panel_input_json: String,
     },
@@ -122,7 +134,15 @@ enum EngineCmd {
         effect_id: Option<u64>,
         effect: Effect,
     },
-    SetOpenChats(Vec<i64>),
+    SetOpenChats(Vec<String>),
+    ExternalDbChange {
+        touched_tables: BTreeSet<String>,
+        touched_chat_ids: BTreeSet<String>,
+    },
+    SyncCatchupComplete,
+    DeviceIdentityRotated {
+        old_device_id: String,
+    },
     Shutdown,
 }
 
@@ -140,28 +160,22 @@ struct SharedState {
     mail_creds: Option<Arc<dyn CredentialStore>>,
     events: Arc<Mutex<Vec<AgentEvent>>>,
     on_wake: Arc<dyn Fn() + Send + Sync>,
-    open_chats: Mutex<HashSet<i64>>,
+    on_db_mutated: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    defer_startup_sweep: AtomicBool,
+    fts_drain_running: AtomicBool,
+    open_chats: Mutex<HashSet<String>>,
     settings_status: Mutex<Option<String>>,
-    /// Cached API key configured flag + source label (refreshed only at startup & settings writes
-    /// so `emit_hydration()` never triggers macOS Keychain IPC or Android JNI calls).
     cached_key_status: Mutex<(bool, String)>,
     cached_default_model: Mutex<String>,
-    /// Enforces at most one live worker run per `chat_id` (`chat_id -> run_id`, `0` while reserving).
-    active_runs: Mutex<HashMap<i64, i64>>,
+    /// Enforces at most one live worker run per `chat_id` (`chat_id -> run_id`, `""` while reserving).
+    active_runs: Mutex<HashMap<String, String>>,
     /// Reserves blank `agent.session(new)` panels while a new chat is freezing context pills /
     /// creating its DB row so duplicate sends from the same new composer cannot spawn two chats.
     pending_new_panels: Mutex<HashSet<u64>>,
-    /// Per-chat cancellation senders (`chat_id -> watch::Sender<bool>`) registered BEFORE spawn
-    /// so `Stop` or `Delete` arriving before the spawned task runs always cancels it.
-    chat_cancels: Mutex<HashMap<i64, watch::Sender<bool>>>,
-    /// Per-run cancellation senders (`run_id -> watch::Sender<bool>`).
-    run_cancels: Mutex<HashMap<i64, watch::Sender<bool>>>,
-    /// Pending `CoreShell` action replies (`call_id -> oneshot::Sender`).
-    core_waiters: Mutex<HashMap<i64, oneshot::Sender<CoreActionReply>>>,
-    /// Pending `AskApproval` user resolutions (`call_id -> oneshot::Sender<bool>`).
-    approval_waiters: Mutex<HashMap<i64, oneshot::Sender<bool>>>,
-    /// Remembers models whose API returned 400 rejecting `tool_search` so we don't pay a 400
-    /// retry more than once per process.
+    chat_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    run_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    core_waiters: Mutex<HashMap<String, oneshot::Sender<CoreActionReply>>>,
+    approval_waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     fallback_models: Mutex<HashSet<String>>,
     http: reqwest::Client,
 }
@@ -171,19 +185,20 @@ struct SharedState {
 struct ChatRunGuard {
     shared: Arc<SharedState>,
     panel_id: Option<u64>,
-    chat_id: Option<i64>,
-    run_id: Option<i64>,
+    chat_id: Option<String>,
+    run_id: Option<String>,
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
 }
 
 impl ChatRunGuard {
-    fn for_chat(shared: Arc<SharedState>, chat_id: i64, run_id: i64) -> Option<Self> {
+    fn for_chat(shared: Arc<SharedState>, chat_id: String, run_id: Option<String>) -> Option<Self> {
+        let slot_val = run_id.clone().unwrap_or_default();
         let mut active = shared.active_runs.lock().unwrap_or_else(|e| e.into_inner());
         if active.contains_key(&chat_id) {
             return None;
         }
-        active.insert(chat_id, run_id);
+        active.insert(chat_id.clone(), slot_val);
         drop(active);
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -191,19 +206,21 @@ impl ChatRunGuard {
             .chat_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(chat_id, cancel_tx.clone());
-        if run_id > 0 {
+            .insert(chat_id.clone(), cancel_tx.clone());
+        if let Some(ref rid) = run_id
+            && !rid.is_empty()
+        {
             shared
                 .run_cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(run_id, cancel_tx.clone());
+                .insert(rid.clone(), cancel_tx.clone());
         }
         Some(Self {
             shared,
             panel_id: None,
             chat_id: Some(chat_id),
-            run_id: (run_id > 0).then_some(run_id),
+            run_id: run_id.filter(|r| !r.is_empty()),
             cancel_tx,
             cancel_rx,
         })
@@ -233,22 +250,22 @@ impl ChatRunGuard {
         self.cancel_rx.clone()
     }
 
-    fn bind_chat_and_run(&mut self, chat_id: i64, run_id: i64) {
+    fn bind_chat_and_run(&mut self, chat_id: String, run_id: String) {
         self.shared
             .active_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(chat_id, run_id);
+            .insert(chat_id.clone(), run_id.clone());
         self.shared
             .chat_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(chat_id, self.cancel_tx.clone());
+            .insert(chat_id.clone(), self.cancel_tx.clone());
         self.shared
             .run_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(run_id, self.cancel_tx.clone());
+            .insert(run_id.clone(), self.cancel_tx.clone());
         if let Some(pid) = self.panel_id.take() {
             self.shared
                 .pending_new_panels
@@ -260,19 +277,19 @@ impl ChatRunGuard {
         self.run_id = Some(run_id);
     }
 
-    fn bind_run(&mut self, run_id: i64) {
-        if let Some(cid) = self.chat_id {
+    fn bind_run(&mut self, run_id: String) {
+        if let Some(ref cid) = self.chat_id {
             self.shared
                 .active_runs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(cid, run_id);
+                .insert(cid.clone(), run_id.clone());
         }
         self.shared
             .run_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(run_id, self.cancel_tx.clone());
+            .insert(run_id.clone(), self.cancel_tx.clone());
         self.run_id = Some(run_id);
     }
 }
@@ -286,28 +303,28 @@ impl Drop for ChatRunGuard {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&pid);
         }
-        if let Some(rid) = self.run_id {
+        if let Some(ref rid) = self.run_id {
             self.shared
                 .run_cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&rid);
+                .remove(rid);
         }
-        if let Some(cid) = self.chat_id {
+        if let Some(ref cid) = self.chat_id {
             let mut active = self
                 .shared
                 .active_runs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let expected = self.run_id.unwrap_or(0);
-            if active.get(&cid).copied() == Some(expected) {
-                active.remove(&cid);
+            let expected = self.run_id.as_deref().unwrap_or("");
+            if active.get(cid).map(String::as_str) == Some(expected) {
+                active.remove(cid);
                 drop(active);
                 self.shared
                     .chat_cancels
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&cid);
+                    .remove(cid);
             }
         }
     }
@@ -322,12 +339,36 @@ impl SharedState {
         (self.on_wake)();
     }
 
+    fn kick_sync(&self) {
+        if let Some(cb) = self
+            .on_db_mutated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            cb();
+        }
+    }
+
+    fn active_run_id_set(&self) -> HashSet<String> {
+        self.active_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|r| !r.is_empty())
+            .cloned()
+            .collect()
+    }
+
     fn refresh_cached_creds(&self) {
         let key_status = match self.creds.get_api_key() {
             Some((_, src)) => (true, src),
             None => (false, "Not configured".into()),
         };
-        let default_model = self.creds.get_default_model();
+        let default_model = AgentDb::open(&self.db_path)
+            .ok()
+            .and_then(|db| db.get_synced_default_model())
+            .unwrap_or_else(|| self.creds.get_default_model());
         *self
             .cached_key_status
             .lock()
@@ -338,13 +379,24 @@ impl SharedState {
             .unwrap_or_else(|e| e.into_inner()) = default_model;
     }
 
+    fn refresh_cached_default_model_from_db(&self) {
+        if let Ok(db) = AgentDb::open(&self.db_path)
+            && let Some(model) = db.get_synced_default_model()
+        {
+            *self
+                .cached_default_model
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = model;
+        }
+    }
+
     fn emit_hydration(&self) {
-        let open: Vec<i64> = self
+        let open: Vec<String> = self
             .open_chats
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .copied()
+            .cloned()
             .collect();
         let (has_key, source) = self
             .cached_key_status
@@ -361,42 +413,82 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let defer = self.defer_startup_sweep.load(Ordering::Acquire);
+        let active_set = self.active_run_id_set();
         if let Ok(db) = AgentDb::open(&self.db_path)
-            && let Ok(hyd) = db.hydrate(&open, has_key, source, default_model, settings_status)
+            && let Ok(hyd) = db.hydrate(
+                &open,
+                has_key,
+                source,
+                default_model,
+                settings_status,
+                defer,
+                &active_set,
+            )
         {
             self.push(AgentEvent::Hydrated(hyd));
         }
     }
 
-    fn emit_hydration_with_chat(&self, chat_id: i64) {
+    fn emit_hydration_with_chat(&self, chat_id: &str) {
         if let Ok(db) = AgentDb::open(&self.db_path)
             && db.chat_exists(chat_id)
         {
             self.open_chats
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(chat_id);
+                .insert(chat_id.to_string());
         }
         self.emit_hydration();
     }
 
-    fn cancel_run_and_drop_waiters(&self, chat_id: Option<i64>, run_id: i64, db: Option<&AgentDb>) {
-        // Only signal `chat_cancels[cid]` if `run_id` actually owns (or is reserving) this chat,
-        // so a stale Stop click with an old `run_id` can never cancel a newer run!
+    fn schedule_fts_drain(self: &Arc<Self>) {
+        if self
+            .fts_drain_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let db_path = shared.db_path.clone();
+                let more = tokio::task::spawn_blocking(move || {
+                    AgentDb::open(&db_path)
+                        .and_then(|db| db.project_dirty_fts_chunk(DEFAULT_FTS_PROJECTOR_CHUNK))
+                        .unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+                if !more {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            shared.fts_drain_running.store(false, Ordering::Release);
+        });
+    }
+
+    fn cancel_run_and_drop_waiters(
+        &self,
+        chat_id: Option<&str>,
+        run_id: &str,
+        db: Option<&AgentDb>,
+    ) {
         if let Some(cid) = chat_id {
             let matches_active = self
                 .active_runs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&cid)
-                .copied()
-                .is_some_and(|active_rid| active_rid == 0 || active_rid == run_id);
+                .get(cid)
+                .is_some_and(|active_rid| active_rid.is_empty() || active_rid == run_id);
             if matches_active
                 && let Some(tx) = self
                     .chat_cancels
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(&cid)
+                    .get(cid)
             {
                 let _ = tx.send(true);
             }
@@ -405,7 +497,7 @@ impl SharedState {
             .run_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&run_id)
+            .get(run_id)
         {
             let _ = tx.send(true);
         }
@@ -455,18 +547,44 @@ impl AgentEngine {
 
         let db_path = superapp_storage::ensure_unified_db(&config.data_dir)
             .map_err(|e| format!("unified db init failed: {e}"))?;
+        // Single startup migration barrier (`v2 -> v3` UUIDv7) BEFORE opening any worker DB!
+        migrate_agents_schema_at_startup(&db_path, &config.data_dir)
+            .map_err(|e| format!("agents schema migration failed: {e}"))?;
+
         let attachments_dir = config.cache_dir.join("attachments");
         let _ = std::fs::create_dir_all(&attachments_dir);
 
-        let initial_db = AgentDb::open(&db_path).map_err(|e| format!("agent db open failed: {e}"))?;
-        let _ = initial_db.sweep_interrupted_runs();
+        let initial_db =
+            AgentDb::open(&db_path).map_err(|e| format!("agent db open failed: {e}"))?;
+        let local_dev = initial_db
+            .local_device_id()
+            .map_err(|e| format!("failed reading sync device_id: {e}"))?;
+
+        let mut startup_refused_calls: Vec<(String, String, String)> = Vec::new();
+        if !config.defer_startup_sweep {
+            let _ = initial_db.sweep_interrupted_runs(&local_dev, &HashSet::new());
+            if let Ok(rec) = initial_db.reconcile_pending_remote_signals(&local_dev) {
+                startup_refused_calls = rec.refused_calls;
+            }
+        }
+
         let (has_key, source) = match creds.get_api_key() {
             Some((_, src)) => (true, src),
             None => (false, "Not configured".into()),
         };
-        let default_model = creds.get_default_model();
+        let default_model = initial_db
+            .get_synced_default_model()
+            .unwrap_or_else(|| creds.get_default_model());
         let initial_hyd = initial_db
-            .hydrate(&[], has_key, source.clone(), default_model.clone(), None)
+            .hydrate(
+                &[],
+                has_key,
+                source.clone(),
+                default_model.clone(),
+                None,
+                config.defer_startup_sweep,
+                &HashSet::new(),
+            )
             .map_err(|e| format!("agent initial hydrate failed: {e}"))?;
         drop(initial_db);
 
@@ -485,6 +603,9 @@ impl AgentEngine {
             mail_creds,
             events: Arc::clone(&events),
             on_wake: Arc::new(on_wake),
+            on_db_mutated: Mutex::new(None),
+            defer_startup_sweep: AtomicBool::new(config.defer_startup_sweep),
+            fts_drain_running: AtomicBool::new(false),
             open_chats: Mutex::new(HashSet::new()),
             settings_status: Mutex::new(None),
             cached_key_status: Mutex::new((has_key, source)),
@@ -501,6 +622,12 @@ impl AgentEngine {
 
         let shared_worker = Arc::clone(&shared);
         rt.spawn(async move {
+            // Drain any pending FTS cleanup/rebuild left from a previous run.
+            shared_worker.schedule_fts_drain();
+            // Settle any locally owned calls that had persisted `remote_decision = 'refused'` before restart!
+            for (cid, rid, call_id) in startup_refused_calls {
+                settle_remote_refusal(&shared_worker, cid, rid, call_id);
+            }
             worker_loop(shared_worker, rx).await;
         });
 
@@ -517,33 +644,77 @@ impl AgentEngine {
         &self.db_path
     }
 
-    /// Returns `true` iff `call_id` is still actively awaited by an uncancelled `run_id`.
-    /// Hosts MUST check this right before executing a queued `ExecuteCoreAction` so timed-out,
-    /// stopped, or deleted runs can never mutate Mail/workspace state after the fact.
-    pub fn is_call_live(&self, run_id: i64, call_id: i64) -> bool {
+    /// Registers a wake callback invoked after every committed Agent DB write (wired to `SyncEngine::kick()`).
+    pub fn set_on_db_mutated(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .shared
+            .on_db_mutated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    /// Returns `true` iff `call_id` is still actively awaited by an uncancelled, non-deleted `run_id`
+    /// (verifying both in-memory waiters/cancels AND durable SQLite `cancel_requested_hlc == 0`).
+    pub fn is_call_live(&self, run_id: &str, call_id: &str) -> bool {
         let has_waiter = self
             .shared
             .core_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&call_id);
+            .contains_key(call_id);
         if !has_waiter {
             return false;
         }
-        self.shared
+        let not_cancelled = self
+            .shared
             .run_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&run_id)
-            .is_some_and(|tx| !*tx.borrow())
+            .get(run_id)
+            .is_some_and(|tx| !*tx.borrow());
+        if !not_cancelled {
+            return false;
+        }
+        AgentDb::open(&self.db_path)
+            .and_then(|db| {
+                let dev = db.local_device_id()?;
+                db.is_origin_run_uncancelled(run_id, &dev)
+            })
+            .unwrap_or(false)
     }
 
     pub fn dispatch_effect(&self, effect_id: Option<u64>, effect: Effect) {
         let _ = self.tx.send(EngineCmd::ExecuteEffect { effect_id, effect });
     }
 
-    pub fn set_open_chats(&self, chat_ids: Vec<i64>) {
+    pub fn set_open_chats(&self, chat_ids: Vec<String>) {
         let _ = self.tx.send(EngineCmd::SetOpenChats(chat_ids));
+    }
+
+    /// Invoked by `SyncEngine` whenever remote batches modify `superapp.db` (`docs/SYNC_SPEC.md` §6.4).
+    pub fn notify_external_db_change(
+        &self,
+        touched_tables: BTreeSet<String>,
+        touched_chat_ids: BTreeSet<String>,
+    ) {
+        let _ = self.tx.send(EngineCmd::ExternalDbChange {
+            touched_tables,
+            touched_chat_ids,
+        });
+    }
+
+    /// Invoked by `SyncEngine` once initial / post-restore pull reaches `has_more == false` and
+    /// `sync_staging` is empty, releasing the durable startup sweep barrier (§5.5 / §6.4).
+    pub fn notify_sync_catchup_complete(&self) {
+        let _ = self.tx.send(EngineCmd::SyncCatchupComplete);
+    }
+
+    /// Invoked by `SyncEngine` after genuine clone rotation: aborts ONLY local in-memory workers
+    /// running under `old_device_id` without emitting any synced `cancel_requested_hlc` (§3.5).
+    pub fn notify_device_identity_rotated(&self, old_device_id: String) {
+        let _ = self
+            .tx
+            .send(EngineCmd::DeviceIdentityRotated { old_device_id });
     }
 
     pub fn drain_events(&self) -> Vec<AgentEvent> {
@@ -581,10 +752,131 @@ async fn worker_loop(shared: Arc<SharedState>, mut rx: mpsc::UnboundedReceiver<E
                 }
                 shared.emit_hydration();
             }
+            EngineCmd::ExternalDbChange {
+                touched_tables,
+                touched_chat_ids,
+            } => {
+                if touched_tables.contains("app_prefs") {
+                    shared.refresh_cached_default_model_from_db();
+                }
+                if !touched_chat_ids.is_empty()
+                    && let Ok(db) = AgentDb::open(&shared.db_path)
+                {
+                    let mut open = shared
+                        .open_chats
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for cid in &touched_chat_ids {
+                        if !db.chat_exists(cid) {
+                            open.remove(cid);
+                        }
+                    }
+                }
+                reconcile_and_apply_remote_signals(&shared);
+                shared.schedule_fts_drain();
+                shared.emit_hydration();
+            }
+            EngineCmd::SyncCatchupComplete => {
+                shared.defer_startup_sweep.store(false, Ordering::Release);
+                if let Ok(db) = AgentDb::open(&shared.db_path)
+                    && let Ok(dev) = db.local_device_id()
+                {
+                    let active = shared.active_run_id_set();
+                    if let Ok(swept) = db.sweep_interrupted_runs(&dev, &active)
+                        && swept > 0
+                    {
+                        shared.kick_sync();
+                    }
+                }
+                reconcile_and_apply_remote_signals(&shared);
+                shared.schedule_fts_drain();
+                shared.emit_hydration();
+            }
+            EngineCmd::DeviceIdentityRotated { old_device_id } => {
+                // §3.5: Abort local in-memory workers for `old_device_id` ONLY — NEVER emit
+                // a synced `cancel_requested_hlc`!
+                if let Ok(db) = AgentDb::open(&shared.db_path) {
+                    let active_pairs: Vec<(String, String)> = shared
+                        .active_runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .filter(|(_, r)| !r.is_empty())
+                        .map(|(c, r)| (c.clone(), r.clone()))
+                        .collect();
+                    for (cid, rid) in active_pairs {
+                        if let Ok(Some(meta)) = db.get_run_meta(&rid)
+                            && meta.origin_device_id == old_device_id
+                        {
+                            shared.cancel_run_and_drop_waiters(Some(&cid), &rid, Some(&db));
+                        }
+                    }
+                }
+                shared.emit_hydration();
+            }
             EngineCmd::ExecuteEffect { effect_id, effect } => {
                 handle_effect(&shared, effect_id, effect).await;
             }
         }
+    }
+}
+
+fn reconcile_and_apply_remote_signals(shared: &Arc<SharedState>) {
+    let Ok(db) = AgentDb::open(&shared.db_path) else {
+        return;
+    };
+    let Ok(dev) = db.local_device_id() else {
+        return;
+    };
+    let Ok(rec) = db.reconcile_pending_remote_signals(&dev) else {
+        return;
+    };
+    let mut mutated = !rec.stopped_runs.is_empty();
+    for (cid, rid) in rec.stopped_runs {
+        shared.cancel_run_and_drop_waiters(Some(&cid), &rid, Some(&db));
+    }
+    drop(db);
+    for (cid, rid, call_id) in rec.refused_calls {
+        settle_remote_refusal(shared, cid, rid, call_id);
+        mutated = true;
+    }
+    if mutated {
+        shared.kick_sync();
+    }
+}
+
+fn settle_remote_refusal(
+    shared: &Arc<SharedState>,
+    chat_id: String,
+    run_id: String,
+    call_id: String,
+) {
+    let Ok(db) = AgentDb::open(&shared.db_path) else {
+        return;
+    };
+    let Ok(dev) = db.local_device_id() else {
+        return;
+    };
+    let claim = db.claim_approval_resolution(&run_id, &call_id, false, &dev);
+    drop(db);
+    if !matches!(claim, Ok(ApprovalClaimOutcome::Claimed)) {
+        return;
+    }
+    shared.kick_sync();
+    let waiter = shared
+        .approval_waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&call_id);
+    if let Some(tx) = waiter {
+        let _ = tx.send(false);
+    } else if let Some(guard) =
+        ChatRunGuard::for_chat(Arc::clone(shared), chat_id.clone(), Some(run_id.clone()))
+    {
+        let shared_c = Arc::clone(shared);
+        tokio::spawn(async move {
+            resume_persisted_approval(shared_c, guard, chat_id, run_id, call_id, false).await;
+        });
     }
 }
 
@@ -597,8 +889,8 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
             text,
             pills,
         } => {
-            let guard = if let Some(cid) = chat_id {
-                let Some(g) = ChatRunGuard::for_chat(Arc::clone(shared), cid, 0) else {
+            let guard = if let Some(ref cid) = chat_id {
+                let Some(g) = ChatRunGuard::for_chat(Arc::clone(shared), cid.clone(), None) else {
                     shared.push(AgentEvent::EffectOutcome {
                         effect_id,
                         ok: false,
@@ -629,59 +921,70 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
             });
         }
         Effect::AgentStopRun { chat_id, run_id } => {
+            let mut outcome_msg = "Stopped agent run".to_string();
             if let Ok(db) = AgentDb::open(&shared.db_path) {
-                shared.cancel_run_and_drop_waiters(Some(chat_id), run_id, Some(&db));
-                if let Ok(calls) = db.calls_for_run(run_id) {
-                    for c in calls {
-                        if matches!(
-                            c.status,
-                            AgentCallStatus::Pending
-                                | AgentCallStatus::AwaitingApproval
-                                | AgentCallStatus::Running
-                        ) {
-                            let _ = db.update_call(
-                                c.id,
-                                AgentCallStatus::Cancelled,
-                                Some("Cancelled: stopped by user"),
-                                None,
-                                None,
-                                true,
-                            );
-                        }
-                    }
-                }
-                if db
-                    .get_run_status(run_id)
+                let local_dev = db.local_device_id().unwrap_or_default();
+                let is_remote = db
+                    .get_run_meta(&run_id)
                     .ok()
                     .flatten()
-                    .is_some_and(|st| st.is_live())
-                {
+                    .is_some_and(|m| !m.origin_device_id.is_empty() && m.origin_device_id != local_dev);
+
+                if is_remote {
+                    // Single-owner-per-run law (§6.4): non-origin writes sticky monotone Stop request ONLY!
+                    let _ = db.request_remote_stop(&chat_id, &run_id);
+                    shared.kick_sync();
+                    outcome_msg = "Requested remote device to stop run".into();
+                } else {
+                    shared.cancel_run_and_drop_waiters(Some(&chat_id), &run_id, Some(&db));
+                    if let Ok(calls) = db.calls_for_run(&run_id) {
+                        for c in calls {
+                            if matches!(
+                                c.status,
+                                AgentCallStatus::Pending
+                                    | AgentCallStatus::AwaitingApproval
+                                    | AgentCallStatus::Running
+                            ) {
+                                let _ = db.update_call(
+                                    &chat_id,
+                                    &c.id,
+                                    AgentCallStatus::Cancelled,
+                                    Some("Cancelled: stopped by user"),
+                                    None,
+                                    None,
+                                    true,
+                                );
+                            }
+                        }
+                    }
                     let _ = db.update_run_status(
-                        run_id,
+                        &run_id,
                         AgentRunStatus::Stopped,
                         Some("stopped"),
                         None,
                         true,
                     );
+                    shared.kick_sync();
                 }
             } else {
-                shared.cancel_run_and_drop_waiters(Some(chat_id), run_id, None);
+                shared.cancel_run_and_drop_waiters(Some(&chat_id), &run_id, None);
             }
-            shared.emit_hydration_with_chat(chat_id);
+            shared.emit_hydration_with_chat(&chat_id);
             shared.push(AgentEvent::EffectOutcome {
                 effect_id,
                 ok: true,
-                message: "Stopped agent run".into(),
+                message: outcome_msg,
             });
         }
         Effect::AgentRetryRun { chat_id } => {
-            let Some(guard) = ChatRunGuard::for_chat(Arc::clone(shared), chat_id, 0) else {
+            let Some(guard) = ChatRunGuard::for_chat(Arc::clone(shared), chat_id.clone(), None)
+            else {
                 shared.push(AgentEvent::EffectOutcome {
                     effect_id,
                     ok: false,
                     message: "A run is already active for this chat.".into(),
                 });
-                shared.emit_hydration_with_chat(chat_id);
+                shared.emit_hydration_with_chat(&chat_id);
                 return;
             };
             let shared_c = Arc::clone(shared);
@@ -690,13 +993,39 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
             });
         }
         Effect::AgentContinueRun { chat_id } => {
-            let Some(guard) = ChatRunGuard::for_chat(Arc::clone(shared), chat_id, 0) else {
+            let Some(guard) = ChatRunGuard::for_chat(Arc::clone(shared), chat_id.clone(), None)
+            else {
                 shared.push(AgentEvent::EffectOutcome {
                     effect_id,
                     ok: false,
                     message: "A run is already active for this chat.".into(),
                 });
-                shared.emit_hydration_with_chat(chat_id);
+                shared.emit_hydration_with_chat(&chat_id);
+                return;
+            };
+            let shared_c = Arc::clone(shared);
+            tokio::spawn(async move {
+                start_retry_or_continue(shared_c, effect_id, guard, chat_id, true).await;
+            });
+        }
+        Effect::AgentContinueHere {
+            chat_id,
+            remote_run_id,
+        } => {
+            // §6.4 Offline origin takeover: write remote stop signal on old run, then launch a
+            // brand-new locally owned run (NEVER mutating old run's status/turns!).
+            if let Ok(db) = AgentDb::open(&shared.db_path) {
+                let _ = db.request_remote_stop(&chat_id, &remote_run_id);
+                shared.kick_sync();
+            }
+            let Some(guard) = ChatRunGuard::for_chat(Arc::clone(shared), chat_id.clone(), None)
+            else {
+                shared.push(AgentEvent::EffectOutcome {
+                    effect_id,
+                    ok: false,
+                    message: "A run is already active for this chat.".into(),
+                });
+                shared.emit_hydration_with_chat(&chat_id);
                 return;
             };
             let shared_c = Arc::clone(shared);
@@ -710,55 +1039,149 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
             call_id,
             allow,
         } => {
-            // Atomic SQLite CAS (IMMEDIATE transaction): claims `awaiting_approval` call AND
-            // transitions parent run `waiting_approval -> waiting_tools` together!
-            let claimed = AgentDb::open(&shared.db_path)
-                .and_then(|db| db.claim_approval_resolution(run_id, call_id, allow))
-                .unwrap_or(false);
-            if !claimed {
-                shared.emit_hydration_with_chat(chat_id);
+            let db = match AgentDb::open(&shared.db_path) {
+                Ok(db) => db,
+                Err(e) => {
+                    shared.push(AgentEvent::EffectOutcome {
+                        effect_id,
+                        ok: false,
+                        message: format!("Agent DB open failed: {e}"),
+                    });
+                    return;
+                }
+            };
+            let local_dev = db.local_device_id().unwrap_or_default();
+            let is_remote = db
+                .get_run_meta(&run_id)
+                .ok()
+                .flatten()
+                .is_some_and(|m| !m.origin_device_id.is_empty() && m.origin_device_id != local_dev);
+
+            if is_remote {
+                if allow {
+                    shared.emit_hydration_with_chat(&chat_id);
+                    shared.push(AgentEvent::EffectOutcome {
+                        effect_id,
+                        ok: false,
+                        message: "Allow is only permitted on the device owning this run.".into(),
+                    });
+                    return;
+                }
+                let _ = db.request_remote_refuse(&chat_id, &run_id, &call_id);
+                shared.kick_sync();
+                shared.emit_hydration_with_chat(&chat_id);
                 shared.push(AgentEvent::EffectOutcome {
                     effect_id,
                     ok: true,
-                    message: "Approval already resolved".into(),
+                    message: "Refusal requested on origin device".into(),
                 });
                 return;
             }
 
-            let waiter = shared
-                .approval_waiters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&call_id);
-            if let Some(tx) = waiter {
-                let _ = tx.send(allow);
-            } else if let Some(guard) = ChatRunGuard::for_chat(Arc::clone(shared), chat_id, run_id)
-            {
-                // Run resumed after app restart while in `waiting_approval` (no live worker active).
-                let shared_c = Arc::clone(shared);
-                tokio::spawn(async move {
-                    resume_persisted_approval(shared_c, guard, chat_id, run_id, call_id, allow)
-                        .await;
-                });
-            } else {
-                // Live run already owns this chat — never clobber its run_cancels or spawn a duplicate!
-                shared.emit_hydration_with_chat(chat_id);
+            let claim = db
+                .claim_approval_resolution(&run_id, &call_id, allow, &local_dev)
+                .unwrap_or(ApprovalClaimOutcome::AlreadyResolved);
+            drop(db);
+
+            match claim {
+                ApprovalClaimOutcome::Claimed => {
+                    shared.kick_sync();
+                    let waiter = shared
+                        .approval_waiters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&call_id);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(allow);
+                    } else if let Some(guard) = ChatRunGuard::for_chat(
+                        Arc::clone(shared),
+                        chat_id.clone(),
+                        Some(run_id.clone()),
+                    ) {
+                        let shared_c = Arc::clone(shared);
+                        tokio::spawn(async move {
+                            resume_persisted_approval(
+                                shared_c, guard, chat_id, run_id, call_id, allow,
+                            )
+                            .await;
+                        });
+                    } else {
+                        shared.emit_hydration_with_chat(&chat_id);
+                    }
+                    shared.push(AgentEvent::EffectOutcome {
+                        effect_id,
+                        ok: true,
+                        message: if allow {
+                            "Action approved".into()
+                        } else {
+                            "Action refused".into()
+                        },
+                    });
+                }
+                ApprovalClaimOutcome::BlockedByRemoteStop => {
+                    shared.kick_sync();
+                    shared.cancel_run_and_drop_waiters(Some(&chat_id), &run_id, None);
+                    shared.emit_hydration_with_chat(&chat_id);
+                    shared.push(AgentEvent::EffectOutcome {
+                        effect_id,
+                        ok: false,
+                        message: "Run was stopped from another device".into(),
+                    });
+                }
+                ApprovalClaimOutcome::BlockedByRemoteRefuse => {
+                    shared.kick_sync();
+                    let waiter = shared
+                        .approval_waiters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&call_id);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(false);
+                    } else if let Some(guard) = ChatRunGuard::for_chat(
+                        Arc::clone(shared),
+                        chat_id.clone(),
+                        Some(run_id.clone()),
+                    ) {
+                        let shared_c = Arc::clone(shared);
+                        let chat_id_c = chat_id.clone();
+                        tokio::spawn(async move {
+                            resume_persisted_approval(
+                                shared_c, guard, chat_id_c, run_id, call_id, false,
+                            )
+                            .await;
+                        });
+                    }
+                    shared.emit_hydration_with_chat(&chat_id);
+                    shared.push(AgentEvent::EffectOutcome {
+                        effect_id,
+                        ok: false,
+                        message: "Action was refused from another device".into(),
+                    });
+                }
+                ApprovalClaimOutcome::NotOwner => {
+                    shared.emit_hydration_with_chat(&chat_id);
+                    shared.push(AgentEvent::EffectOutcome {
+                        effect_id,
+                        ok: false,
+                        message: "Only the run's origin device can allow this action.".into(),
+                    });
+                }
+                ApprovalClaimOutcome::AlreadyResolved => {
+                    shared.emit_hydration_with_chat(&chat_id);
+                    shared.push(AgentEvent::EffectOutcome {
+                        effect_id,
+                        ok: true,
+                        message: "Approval already resolved".into(),
+                    });
+                }
             }
-            shared.push(AgentEvent::EffectOutcome {
-                effect_id,
-                ok: true,
-                message: if allow {
-                    "Action approved".into()
-                } else {
-                    "Action refused".into()
-                },
-            });
         }
         Effect::AgentSetChatModel { chat_id, model } => {
             if let Ok(db) = AgentDb::open(&shared.db_path) {
-                let _ = db.set_chat_model(chat_id, &model);
+                let _ = db.set_chat_model(&chat_id, &model);
+                shared.kick_sync();
             }
-            shared.emit_hydration_with_chat(chat_id);
+            shared.emit_hydration_with_chat(&chat_id);
             shared.push(AgentEvent::EffectOutcome {
                 effect_id,
                 ok: true,
@@ -773,33 +1196,34 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
                 }
             }
             if let Ok(db) = AgentDb::open(&shared.db_path) {
-                // Cancel any active workers & settle/drop waiters BEFORE deleting rows from SQLite!
-                for &cid in &chat_ids {
+                for cid in &chat_ids {
                     let mut run_ids = db.run_ids_for_chat(cid).unwrap_or_default();
-                    if let Some(&active_rid) = shared
+                    if let Some(active_rid) = shared
                         .active_runs
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(&cid)
-                        && active_rid > 0
+                        .get(cid)
+                        .filter(|r| !r.is_empty())
+                        .cloned()
                         && !run_ids.contains(&active_rid)
                     {
                         run_ids.push(active_rid);
                     }
                     for rid in run_ids {
-                        shared.cancel_run_and_drop_waiters(Some(cid), rid, Some(&db));
+                        shared.cancel_run_and_drop_waiters(Some(cid), &rid, Some(&db));
                     }
-                    // Also cancel any in-flight run that hadn't created its run_id yet.
                     if let Some(tx) = shared
                         .chat_cancels
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(&cid)
+                        .get(cid)
                     {
                         let _ = tx.send(true);
                     }
                 }
                 let _ = db.delete_chats(&chat_ids);
+                shared.kick_sync();
+                shared.schedule_fts_drain();
             }
             shared.emit_hydration();
             shared.push(AgentEvent::EffectOutcome {
@@ -809,7 +1233,7 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
             });
         }
         Effect::AgentLoadChat { chat_id } => {
-            shared.emit_hydration_with_chat(chat_id);
+            shared.emit_hydration_with_chat(&chat_id);
         }
         Effect::AgentSaveSettings {
             api_key,
@@ -819,6 +1243,10 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
             let shared_c = Arc::clone(shared);
             tokio::spawn(async move {
                 let _ = shared_c.creds.set_default_model(&default_model);
+                if let Ok(db) = AgentDb::open(&shared_c.db_path) {
+                    let _ = db.set_synced_default_model(&default_model);
+                    shared_c.kick_sync();
+                }
                 if let Some(ref key) = api_key
                     && !key.trim().is_empty()
                     && let Err(e) = shared_c.creds.set_api_key(key)
@@ -912,8 +1340,48 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
             ok,
             output_json,
             summary_label,
+            draft_to_persist,
         } => {
-            if let Some(tx) = shared
+            // §5.6 Off-UI-Thread Draft Upsert Law (Desktop + Android):
+            // Persist any Mail draft mutation inside a background blocking task STRICTLY BEFORE
+            // resolving `core_waiters`, preserving `mail.send_draft` fingerprint ordering with
+            // zero UI-thread SQLite stalls or Android ANRs!
+            if let Some(draft) = draft_to_persist {
+                let shared_c = Arc::clone(shared);
+                tokio::spawn(async move {
+                    let db_path = shared_c.db_path.clone();
+                    let persist_res = tokio::task::spawn_blocking(move || {
+                        let mdb = superapp_mail::MailDb::open(&db_path)
+                            .map_err(|e| format!("failed to open MailDb: {e}"))?;
+                        mdb.upsert_draft(&draft)
+                            .map_err(|e| format!("failed to persist draft: {e}"))
+                    })
+                    .await
+                    .map_err(|e| format!("draft persist worker panicked: {e}"))
+                    .and_then(|r| r);
+
+                    let reply = match persist_res {
+                        Ok(()) => CoreActionReply {
+                            ok,
+                            output_json,
+                            summary_label,
+                        },
+                        Err(err) => CoreActionReply {
+                            ok: false,
+                            output_json: json!({ "error": err }).to_string(),
+                            summary_label: "Draft save failed".into(),
+                        },
+                    };
+                    if let Some(tx) = shared_c
+                        .core_waiters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&call_id)
+                    {
+                        let _ = tx.send(reply);
+                    }
+                });
+            } else if let Some(tx) = shared
                 .core_waiters
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -936,7 +1404,7 @@ async fn start_send_flow(
     effect_id: Option<u64>,
     mut guard: ChatRunGuard,
     panel_id: u64,
-    existing_chat_id: Option<i64>,
+    existing_chat_id: Option<String>,
     model: String,
     text: String,
     pills: Vec<AgentSendPill>,
@@ -951,7 +1419,6 @@ async fn start_send_flow(
         model
     };
 
-    // Freeze live context pills off the UI thread against unified `superapp.db`.
     let db_path_c = shared.db_path.clone();
     let frozen_pills = tokio::task::spawn_blocking(move || {
         pills
@@ -973,8 +1440,9 @@ async fn start_send_flow(
 
     let created = match AgentDb::open(&shared.db_path) {
         Ok(db) => {
+            let local_dev = db.local_device_id().unwrap_or_default();
             let chat_id = match existing_chat_id {
-                Some(cid) => {
+                Some(ref cid) => {
                     if !db.chat_exists(cid) {
                         shared.push(AgentEvent::EffectOutcome {
                             effect_id,
@@ -983,8 +1451,8 @@ async fn start_send_flow(
                         });
                         return;
                     }
-                    let _ = db.settle_open_tool_turns(cid);
-                    cid
+                    let _ = db.settle_open_tool_turns(cid, &local_dev);
+                    cid.clone()
                 }
                 None => match db.create_chat(&text, &model) {
                     Ok(cid) => cid,
@@ -998,7 +1466,7 @@ async fn start_send_flow(
                     }
                 },
             };
-            let run_id = match db.create_run(chat_id, &model) {
+            let run_id = match db.create_run(&chat_id, &model) {
                 Ok(rid) => rid,
                 Err(e) => {
                     shared.push(AgentEvent::EffectOutcome {
@@ -1009,9 +1477,12 @@ async fn start_send_flow(
                     return;
                 }
             };
-            if let Err(e) =
-                db.insert_user_turn_with_contexts(chat_id, Some(run_id), &text, &frozen_pills)
-            {
+            if let Err(e) = db.insert_user_turn_with_contexts(
+                &chat_id,
+                Some(&run_id),
+                &text,
+                &frozen_pills,
+            ) {
                 shared.push(AgentEvent::EffectOutcome {
                     effect_id,
                     ok: false,
@@ -1019,7 +1490,10 @@ async fn start_send_flow(
                 });
                 return;
             }
-            (chat_id, run_id, existing_chat_id.is_none())
+            let frozen_prior = db
+                .prior_run_ids_for_active_run(&chat_id, &run_id)
+                .unwrap_or_default();
+            (chat_id, run_id, existing_chat_id.is_none(), frozen_prior)
         }
         Err(e) => {
             shared.push(AgentEvent::EffectOutcome {
@@ -1031,28 +1505,32 @@ async fn start_send_flow(
         }
     };
 
-    let (chat_id, run_id, is_new_chat) = created;
+    let (chat_id, run_id, is_new_chat, frozen_prior) = created;
+    shared.kick_sync();
     if is_new_chat {
-        guard.bind_chat_and_run(chat_id, run_id);
-        shared.push(AgentEvent::ChatCreated { panel_id, chat_id });
+        guard.bind_chat_and_run(chat_id.clone(), run_id.clone());
+        shared.push(AgentEvent::ChatCreated {
+            panel_id,
+            chat_id: chat_id.clone(),
+        });
     } else {
-        guard.bind_run(run_id);
+        guard.bind_run(run_id.clone());
     }
-    shared.emit_hydration_with_chat(chat_id);
+    shared.emit_hydration_with_chat(&chat_id);
     shared.push(AgentEvent::EffectOutcome {
         effect_id,
         ok: true,
         message: "Message sent".into(),
     });
 
-    drive_run(shared, guard, chat_id, run_id, model).await;
+    drive_run(shared, guard, chat_id, run_id, model, frozen_prior).await;
 }
 
 async fn start_retry_or_continue(
     shared: Arc<SharedState>,
     effect_id: Option<u64>,
     mut guard: ChatRunGuard,
-    chat_id: i64,
+    chat_id: String,
     is_continue: bool,
 ) {
     if *guard.cancel_rx().borrow() {
@@ -1065,7 +1543,7 @@ async fn start_retry_or_continue(
     }
     let setup = match AgentDb::open(&shared.db_path) {
         Ok(db) => {
-            if !db.chat_exists(chat_id) {
+            if !db.chat_exists(&chat_id) {
                 shared.push(AgentEvent::EffectOutcome {
                     effect_id,
                     ok: false,
@@ -1073,13 +1551,14 @@ async fn start_retry_or_continue(
                 });
                 return;
             }
-            let _ = db.settle_open_tool_turns(chat_id);
+            let local_dev = db.local_device_id().unwrap_or_default();
+            let _ = db.settle_open_tool_turns(&chat_id, &local_dev);
             let model = db
-                .get_chat_model(chat_id)
+                .get_chat_model(&chat_id)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| DEFAULT_AGENT_MODEL.to_string());
-            let run_id = match db.create_run(chat_id, &model) {
+            let run_id = match db.create_run(&chat_id, &model) {
                 Ok(r) => r,
                 Err(e) => {
                     shared.push(AgentEvent::EffectOutcome {
@@ -1090,24 +1569,26 @@ async fn start_retry_or_continue(
                     return;
                 }
             };
-            // Never send an assistant-ending prefill to Claude 5.5 (which rejects assistant prefills
-            // with HTTP 400). Insert a clean user continuation turn whenever the last turn is assistant.
             let last_is_assistant = db
-                .turns_for_chat(chat_id)
+                .turns_for_chat(&chat_id)
                 .ok()
                 .and_then(|turns| turns.last().map(|t| t.role == "assistant"))
                 .unwrap_or(false);
             if is_continue {
-                let _ = db.insert_user_turn_with_contexts(chat_id, Some(run_id), "Continue.", &[]);
+                let _ =
+                    db.insert_user_turn_with_contexts(&chat_id, Some(&run_id), "Continue.", &[]);
             } else if last_is_assistant {
                 let _ = db.insert_user_turn_with_contexts(
-                    chat_id,
-                    Some(run_id),
+                    &chat_id,
+                    Some(&run_id),
                     "Please continue.",
                     &[],
                 );
             }
-            (run_id, model)
+            let frozen_prior = db
+                .prior_run_ids_for_active_run(&chat_id, &run_id)
+                .unwrap_or_default();
+            (run_id, model, frozen_prior)
         }
         Err(e) => {
             shared.push(AgentEvent::EffectOutcome {
@@ -1119,8 +1600,9 @@ async fn start_retry_or_continue(
         }
     };
 
-    guard.bind_run(setup.0);
-    shared.emit_hydration_with_chat(chat_id);
+    shared.kick_sync();
+    guard.bind_run(setup.0.clone());
+    shared.emit_hydration_with_chat(&chat_id);
     shared.push(AgentEvent::EffectOutcome {
         effect_id,
         ok: true,
@@ -1130,40 +1612,36 @@ async fn start_retry_or_continue(
             "Retrying round".into()
         },
     });
-    drive_run(shared, guard, chat_id, setup.0, setup.1).await;
+    drive_run(shared, guard, chat_id, setup.0, setup.1, setup.2).await;
 }
 
 async fn resume_persisted_approval(
     shared: Arc<SharedState>,
     guard: ChatRunGuard,
-    chat_id: i64,
-    run_id: i64,
-    call_id: i64,
+    chat_id: String,
+    run_id: String,
+    call_id: String,
     allow: bool,
 ) {
-    // Use the cancellation receiver registered SYNCHRONOUSLY inside `handle_effect` before spawn
-    // so an intervening `Stop` or `Delete` is never lost!
     let cancel_rx = guard.cancel_rx();
     if *cancel_rx.borrow() {
         return;
     }
 
-    let calls = match AgentDb::open(&shared.db_path) {
+    let (calls, frozen_prior) = match AgentDb::open(&shared.db_path) {
         Ok(db) => {
-            if !db.chat_exists(chat_id) {
+            let local_dev = db.local_device_id().unwrap_or_default();
+            if !db.is_origin_run_uncancelled(&run_id, &local_dev).unwrap_or(false) {
                 return;
             }
-            // Never resurrect a run that was stopped/cancelled before this task began executing.
-            if matches!(
-                db.get_run_status(run_id).ok().flatten(),
-                Some(AgentRunStatus::Stopped | AgentRunStatus::Done | AgentRunStatus::Failed)
-            ) {
-                return;
-            }
-            match db.calls_for_run(run_id) {
+            let calls = match db.calls_for_run(&run_id) {
                 Ok(c) => c,
                 Err(_) => return,
-            }
+            };
+            let frozen = db
+                .prior_run_ids_for_active_run(&chat_id, &run_id)
+                .unwrap_or_default();
+            (calls, frozen)
         }
         Err(_) => return,
     };
@@ -1171,28 +1649,30 @@ async fn resume_persisted_approval(
     let mut remaining_started = false;
     for call in calls {
         if *cancel_rx.borrow() {
-            finish_stopped(&shared, chat_id, run_id);
+            finish_stopped(&shared, &chat_id, &run_id);
             return;
         }
         if call.id == call_id {
             remaining_started = true;
             if call.status == AgentCallStatus::Cancelled {
-                finish_stopped(&shared, chat_id, run_id);
+                finish_stopped(&shared, &chat_id, &run_id);
                 return;
             }
             if allow {
-                execute_single_call(&shared, chat_id, run_id, &call, &cancel_rx).await;
+                execute_single_call(&shared, &chat_id, &run_id, &call, &cancel_rx).await;
             } else if let Ok(db) = AgentDb::open(&shared.db_path) {
                 let _ = db.update_call(
-                    call.id,
+                    &chat_id,
+                    &call.id,
                     AgentCallStatus::Refused,
                     Some("Refused by user"),
                     None,
                     None,
                     true,
                 );
+                shared.kick_sync();
             }
-            shared.emit_hydration_with_chat(chat_id);
+            shared.emit_hydration_with_chat(&chat_id);
             continue;
         }
         if !remaining_started
@@ -1203,35 +1683,31 @@ async fn resume_persisted_approval(
         {
             continue;
         }
-        if !run_call_with_gate(&shared, chat_id, run_id, &call, &cancel_rx).await {
-            finish_stopped(&shared, chat_id, run_id);
+        if !run_call_with_gate(&shared, &chat_id, &run_id, &call, &cancel_rx).await {
+            finish_stopped(&shared, &chat_id, &run_id);
             return;
         }
     }
 
     if *cancel_rx.borrow() {
-        finish_stopped(&shared, chat_id, run_id);
+        finish_stopped(&shared, &chat_id, &run_id);
         return;
     }
 
     if let Ok(db) = AgentDb::open(&shared.db_path) {
-        if !db.chat_exists(chat_id) {
+        let local_dev = db.local_device_id().unwrap_or_default();
+        if !db.is_origin_run_uncancelled(&run_id, &local_dev).unwrap_or(false) {
             return;
         }
-        if matches!(
-            db.get_run_status(run_id).ok().flatten(),
-            Some(AgentRunStatus::Stopped)
-        ) {
-            return;
-        }
-        let _ = write_tool_results_turn_for_run(&db, chat_id, run_id);
+        let _ = write_tool_results_turn_for_run(&db, &chat_id, &run_id);
+        shared.kick_sync();
         let model = db
-            .get_chat_model(chat_id)
+            .get_chat_model(&chat_id)
             .ok()
             .flatten()
             .unwrap_or_else(|| DEFAULT_AGENT_MODEL.to_string());
         drop(db);
-        drive_run_with_cancel(shared, chat_id, run_id, model, cancel_rx).await;
+        drive_run_with_cancel(shared, chat_id, run_id, model, frozen_prior, cancel_rx).await;
     }
     drop(guard);
 }
@@ -1239,33 +1715,36 @@ async fn resume_persisted_approval(
 async fn drive_run(
     shared: Arc<SharedState>,
     guard: ChatRunGuard,
-    chat_id: i64,
-    run_id: i64,
+    chat_id: String,
+    run_id: String,
     model: String,
+    frozen_prior: HashSet<String>,
 ) {
     let cancel_rx = guard.cancel_rx();
-    drive_run_with_cancel(shared, chat_id, run_id, model, cancel_rx).await;
+    drive_run_with_cancel(shared, chat_id, run_id, model, frozen_prior, cancel_rx).await;
     drop(guard);
 }
 
 async fn drive_run_with_cancel(
     shared: Arc<SharedState>,
-    chat_id: i64,
-    run_id: i64,
+    chat_id: String,
+    run_id: String,
     model: String,
+    frozen_prior: HashSet<String>,
     cancel_rx: watch::Receiver<bool>,
 ) {
     let Some((api_key, _)) = shared.creds.get_api_key() else {
         if let Ok(db) = AgentDb::open(&shared.db_path) {
             let _ = db.update_run_status(
-                run_id,
+                &run_id,
                 AgentRunStatus::Failed,
                 None,
                 Some("Anthropic API key is not configured. Open Agent Settings to add your key (or set ANTHROPIC_API_KEY)."),
                 true,
             );
+            shared.kick_sync();
         }
-        shared.emit_hydration_with_chat(chat_id);
+        shared.emit_hydration_with_chat(&chat_id);
         return;
     };
 
@@ -1283,39 +1762,59 @@ async fn drive_run_with_cancel(
     };
     let mut strip_prior_thinking = false;
     let mut retried_thinking_400 = false;
+    let mut pause_turn_turn_id: Option<String> = None;
 
     for round in 0..MAX_TOOL_ROUNDS_PER_RUN {
         if *cancel_rx.borrow() {
-            finish_stopped(&shared, chat_id, run_id);
+            finish_stopped(&shared, &chat_id, &run_id);
             return;
         }
         if let Ok(db) = AgentDb::open(&shared.db_path) {
-            if !db.chat_exists(chat_id) {
+            let local_dev = db.local_device_id().unwrap_or_default();
+            if !db.is_origin_run_uncancelled(&run_id, &local_dev).unwrap_or(false) {
+                finish_stopped(&shared, &chat_id, &run_id);
                 return;
             }
-            let _ = db.update_run_status(run_id, AgentRunStatus::Streaming, None, None, false);
+            if !db
+                .update_run_status(&run_id, AgentRunStatus::Streaming, None, None, false)
+                .unwrap_or(false)
+            {
+                finish_stopped(&shared, &chat_id, &run_id);
+                return;
+            }
+            shared.kick_sync();
         }
-        shared.emit_hydration_with_chat(chat_id);
+        shared.emit_hydration_with_chat(&chat_id);
 
         let messages = match AgentDb::open(&shared.db_path)
             .map_err(|e| e.to_string())
-            .and_then(|db| build_messages_for_request(&db, chat_id, mode, strip_prior_thinking))
-        {
+            .and_then(|db| {
+                let opts = BuildMessagesOpts {
+                    active_run_id: Some(&run_id),
+                    frozen_prior_run_ids: Some(&frozen_prior),
+                    pause_turn_turn_id: pause_turn_turn_id.as_deref(),
+                    mode,
+                    strip_prior_thinking,
+                };
+                build_messages_for_request(&db, &chat_id, &opts)
+            }) {
             Ok(m) => m,
             Err(e) => {
-                finish_failed(&shared, chat_id, run_id, &e);
+                finish_failed(&shared, &chat_id, &run_id, &e);
                 return;
             }
         };
+        pause_turn_turn_id = None;
 
         let mut last_emit = Instant::now() - Duration::from_millis(100);
         let shared_delta = Arc::clone(&shared);
+        let chat_id_delta = chat_id.clone();
         let stream_res = stream_messages_turn(
             &shared.http,
             &shared.anthropic_base_url,
             &api_key,
             &model,
-            run_id,
+            &run_id,
             registry,
             mode,
             messages,
@@ -1323,7 +1822,10 @@ async fn drive_run_with_cancel(
             move |tail| {
                 if last_emit.elapsed() >= Duration::from_millis(24) {
                     last_emit = Instant::now();
-                    shared_delta.push(AgentEvent::StreamDelta { chat_id, tail });
+                    shared_delta.push(AgentEvent::StreamDelta {
+                        chat_id: chat_id_delta.clone(),
+                        tail,
+                    });
                 }
             },
         )
@@ -1349,8 +1851,6 @@ async fn drive_run_with_cancel(
                 && (message.to_ascii_lowercase().contains("thinking")
                     || message.to_ascii_lowercase().contains("signature")) =>
             {
-                // Self-heal if preserved-thinking prefix checks reject an older turn after a
-                // fallback or external cache eviction.
                 strip_prior_thinking = true;
                 retried_thinking_400 = true;
                 continue;
@@ -1358,22 +1858,27 @@ async fn drive_run_with_cancel(
             Err(AnthropicError::Cancelled { partial_text, .. }) => {
                 if !partial_text.trim().is_empty()
                     && let Ok(db) = AgentDb::open(&shared.db_path)
-                    && db.chat_exists(chat_id)
+                    && db.chat_exists(&chat_id)
+                    && db.is_run_owned_by_local(&run_id)
                 {
                     let partial_blocks = vec![json!({ "type": "text", "text": partial_text })];
-                    let _ = db.insert_turn_raw(
-                        chat_id,
-                        Some(run_id),
+                    if let Ok(tid) = db.insert_turn_raw(
+                        &chat_id,
+                        Some(&run_id),
                         "assistant",
+                        Some("stopped"),
                         &partial_text,
                         &partial_blocks,
-                    );
+                    ) && !tid.is_empty()
+                    {
+                        shared.kick_sync();
+                    }
                 }
-                finish_stopped(&shared, chat_id, run_id);
+                finish_stopped(&shared, &chat_id, &run_id);
                 return;
             }
             Err(e) => {
-                finish_failed(&shared, chat_id, run_id, &e.to_string());
+                finish_failed(&shared, &chat_id, &run_id, &e.to_string());
                 return;
             }
         };
@@ -1392,7 +1897,6 @@ async fn drive_run_with_cancel(
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        // On `max_tokens` or `refusal`, NEVER execute client tool calls.
         let client_tool_uses: Vec<(String, String, Value)> = if is_non_exec_stop {
             Vec::new()
         } else {
@@ -1412,26 +1916,27 @@ async fn drive_run_with_cancel(
 
         let (turn_id, call_rows) = match AgentDb::open(&shared.db_path) {
             Ok(db) => {
-                if !db.chat_exists(chat_id) {
+                if !db.chat_exists(&chat_id) {
                     return;
                 }
                 let _ = db.add_run_usage(
-                    run_id,
+                    &run_id,
                     streamed.usage.input_tokens,
                     streamed.usage.cache_read_tokens,
                     streamed.usage.cache_create_tokens,
                     streamed.usage.output_tokens,
                 );
                 let tid = match db.insert_turn_raw(
-                    chat_id,
-                    Some(run_id),
+                    &chat_id,
+                    Some(&run_id),
                     "assistant",
+                    streamed.stop_reason.as_deref(),
                     &text_preview,
                     &streamed.content_blocks,
                 ) {
                     Ok(t) => t,
                     Err(e) => {
-                        finish_failed(&shared, chat_id, run_id, &e.to_string());
+                        finish_failed(&shared, &chat_id, &run_id, &e.to_string());
                         return;
                     }
                 };
@@ -1453,9 +1958,10 @@ async fn drive_run_with_cancel(
                     let summary = format_initial_call_label(&canonical_name, &effective_input);
                     let input_json = serde_json::to_string(&effective_input)
                         .unwrap_or_else(|_| "{}".into());
-                    if let Ok(cid) = db.insert_call(
-                        run_id,
-                        Some(tid),
+                    match db.insert_call(
+                        &chat_id,
+                        &run_id,
+                        Some(&tid),
                         &tool_use_id,
                         &canonical_name,
                         &wire_name,
@@ -1463,7 +1969,7 @@ async fn drive_run_with_cancel(
                         gate,
                         &summary,
                     ) {
-                        inserted_calls.push((
+                        Ok(cid) => inserted_calls.push((
                             cid,
                             tool_use_id,
                             canonical_name,
@@ -1471,55 +1977,66 @@ async fn drive_run_with_cancel(
                             input_json,
                             gate,
                             summary,
-                        ));
+                        )),
+                        Err(e) => {
+                            finish_failed(&shared, &chat_id, &run_id, &e.to_string());
+                            return;
+                        }
                     }
                 }
                 (tid, inserted_calls)
             }
             Err(e) => {
-                finish_failed(&shared, chat_id, run_id, &e.to_string());
+                finish_failed(&shared, &chat_id, &run_id, &e.to_string());
                 return;
             }
         };
+        shared.kick_sync();
 
         if call_rows.is_empty() {
             if is_pause_turn && round + 1 < MAX_TOOL_ROUNDS_PER_RUN {
-                // Server-side tool execution (e.g. tool_search_tool_regex) paused the turn —
-                // loop back immediately so Claude resumes from the persisted server blocks.
-                shared.emit_hydration_with_chat(chat_id);
+                pause_turn_turn_id = Some(turn_id);
+                shared.emit_hydration_with_chat(&chat_id);
                 continue;
             }
             if let Ok(db) = AgentDb::open(&shared.db_path) {
                 let _ = db.update_run_status(
-                    run_id,
+                    &run_id,
                     AgentRunStatus::Done,
                     streamed.stop_reason.as_deref().or(Some("end_turn")),
                     None,
                     true,
                 );
+                shared.kick_sync();
             }
-            shared.emit_hydration_with_chat(chat_id);
+            shared.emit_hydration_with_chat(&chat_id);
             return;
         }
 
-        // Execute tool calls strictly in order.
         if let Ok(db) = AgentDb::open(&shared.db_path) {
-            let _ = db.update_run_status(
-                run_id,
-                AgentRunStatus::WaitingTools,
-                streamed.stop_reason.as_deref(),
-                None,
-                false,
-            );
+            if !db
+                .update_run_status(
+                    &run_id,
+                    AgentRunStatus::WaitingTools,
+                    streamed.stop_reason.as_deref(),
+                    None,
+                    false,
+                )
+                .unwrap_or(false)
+            {
+                finish_stopped(&shared, &chat_id, &run_id);
+                return;
+            }
+            shared.kick_sync();
         }
-        shared.emit_hydration_with_chat(chat_id);
+        shared.emit_hydration_with_chat(&chat_id);
 
         for (cid, tool_use_id, action_name, wire_name, input_json, gate, summary_label) in call_rows
         {
             let call = crate::db::StoredCallRow {
                 id: cid,
-                run_id,
-                turn_id: Some(turn_id),
+                run_id: run_id.clone(),
+                turn_id: Some(turn_id.clone()),
                 tool_use_id,
                 action_name,
                 wire_name,
@@ -1530,37 +2047,46 @@ async fn drive_run_with_cancel(
                 output_json: None,
                 media_refs_json: "[]".into(),
                 approval_meta_json: None,
+                remote_decision: None,
+                remote_decision_hlc: 0,
+                remote_decision_by: None,
             };
-            if !run_call_with_gate(&shared, chat_id, run_id, &call, &cancel_rx).await {
-                finish_stopped(&shared, chat_id, run_id);
+            if !run_call_with_gate(&shared, &chat_id, &run_id, &call, &cancel_rx).await {
+                finish_stopped(&shared, &chat_id, &run_id);
                 return;
             }
         }
 
-        // Commit `tool_results` turn for this assistant turn's calls, then loop back to Claude.
         if *cancel_rx.borrow() {
-            finish_stopped(&shared, chat_id, run_id);
+            finish_stopped(&shared, &chat_id, &run_id);
             return;
         }
         if let Ok(db) = AgentDb::open(&shared.db_path) {
-            if !db.chat_exists(chat_id) {
+            let local_dev = db.local_device_id().unwrap_or_default();
+            if !db.is_origin_run_uncancelled(&run_id, &local_dev).unwrap_or(false) {
+                finish_stopped(&shared, &chat_id, &run_id);
                 return;
             }
-            let _ = write_tool_results_turn_for_turn(&db, chat_id, run_id, turn_id);
+            if let Err(e) = write_tool_results_turn_for_turn(&db, &chat_id, &run_id, &turn_id) {
+                finish_failed(&shared, &chat_id, &run_id, &e);
+                return;
+            }
+            shared.kick_sync();
         }
-        shared.emit_hydration_with_chat(chat_id);
+        shared.emit_hydration_with_chat(&chat_id);
 
         if round + 1 >= MAX_TOOL_ROUNDS_PER_RUN {
             if let Ok(db) = AgentDb::open(&shared.db_path) {
                 let _ = db.update_run_status(
-                    run_id,
+                    &run_id,
                     AgentRunStatus::Done,
                     Some("max_rounds"),
                     None,
                     true,
                 );
+                shared.kick_sync();
             }
-            shared.emit_hydration_with_chat(chat_id);
+            shared.emit_hydration_with_chat(&chat_id);
             break;
         }
     }
@@ -1568,8 +2094,8 @@ async fn drive_run_with_cancel(
 
 async fn run_call_with_gate(
     shared: &Arc<SharedState>,
-    chat_id: i64,
-    run_id: i64,
+    chat_id: &str,
+    run_id: &str,
     call: &crate::db::StoredCallRow,
     cancel_rx: &watch::Receiver<bool>,
 ) -> bool {
@@ -1577,13 +2103,21 @@ async fn run_call_with_gate(
         return false;
     }
 
-    // Validate action existence & JSON Schema BEFORE asking for approval (no approval card for broken calls!).
+    // Re-check durable SQLite remote cancellation before every tool call (§6.4).
+    if let Ok(db) = AgentDb::open(&shared.db_path) {
+        let local_dev = db.local_device_id().unwrap_or_default();
+        if !db.is_origin_run_uncancelled(run_id, &local_dev).unwrap_or(false) {
+            return false;
+        }
+    }
+
     let registry = default_registry();
     if call.action_name != "actions.describe" {
         let Some(spec) = registry.action(&call.action_name) else {
             if let Ok(db) = AgentDb::open(&shared.db_path) {
                 let _ = db.update_call(
-                    call.id,
+                    chat_id,
+                    &call.id,
                     AgentCallStatus::Failed,
                     Some(&format!(
                         "Unknown action '{}'. Check the Available Actions Index.",
@@ -1593,6 +2127,7 @@ async fn run_call_with_gate(
                     None,
                     true,
                 );
+                shared.kick_sync();
             }
             shared.emit_hydration_with_chat(chat_id);
             return true;
@@ -1601,13 +2136,15 @@ async fn run_call_with_gate(
         if let Err(err) = validate_json_schema(spec.input_schema_json, &parsed) {
             if let Ok(db) = AgentDb::open(&shared.db_path) {
                 let _ = db.update_call(
-                    call.id,
+                    chat_id,
+                    &call.id,
                     AgentCallStatus::Failed,
                     Some(&format!("Invalid arguments for '{}': {err}", call.action_name)),
                     None,
                     None,
                     true,
                 );
+                shared.kick_sync();
             }
             shared.emit_hydration_with_chat(chat_id);
             return true;
@@ -1634,7 +2171,7 @@ async fn run_call_with_gate(
         if live_gate == ActionGate::AskApproval && effective_call.gate != ActionGate::AskApproval {
             effective_call.gate = ActionGate::AskApproval;
             if let Ok(db) = AgentDb::open(&shared.db_path) {
-                let _ = db.update_call_gate(effective_call.id, ActionGate::AskApproval);
+                let _ = db.update_call_gate(chat_id, &effective_call.id, ActionGate::AskApproval);
             }
         }
     }
@@ -1647,26 +2184,55 @@ async fn run_call_with_gate(
             .approval_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(effective_call.id, tx);
+            .insert(effective_call.id.clone(), tx);
         if let Ok(db) = AgentDb::open(&shared.db_path) {
             let meta = db.build_approval_meta(&effective_call.action_name, &effective_call.input_json);
             effective_call.approval_meta_json = serde_json::to_string(&meta).ok();
-            let _ = db.set_call_approval_meta(effective_call.id, &meta);
+            let _ = db.set_call_approval_meta(chat_id, &effective_call.id, &meta);
             let _ = db.update_call(
-                effective_call.id,
+                chat_id,
+                &effective_call.id,
                 AgentCallStatus::AwaitingApproval,
                 None,
                 None,
                 None,
                 false,
             );
-            let _ = db.update_run_status(
-                run_id,
-                AgentRunStatus::WaitingApproval,
-                None,
-                None,
-                false,
-            );
+            let ok_wait = db
+                .update_run_status(run_id, AgentRunStatus::WaitingApproval, None, None, false)
+                .unwrap_or(false);
+            shared.kick_sync();
+            // Re-check durable SQLite state right after registering `approval_waiters` (§6.4)!
+            if !ok_wait {
+                shared
+                    .approval_waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&call.id);
+                return false;
+            }
+            if let Ok(Some(fresh_call)) = db.get_call(&call.id)
+                && fresh_call.remote_decision.as_deref() == Some("refused")
+            {
+                shared
+                    .approval_waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&call.id);
+                let _ = db.update_call(
+                    chat_id,
+                    &call.id,
+                    AgentCallStatus::Refused,
+                    Some("Refused remotely"),
+                    None,
+                    None,
+                    true,
+                );
+                let _ = db.update_run_status(run_id, AgentRunStatus::WaitingTools, None, None, false);
+                shared.kick_sync();
+                shared.emit_hydration_with_chat(chat_id);
+                return true;
+            }
         }
         shared.emit_hydration_with_chat(chat_id);
 
@@ -1685,7 +2251,8 @@ async fn run_call_with_gate(
         if !decision {
             if let Ok(db) = AgentDb::open(&shared.db_path) {
                 let _ = db.update_call(
-                    effective_call.id,
+                    chat_id,
+                    &effective_call.id,
                     AgentCallStatus::Refused,
                     Some("Refused by user"),
                     None,
@@ -1693,12 +2260,14 @@ async fn run_call_with_gate(
                     true,
                 );
                 let _ = db.update_run_status(run_id, AgentRunStatus::WaitingTools, None, None, false);
+                shared.kick_sync();
             }
             shared.emit_hydration_with_chat(chat_id);
             return true;
         }
         if let Ok(db) = AgentDb::open(&shared.db_path) {
             let _ = db.update_run_status(run_id, AgentRunStatus::WaitingTools, None, None, false);
+            shared.kick_sync();
         }
     }
 
@@ -1708,8 +2277,8 @@ async fn run_call_with_gate(
 
 async fn execute_single_call(
     shared: &Arc<SharedState>,
-    chat_id: i64,
-    run_id: i64,
+    chat_id: &str,
+    run_id: &str,
     call: &crate::db::StoredCallRow,
     cancel_rx: &watch::Receiver<bool>,
 ) {
@@ -1717,30 +2286,32 @@ async fn execute_single_call(
         return;
     }
     if let Ok(db) = AgentDb::open(&shared.db_path) {
-        if !db.chat_exists(chat_id) {
-            return;
-        }
-        // Never execute a call belonging to a stopped run or already-cancelled call row.
-        if matches!(
-            db.get_run_status(run_id).ok().flatten(),
-            Some(AgentRunStatus::Stopped)
-        ) {
+        let local_dev = db.local_device_id().unwrap_or_default();
+        if !db.is_origin_run_uncancelled(run_id, &local_dev).unwrap_or(false) {
             return;
         }
         if matches!(
-            db.get_call(call.id).ok().flatten().map(|c| c.status),
+            db.get_call(&call.id).ok().flatten().map(|c| c.status),
             Some(AgentCallStatus::Cancelled | AgentCallStatus::Refused)
         ) {
             return;
         }
-        let _ = db.update_call(call.id, AgentCallStatus::Running, None, None, None, false);
+        let _ = db.update_call(
+            chat_id,
+            &call.id,
+            AgentCallStatus::Running,
+            None,
+            None,
+            None,
+            false,
+        );
+        shared.kick_sync();
     }
     shared.emit_hydration_with_chat(chat_id);
 
     let input: Value = serde_json::from_str(&call.input_json).unwrap_or_else(|_| json!({}));
     let registry = default_registry();
 
-    // 1. Meta fallback: `actions.describe`
     if call.action_name == "actions.describe" {
         let names: Vec<String> = input
             .get("names")
@@ -1753,7 +2324,7 @@ async fn execute_single_call(
             })
             .unwrap_or_default();
         let doc = registry.describe_actions(&names);
-        record_call_outcome(shared, chat_id, call.id, true, &doc, None, &[]);
+        record_call_outcome(shared, chat_id, &call.id, true, &doc, None, &[]);
         return;
     }
 
@@ -1761,7 +2332,7 @@ async fn execute_single_call(
         record_call_outcome(
             shared,
             chat_id,
-            call.id,
+            &call.id,
             false,
             &format!("Unknown action '{}'", call.action_name),
             None,
@@ -1795,10 +2366,18 @@ async fn execute_single_call(
                         let summary = format!("SQL query ({} rows)", out.rows_returned);
                         let body = serde_json::to_string(&query_output_to_json(&out))
                             .unwrap_or_else(|_| "{}".into());
-                        record_call_outcome(shared, chat_id, call.id, true, &body, Some(&summary), &[]);
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            true,
+                            &body,
+                            Some(&summary),
+                            &[],
+                        );
                     }
                     Err(e) => {
-                        record_call_outcome(shared, chat_id, call.id, false, &e, None, &[]);
+                        record_call_outcome(shared, chat_id, &call.id, false, &e, None, &[]);
                     }
                 }
             }
@@ -1815,7 +2394,7 @@ async fn execute_single_call(
                 record_call_outcome(
                     shared,
                     chat_id,
-                    call.id,
+                    &call.id,
                     true,
                     &doc,
                     Some("Inspect SQL schema"),
@@ -1851,7 +2430,7 @@ async fn execute_single_call(
                         record_call_outcome(
                             shared,
                             chat_id,
-                            call.id,
+                            &call.id,
                             true,
                             &out_str,
                             Some(&outcome.summary_label),
@@ -1859,7 +2438,7 @@ async fn execute_single_call(
                         );
                     }
                     Err(e) => {
-                        record_call_outcome(shared, chat_id, call.id, false, &e, None, &[]);
+                        record_call_outcome(shared, chat_id, &call.id, false, &e, None, &[]);
                     }
                 }
             }
@@ -1871,7 +2450,7 @@ async fn execute_single_call(
                     let meta_json = call.approval_meta_json.clone().or_else(|| {
                         AgentDb::open(&shared.db_path)
                             .ok()
-                            .and_then(|db| db.get_call(call.id).ok().flatten())
+                            .and_then(|db| db.get_call(&call.id).ok().flatten())
                             .and_then(|c| c.approval_meta_json)
                     });
                     let expected_fingerprint = meta_json
@@ -1897,14 +2476,14 @@ async fn execute_single_call(
                     Ok(res) => {
                         if let Some((spec, open_input)) = res.transient_panel {
                             shared.push(AgentEvent::OpenTransientCustomPanel {
-                                chat_id,
+                                chat_id: chat_id.to_string(),
                                 spec,
                                 open_panel_input_json: open_input.to_string(),
                             });
                         }
                         if let Some((reload_slug, closed_slug)) = res.notify_db {
                             shared.push(AgentEvent::CustomPanelsChanged {
-                                chat_id,
+                                chat_id: chat_id.to_string(),
                                 reload_slug,
                                 closed_slug,
                                 open_panel_input_json: res
@@ -1916,7 +2495,7 @@ async fn execute_single_call(
                         record_call_outcome(
                             shared,
                             chat_id,
-                            call.id,
+                            &call.id,
                             res.ok,
                             &res.output_json,
                             Some(&res.summary_label),
@@ -1927,7 +2506,7 @@ async fn execute_single_call(
                         record_call_outcome(
                             shared,
                             chat_id,
-                            call.id,
+                            &call.id,
                             false,
                             &format!("Custom panel worker error: {e}"),
                             None,
@@ -1940,7 +2519,7 @@ async fn execute_single_call(
                 record_call_outcome(
                     shared,
                     chat_id,
-                    call.id,
+                    &call.id,
                     false,
                     &format!("Unhandled background action '{other}'"),
                     None,
@@ -1952,15 +2531,13 @@ async fn execute_single_call(
             if *cancel_rx.borrow() {
                 return;
             }
-            // 1) FAIL CLOSED on `mail.send_draft`: require valid ApprovalMeta + draft_fingerprint
-            //    so legacy v1 approvals or unverified drafts can NEVER be sent blind!
             let effective_input_json = if call.action_name == "mail.send_draft"
                 && call.gate == ActionGate::AskApproval
             {
                 let meta_json = call.approval_meta_json.clone().or_else(|| {
                     AgentDb::open(&shared.db_path)
                         .ok()
-                        .and_then(|db| db.get_call(call.id).ok().flatten())
+                        .and_then(|db| db.get_call(&call.id).ok().flatten())
                         .and_then(|c| c.approval_meta_json)
                 });
                 let valid_fp = meta_json
@@ -1972,7 +2549,7 @@ async fn execute_single_call(
                     record_call_outcome(
                         shared,
                         chat_id,
-                        call.id,
+                        &call.id,
                         false,
                         "Approval metadata missing or draft could not be inspected at approval time — please request approval again before sending.",
                         Some("Send blocked (unverified approval)"),
@@ -1989,7 +2566,7 @@ async fn execute_single_call(
                     record_call_outcome(
                         shared,
                         chat_id,
-                        call.id,
+                        &call.id,
                         false,
                         "Malformed mail.send_draft arguments",
                         Some("Send blocked"),
@@ -2001,9 +2578,6 @@ async fn execute_single_call(
                 && (input.get("reply_to_message_id").is_some()
                     || input.get("forward_message_id").is_some())
             {
-                // 2) Reuse the real `superapp_mail` rich Reply/Reply-All/Forward preparation
-                //    pipeline (preserving original sanitized HTML, inline cid: parts, full
-                //    reply-all To+Cc minus self, and forwarded attachments!).
                 if let Some(prepared) = prepare_mail_reply_or_forward(&shared.db_path, &input)
                     && let Ok(mut obj) = serde_json::from_str::<Value>(&call.input_json)
                     && let Some(map) = obj.as_object_mut()
@@ -2023,11 +2597,11 @@ async fn execute_single_call(
                 .core_waiters
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(call.id, tx);
+                .insert(call.id.clone(), tx);
             shared.push(AgentEvent::ExecuteCoreAction {
-                chat_id,
-                run_id,
-                call_id: call.id,
+                chat_id: chat_id.to_string(),
+                run_id: run_id.to_string(),
+                call_id: call.id.clone(),
                 action_name: call.action_name.clone(),
                 input_json: effective_input_json,
             });
@@ -2063,7 +2637,7 @@ async fn execute_single_call(
             record_call_outcome(
                 shared,
                 chat_id,
-                call.id,
+                &call.id,
                 reply.ok,
                 &reply.output_json,
                 (!reply.summary_label.is_empty()).then_some(reply.summary_label.as_str()),
@@ -2075,8 +2649,8 @@ async fn execute_single_call(
 
 fn record_call_outcome(
     shared: &Arc<SharedState>,
-    chat_id: i64,
-    call_id: i64,
+    chat_id: &str,
+    call_id: &str,
     ok: bool,
     output: &str,
     summary: Option<&str>,
@@ -2084,6 +2658,7 @@ fn record_call_outcome(
 ) {
     if let Ok(db) = AgentDb::open(&shared.db_path) {
         let _ = db.update_call(
+            chat_id,
             call_id,
             if ok {
                 AgentCallStatus::Done
@@ -2095,21 +2670,22 @@ fn record_call_outcome(
             (!media_refs.is_empty()).then_some(media_refs),
             true,
         );
+        shared.kick_sync();
     }
     shared.emit_hydration_with_chat(chat_id);
 }
 
 fn write_tool_results_turn_for_turn(
     db: &AgentDb,
-    chat_id: i64,
-    run_id: i64,
-    turn_id: i64,
+    chat_id: &str,
+    run_id: &str,
+    turn_id: &str,
 ) -> Result<(), String> {
     let calls: Vec<_> = db
         .calls_for_run(run_id)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|c| c.turn_id == Some(turn_id))
+        .filter(|c| c.turn_id.as_deref() == Some(turn_id))
         .collect();
     if calls.is_empty() {
         return Ok(());
@@ -2118,9 +2694,13 @@ fn write_tool_results_turn_for_turn(
         .into_iter()
         .map(|c| {
             let is_err = !matches!(c.status, AgentCallStatus::Done);
-            let content = c
-                .output_json
-                .unwrap_or_else(|| if is_err { "Action did not complete".into() } else { "{}".into() });
+            let content = c.output_json.unwrap_or_else(|| {
+                if is_err {
+                    "Action did not complete".into()
+                } else {
+                    "{}".into()
+                }
+            });
             json!({
                 "type": "tool_result",
                 "tool_use_id": c.tool_use_id,
@@ -2129,37 +2709,49 @@ fn write_tool_results_turn_for_turn(
             })
         })
         .collect();
-    db.insert_turn_raw(chat_id, Some(run_id), "tool_results", "", &blocks)
+    db.insert_turn_raw(chat_id, Some(run_id), "tool_results", None, "", &blocks)
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn write_tool_results_turn_for_run(
     db: &AgentDb,
-    chat_id: i64,
-    run_id: i64,
+    chat_id: &str,
+    run_id: &str,
 ) -> Result<(), String> {
     let calls = db.calls_for_run(run_id).map_err(|e| e.to_string())?;
-    if let Some(last_tid) = calls.iter().rev().find_map(|c| c.turn_id) {
-        write_tool_results_turn_for_turn(db, chat_id, run_id, last_tid)?;
+    if let Some(last_tid) = calls.iter().rev().find_map(|c| c.turn_id.clone()) {
+        write_tool_results_turn_for_turn(db, chat_id, run_id, &last_tid)?;
     }
     Ok(())
 }
 
-fn finish_failed(shared: &Arc<SharedState>, chat_id: i64, run_id: i64, err: &str) {
+fn finish_failed(shared: &Arc<SharedState>, chat_id: &str, run_id: &str, err: &str) {
     if let Ok(db) = AgentDb::open(&shared.db_path)
         && db.chat_exists(chat_id)
+        && db
+            .update_run_status(run_id, AgentRunStatus::Failed, None, Some(err), true)
+            .unwrap_or(false)
     {
-        let _ = db.update_run_status(run_id, AgentRunStatus::Failed, None, Some(err), true);
+        shared.kick_sync();
     }
     shared.emit_hydration_with_chat(chat_id);
 }
 
-fn finish_stopped(shared: &Arc<SharedState>, chat_id: i64, run_id: i64) {
+fn finish_stopped(shared: &Arc<SharedState>, chat_id: &str, run_id: &str) {
     if let Ok(db) = AgentDb::open(&shared.db_path)
         && db.chat_exists(chat_id)
+        && db
+            .update_run_status(
+                run_id,
+                AgentRunStatus::Stopped,
+                Some("stopped"),
+                None,
+                true,
+            )
+            .unwrap_or(false)
     {
-        let _ = db.update_run_status(run_id, AgentRunStatus::Stopped, Some("stopped"), None, true);
+        shared.kick_sync();
     }
     shared.emit_hydration_with_chat(chat_id);
 }
@@ -2216,7 +2808,6 @@ fn prepare_mail_reply_or_forward(
         )
     };
 
-    // Apply any explicit overrides Claude supplied (keeping rich quoted HTML + attachments intact).
     if let Some(to) = input.get("to").and_then(Value::as_str)
         && !to.trim().is_empty()
     {

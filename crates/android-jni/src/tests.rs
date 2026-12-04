@@ -923,7 +923,7 @@ fn golden_snapshots_match_or_update() {
     let mut rt5 = BridgeRuntime::fresh(1);
     rt5.state.apply_agent_hydration(superapp_core::AgentHydration {
         chats: vec![superapp_core::AgentChatSummary {
-            id: 7,
+            id: "0194b8c0-0000-7000-8000-000000000007".into(),
             title: "Invoice Check".into(),
             model: superapp_core::DEFAULT_AGENT_MODEL.into(),
             status: superapp_core::AgentRunStatus::Done,
@@ -933,10 +933,12 @@ fn golden_snapshots_match_or_update() {
             turn_count: 2,
             awaiting_approval: false,
             last_error: None,
+            active_origin_label: None,
+            sync_excluded: false,
         }],
         chat_details: vec![superapp_core::AgentChatDetail {
             summary: superapp_core::AgentChatSummary {
-                id: 7,
+                id: "0194b8c0-0000-7000-8000-000000000007".into(),
                 title: "Invoice Check".into(),
                 model: superapp_core::DEFAULT_AGENT_MODEL.into(),
                 status: superapp_core::AgentRunStatus::Done,
@@ -946,15 +948,21 @@ fn golden_snapshots_match_or_update() {
                 turn_count: 2,
                 awaiting_approval: false,
                 last_error: None,
+                active_origin_label: None,
+                sync_excluded: false,
             },
-            active_run_id: Some(1),
+            active_run_id: Some("0194b8c0-0001-7000-8000-000000000001".into()),
             active_status: superapp_core::AgentRunStatus::Done,
             active_stop_reason: Some("end_turn".into()),
             active_error: None,
+            active_run_is_remote: false,
+            active_origin_device_name: None,
+            sync_excluded: false,
+            remote_cancel_requested: false,
             turns: vec![
                 superapp_core::AgentTurnRecord {
-                    id: 1,
-                    run_id: Some(1),
+                    id: "0194b8c0-0002-7000-8000-000000000001".into(),
+                    run_id: Some("0194b8c0-0001-7000-8000-000000000001".into()),
                     seq: 1,
                     role: "user".into(),
                     text: "Summarize".into(),
@@ -967,8 +975,8 @@ fn golden_snapshots_match_or_update() {
                     created_label: "12:00".into(),
                 },
                 superapp_core::AgentTurnRecord {
-                    id: 2,
-                    run_id: Some(1),
+                    id: "0194b8c0-0003-7000-8000-000000000002".into(),
+                    run_id: Some("0194b8c0-0001-7000-8000-000000000001".into()),
                     seq: 2,
                     role: "assistant".into(),
                     text: "## Summary\n\n- **Total:** `420 EUR`\n".into(),
@@ -987,10 +995,12 @@ fn golden_snapshots_match_or_update() {
         api_key_source: "Android Keystore".into(),
         default_model: superapp_core::DEFAULT_AGENT_MODEL.into(),
         settings_status: None,
+        local_device_id: "dev-local".into(),
     });
     apply_command(&mut rt5.state, CoreCommand::StartAgentChatWithFocusedPanel);
     if let Some(chat_pid) = rt5.state.focused_panel_id() {
-        rt5.state.apply_agent_chat_created(chat_pid, 7);
+        rt5.state
+            .apply_agent_chat_created(chat_pid, "0194b8c0-0000-7000-8000-000000000007".into());
         apply_command(
             &mut rt5.state,
             CoreCommand::ToggleComposerPicker {
@@ -1582,4 +1592,44 @@ export default class FoldProbe extends View {
     );
 
     cp_engine.shutdown();
+}
+
+#[test]
+fn android_sync_secret_vault_never_leaks_plaintext_in_snapshot_json() {
+    let mut rt = BridgeRuntime::fresh(1);
+    rt.state.open_sync_panel(true);
+    let pid = rt.state.focused_panel_id().unwrap().0;
+
+    let cmd = serde_json::json!({
+        "type": "setFormField",
+        "panelId": pid,
+        "fieldId": "pairing_token",
+        "value": "superapp-sync-v1:TOP_SECRET_ANDROID_KEY"
+    })
+    .to_string();
+    let snap_json =
+        crate::dispatch_on_runtime(&mut rt, &cmd, None).expect("dispatch setFormField");
+    assert!(
+        !snap_json.contains("TOP_SECRET_ANDROID_KEY"),
+        "Android AppSnapshot JSON must NEVER contain raw sync pairing token!"
+    );
+    assert!(
+        snap_json.contains("Preview Account"),
+        "Preview Account action must activate once opaque handle is stored"
+    );
+
+    // Submitting `sync.preview_join` emits handle-only Effect with zero secret in EffectLog or JSON.
+    let preview_cmd = serde_json::json!({
+        "type": "runPanelAction",
+        "panelId": pid,
+        "actionId": "sync.preview_join"
+    })
+    .to_string();
+    let snap2 =
+        crate::dispatch_on_runtime(&mut rt, &preview_cmd, None).expect("dispatch preview");
+    assert!(!snap2.contains("TOP_SECRET_ANDROID_KEY"));
+    for rec in rt.state.effects.records() {
+        assert!(!rec.effect.payload_text().contains("TOP_SECRET_ANDROID_KEY"));
+        assert!(!format!("{:?}", rec.effect).contains("TOP_SECRET_ANDROID_KEY"));
+    }
 }

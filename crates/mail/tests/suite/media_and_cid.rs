@@ -693,8 +693,8 @@ fn forward_draft_pending_and_oversized_attachment_releases_save_overlay_and_allo
 
     let before_eff_len = state.effects.records().len();
     state.execute_agent_core_action(
-        1,
-        501,
+        "chat-1",
+        "call-501".into(),
         "mail.create_draft",
         &serde_json::json!({
             "forward_message_id": forward_msg_id,
@@ -868,8 +868,8 @@ fn forward_draft_pending_and_oversized_attachment_releases_save_overlay_and_allo
         &att_ids,
     );
     state.execute_agent_core_action(
-        1,
-        502,
+        "chat-1",
+        "call-502".into(),
         "mail.send_draft",
         &serde_json::json!({
             "draft_id": draft_id,

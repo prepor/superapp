@@ -36,6 +36,19 @@ impl SuperappShell {
             PanelState::CustomPanel { .. } => {
                 Some(self.state.custom_panel_input_value(panel_id, field_id))
             }
+            PanelState::SystemSync {
+                device_name_input,
+                relay_url_input,
+                ..
+            } => match field_id {
+                "device_name" => Some(device_name_input.clone()),
+                "relay_url" => Some(relay_url_input.clone()),
+                "relay_token" | "pairing_token" => Some(
+                    self.sync_secret_vault
+                        .get_field_secret(panel_id.0, field_id),
+                ),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -91,6 +104,7 @@ impl SuperappShell {
                 | Effect::AgentStopRun { .. }
                 | Effect::AgentRetryRun { .. }
                 | Effect::AgentContinueRun { .. }
+                | Effect::AgentContinueHere { .. }
                 | Effect::AgentResolveApproval { .. }
                 | Effect::AgentSetChatModel { .. }
                 | Effect::AgentDeleteChats { .. }
@@ -153,6 +167,20 @@ impl SuperappShell {
                     if let Some(ref engine) = self.custom_panel_engine {
                         engine.dispatch_effect(Some(eid), eff);
                     }
+                }
+                Effect::SyncNow
+                | Effect::SyncCreateAccount { .. }
+                | Effect::SyncPreviewJoin { .. }
+                | Effect::SyncConfirmJoin { .. }
+                | Effect::SyncDisconnect
+                | Effect::SyncSaveDeviceName { .. }
+                | Effect::SyncCopyPairingToken
+                | Effect::SyncRotateKey { .. }
+                | Effect::SyncRetryQuarantined
+                | Effect::SyncShareLocalChat { .. }
+                | Effect::SyncImportRebaseBuffer
+                | Effect::SyncDiscardRebaseBuffer => {
+                    self.dispatch_sync_effect(eid, eff, cx);
                 }
                 Effect::CustomPanelAudit { .. }
                 | Effect::SendMail { .. }
@@ -550,6 +578,12 @@ impl SuperappShell {
                     self.active_form_field = None;
                     self.editing_panel = None;
                 }
+                if matches!(
+                    action_id.as_str(),
+                    "sync.cancel_join_preview" | "sync.confirm_disconnect"
+                ) {
+                    self.sync_secret_vault.clear_panel(panel_id.0);
+                }
                 self.state.run_panel_action(panel_id, &action_id);
                 self.animate_camera_to_focus();
             }
@@ -622,11 +656,11 @@ impl SuperappShell {
             }
             BlockEvent::ToggleAgentThinking { panel_id, turn_id } => {
                 self.state.focus_panel(panel_id);
-                self.state.toggle_agent_thinking(panel_id, turn_id);
+                self.state.toggle_agent_thinking(panel_id, &turn_id);
             }
             BlockEvent::ToggleAgentCall { panel_id, call_id } => {
                 self.state.focus_panel(panel_id);
-                self.state.toggle_agent_call_card(panel_id, call_id);
+                self.state.toggle_agent_call_card(panel_id, &call_id);
             }
             BlockEvent::ResolveAgentApproval {
                 chat_id,

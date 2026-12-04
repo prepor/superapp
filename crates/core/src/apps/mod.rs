@@ -31,6 +31,7 @@ use crate::history::NavHistory;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::mail_model::{MailDraftRecord, MailFolder, MailProviderKind};
 use crate::panel::{LocalUndoStack, PanelAction, PanelId, PanelKey, PanelView, PanelWidth};
+use crate::sync_model::SyncSecretHandle;
 use crate::ui::{AttachmentChip, Brick, NavTarget, UiDocument};
 
 /// Optimistic local draft state for a Tier-2 custom panel `Input` with a bounded FIFO of
@@ -105,8 +106,8 @@ pub enum PanelState {
         picker_open: bool,
         picker_query: String,
         picker_selected: usize,
-        expanded_thinking: HashSet<i64>,
-        expanded_calls: HashSet<i64>,
+        expanded_thinking: HashSet<String>,
+        expanded_calls: HashSet<String>,
     },
     AgentSettings {
         api_key_input: String,
@@ -125,6 +126,20 @@ pub enum PanelState {
         list_states: HashMap<String, ListState>,
         active_list_id: Option<String>,
         input_drafts: HashMap<String, CustomInputDraft>,
+    },
+    /// E2EE Device Sync control panel (`system.sync`).
+    /// Security invariant: NEVER stores plaintext `pairing_token` or `relay_access_token`;
+    /// holds ONLY opaque `SyncSecretHandle`s referencing host-local `Zeroizing` slots!
+    SystemSync {
+        device_name_input: String,
+        relay_url_input: String,
+        relay_token_handle: Option<SyncSecretHandle>,
+        relay_token_len: usize,
+        pairing_token_handle: Option<SyncSecretHandle>,
+        pairing_token_len: usize,
+        submitted: bool,
+        confirm_rotate: bool,
+        confirm_disconnect: bool,
     },
 }
 
@@ -252,7 +267,9 @@ impl PanelInstance {
             | "mail.account_setup" => mail::from_key(&key, store),
             "sql.tables" | "sql.query" | "sql.row" => sql::from_key(&key, store),
             "agent.sessions" | "agent.session" | "agent.settings" => agents::from_key(&key, store),
-            "system.effects" | "system.effect_detail" | "system.history" => system::from_key(&key),
+            "system.effects" | "system.effect_detail" | "system.history" | "system.sync" => {
+                system::from_key(&key, store)
+            }
             k if k.starts_with("custom.") => custom_panels::from_key(&key, store),
             _ => (
                 PanelWidth::new(5),
@@ -305,6 +322,7 @@ impl PanelInstance {
             | PanelState::AgentSettings { .. } => agents::panel_title(&self.state, store),
             PanelState::EffectsLog { .. } => "effects".into(),
             PanelState::NavHistoryLog { .. } => "navigation history".into(),
+            PanelState::SystemSync { .. } => "device sync".into(),
             PanelState::EffectDetail { effect_id } => {
                 if effects.record_by_id(*effect_id).is_some() {
                     format!("effect #{}", effect_id)
@@ -583,6 +601,62 @@ impl PanelInstance {
                 }
                 _ => false,
             },
+            PanelState::SystemSync {
+                device_name_input,
+                relay_url_input,
+                submitted,
+                ..
+            } => match field_id {
+                "device_name" => {
+                    *device_name_input = value;
+                    *submitted = false;
+                    true
+                }
+                "relay_url" => {
+                    *relay_url_input = value;
+                    *submitted = false;
+                    true
+                }
+                // Secret fields ("relay_token", "pairing_token") MUST go through
+                // `set_sync_secret_handle` so plaintext secrets NEVER enter `PanelState`!
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Updates an opaque secret handle & masked bullet count on `PanelState::SystemSync`.
+    /// Never stores raw secret bytes inside `PanelState`.
+    pub fn set_sync_secret_handle(
+        &mut self,
+        field_id: &str,
+        handle: Option<SyncSecretHandle>,
+        char_len: usize,
+    ) -> bool {
+        let PanelState::SystemSync {
+            relay_token_handle,
+            relay_token_len,
+            pairing_token_handle,
+            pairing_token_len,
+            submitted,
+            ..
+        } = &mut self.state
+        else {
+            return false;
+        };
+        match field_id {
+            "relay_token" => {
+                *relay_token_handle = handle;
+                *relay_token_len = char_len;
+                *submitted = false;
+                true
+            }
+            "pairing_token" => {
+                *pairing_token_handle = handle;
+                *pairing_token_len = char_len;
+                *submitted = false;
+                true
+            }
             _ => false,
         }
     }
@@ -874,8 +948,9 @@ impl PanelInstance {
             | PanelState::AgentSettings { .. } => agents::execute_action(self, action_id, store),
             PanelState::EffectsLog { .. }
             | PanelState::EffectDetail { .. }
-            | PanelState::NavHistoryLog { .. } => {
-                system::execute_action(self, action_id, effects, history)
+            | PanelState::NavHistoryLog { .. }
+            | PanelState::SystemSync { .. } => {
+                system::execute_action(self, action_id, store, effects, history)
             }
             PanelState::SqlTables { .. }
             | PanelState::SqlQueryView { .. }
@@ -922,7 +997,8 @@ impl PanelInstance {
             | PanelState::AgentSettings { .. } => agents::render_view(self, store),
             PanelState::EffectsLog { .. }
             | PanelState::EffectDetail { .. }
-            | PanelState::NavHistoryLog { .. } => system::render_view(self, effects, history),
+            | PanelState::NavHistoryLog { .. }
+            | PanelState::SystemSync { .. } => system::render_view(self, store, effects, history),
             PanelState::CustomPanelList { .. }
             | PanelState::CustomPanelDetail { .. }
             | PanelState::CustomPanel { .. } => custom_panels::render_view(self, store),

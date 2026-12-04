@@ -10,6 +10,7 @@
 
 use crate::agent_model::AgentSendPill;
 use crate::mail_model::{MailDraftRecord, MailFolder};
+use crate::sync_model::SyncSecretHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -116,36 +117,42 @@ pub enum Effect {
     // --- Live Agents Effects (executed by `superapp-agents` + host shells) ---
     AgentSendMessage {
         panel_id: u64,
-        chat_id: Option<i64>,
+        chat_id: Option<String>,
         model: String,
         text: String,
         pills: Vec<AgentSendPill>,
     },
     AgentStopRun {
-        chat_id: i64,
-        run_id: i64,
+        chat_id: String,
+        run_id: String,
     },
     AgentRetryRun {
-        chat_id: i64,
+        chat_id: String,
     },
     AgentContinueRun {
-        chat_id: i64,
+        chat_id: String,
+    },
+    /// Explicit offline remote-origin takeover: writes remote stop signal on `remote_run_id`
+    /// and starts a brand-new locally owned run in `chat_id` without mutating the remote run.
+    AgentContinueHere {
+        chat_id: String,
+        remote_run_id: String,
     },
     AgentResolveApproval {
-        chat_id: i64,
-        run_id: i64,
-        call_id: i64,
+        chat_id: String,
+        run_id: String,
+        call_id: String,
         allow: bool,
     },
     AgentSetChatModel {
-        chat_id: i64,
+        chat_id: String,
         model: String,
     },
     AgentDeleteChats {
-        chat_ids: Vec<i64>,
+        chat_ids: Vec<String>,
     },
     AgentLoadChat {
-        chat_id: i64,
+        chat_id: String,
     },
     AgentSaveSettings {
         api_key: Option<String>,
@@ -154,10 +161,15 @@ pub enum Effect {
     },
     AgentClearApiKey,
     AgentCoreActionResult {
-        call_id: i64,
+        call_id: String,
         ok: bool,
         output_json: String,
         summary_label: String,
+        /// When a `mail.create_draft` / `mail.update_draft` core action mutated a draft,
+        /// `AgentEngine` persists it off the UI thread into `superapp.db` BEFORE resolving
+        /// `core_waiters`, preserving `mail.send_draft` fingerprint ordering with zero UI-thread SQLite stalls!
+        #[cfg_attr(feature = "serde", serde(default))]
+        draft_to_persist: Option<Box<MailDraftRecord>>,
     },
     // --- Live SQL Explorer Effects (executed asynchronously against read-only superapp.db) ---
     SqlLoadTablePage {
@@ -218,6 +230,38 @@ pub enum Effect {
         ok: bool,
         output_json: String,
     },
+    // --- E2EE Multi-Device Sync Effects (handle-only: ZERO raw secrets in Effect / EffectLog!) ---
+    SyncNow,
+    SyncCreateAccount {
+        relay_url: String,
+        relay_token_handle: Option<SyncSecretHandle>,
+        device_name: String,
+    },
+    SyncPreviewJoin {
+        token_handle: SyncSecretHandle,
+    },
+    SyncConfirmJoin {
+        token_handle: SyncSecretHandle,
+        upload_local_chats: bool,
+        device_name: String,
+    },
+    SyncDisconnect,
+    SyncSaveDeviceName {
+        name: String,
+    },
+    /// Host reads credentials directly from OS Keychain/Keystore and copies with
+    /// `.currentHostOnly` / `EXTRA_IS_SENSITIVE` + 60s auto-clear (zero secrets in Effect!).
+    SyncCopyPairingToken,
+    SyncRotateKey {
+        retire_old_account: bool,
+        rebase_clocks: bool,
+    },
+    SyncRetryQuarantined,
+    SyncShareLocalChat {
+        chat_id: String,
+    },
+    SyncImportRebaseBuffer,
+    SyncDiscardRebaseBuffer,
 }
 
 impl Effect {
@@ -252,6 +296,7 @@ impl Effect {
             Effect::AgentStopRun { .. } => "agent.stop",
             Effect::AgentRetryRun { .. } => "agent.retry",
             Effect::AgentContinueRun { .. } => "agent.continue",
+            Effect::AgentContinueHere { .. } => "agent.continue_here",
             Effect::AgentResolveApproval { .. } => "agent.approval",
             Effect::AgentSetChatModel { .. } => "agent.model",
             Effect::AgentDeleteChats { .. } => "agent.delete",
@@ -269,6 +314,18 @@ impl Effect {
             Effect::CustomPanelDelete { .. } => "custom_panel.delete",
             Effect::CustomPanelAudit { .. } => "custom_panel.audit",
             Effect::CustomPanelCoreActionResult { .. } => "custom_panel.core_action_result",
+            Effect::SyncNow => "system.sync.now",
+            Effect::SyncCreateAccount { .. }
+            | Effect::SyncPreviewJoin { .. }
+            | Effect::SyncConfirmJoin { .. }
+            | Effect::SyncRotateKey { .. } => "system.sync.configure",
+            Effect::SyncDisconnect => "system.sync.disconnect",
+            Effect::SyncSaveDeviceName { .. } => "system.sync.device_name",
+            Effect::SyncCopyPairingToken => "system.sync.copy_token",
+            Effect::SyncRetryQuarantined => "system.sync.retry_quarantined",
+            Effect::SyncShareLocalChat { .. } => "system.sync.share_chat",
+            Effect::SyncImportRebaseBuffer => "system.sync.import_rebase_buffer",
+            Effect::SyncDiscardRebaseBuffer => "system.sync.discard_rebase_buffer",
         }
     }
 
@@ -300,6 +357,7 @@ impl Effect {
             | Effect::AgentStopRun { .. }
             | Effect::AgentRetryRun { .. }
             | Effect::AgentContinueRun { .. }
+            | Effect::AgentContinueHere { .. }
             | Effect::AgentResolveApproval { .. }
             | Effect::AgentSetChatModel { .. }
             | Effect::AgentDeleteChats { .. }
@@ -311,7 +369,19 @@ impl Effect {
             | Effect::QuitApp
             | Effect::OpenUrl { .. }
             | Effect::SqlLoadTablePage { .. }
-            | Effect::SqlLoadRowDetail { .. } => "system",
+            | Effect::SqlLoadRowDetail { .. }
+            | Effect::SyncNow
+            | Effect::SyncCreateAccount { .. }
+            | Effect::SyncPreviewJoin { .. }
+            | Effect::SyncConfirmJoin { .. }
+            | Effect::SyncDisconnect
+            | Effect::SyncSaveDeviceName { .. }
+            | Effect::SyncCopyPairingToken
+            | Effect::SyncRotateKey { .. }
+            | Effect::SyncRetryQuarantined
+            | Effect::SyncShareLocalChat { .. }
+            | Effect::SyncImportRebaseBuffer
+            | Effect::SyncDiscardRebaseBuffer => "system",
             Effect::CustomPanelEvent { .. }
             | Effect::CustomPanelAction { .. }
             | Effect::CustomPanelReload { .. }
@@ -378,21 +448,26 @@ impl Effect {
                     format!("Agent send · {} (+{} context)", model, pills.len())
                 }
             }
-            Effect::AgentStopRun { run_id, .. } => format!("Stop agent run #{}", run_id),
-            Effect::AgentRetryRun { chat_id } => format!("Retry agent chat #{}", chat_id),
-            Effect::AgentContinueRun { chat_id } => format!("Continue agent chat #{}", chat_id),
+            Effect::AgentStopRun { run_id, .. } => format!("Stop agent run {}", short_id(run_id)),
+            Effect::AgentRetryRun { chat_id } => format!("Retry agent chat {}", short_id(chat_id)),
+            Effect::AgentContinueRun { chat_id } => {
+                format!("Continue agent chat {}", short_id(chat_id))
+            }
+            Effect::AgentContinueHere { chat_id, .. } => {
+                format!("Continue chat {} on this device", short_id(chat_id))
+            }
             Effect::AgentResolveApproval { call_id, allow, .. } => format!(
-                "{} agent action #{}",
+                "{} agent action {}",
                 if *allow { "Allow" } else { "Refuse" },
-                call_id
+                short_id(call_id)
             ),
             Effect::AgentSetChatModel { chat_id, model } => {
-                format!("Set chat #{} model → {}", chat_id, model)
+                format!("Set chat {} model → {}", short_id(chat_id), model)
             }
             Effect::AgentDeleteChats { chat_ids } => {
                 format!("Delete {} agent chat(s)", chat_ids.len())
             }
-            Effect::AgentLoadChat { chat_id } => format!("Load agent chat #{}", chat_id),
+            Effect::AgentLoadChat { chat_id } => format!("Load agent chat {}", short_id(chat_id)),
             Effect::AgentSaveSettings { default_model, .. } => {
                 format!("Save agent settings ({})", default_model)
             }
@@ -429,6 +504,36 @@ impl Effect {
             Effect::CustomPanelCoreActionResult { request_id, ok, .. } => {
                 format!("Custom panel core action #{request_id} (ok={ok})")
             }
+            Effect::SyncNow => "Sync devices now".into(),
+            Effect::SyncCreateAccount { relay_url, .. } => {
+                format!("Create sync account · {}", relay_url)
+            }
+            Effect::SyncPreviewJoin { .. } => "Preview sync account".into(),
+            Effect::SyncConfirmJoin {
+                upload_local_chats, ..
+            } => {
+                if *upload_local_chats {
+                    "Join sync account & upload chats".into()
+                } else {
+                    "Join sync account (download only)".into()
+                }
+            }
+            Effect::SyncDisconnect => "Disconnect device sync".into(),
+            Effect::SyncSaveDeviceName { name } => format!("Rename sync device · {}", name),
+            Effect::SyncCopyPairingToken => "Copy pairing token".into(),
+            Effect::SyncRotateKey { rebase_clocks, .. } => {
+                if *rebase_clocks {
+                    "Rotate sync key & rebase clocks".into()
+                } else {
+                    "Rotate sync key".into()
+                }
+            }
+            Effect::SyncRetryQuarantined => "Retry quarantined sync batches".into(),
+            Effect::SyncShareLocalChat { chat_id } => {
+                format!("Share local chat {} to sync", short_id(chat_id))
+            }
+            Effect::SyncImportRebaseBuffer => "Import pre-rebase local edits".into(),
+            Effect::SyncDiscardRebaseBuffer => "Discard pre-rebase local edits".into(),
         }
     }
 
@@ -477,16 +582,18 @@ impl Effect {
             Effect::AgentSendMessage { text, .. } => {
                 text.lines().next().unwrap_or("").chars().take(80).collect()
             }
-            Effect::AgentStopRun { chat_id, .. } => format!("chat={}", chat_id),
-            Effect::AgentRetryRun { chat_id } | Effect::AgentContinueRun { chat_id } => {
-                format!("chat={}", chat_id)
+            Effect::AgentStopRun { chat_id, .. } => format!("chat={}", short_id(chat_id)),
+            Effect::AgentRetryRun { chat_id }
+            | Effect::AgentContinueRun { chat_id }
+            | Effect::AgentContinueHere { chat_id, .. } => {
+                format!("chat={}", short_id(chat_id))
             }
             Effect::AgentResolveApproval { chat_id, run_id, .. } => {
-                format!("chat={} · run={}", chat_id, run_id)
+                format!("chat={} · run={}", short_id(chat_id), short_id(run_id))
             }
             Effect::AgentSetChatModel { model, .. } => model.clone(),
-            Effect::AgentDeleteChats { chat_ids } => format!("{:?}", chat_ids),
-            Effect::AgentLoadChat { chat_id } => format!("chat={}", chat_id),
+            Effect::AgentDeleteChats { chat_ids } => format!("{} chat(s)", chat_ids.len()),
+            Effect::AgentLoadChat { chat_id } => format!("chat={}", short_id(chat_id)),
             Effect::AgentSaveSettings { verify, .. } => {
                 if *verify {
                     "Keychain + verify with Anthropic API".into()
@@ -496,7 +603,7 @@ impl Effect {
             }
             Effect::AgentClearApiKey => "Remove key from Keychain/Keystore".into(),
             Effect::AgentCoreActionResult { call_id, ok, .. } => {
-                format!("call={} · ok={}", call_id, ok)
+                format!("call={} · ok={}", short_id(call_id), ok)
             }
             Effect::SqlLoadTablePage {
                 offset,
@@ -545,6 +652,28 @@ impl Effect {
             Effect::CustomPanelCoreActionResult { request_id, .. } => {
                 format!("request={request_id}")
             }
+            Effect::SyncNow => "Pull & push encrypted sync batches".into(),
+            Effect::SyncCreateAccount { device_name, .. } => {
+                format!("device={}", device_name)
+            }
+            Effect::SyncPreviewJoin { .. } => "Read-only keycheck & paired device verification".into(),
+            Effect::SyncConfirmJoin { device_name, .. } => format!("device={}", device_name),
+            Effect::SyncDisconnect => "Preserves local database".into(),
+            Effect::SyncSaveDeviceName { name } => name.clone(),
+            Effect::SyncCopyPairingToken => "Concealed local-only clipboard (60s auto-clear)".into(),
+            Effect::SyncRotateKey {
+                retire_old_account, ..
+            } => {
+                if *retire_old_account {
+                    "Generate new master key & retire old relay log".into()
+                } else {
+                    "Generate new master key".into()
+                }
+            }
+            Effect::SyncRetryQuarantined => "Replay deferred & quarantined batches".into(),
+            Effect::SyncShareLocalChat { chat_id } => format!("chat={}", short_id(chat_id)),
+            Effect::SyncImportRebaseBuffer => "Re-apply buffered local edits with fresh clocks".into(),
+            Effect::SyncDiscardRebaseBuffer => "Drop buffered pre-rebase local edits".into(),
         }
     }
 
@@ -708,6 +837,15 @@ impl Effect {
             Effect::AgentContinueRun { chat_id } => {
                 format!("kind: agent.continue\nchat_id: {}", chat_id)
             }
+            Effect::AgentContinueHere {
+                chat_id,
+                remote_run_id,
+            } => {
+                format!(
+                    "kind: agent.continue_here\nchat_id: {}\nremote_run_id: {}",
+                    chat_id, remote_run_id
+                )
+            }
             Effect::AgentResolveApproval {
                 chat_id,
                 run_id,
@@ -809,8 +947,52 @@ impl Effect {
             } => format!(
                 "kind: custom_panel.core_action_result\nrequest_id: {request_id}\nok: {ok}\noutput: {output_json}"
             ),
+            Effect::SyncNow => "kind: system.sync.now".into(),
+            Effect::SyncCreateAccount {
+                relay_url,
+                device_name,
+                ..
+            } => format!(
+                "kind: system.sync.configure\naction: create\nrelay_url: {}\ndevice_name: {}\ntoken: [redacted]",
+                relay_url, device_name
+            ),
+            Effect::SyncPreviewJoin { .. } => {
+                "kind: system.sync.configure\naction: preview_join\ntoken: [redacted]".into()
+            }
+            Effect::SyncConfirmJoin {
+                upload_local_chats,
+                device_name,
+                ..
+            } => format!(
+                "kind: system.sync.configure\naction: confirm_join\nupload_local_chats: {}\ndevice_name: {}\ntoken: [redacted]",
+                upload_local_chats, device_name
+            ),
+            Effect::SyncDisconnect => "kind: system.sync.disconnect".into(),
+            Effect::SyncSaveDeviceName { name } => {
+                format!("kind: system.sync.device_name\nname: {}", name)
+            }
+            Effect::SyncCopyPairingToken => {
+                "kind: system.sync.copy_token\ntoken: [redacted]".into()
+            }
+            Effect::SyncRotateKey {
+                retire_old_account,
+                rebase_clocks,
+            } => format!(
+                "kind: system.sync.configure\naction: rotate_key\nretire_old_account: {}\nrebase_clocks: {}",
+                retire_old_account, rebase_clocks
+            ),
+            Effect::SyncRetryQuarantined => "kind: system.sync.retry_quarantined".into(),
+            Effect::SyncShareLocalChat { chat_id } => {
+                format!("kind: system.sync.share_chat\nchat_id: {}", chat_id)
+            }
+            Effect::SyncImportRebaseBuffer => "kind: system.sync.import_rebase_buffer".into(),
+            Effect::SyncDiscardRebaseBuffer => "kind: system.sync.discard_rebase_buffer".into(),
         }
     }
+}
+
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

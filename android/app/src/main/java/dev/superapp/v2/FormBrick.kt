@@ -123,12 +123,25 @@ internal fun FormBrick(
                     val fieldKey = "form:${field.id}"
                     val focusRequester = remember(panelId, field.id) { FocusRequester() }
                     var fieldValue by remember(panelId, field.id) {
-                        mutableStateOf(scrollStore.textFieldValueFor(panelId, fieldKey, field.value))
+                        mutableStateOf(
+                            if (field.secret) {
+                                TextFieldValue("")
+                            } else {
+                                scrollStore.textFieldValueFor(panelId, fieldKey, field.value)
+                            },
+                        )
                     }
                     var focused by remember(panelId, field.id) { mutableStateOf(false) }
 
                     LaunchedEffect(field.value) {
-                        if (field.value != fieldValue.text) {
+                        if (field.secret) {
+                            // For masked vault-backed secret fields (`system.sync`), Rust echoes
+                            // bullet placeholders ("•••") and NEVER echoes raw secrets. Only clear
+                            // `fieldValue` when Rust explicitly resets the field to empty on submit!
+                            if (field.value.isEmpty() && fieldValue.text.isNotEmpty()) {
+                                fieldValue = TextFieldValue("")
+                            }
+                        } else if (field.value != fieldValue.text) {
                             val clamped = fieldValue.selection.end.coerceIn(0, field.value.length)
                             val next = TextFieldValue(field.value, TextRange(clamped))
                             fieldValue = next
@@ -193,7 +206,9 @@ internal fun FormBrick(
                                     onValueChange = { next ->
                                         val textChanged = next.text != fieldValue.text
                                         fieldValue = next
-                                        scrollStore.updateTextFieldValue(panelId, fieldKey, next)
+                                        if (!field.secret) {
+                                            scrollStore.updateTextFieldValue(panelId, fieldKey, next)
+                                        }
                                         if (textChanged) {
                                             store.setFormField(panelId, field.id, next.text)
                                         }

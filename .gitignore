@@ -7,3 +7,5 @@ android/build/
 android/app/build/
 android/local.properties
 android/app/src/main/jniLibs/
+workers/sync-relay/node_modules/
+workers/sync-relay/.wrangler/

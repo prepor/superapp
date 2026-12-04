@@ -1,0 +1,15 @@
+name = "superapp-sync-relay"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+
+[vars]
+# Default 1 GiB (Free plan DO SQLite cap); override to "10737418240" (10 GiB) on Paid plan.
+DO_STORAGE_QUOTA_BYTES = "1073741824"
+
+[[durable_objects.bindings]]
+name = "ACCOUNT_SYNC"
+class_name = "AccountSyncDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AccountSyncDO"]

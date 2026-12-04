@@ -39,8 +39,8 @@ enum PanelScrollClass {
     ScrollableDocument,
 }
 
-const PANEL_STATE_VARIANT_SLOTS: [usize; 17] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+const PANEL_STATE_VARIANT_SLOTS: [usize; 18] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
 ];
 
 fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
@@ -62,6 +62,7 @@ fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
         PanelState::CustomPanelList { .. } => (PanelScrollClass::ListView, 14),
         PanelState::CustomPanelDetail { .. } => (PanelScrollClass::ScrollableDocument, 15),
         PanelState::CustomPanel { .. } => (PanelScrollClass::ScrollableDocument, 16),
+        PanelState::SystemSync { .. } => (PanelScrollClass::ScrollableDocument, 17),
     }
 }
 
@@ -793,6 +794,7 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("agent.settings", "anthropic"), PanelScrollClass::ScrollableDocument, 280.0),
         (PanelKey::new("custom.panel_detail", "scroll-panel-00"), PanelScrollClass::ScrollableDocument, 420.0),
         (PanelKey::new("custom.scroll-panel-00", ""), PanelScrollClass::ScrollableDocument, 420.0),
+        (PanelKey::new("system.sync", "overview"), PanelScrollClass::ScrollableDocument, 280.0),
     ];
 
     let mut seen_slots = HashSet::new();
@@ -1974,7 +1976,7 @@ fn multiline_list_row_preview_never_overflows_or_clips_title(cx: &mut TestAppCon
     state.apply_agent_hydration(AgentHydration {
         chats: vec![
             AgentChatSummary {
-                id: 1,
+                id: "1".into(),
                 title: "Single-line chat".into(),
                 model: DEFAULT_AGENT_MODEL.into(),
                 status: AgentRunStatus::Done,
@@ -1984,9 +1986,11 @@ fn multiline_list_row_preview_never_overflows_or_clips_title(cx: &mut TestAppCon
                 turn_count: 2,
                 awaiting_approval: false,
                 last_error: None,
+                active_origin_label: None,
+                sync_excluded: false,
             },
             AgentChatSummary {
-                id: 2,
+                id: "2".into(),
                 title: "Translate DHL email".into(),
                 model: DEFAULT_AGENT_MODEL.into(),
                 status: AgentRunStatus::Done,
@@ -1998,6 +2002,8 @@ fn multiline_list_row_preview_never_overflows_or_clips_title(cx: &mut TestAppCon
                 turn_count: 2,
                 awaiting_approval: false,
                 last_error: None,
+                active_origin_label: None,
+                sync_excluded: false,
             },
         ],
         chat_details: Vec::new(),
@@ -2005,6 +2011,7 @@ fn multiline_list_row_preview_never_overflows_or_clips_title(cx: &mut TestAppCon
         api_key_source: "test".into(),
         default_model: DEFAULT_AGENT_MODEL.into(),
         settings_status: None,
+        local_device_id: String::new(),
     });
     state.launch_into_new_locus(PanelKey::new("agent.sessions", "all"));
     let agents_pid = state.focused_panel_id().expect("agent.sessions panel focused");
