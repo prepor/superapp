@@ -1384,10 +1384,10 @@ impl ShellState {
                     draft.subject.clone()
                 };
                 let saved_draft = draft.clone();
-                self.store.mail.drafts.push(draft.clone());
-                self.effects.push(Effect::MailSaveDraft {
-                    draft: Box::new(draft),
+                let save_eid = self.effects.push(Effect::MailSaveDraft {
+                    draft: Box::new(draft.clone()),
                 });
+                self.record_optimistic_saved_draft(draft, save_eid);
                 if needs_fwd_atts {
                     self.effects.push(Effect::MailEnsureDraftAttachments {
                         draft_id: draft_id.clone(),
@@ -1465,9 +1465,10 @@ impl ShellState {
                         *dirty = false;
                     }
                 }
-                self.effects.push(Effect::MailSaveDraft {
+                let save_eid = self.effects.push(Effect::MailSaveDraft {
                     draft: Box::new(updated.clone()),
                 });
+                self.record_optimistic_saved_draft(updated.clone(), save_eid);
                 Ok((
                     json!({ "updated": true, "draft_id": draft_id }),
                     format!("Updated draft · {draft_id}"),
@@ -1495,6 +1496,7 @@ impl ShellState {
                     draft_id: draft_id.to_string(),
                     remote_draft_id: rdid.clone(),
                 });
+                self.optimistic_saved_drafts.remove(draft_id);
                 self.optimistic_discarded_drafts
                     .insert(draft_id.to_string(), (rdid, eid));
                 let open_pids: Vec<PanelId> = self
@@ -1525,18 +1527,45 @@ impl ShellState {
                     .get("draft_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing `draft_id`".to_string())?;
-                // TOCTOU / user-edit protection: if ANY open MailDraft panel for this draft has
-                // unsaved local edits (`dirty == true`), refuse to send stale store bytes or
-                // clobber the user's open editor!
-                let has_unsaved_panel_edits = self.panels.values().any(|p| {
-                    matches!(
-                        &p.state,
-                        PanelState::MailDraft { draft, dirty: true, .. } if draft.id == draft_id
-                    )
+                let Some(store_snapshot) = self
+                    .store
+                    .mail
+                    .drafts
+                    .iter()
+                    .find(|d| d.id == draft_id)
+                    .cloned()
+                else {
+                    return Err(format!("Draft '{draft_id}' not found"));
+                };
+                // TOCTOU / user-edit protection: inspect EVERY open `MailDraft` panel for this
+                // draft REGARDLESS of `dirty` (an in-flight autosave clears `dirty` before Mail
+                // hydration updates `store.mail.drafts`!). If the panel is dirty OR its effective
+                // content diverges from `store.mail.drafts`, reject so stale bytes are NEVER sent
+                // and newer user edits are NEVER clobbered!
+                let panel_diverged = self.panels.values().any(|p| {
+                    if let PanelState::MailDraft {
+                        draft: pd,
+                        body: pbody,
+                        dirty,
+                        ..
+                    } = &p.state
+                        && pd.id == draft_id
+                    {
+                        if *dirty {
+                            return true;
+                        }
+                        !super::mail_ops::draft_content_matches(
+                            pd,
+                            pbody.current().as_str(),
+                            &store_snapshot,
+                        )
+                    } else {
+                        false
+                    }
                 });
-                if has_unsaved_panel_edits {
+                if panel_diverged {
                     return Err(
-                        "Draft has unsaved edits in the open composer — let autosave finish or review the updated draft and re-approve before sending."
+                        "Draft has unsaved or syncing edits in the open composer — wait for save to finish, review the updated draft, and re-approve before sending."
                             .into(),
                     );
                 }
@@ -1546,6 +1575,16 @@ impl ShellState {
                 if d.to.trim().is_empty() {
                     return Err("Draft has no `To` recipient.".into());
                 }
+                if d.forwarding_attachments_pending
+                    || d.attachments
+                        .iter()
+                        .any(|a| a.local_path.as_deref().is_none_or(|p| p.trim().is_empty()))
+                {
+                    return Err(
+                        "Forwarded attachments are still downloading — wait for download to finish before sending."
+                            .into(),
+                    );
+                }
                 if matches!(
                     d.lifecycle,
                     DraftLifecycle::QueuedSend | DraftLifecycle::Sending | DraftLifecycle::Sent
@@ -1553,8 +1592,8 @@ impl ShellState {
                     return Err("Draft is already queued or sent.".into());
                 }
                 // TOCTOU protection: verify effective outgoing draft contents (recipients, subject,
-                // body, quoted reply/forward content, and attachment identities) still match the
-                // exact snapshot inspected by the user on the approval card.
+                // body, quoted reply/forward content, and stable attachment `id:filename:size`)
+                // still match the exact snapshot inspected by the user on the approval card.
                 if let Some(expected_fp) = input
                     .get("_expected_fingerprint")
                     .and_then(Value::as_str)
@@ -1562,15 +1601,7 @@ impl ShellState {
                     let att_ids: Vec<String> = d
                         .attachments
                         .iter()
-                        .map(|a| {
-                            format!(
-                                "{}:{}:{}:{}",
-                                a.id,
-                                a.filename,
-                                a.size_bytes,
-                                a.local_path.as_deref().unwrap_or("")
-                            )
-                        })
+                        .map(|a| format!("{}:{}:{}", a.id, a.filename, a.size_bytes))
                         .collect();
                     let actual_fp = mail_draft_fingerprint(
                         &d.from_address,
@@ -1593,6 +1624,7 @@ impl ShellState {
                 d.lifecycle = DraftLifecycle::QueuedSend;
                 let to_disp = d.to.clone();
                 let draft_clone = d.clone();
+                self.optimistic_saved_drafts.remove(draft_id);
                 for panel in self.panels.values_mut() {
                     if let PanelState::MailDraft {
                         draft, sent, dirty, ..
@@ -2070,5 +2102,209 @@ mod tests {
             }
             other => panic!("unexpected effect: {other:?}"),
         }
+    }
+
+    #[test]
+    fn mail_send_draft_rejects_closed_panel_edits_before_and_after_autosave_with_delayed_sync() {
+        let mut state = ShellState::demo();
+        state.store.mail_live_mode = true;
+        state.store.mail.accounts.push(crate::mail_model::MailAccount {
+            id: "acc-1".into(),
+            provider: crate::mail_model::MailProviderKind::Fastmail,
+            email: "me@example.com".into(),
+            display_name: "Me".into(),
+            last_synced_label: "just now".into(),
+            syncing: false,
+            last_error: None,
+            aliases: vec![crate::mail_model::MailAlias {
+                id: "al-1".into(),
+                account_id: "acc-1".into(),
+                remote_id: "rem-1".into(),
+                email: "me@example.com".into(),
+                display_name: "Me".into(),
+                is_default: true,
+            }],
+            sync_phase: crate::mail_model::MailSyncPhase::Idle,
+            synced_messages: 0,
+            synced_threads: 0,
+            remote_total: None,
+            backfill_done: true,
+            pending_ops: 0,
+        });
+
+        let initial_draft = MailDraftRecord {
+            id: "draft-toctou-1".into(),
+            account_id: "acc-1".into(),
+            alias_id: "al-1".into(),
+            from_address: "me@example.com".into(),
+            from_name: "Me".into(),
+            remote_draft_id: Some("rem-d1".into()),
+            remote_thread_id: None,
+            thread_id: None,
+            in_reply_to: None,
+            references: None,
+            to: "alice@example.com".into(),
+            cc: String::new(),
+            subject: "Original Subject".into(),
+            body_plain: "Original Body".into(),
+            include_quoted: false,
+            quoted: QuotedRichContent::default(),
+            attachments: Vec::new(),
+            forwarding_attachments_pending: false,
+            lifecycle: DraftLifecycle::SavedServer,
+            send_after_ms: None,
+            last_error: None,
+        };
+        state.store.mail.drafts.push(initial_draft.clone());
+
+        let fp_of = |d: &MailDraftRecord| {
+            let att_ids: Vec<String> = d
+                .attachments
+                .iter()
+                .map(|a| format!("{}:{}:{}", a.id, a.filename, a.size_bytes))
+                .collect();
+            mail_draft_fingerprint(
+                &d.from_address,
+                &d.to,
+                &d.cc,
+                &d.subject,
+                &d.body_plain,
+                d.include_quoted,
+                &d.quoted.plain,
+                d.quoted.html.as_deref(),
+                &att_ids,
+            )
+        };
+        let fp_original = fp_of(&initial_draft);
+
+        // --- Repro 1: Edit draft -> close panel BEFORE autosave -> delayed Mail sync + stale hydration -> Allow ---
+        let draft_pid1 = state.launch_into_new_locus_id(PanelKey::new(
+            "mail.draft",
+            "draft:draft-toctou-1",
+        ));
+        assert!(state.set_panel_form_field(draft_pid1, "to", "bob@example.com".into()));
+        assert!(state.edit_panel_text(draft_pid1, "Edited Before Close".into()));
+        state.close_panel(draft_pid1);
+        assert!(!state.panels.contains_key(&draft_pid1));
+
+        // Even if a stale MailHydration arrives before MailSaveDraft finishes on the server,
+        // store.mail.drafts MUST retain the newer closed-panel edit!
+        let mut stale_hydration = state.store.mail.clone();
+        stale_hydration.drafts = vec![initial_draft.clone()];
+        state.apply_mail_hydration(stale_hydration);
+        let current = state
+            .store
+            .mail
+            .drafts
+            .iter()
+            .find(|d| d.id == "draft-toctou-1")
+            .unwrap();
+        assert_eq!(current.to, "bob@example.com");
+        assert_eq!(current.body_plain, "Edited Before Close");
+
+        // Approving with the original pre-edit fingerprint MUST FAIL and NEVER queue MailQueueSend.
+        state.execute_agent_core_action(
+            7,
+            2001,
+            "mail.send_draft",
+            &format!(r#"{{"draft_id":"draft-toctou-1","_expected_fingerprint":"{fp_original}"}}"#),
+        );
+        match &state.effects.records().last().unwrap().effect {
+            Effect::AgentCoreActionResult { ok, output_json, .. } => {
+                assert!(
+                    !*ok,
+                    "closed-panel edit before autosave MUST block stale approval send: {output_json}"
+                );
+                assert!(output_json.contains("changed after approval"));
+            }
+            other => panic!("unexpected effect: {other:?}"),
+        }
+        assert!(
+            !state
+                .effects
+                .records()
+                .iter()
+                .any(|r| matches!(&r.effect, Effect::MailQueueSend { .. }))
+        );
+
+        let fp_after_edit1 = fp_of(
+            state
+                .store
+                .mail
+                .drafts
+                .iter()
+                .find(|d| d.id == "draft-toctou-1")
+                .unwrap(),
+        );
+
+        // --- Repro 2: Edit draft -> autosave starts -> close panel AFTER autosave -> delayed sync + stale hydration -> Allow ---
+        let draft_pid2 = state.launch_into_new_locus_id(PanelKey::new(
+            "mail.draft",
+            "draft:draft-toctou-1",
+        ));
+        assert!(state.edit_panel_text(draft_pid2, "Edited Then Autosaved Then Closed".into()));
+        assert_eq!(state.enqueue_dirty_draft_autosaves(), 1);
+        state.close_panel(draft_pid2);
+        assert!(!state.panels.contains_key(&draft_pid2));
+
+        // Another stale hydration arrives while autosave sync is still delayed on the server.
+        let mut stale_hydration2 = state.store.mail.clone();
+        stale_hydration2.drafts = vec![initial_draft.clone()];
+        state.apply_mail_hydration(stale_hydration2);
+        let current2 = state
+            .store
+            .mail
+            .drafts
+            .iter()
+            .find(|d| d.id == "draft-toctou-1")
+            .unwrap();
+        assert_eq!(current2.body_plain, "Edited Then Autosaved Then Closed");
+        let fp_latest = fp_of(current2);
+
+        // Approving with the previous fingerprint MUST FAIL and NEVER queue stale bytes.
+        state.execute_agent_core_action(
+            7,
+            2002,
+            "mail.send_draft",
+            &format!(r#"{{"draft_id":"draft-toctou-1","_expected_fingerprint":"{fp_after_edit1}"}}"#),
+        );
+        match &state.effects.records().last().unwrap().effect {
+            Effect::AgentCoreActionResult { ok, output_json, .. } => {
+                assert!(
+                    !*ok,
+                    "closed-panel edit after autosave MUST block stale approval send: {output_json}"
+                );
+                assert!(output_json.contains("changed after approval"));
+            }
+            other => panic!("unexpected effect: {other:?}"),
+        }
+        assert!(
+            !state
+                .effects
+                .records()
+                .iter()
+                .any(|r| matches!(&r.effect, Effect::MailQueueSend { .. }))
+        );
+
+        // Re-approving with the latest fingerprint sends the LATEST edited draft (never stale!).
+        state.execute_agent_core_action(
+            7,
+            2003,
+            "mail.send_draft",
+            &format!(r#"{{"draft_id":"draft-toctou-1","_expected_fingerprint":"{fp_latest}"}}"#),
+        );
+        match &state.effects.records().last().unwrap().effect {
+            Effect::AgentCoreActionResult { ok, output_json, .. } => {
+                assert!(*ok, "re-approved latest draft must send: {output_json}");
+            }
+            other => panic!("unexpected effect: {other:?}"),
+        }
+        assert!(state.effects.records().iter().any(|r| matches!(
+            &r.effect,
+            Effect::MailQueueSend { draft, .. }
+                if draft.id == "draft-toctou-1"
+                    && draft.to == "bob@example.com"
+                    && draft.body_plain == "Edited Then Autosaved Then Closed"
+        )));
     }
 }

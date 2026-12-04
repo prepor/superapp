@@ -681,6 +681,47 @@ impl ShellState {
                 }
             }
         }
+        if !self.optimistic_saved_drafts.is_empty() {
+            for (did, entry) in &mut self.optimistic_saved_drafts {
+                if self.optimistic_discarded_drafts.contains_key(did) {
+                    continue;
+                }
+                if let Some(srv) = hydration.drafts.iter_mut().find(|d| d.id == *did) {
+                    // Always remember the latest canonical hydrated row before overlaying so
+                    // releasing `entry.effect_id` can immediately reconcile server-side
+                    // normalization (e.g. stripped oversized attachments or `SavedServer`)
+                    // without waiting for another unrelated hydration.
+                    entry.last_hydrated = Some(srv.clone());
+                    if !draft_content_matches(srv, srv.body_plain.as_str(), &entry.saved) {
+                        let mut merged = entry.saved.clone();
+                        if srv.account_id == merged.account_id && srv.remote_draft_id.is_some() {
+                            merged.remote_draft_id = srv.remote_draft_id.clone();
+                        }
+                        for att in &mut merged.attachments {
+                            if let Some(srv_att) =
+                                srv.attachments.iter().find(|a| a.id == att.id)
+                                && srv_att.downloaded
+                                && srv_att.local_path.is_some()
+                            {
+                                att.local_path = srv_att.local_path.clone();
+                                att.downloaded = true;
+                            }
+                        }
+                        merged.forwarding_attachments_pending = (merged
+                            .forwarding_attachments_pending
+                            && merged.attachments.is_empty())
+                            || merged
+                                .attachments
+                                .iter()
+                                .any(|a| !a.downloaded || a.local_path.is_none());
+                        merged.last_error = srv.last_error.clone();
+                        *srv = merged;
+                    }
+                } else {
+                    hydration.drafts.push(entry.saved.clone());
+                }
+            }
+        }
         let mut newly_read_expanded: Vec<(String, Vec<String>)> = Vec::new();
         for t in &mut hydration.threads {
             if t.messages_loaded {
@@ -733,76 +774,7 @@ impl ShellState {
         self.store.mail_live_mode = true;
         self.store.mail = hydration;
 
-        // Reconcile any open draft panels with server-updated draft state without overwriting dirty edits.
-        for panel in self.panels.values_mut() {
-            if let PanelState::MailDraft {
-                draft,
-                sent,
-                dirty,
-                undo_requested,
-                ..
-            } = &mut panel.state
-            {
-                if let Some(updated) = self.store.mail.drafts.iter().find(|d| d.id == draft.id) {
-                    if updated.account_id == draft.account_id {
-                        draft.remote_draft_id = updated.remote_draft_id.clone();
-                    }
-                    draft.last_error = updated.last_error.clone();
-                    // Always merge newly downloaded forwarded attachment paths even while the user is typing!
-                    if !*dirty {
-                        draft.attachments = updated.attachments.clone();
-                    } else {
-                        for local_att in &mut draft.attachments {
-                            if let Some(srv_att) =
-                                updated.attachments.iter().find(|a| a.id == local_att.id)
-                                && srv_att.downloaded
-                                && srv_att.local_path.is_some()
-                            {
-                                local_att.local_path = srv_att.local_path.clone();
-                                local_att.downloaded = true;
-                            }
-                        }
-                    }
-                    draft.forwarding_attachments_pending = updated.forwarding_attachments_pending
-                        || draft
-                            .attachments
-                            .iter()
-                            .any(|a| !a.downloaded || a.local_path.is_none());
-
-                    // Only unlock a queued composer when Undo was explicitly requested OR after a
-                    // live transmission attempt transitions `Sending -> Failed` (blocks stale pre-send hydrations!).
-                    if updated.lifecycle == DraftLifecycle::Failed
-                        && (!*sent || draft.lifecycle == DraftLifecycle::Sending)
-                    {
-                        *sent = false;
-                        *undo_requested = false;
-                        draft.lifecycle = DraftLifecycle::Failed;
-                    } else if *sent
-                        && *undo_requested
-                        && updated.lifecycle == DraftLifecycle::Editing
-                        && updated.send_after_ms.is_none()
-                    {
-                        *sent = false;
-                        *undo_requested = false;
-                        draft.lifecycle = DraftLifecycle::Editing;
-                    } else if *sent && updated.lifecycle == DraftLifecycle::Sending {
-                        *undo_requested = false;
-                        draft.lifecycle = DraftLifecycle::Sending;
-                    } else if !*dirty && !*sent {
-                        draft.lifecycle = updated.lifecycle;
-                    }
-                } else if *sent
-                    && matches!(
-                        draft.lifecycle,
-                        DraftLifecycle::QueuedSend | DraftLifecycle::Sending
-                    )
-                {
-                    // Draft was successfully transmitted and deleted from `drafts` table.
-                    *undo_requested = false;
-                    draft.lifecycle = DraftLifecycle::Sent;
-                }
-            }
-        }
+        self.reconcile_open_draft_panels();
 
         // If a newly connected account succeeded, close any submitted setup panels.
         if self.store.mail.accounts.len() > prev_account_count {
@@ -879,6 +851,7 @@ impl ShellState {
                     .retain(|_, pending_eid| *pending_eid != eid);
                 self.optimistic_discarded_drafts
                     .retain(|_, (_, pending_eid)| *pending_eid != eid);
+                self.release_optimistic_saved_drafts(eid, true);
             }
             return;
         }
@@ -890,11 +863,12 @@ impl ShellState {
         }
         if let Some(eid) = effect_id {
             self.effects.mark_failed(eid, message.clone());
-            // Permanent deletes & draft discards do not auto-retry; release immediately so hydration stays accurate.
+            // Permanent deletes & draft discards/saves do not auto-retry; release immediately so hydration stays accurate.
             self.optimistic_deleted
                 .retain(|_, pending_eid| *pending_eid != eid);
             self.optimistic_discarded_drafts
                 .retain(|_, (_, pending_eid)| *pending_eid != eid);
+            self.release_optimistic_saved_drafts(eid, message.starts_with("Draft saved locally"));
             // Keep optimistic flag/folder protection active while an op is transiently queued
             // for retry, but release immediately if the op permanently failed (e.g. 10 retries).
             if !message.contains("queued for retry") {
@@ -1014,11 +988,204 @@ impl ShellState {
         self.open_prepared_draft(draft);
     }
 
+    /// Merges server-owned metadata (`remote_draft_id`, already-downloaded attachment paths) from
+    /// any existing `store.mail.drafts` entry, upserts `draft` into `self.store.mail.drafts`, and
+    /// returns the canonical merged draft.
+    pub(super) fn upsert_store_draft(&mut self, mut draft: MailDraftRecord) -> MailDraftRecord {
+        if let Some(existing) = self.store.mail.drafts.iter_mut().find(|d| d.id == draft.id) {
+            if existing.account_id == draft.account_id
+                && draft.remote_draft_id.is_none()
+                && existing.remote_draft_id.is_some()
+            {
+                draft.remote_draft_id = existing.remote_draft_id.clone();
+            }
+            for att in &mut draft.attachments {
+                if (!att.downloaded || att.local_path.is_none())
+                    && let Some(prev_att) = existing.attachments.iter().find(|a| a.id == att.id)
+                    && prev_att.downloaded
+                    && prev_att.local_path.is_some()
+                {
+                    att.local_path = prev_att.local_path.clone();
+                    att.downloaded = true;
+                }
+            }
+            draft.forwarding_attachments_pending = (draft.forwarding_attachments_pending
+                && draft.attachments.is_empty())
+                || draft
+                    .attachments
+                    .iter()
+                    .any(|a| !a.downloaded || a.local_path.is_none());
+            *existing = draft.clone();
+        } else {
+            self.store.mail.drafts.push(draft.clone());
+        }
+        draft
+    }
+
+    /// Reconciles open `MailDraft` panels with canonical `self.store.mail.drafts` without
+    /// overwriting dirty user edits.
+    fn reconcile_open_draft_panels(&mut self) {
+        for panel in self.panels.values_mut() {
+            if let PanelState::MailDraft {
+                draft,
+                sent,
+                dirty,
+                undo_requested,
+                ..
+            } = &mut panel.state
+            {
+                if let Some(updated) = self.store.mail.drafts.iter().find(|d| d.id == draft.id) {
+                    if updated.account_id == draft.account_id {
+                        draft.remote_draft_id = updated.remote_draft_id.clone();
+                    }
+                    draft.last_error = updated.last_error.clone();
+                    // Always merge newly downloaded forwarded attachment paths even while the user is typing!
+                    if !*dirty {
+                        draft.attachments = updated.attachments.clone();
+                    } else {
+                        for local_att in &mut draft.attachments {
+                            if let Some(srv_att) =
+                                updated.attachments.iter().find(|a| a.id == local_att.id)
+                                && srv_att.downloaded
+                                && srv_att.local_path.is_some()
+                            {
+                                local_att.local_path = srv_att.local_path.clone();
+                                local_att.downloaded = true;
+                            }
+                        }
+                        if !updated.forwarding_attachments_pending {
+                            draft.attachments.retain(|a| {
+                                (a.downloaded && a.local_path.is_some())
+                                    || updated.attachments.iter().any(|u| u.id == a.id)
+                            });
+                        }
+                    }
+                    draft.forwarding_attachments_pending = updated.forwarding_attachments_pending
+                        || draft
+                            .attachments
+                            .iter()
+                            .any(|a| !a.downloaded || a.local_path.is_none());
+
+                    // Only unlock a queued composer when Undo was explicitly requested OR after a
+                    // live transmission attempt transitions `Sending -> Failed` (blocks stale pre-send hydrations!).
+                    if updated.lifecycle == DraftLifecycle::Failed
+                        && (!*sent || draft.lifecycle == DraftLifecycle::Sending)
+                    {
+                        *sent = false;
+                        *undo_requested = false;
+                        draft.lifecycle = DraftLifecycle::Failed;
+                    } else if *sent
+                        && *undo_requested
+                        && updated.lifecycle == DraftLifecycle::Editing
+                        && updated.send_after_ms.is_none()
+                    {
+                        *sent = false;
+                        *undo_requested = false;
+                        draft.lifecycle = DraftLifecycle::Editing;
+                    } else if *sent && updated.lifecycle == DraftLifecycle::Sending {
+                        *undo_requested = false;
+                        draft.lifecycle = DraftLifecycle::Sending;
+                    } else if !*dirty && !*sent {
+                        draft.lifecycle = updated.lifecycle;
+                    }
+                } else if *sent
+                    && matches!(
+                        draft.lifecycle,
+                        DraftLifecycle::QueuedSend | DraftLifecycle::Sending
+                    )
+                {
+                    // Draft was successfully transmitted and deleted from `drafts` table.
+                    *undo_requested = false;
+                    draft.lifecycle = DraftLifecycle::Sent;
+                }
+            }
+        }
+    }
+
+    fn release_optimistic_saved_drafts(&mut self, eid: u64, reconcile_canonical: bool) {
+        let matched_ids: Vec<String> = self
+            .optimistic_saved_drafts
+            .iter()
+            .filter_map(|(did, entry)| (entry.effect_id == eid).then_some(did.clone()))
+            .collect();
+        if matched_ids.is_empty() {
+            return;
+        }
+        let mut reconciled_any = false;
+        for did in matched_ids {
+            let Some(entry) = self.optimistic_saved_drafts.remove(&did) else {
+                continue;
+            };
+            if !reconcile_canonical || self.optimistic_discarded_drafts.contains_key(&did) {
+                continue;
+            }
+            let Some(canonical) = entry.last_hydrated else {
+                continue;
+            };
+            if let Some(slot) = self.store.mail.drafts.iter_mut().find(|d| d.id == did) {
+                if !matches!(
+                    slot.lifecycle,
+                    DraftLifecycle::QueuedSend | DraftLifecycle::Sending | DraftLifecycle::Sent
+                ) {
+                    *slot = canonical;
+                    reconciled_any = true;
+                }
+            } else {
+                self.store.mail.drafts.push(canonical);
+                reconciled_any = true;
+            }
+        }
+        if reconciled_any {
+            self.reconcile_open_draft_panels();
+        }
+    }
+
+    /// Immediately updates `self.store.mail.drafts` and records an optimistic overlay entry keyed by
+    /// `effect_id` so closing a draft panel or receiving stale `MailHydration` while `MailSaveDraft`
+    /// is in flight can NEVER revert `store.mail.drafts` to pre-edit bytes.
+    pub(super) fn record_optimistic_saved_draft(
+        &mut self,
+        draft: MailDraftRecord,
+        effect_id: u64,
+    ) {
+        let merged = self.upsert_store_draft(draft);
+        self.optimistic_saved_drafts.insert(
+            merged.id.clone(),
+            super::OptimisticSavedDraft {
+                saved: merged,
+                effect_id,
+                last_hydrated: None,
+            },
+        );
+    }
+
+    fn enqueue_save_draft(&mut self, draft: MailDraftRecord) {
+        let merged = self.upsert_store_draft(draft);
+        let eid = self.effects.push(Effect::MailSaveDraft {
+            draft: Box::new(merged.clone()),
+        });
+        self.optimistic_saved_drafts.insert(
+            merged.id.clone(),
+            super::OptimisticSavedDraft {
+                saved: merged,
+                effect_id: eid,
+                last_hydrated: None,
+            },
+        );
+    }
+
     /// Collects dirty live drafts ready for debounced server Drafts sync (`Effect::MailSaveDraft`).
     pub fn enqueue_dirty_draft_autosaves(&mut self) -> usize {
         if !self.store.mail_live_mode {
             return 0;
         }
+        let existing_ids: std::collections::HashSet<String> = self
+            .store
+            .mail
+            .drafts
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
         let mut to_save = Vec::new();
         for panel in self.panels.values_mut() {
             if let PanelState::MailDraft {
@@ -1031,9 +1198,12 @@ impl ShellState {
                 && !*sent
                 && *dirty
                 && !draft.account_id.is_empty()
-                && (!draft.to.trim().is_empty()
+                && (existing_ids.contains(&draft.id)
+                    || !draft.to.trim().is_empty()
                     || !draft.subject.trim().is_empty()
-                    || !body.current().trim().is_empty())
+                    || !body.current().trim().is_empty()
+                    || !draft.attachments.is_empty()
+                    || draft.include_quoted)
             {
                 draft.body_plain = body.current().clone();
                 draft.lifecycle = DraftLifecycle::SyncingDraft;
@@ -1043,7 +1213,7 @@ impl ShellState {
         }
         let count = to_save.len();
         for d in to_save {
-            self.effects.push(Effect::MailSaveDraft { draft: Box::new(d) });
+            self.enqueue_save_draft(d);
         }
         count
     }
@@ -1068,6 +1238,16 @@ impl ShellState {
         if !self.store.mail_live_mode {
             return;
         }
+        let existing_store_draft = self.panels.get(&panel_id).and_then(|p| match &p.state {
+            PanelState::MailDraft { draft, .. } => self
+                .store
+                .mail
+                .drafts
+                .iter()
+                .find(|d| d.id == draft.id)
+                .cloned(),
+            _ => None,
+        });
         let maybe_draft = if let Some(panel) = self.panels.get_mut(&panel_id)
             && let PanelState::MailDraft {
                 draft,
@@ -1076,11 +1256,17 @@ impl ShellState {
                 dirty,
                 ..
             } = &mut panel.state
-            && *dirty
             && !draft.account_id.is_empty()
-            && (!draft.to.trim().is_empty()
+            && (*dirty
+                || existing_store_draft
+                    .as_ref()
+                    .is_some_and(|ex| !draft_content_matches(draft, body.current().as_str(), ex)))
+            && (existing_store_draft.is_some()
+                || !draft.to.trim().is_empty()
                 || !draft.subject.trim().is_empty()
-                || !body.current().trim().is_empty())
+                || !body.current().trim().is_empty()
+                || !draft.attachments.is_empty()
+                || draft.include_quoted)
         {
             draft.body_plain = body.current().clone();
             draft.lifecycle = DraftLifecycle::SyncingDraft;
@@ -1090,9 +1276,32 @@ impl ShellState {
             None
         };
         if let Some(d) = maybe_draft {
-            self.effects.push(Effect::MailSaveDraft { draft: Box::new(d) });
+            self.enqueue_save_draft(d);
         }
     }
+}
+
+pub(super) fn draft_content_matches(
+    a: &MailDraftRecord,
+    a_body_plain: &str,
+    b: &MailDraftRecord,
+) -> bool {
+    let atts_eq = a.attachments.len() == b.attachments.len()
+        && a.attachments.iter().zip(b.attachments.iter()).all(|(x, y)| {
+            x.id == y.id && x.filename == y.filename && x.size_bytes == y.size_bytes
+        });
+    a.account_id == b.account_id
+        && a.alias_id == b.alias_id
+        && a.from_name == b.from_name
+        && a.from_address.trim() == b.from_address.trim()
+        && a.to.trim() == b.to.trim()
+        && a.cc.trim() == b.cc.trim()
+        && a.subject.trim() == b.subject.trim()
+        && a_body_plain == b.body_plain.as_str()
+        && a.include_quoted == b.include_quoted
+        && a.quoted.plain == b.quoted.plain
+        && a.quoted.html == b.quoted.html
+        && atts_eq
 }
 
 fn collect_missing_image_urls(

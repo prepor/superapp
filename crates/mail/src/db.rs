@@ -73,6 +73,18 @@ pub enum DraftSyncOutcome {
     DiscardOrphanRemote,
 }
 
+/// Result of [`MailDb::begin_draft_sync`].
+#[derive(Debug, Clone)]
+pub enum BeginDraftSyncOutcome {
+    /// Draft persisted locally as `SyncingDraft` and ready to upload at generation `sync_gen`.
+    ReadyToSync(Box<MailDraftRecord>, i64),
+    /// Draft edits persisted locally as `Editing`; server upload deferred until forwarded
+    /// attachments finish downloading.
+    SavedLocallyPendingAttachments,
+    /// Draft is already `QueuedSend` or `Sending`; save skipped.
+    SkippedActiveSend,
+}
+
 pub struct MailDb {
     conn: Connection,
 }
@@ -2089,13 +2101,12 @@ impl MailDb {
     }
 
     /// Atomically transitions an editable draft to `SyncingDraft` inside an immediate SQLite transaction,
-    /// returning `(merged_draft, sync_generation)` for strict CAS on completion.
-    /// Returns `Ok(None)` if the draft is already `QueuedSend`/`Sending` or has pending attachments
-    /// (in which case local edits are saved as `Editing`, never stuck in `SyncingDraft`).
-    pub fn begin_draft_sync(
-        &self,
-        draft: &MailDraftRecord,
-    ) -> DbResult<Option<(MailDraftRecord, i64)>> {
+    /// returning [`BeginDraftSyncOutcome::ReadyToSync`] with `(merged_draft, sync_generation)` for
+    /// strict CAS on completion.
+    /// Returns [`BeginDraftSyncOutcome::SkippedActiveSend`] if the draft is already `QueuedSend`/`Sending`,
+    /// or [`BeginDraftSyncOutcome::SavedLocallyPendingAttachments`] if forwarded attachments are still
+    /// pending (in which case local edits are saved as `Editing`, never stuck in `SyncingDraft`).
+    pub fn begin_draft_sync(&self, draft: &MailDraftRecord) -> DbResult<BeginDraftSyncOutcome> {
         self.with_transaction(|tx| {
             let mut merged = draft.clone();
             if let Some(cur) = tx.get_draft_by_id(&draft.id)? {
@@ -2103,12 +2114,21 @@ impl MailDb {
                     cur.lifecycle,
                     DraftLifecycle::QueuedSend | DraftLifecycle::Sending
                 ) {
-                    return Ok(None);
+                    return Ok(BeginDraftSyncOutcome::SkippedActiveSend);
                 }
                 if cur.account_id == merged.account_id && cur.remote_draft_id.is_some() {
                     merged.remote_draft_id = cur.remote_draft_id;
                 }
                 merge_preserved_attachment_paths(&mut merged.attachments, &cur.attachments);
+                // If attachment finalization already completed on the DB row (e.g. stripping an
+                // oversized >25 MiB forwarded attachment), never let a stale pre-hydration save
+                // resurrect that removed undownloaded attachment!
+                if !cur.forwarding_attachments_pending {
+                    merged.attachments.retain(|a| {
+                        (a.downloaded && a.local_path.is_some())
+                            || cur.attachments.iter().any(|c| c.id == a.id)
+                    });
+                }
             }
             merged.forwarding_attachments_pending = merged
                 .attachments
@@ -2117,7 +2137,7 @@ impl MailDb {
             if merged.forwarding_attachments_pending {
                 merged.lifecycle = DraftLifecycle::Editing;
                 tx.upsert_draft(&merged)?;
-                return Ok(None);
+                return Ok(BeginDraftSyncOutcome::SavedLocallyPendingAttachments);
             }
             merged.lifecycle = DraftLifecycle::SyncingDraft;
             tx.upsert_draft(&merged)?;
@@ -2126,7 +2146,7 @@ impl MailDb {
                 params![&merged.id],
                 |r| r.get(0),
             )?;
-            Ok(Some((merged, gen_ts)))
+            Ok(BeginDraftSyncOutcome::ReadyToSync(Box::new(merged), gen_ts))
         })
     }
 
@@ -4011,7 +4031,10 @@ mod tests {
         // Late finish_draft_sync after Send -> Undo must NOT overwrite newer body B with stale A!
         let mut draft_a = local_att_draft.clone();
         draft_a.body_plain = "Body A".into();
-        let (syncing_a, gen_a) = db.begin_draft_sync(&draft_a).unwrap().unwrap();
+        let (syncing_a, gen_a) = match db.begin_draft_sync(&draft_a).unwrap() {
+            BeginDraftSyncOutcome::ReadyToSync(d, g) => (*d, g),
+            other => panic!("expected ReadyToSync, got {other:?}"),
+        };
         let mut draft_b = syncing_a.clone();
         draft_b.body_plain = "Body B".into();
         db.queue_draft_send(&draft_b, 999_999).unwrap().unwrap();

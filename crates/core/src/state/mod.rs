@@ -28,6 +28,13 @@ pub use types::{
     SidebarViewInfo,
 };
 
+#[derive(Clone, Debug)]
+pub(super) struct OptimisticSavedDraft {
+    pub(super) saved: crate::mail_model::MailDraftRecord,
+    pub(super) effect_id: u64,
+    pub(super) last_hydrated: Option<crate::mail_model::MailDraftRecord>,
+}
+
 use std::collections::{HashMap, HashSet};
 
 use crate::apps::{DemoStore, PanelInstance};
@@ -82,6 +89,7 @@ pub struct ShellState {
     pub(super) optimistic_folder: HashMap<String, (crate::mail_model::MailFolder, u64)>,
     pub(super) optimistic_deleted: HashMap<String, u64>,
     pub(super) optimistic_discarded_drafts: HashMap<String, (Option<String>, u64)>,
+    pub(super) optimistic_saved_drafts: HashMap<String, OptimisticSavedDraft>,
     /// Optimistic UI deduplication guards preventing double-sends (`panel_id -> effect_id`)
     /// and duplicate/conflicting approval resolutions (`call_id -> allow`) before hydration lands.
     pub(super) pending_agent_sends: HashMap<PanelId, u64>,
@@ -126,6 +134,7 @@ impl ShellState {
             optimistic_folder: HashMap::new(),
             optimistic_deleted: HashMap::new(),
             optimistic_discarded_drafts: HashMap::new(),
+            optimistic_saved_drafts: HashMap::new(),
             pending_agent_sends: HashMap::new(),
             pending_approval_calls: HashMap::new(),
         };

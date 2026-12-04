@@ -413,6 +413,14 @@ impl ShellState {
                 } => Some((draft_id.clone(), remote_draft_id.clone())),
                 _ => None,
             };
+            let opt_save_draft = match &eff {
+                Effect::MailSaveDraft { draft } => Some((**draft).clone()),
+                _ => None,
+            };
+            let opt_queue_send = match &eff {
+                Effect::MailQueueSend { draft, .. } => Some((**draft).clone()),
+                _ => None,
+            };
             let eid = self.effects.push(eff);
             if let Some((tids, u)) = opt_unread {
                 for tid in tids {
@@ -431,7 +439,15 @@ impl ShellState {
             }
             if let Some((did, rdid)) = opt_discard_draft {
                 discarded_draft_ids.push(did.clone());
+                self.optimistic_saved_drafts.remove(&did);
                 self.optimistic_discarded_drafts.insert(did, (rdid, eid));
+            }
+            if let Some(draft) = opt_save_draft {
+                self.record_optimistic_saved_draft(draft, eid);
+            }
+            if let Some(draft) = opt_queue_send {
+                self.optimistic_saved_drafts.remove(&draft.id);
+                self.upsert_store_draft(draft);
             }
         }
         // Close any *other* open `MailDraft` panels editing a draft that was just discarded

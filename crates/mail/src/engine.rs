@@ -1505,7 +1505,31 @@ async fn handle_effect(
             }
         }
         Effect::MailEnsureDraftAttachments { draft_id } => {
-            spawn_single_draft_attachment_fetch(env, draft_id);
+            let exists_now = MailDb::open(&env.db_path)
+                .and_then(|db| db.get_draft_by_id(&draft_id))
+                .ok()
+                .flatten()
+                .is_some();
+            if exists_now {
+                spawn_single_draft_attachment_fetch(env, draft_id);
+            } else {
+                let maybe_lock = env
+                    .draft_save_locks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&draft_id)
+                    .cloned();
+                if let Some(lock) = maybe_lock {
+                    let env_c = Arc::clone(env);
+                    env.spawn_tracked(async move {
+                        let _guard = lock.lock().await;
+                        drop(_guard);
+                        spawn_single_draft_attachment_fetch(&env_c, draft_id);
+                    });
+                } else {
+                    spawn_single_draft_attachment_fetch(env, draft_id);
+                }
+            }
         }
         Effect::MailMoveFolder {
             account_id,
@@ -1964,6 +1988,11 @@ async fn handle_effect(
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&draft.id);
             if is_active_send || is_discarded {
+                env.push(MailEvent::EffectOutcome {
+                    effect_id,
+                    ok: true,
+                    message: String::new(),
+                });
                 return;
             }
             let lock = {
@@ -1990,13 +2019,55 @@ async fn handle_effect(
                         .unwrap_or_else(|e| e.into_inner())
                         .contains(&draft.id)
                 {
+                    env_c.push(MailEvent::EffectOutcome {
+                        effect_id,
+                        ok: true,
+                        message: String::new(),
+                    });
                     return;
                 }
-                let Ok(db) = MailDb::open(&env_c.db_path) else {
-                    return;
+                let db = match MailDb::open(&env_c.db_path) {
+                    Ok(db) => db,
+                    Err(err) => {
+                        env_c.push(MailEvent::EffectOutcome {
+                            effect_id,
+                            ok: false,
+                            message: format!("Draft save failed: {err}"),
+                        });
+                        return;
+                    }
                 };
-                let Ok(Some((draft, sync_gen))) = db.begin_draft_sync(&draft) else {
-                    return;
+                let (draft, sync_gen) = match db.begin_draft_sync(&draft) {
+                    Ok(crate::db::BeginDraftSyncOutcome::ReadyToSync(d, g)) => (*d, g),
+                    Ok(crate::db::BeginDraftSyncOutcome::SavedLocallyPendingAttachments) => {
+                        drop(db);
+                        env_c.emit_hydration(env_c.sync_in_flight.load(Ordering::Acquire));
+                        env_c.push(MailEvent::EffectOutcome {
+                            effect_id,
+                            ok: true,
+                            message: String::new(),
+                        });
+                        return;
+                    }
+                    Ok(crate::db::BeginDraftSyncOutcome::SkippedActiveSend) => {
+                        drop(db);
+                        env_c.emit_hydration(env_c.sync_in_flight.load(Ordering::Acquire));
+                        env_c.push(MailEvent::EffectOutcome {
+                            effect_id,
+                            ok: true,
+                            message: String::new(),
+                        });
+                        return;
+                    }
+                    Err(err) => {
+                        drop(db);
+                        env_c.push(MailEvent::EffectOutcome {
+                            effect_id,
+                            ok: false,
+                            message: format!("Draft save failed: {err}"),
+                        });
+                        return;
+                    }
                 };
                 drop(db);
                 match sync_draft_to_server(&env_c, &draft).await {
@@ -2017,11 +2088,24 @@ async fn handle_effect(
                                 .unwrap_or(crate::db::DraftSyncOutcome::IgnoreActiveSend)
                         };
                         match outcome {
-                            crate::db::DraftSyncOutcome::IgnoreActiveSend => return,
+                            crate::db::DraftSyncOutcome::IgnoreActiveSend => {
+                                env_c.emit_hydration(env_c.sync_in_flight.load(Ordering::Acquire));
+                                env_c.push(MailEvent::EffectOutcome {
+                                    effect_id,
+                                    ok: true,
+                                    message: String::new(),
+                                });
+                                return;
+                            }
                             crate::db::DraftSyncOutcome::DiscardOrphanRemote => {
                                 let _ =
                                     discard_remote_draft(&env_c, &draft.account_id, &remote_id)
                                         .await;
+                                env_c.push(MailEvent::EffectOutcome {
+                                    effect_id,
+                                    ok: true,
+                                    message: String::new(),
+                                });
                                 return;
                             }
                             crate::db::DraftSyncOutcome::Committed => {}
@@ -2047,12 +2131,12 @@ async fn handle_effect(
                         {
                             let _ = db.fail_draft_sync(&draft.id, sync_gen, &err);
                         }
+                        env_c.emit_hydration(env_c.sync_in_flight.load(Ordering::Acquire));
                         env_c.push(MailEvent::EffectOutcome {
                             effect_id,
                             ok: false,
                             message: format!("Draft saved locally (server sync failed: {err})"),
                         });
-                        env_c.emit_hydration(env_c.sync_in_flight.load(Ordering::Acquire));
                     }
                 }
             });

@@ -489,6 +489,10 @@ impl BridgeRuntime {
 }
 
 static RUNTIME: OnceLock<Mutex<BridgeRuntime>> = OnceLock::new();
+/// Serializes overlapping `nativeInitMail` calls (e.g. Activity recreation on fold/unfold)
+/// WITHOUT holding `RUNTIME`, so UI dispatches never block during startup/migration AND two
+/// concurrent initializers can never both start engines or run `sweep_interrupted_runs` twice.
+static INIT_ENGINES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn runtime() -> &'static Mutex<BridgeRuntime> {
     RUNTIME.get_or_init(|| {
@@ -974,8 +978,13 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
         let config =
             MailEngineConfig::android(data_path.clone(), cache_path.clone(), client_id_opt);
 
-        // Check engine presence under a brief lock, then start MailEngine & AgentEngine OUTSIDE
-        // the runtime mutex so UI dispatches NEVER block during migration / SQLite initialization!
+        // Serialize overlapping `nativeInitMail` calls on `INIT_ENGINES_LOCK` (NOT `RUNTIME`!)
+        // so UI dispatches stay non-blocking while preventing duplicate engine startup / sweeps.
+        let _init_guard = INIT_ENGINES_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
         let (need_mail, need_agent, wake_seq) = {
             let (rt, _) = lock_runtime_with(runtime());
             (
@@ -984,46 +993,47 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                 Arc::clone(&rt.wake_seq),
             )
         };
-        let started_mail = if need_mail {
+        if need_mail {
             let ws = Arc::clone(&wake_seq);
-            Some(Arc::new(MailEngine::start(
+            let eng = Arc::new(MailEngine::start(
                 config,
                 Arc::clone(&creds),
                 move || {
                     ws.fetch_add(1, Ordering::Release);
                 },
-            )?))
-        } else {
-            None
-        };
-        let started_agent = if need_agent {
+            )?);
+            // Install MailEngine immediately so an AgentEngine error never discards Mail!
+            let (mut rt, _) = lock_runtime_with(runtime());
+            if rt.engine.is_none() {
+                rt.engine = Some(eng);
+            }
+        }
+        let mut agent_init_err: Option<String> = None;
+        if need_agent {
             let ws = Arc::clone(&wake_seq);
             let agent_creds = build_android_agent_cred_store(jvm, bridge_ref, data_path.clone());
             let agent_cfg = AgentEngineConfig::android(data_path, cache_path);
-            Some(Arc::new(AgentEngine::start(
-                agent_cfg,
-                agent_creds,
-                Some(creds),
-                move || {
-                    ws.fetch_add(1, Ordering::Release);
-                },
-            )?))
-        } else {
-            None
-        };
+            match AgentEngine::start(agent_cfg, agent_creds, Some(creds), move || {
+                ws.fetch_add(1, Ordering::Release);
+            }) {
+                Ok(aeng) => {
+                    let aeng = Arc::new(aeng);
+                    let db_path = aeng.db_path().to_path_buf();
+                    let (mut rt, _) = lock_runtime_with(runtime());
+                    if rt.agent_engine.is_none() {
+                        rt.agent_engine = Some(aeng);
+                        rt.spawn_sql_explorer_refresh_async(db_path);
+                    }
+                }
+                Err(err) => {
+                    agent_init_err = Some(format!("Agent engine failed to start: {err}"));
+                }
+            }
+        }
 
         let (mut rt, recovery_err) = lock_runtime_with(runtime());
-        if rt.engine.is_none()
-            && let Some(eng) = started_mail
-        {
-            rt.engine = Some(eng);
-        }
-        if rt.agent_engine.is_none()
-            && let Some(aeng) = started_agent
-        {
-            let db_path = aeng.db_path().to_path_buf();
-            rt.agent_engine = Some(aeng);
-            rt.spawn_sql_explorer_refresh_async(db_path);
+        if let Some(err) = agent_init_err {
+            rt.state.apply_agent_effect_outcome(None, false, err);
         }
         if rt.drain_mail_into_state() {
             rt.revision = rt.revision.wrapping_add(1);

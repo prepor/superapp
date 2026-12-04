@@ -3,8 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mail_test_support::{MockJmapEmail, MockJmapServer, MockMediaServer};
-use superapp_core::{DocBlock, Effect, InlineSpan, MailThreadRecord, RichDoc};
+use mail_test_support::{MockJmapAttachment, MockJmapEmail, MockJmapServer, MockMediaServer};
+use superapp_core::{
+    DocBlock, Effect, InlineSpan, MailThreadRecord, PanelKey, RichDoc, ShellState,
+    mail_draft_fingerprint,
+};
 use superapp_mail::{MailEngine, MailEngineConfig, MailEvent, MemoryCredentialStore};
 
 fn start_engine(
@@ -622,6 +625,277 @@ fn over_100_remote_images_all_resolve_and_cid_failures_are_per_message_and_overr
         }
         other => panic!("unmapped host under MediaHostOverrides must fail closed, got {other:?}"),
     }
+
+    engine.shutdown();
+    drop(dir);
+}
+
+#[test]
+fn forward_draft_pending_and_oversized_attachment_releases_save_overlay_and_allows_send() {
+    let media = MockMediaServer::start();
+    let jmap = MockJmapServer::start();
+
+    let mut fwd_src = MockJmapEmail::simple(
+        "em-fwd-mixed",
+        "th-fwd-mixed",
+        "mb-inbox",
+        "Mixed Attachments To Forward",
+        1_730_000_090_000,
+        true,
+    );
+    fwd_src.attachments.push(MockJmapAttachment {
+        blob_id: "b-oversized".into(),
+        name: "huge-video.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        cid: None,
+        disposition: "attachment".into(),
+        bytes: vec![0u8; 26 * 1024 * 1024],
+    });
+    fwd_src.attachments.push(MockJmapAttachment {
+        blob_id: "b-small".into(),
+        name: "notes.txt".into(),
+        mime_type: "text/plain".into(),
+        cid: None,
+        disposition: "attachment".into(),
+        bytes: b"forwarded notes!".to_vec(),
+    });
+    jmap.insert_email(fwd_src, false);
+
+    let (dir, engine) = start_engine(&jmap, &media);
+    engine.dispatch_effect(
+        Some(1),
+        Effect::MailAddFastmailAccount {
+            token: "tok".into(),
+            display_name: "FM".into(),
+        },
+    );
+    engine.wait_idle(Duration::from_secs(15)).expect("sync idle");
+
+    let mut state = ShellState::demo();
+    for ev in engine.drain_events() {
+        if let MailEvent::Hydrated(h) = ev {
+            state.apply_mail_hydration(h);
+        }
+    }
+    let tid = state
+        .store
+        .mail
+        .threads
+        .iter()
+        .find(|t| t.remote_thread_id == "th-fwd-mixed")
+        .expect("synced thread")
+        .id
+        .clone();
+    let loaded = load_thread(&engine, &tid);
+    assert_eq!(loaded.messages[0].attachments.len(), 2);
+    let forward_msg_id = loaded.messages[0].id.clone();
+    state.apply_mail_thread_loaded(loaded);
+
+    let before_eff_len = state.effects.records().len();
+    state.execute_agent_core_action(
+        1,
+        501,
+        "mail.create_draft",
+        &serde_json::json!({
+            "forward_message_id": forward_msg_id,
+            "to": "alice@example.com",
+            "body": "Forwarding notes",
+            "open_panel": false
+        })
+        .to_string(),
+    );
+    let new_effects: Vec<(u64, Effect)> = state
+        .effects
+        .records()
+        .iter()
+        .skip(before_eff_len)
+        .map(|r| (r.id, r.effect.clone()))
+        .collect();
+    let (save_eid, save_eff) = new_effects
+        .iter()
+        .find(|(_, e)| matches!(e, Effect::MailSaveDraft { .. }))
+        .cloned()
+        .expect("MailSaveDraft effect");
+    let (ensure_eid, ensure_eff) = new_effects
+        .iter()
+        .find(|(_, e)| matches!(e, Effect::MailEnsureDraftAttachments { .. }))
+        .cloned()
+        .expect("MailEnsureDraftAttachments effect");
+    let draft_id = match &save_eff {
+        Effect::MailSaveDraft { draft } => {
+            assert_eq!(draft.attachments.len(), 2);
+            assert!(draft.forwarding_attachments_pending);
+            draft.id.clone()
+        }
+        _ => unreachable!(),
+    };
+
+    // 1. Dispatch ONLY MailSaveDraft first (simulating delayed attachment download).
+    //    begin_draft_sync takes the SavedLocallyPendingAttachments branch and MUST emit
+    //    canonical local hydration + EffectOutcome(ok: true) so optimistic_saved_drafts releases!
+    engine.dispatch_effect(Some(save_eid), save_eff);
+    engine.wait_idle(Duration::from_secs(10)).expect("save idle");
+    let mut saw_save_outcome = false;
+    for ev in engine.drain_events() {
+        match ev {
+            MailEvent::Hydrated(h) => state.apply_mail_hydration(h),
+            MailEvent::EffectOutcome {
+                effect_id,
+                ok,
+                message,
+            } => {
+                if effect_id == Some(save_eid) {
+                    assert!(ok, "pending-attachment local save must succeed: {message}");
+                    saw_save_outcome = true;
+                }
+                state.apply_mail_effect_outcome(effect_id, ok, message);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_save_outcome,
+        "MailSaveDraft local-only pending-attachment path MUST emit EffectOutcome"
+    );
+
+    // 2. Now run MailEnsureDraftAttachments: drops >25 MiB `huge-video.bin`, downloads `notes.txt`,
+    //    WITHOUT draining its hydration into `ShellState` yet!
+    engine.dispatch_effect(Some(ensure_eid), ensure_eff);
+    engine
+        .wait_idle(Duration::from_secs(15))
+        .expect("ensure attachments idle");
+    let finalize_events = engine.drain_events();
+
+    // 3. Before `ShellState` sees the finalization hydration, the user edits and closes the draft
+    //    panel — enqueueing a STALE `MailSaveDraft` that still carries the pre-finalization
+    //    oversized attachment and installing `optimistic_saved_drafts`!
+    let before_close_eff = state.effects.records().len();
+    state.launch_into_new_locus(PanelKey::new(
+        "mail.draft",
+        format!("draft:{draft_id}"),
+    ));
+    let draft_pid = state.focused_panel_id().expect("opened draft panel");
+    assert!(state.edit_panel_text(draft_pid, "Edited while download finished".into()));
+    state.close_panel(draft_pid);
+    let (stale_save_eid, stale_save_eff) = state
+        .effects
+        .records()
+        .iter()
+        .skip(before_close_eff)
+        .find_map(|r| {
+            matches!(&r.effect, Effect::MailSaveDraft { .. }).then(|| (r.id, r.effect.clone()))
+        })
+        .expect("close_panel must enqueue stale MailSaveDraft");
+
+    // Apply the delayed finalization hydration while `stale_save_eid` is still pending, then
+    // execute `stale_save_eff` and consume ONLY the real `MailEngine` events (`Hydrated` followed
+    // by `EffectOutcome`) with ZERO extra hydration injected afterward!
+    for ev in finalize_events {
+        match ev {
+            MailEvent::Hydrated(h) => state.apply_mail_hydration(h),
+            MailEvent::EffectOutcome {
+                effect_id,
+                ok,
+                message,
+            } => state.apply_mail_effect_outcome(effect_id, ok, message),
+            _ => {}
+        }
+    }
+    engine.dispatch_effect(Some(stale_save_eid), stale_save_eff);
+    engine
+        .wait_idle(Duration::from_secs(15))
+        .expect("stale save idle");
+    let mut saw_stale_save_outcome = false;
+    for ev in engine.drain_events() {
+        match ev {
+            MailEvent::Hydrated(h) => state.apply_mail_hydration(h),
+            MailEvent::EffectOutcome {
+                effect_id,
+                ok,
+                message,
+            } => {
+                if effect_id == Some(stale_save_eid) {
+                    assert!(ok, "stale save after finalization must succeed: {message}");
+                    saw_stale_save_outcome = true;
+                }
+                state.apply_mail_effect_outcome(effect_id, ok, message);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_stale_save_outcome);
+
+    // IMMEDIATELY after the matching save ACK (zero extra hydrations!), `store.mail.drafts` MUST
+    // hold the edited body AND canonical finalized attachments (`notes.txt` only, not pending!).
+    let finalized = state
+        .store
+        .mail
+        .drafts
+        .iter()
+        .find(|d| d.id == draft_id)
+        .expect("finalized draft in store")
+        .clone();
+    assert_eq!(finalized.body_plain, "Edited while download finished");
+    assert!(
+        !finalized.forwarding_attachments_pending,
+        "forwarding_attachments_pending must be false immediately after save ACK without extra hydration"
+    );
+    assert_eq!(finalized.attachments.len(), 1);
+    assert_eq!(finalized.attachments[0].filename, "notes.txt");
+    assert!(finalized.attachments[0].downloaded);
+    assert!(
+        finalized.attachments[0]
+            .local_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).exists())
+    );
+
+    // 4. Approving mail.send_draft with the finalized draft fingerprint MUST succeed immediately!
+    let att_ids: Vec<String> = finalized
+        .attachments
+        .iter()
+        .map(|a| format!("{}:{}:{}", a.id, a.filename, a.size_bytes))
+        .collect();
+    let fp = mail_draft_fingerprint(
+        &finalized.from_address,
+        &finalized.to,
+        &finalized.cc,
+        &finalized.subject,
+        &finalized.body_plain,
+        finalized.include_quoted,
+        &finalized.quoted.plain,
+        finalized.quoted.html.as_deref(),
+        &att_ids,
+    );
+    state.execute_agent_core_action(
+        1,
+        502,
+        "mail.send_draft",
+        &serde_json::json!({
+            "draft_id": draft_id,
+            "_expected_fingerprint": fp
+        })
+        .to_string(),
+    );
+    match &state.effects.records().last().unwrap().effect {
+        Effect::AgentCoreActionResult {
+            ok, output_json, ..
+        } => {
+            assert!(
+                *ok,
+                "mail.send_draft must succeed immediately after save ACK: {output_json}"
+            );
+        }
+        other => panic!("unexpected effect: {other:?}"),
+    }
+    assert!(state.effects.records().iter().any(|r| matches!(
+        &r.effect,
+        Effect::MailQueueSend { draft, .. }
+            if draft.id == draft_id
+                && draft.body_plain == "Edited while download finished"
+                && draft.attachments.len() == 1
+                && draft.attachments[0].filename == "notes.txt"
+    )));
 
     engine.shutdown();
     drop(dir);

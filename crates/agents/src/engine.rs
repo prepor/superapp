@@ -367,14 +367,25 @@ impl SharedState {
     }
 
     fn cancel_run_and_drop_waiters(&self, chat_id: Option<i64>, run_id: i64, db: Option<&AgentDb>) {
-        if let Some(cid) = chat_id
-            && let Some(tx) = self
-                .chat_cancels
+        // Only signal `chat_cancels[cid]` if `run_id` actually owns (or is reserving) this chat,
+        // so a stale Stop click with an old `run_id` can never cancel a newer run!
+        if let Some(cid) = chat_id {
+            let matches_active = self
+                .active_runs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&cid)
-        {
-            let _ = tx.send(true);
+                .copied()
+                .is_some_and(|active_rid| active_rid == 0 || active_rid == run_id);
+            if matches_active
+                && let Some(tx) = self
+                    .chat_cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cid)
+            {
+                let _ = tx.send(true);
+            }
         }
         if let Some(tx) = self
             .run_cancels
@@ -625,13 +636,20 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
                         }
                     }
                 }
-                let _ = db.update_run_status(
-                    run_id,
-                    AgentRunStatus::Stopped,
-                    Some("stopped"),
-                    None,
-                    true,
-                );
+                if db
+                    .get_run_status(run_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|st| st.is_live())
+                {
+                    let _ = db.update_run_status(
+                        run_id,
+                        AgentRunStatus::Stopped,
+                        Some("stopped"),
+                        None,
+                        true,
+                    );
+                }
             } else {
                 shared.cancel_run_and_drop_waiters(Some(chat_id), run_id, None);
             }
@@ -931,6 +949,11 @@ async fn start_send_flow(
     .unwrap_or_default();
 
     if *guard.cancel_rx().borrow() {
+        shared.push(AgentEvent::EffectOutcome {
+            effect_id,
+            ok: true,
+            message: "Cancelled before send".into(),
+        });
         return;
     }
 
@@ -1019,6 +1042,11 @@ async fn start_retry_or_continue(
     is_continue: bool,
 ) {
     if *guard.cancel_rx().borrow() {
+        shared.push(AgentEvent::EffectOutcome {
+            effect_id,
+            ok: true,
+            message: "Cancelled before retry".into(),
+        });
         return;
     }
     let setup = match AgentDb::open(&shared.db_path) {

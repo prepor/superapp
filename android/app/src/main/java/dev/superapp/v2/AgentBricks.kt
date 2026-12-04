@@ -869,33 +869,51 @@ internal fun extractInsertedSubstring(previous: String, next: String): String {
 }
 
 /**
- * Validates that [text]'s first non-empty line strictly matches Rust's `parse_panel_context_header`:
- * `superapp-panel: <non-empty-kind> "<arg>"` (with escaped quotes/backslashes allowed inside arg).
- * Anything else (e.g. prose like `"superapp-panel: this is not a header"`) returns `false` so
- * normal text editing never drops user input.
+ * Strictly mirrors Rust's `parse_panel_context_header` (`crates/core/src/panel.rs`):
+ * - First line starts with `"superapp-panel: "` (exact trailing space).
+ * - Followed by `<kind> <json-string-arg>` separated by an ASCII space `' '`.
+ * - `<kind>` is non-empty and restricted to `[A-Za-z0-9._-]`.
+ * - `<arg>` is a strictly valid JSON string literal (exact same escape grammar as `unescape_json_string`).
+ * Anything else returns `false` so malformed text is NEVER dropped on paste.
  */
 internal fun isValidPanelContextHeader(text: String): Boolean {
-    val firstLine = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return false
-    val rest = firstLine.removePrefix("superapp-panel:")
-    if (rest.length == firstLine.length) return false
-    val trimmed = rest.trimStart()
-    val quoteStart = trimmed.indexOf('"')
-    if (quoteStart <= 0) return false
-    val kind = trimmed.substring(0, quoteStart).trim()
-    if (kind.isEmpty() || kind.any { it.isWhitespace() }) return false
-    val afterOpen = trimmed.substring(quoteStart + 1)
-    var i = 0
-    var escaped = false
-    while (i < afterOpen.length) {
-        val ch = afterOpen[i]
-        if (escaped) {
-            escaped = false
-        } else if (ch == '\\') {
-            escaped = true
-        } else if (ch == '"') {
-            return afterOpen.substring(i + 1).isBlank()
-        }
-        i++
+    if (text.isEmpty()) return false
+    val nl = text.indexOf('\n')
+    val firstLine = (if (nl >= 0) text.substring(0, nl) else text).trimEnd('\r')
+    if (!firstLine.startsWith("superapp-panel: ")) return false
+    val rest = firstLine.removePrefix("superapp-panel: ")
+    val spaceIdx = rest.indexOf(' ')
+    if (spaceIdx <= 0) return false
+    val kind = rest.substring(0, spaceIdx).trim()
+    if (kind.isEmpty()) return false
+    if (!kind.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '_' || it == '-' }) {
+        return false
     }
-    return false
+    val argRaw = rest.substring(spaceIdx + 1).trim()
+    if (argRaw.length < 2 || argRaw.first() != '"' || argRaw.last() != '"') return false
+    val inner = argRaw.substring(1, argRaw.length - 1)
+    var i = 0
+    while (i < inner.length) {
+        val ch = inner[i]
+        if (ch != '\\') {
+            if (ch.code < 0x20 || ch == '"') return false
+            i++
+            continue
+        }
+        if (i + 1 >= inner.length) return false
+        val esc = inner[i + 1]
+        when (esc) {
+            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> i += 2
+            'u' -> {
+                if (i + 6 > inner.length) return false
+                val hex = inner.substring(i + 2, i + 6)
+                val code = hex.toIntOrNull(16) ?: return false
+                // Reject unpaired UTF-16 surrogates (matches Rust `char::from_u32`).
+                if (code in 0xD800..0xDFFF) return false
+                i += 6
+            }
+            else -> return false
+        }
+    }
+    return true
 }

@@ -69,12 +69,13 @@ pub fn execute_readonly_on_conn(
 ) -> Result<SqlQueryOutput, String> {
     let trimmed = validate_single_readonly_sql(sql)?;
 
-    // Defense-in-depth: cap per-value allocation (16 MiB handles real newsletter HTML rows while
-    // still blocking `zeroblob(50000000)` OOM), cap SQL text length (64 KiB), AND install a strict
-    // SQLite C-level authorizer BEFORE `prepare()` so no PRAGMA / ATTACH / write can ever run.
+    // Defense-in-depth: cap per-value allocation (4 MiB) + max result columns (64) so worst-case
+    // single-row memory stays strictly bounded even against `40 x randomblob(16MB)` attacks, cap
+    // SQL text length (64 KiB), AND install a strict SQLite C-level authorizer BEFORE `prepare()`.
     let prev_len_limit = conn
-        .set_limit(Limit::SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)
+        .set_limit(Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024)
         .ok();
+    let prev_col_limit = conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, 64).ok();
     let prev_sql_limit = conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 65_536).ok();
     conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
@@ -101,6 +102,7 @@ pub fn execute_readonly_on_conn(
     struct AuthGuard<'a> {
         conn: &'a rusqlite::Connection,
         prev_len_limit: Option<i32>,
+        prev_col_limit: Option<i32>,
         prev_sql_limit: Option<i32>,
     }
     impl Drop for AuthGuard<'_> {
@@ -111,6 +113,9 @@ pub fn execute_readonly_on_conn(
             if let Some(prev) = self.prev_len_limit {
                 let _ = self.conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, prev);
             }
+            if let Some(prev) = self.prev_col_limit {
+                let _ = self.conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, prev);
+            }
             if let Some(prev) = self.prev_sql_limit {
                 let _ = self.conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, prev);
             }
@@ -119,6 +124,7 @@ pub fn execute_readonly_on_conn(
     let _auth_guard = AuthGuard {
         conn,
         prev_len_limit,
+        prev_col_limit,
         prev_sql_limit,
     };
 
@@ -851,6 +857,27 @@ mod tests {
         .unwrap();
         assert_eq!(fts_out.rows_returned, 1);
         assert!(fts_out.rows[0][1].as_str().unwrap().contains("420 EUR"));
+
+        // Multi-column `40 x randomblob(16MB)` OOM attack and >64 columns are strictly rejected!
+        let multi_blob_sql = format!(
+            "SELECT {}",
+            (0..40)
+                .map(|_| "randomblob(16000000)")
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(
+            execute_readonly_sql(&db, &multi_blob_sql, &[], &ReadOnlyQueryOpts::default()).is_err(),
+            "40 x randomblob(16MB) must be blocked by SQLITE_LIMIT_LENGTH"
+        );
+        let too_many_cols = format!(
+            "SELECT {}",
+            (0..65).map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
+        );
+        assert!(
+            execute_readonly_sql(&db, &too_many_cols, &[], &ReadOnlyQueryOpts::default()).is_err(),
+            ">64 result columns must be blocked by SQLITE_LIMIT_COLUMN"
+        );
 
         // Overly long SQL (> 64 KiB) is blocked by SQLITE_LIMIT_SQL_LENGTH.
         let huge_sql = format!("SELECT '{}'", "a".repeat(70_000));

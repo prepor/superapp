@@ -102,9 +102,11 @@ pub fn open_ro(db_path: &Path) -> StorageResult<Connection> {
         "PRAGMA query_only = ON;
          PRAGMA busy_timeout = 3000;",
     )?;
-    // 16 MiB allows reading/substr/length on large real newsletter `body_html_raw` rows while
-    // still blocking `zeroblob(50000000)` / huge `printf` OOM DoS attacks.
-    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024)?;
+    // Cap per-value length (4 MiB) + result column count (64) + SQL text length (64 KiB) so
+    // `40 x randomblob(16MB)` multi-column OOM attacks fail instantly while real newsletter HTML
+    // rows still read cleanly.
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, 64)?;
     conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 65_536)?;
     Ok(conn)
 }

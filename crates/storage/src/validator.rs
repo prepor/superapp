@@ -139,6 +139,14 @@ mod tests {
     #[test]
     fn all_registered_action_schemas_parse_cleanly_and_validate() {
         let reg = default_registry();
+        for tbl in reg.all_tables() {
+            assert!(
+                tbl.columns.len() <= 64,
+                "table '{}' has {} columns (> SQLITE_LIMIT_COLUMN=64 in open_ro/execute_readonly_on_conn)",
+                tbl.name,
+                tbl.columns.len()
+            );
+        }
         for act in reg.actions() {
             let parsed: Value = serde_json::from_str(act.input_schema_json)
                 .unwrap_or_else(|e| panic!("invalid JSON schema on '{}': {e}", act.name));

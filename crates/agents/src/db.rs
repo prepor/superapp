@@ -353,9 +353,10 @@ impl AgentDb {
         } else {
             ("refused", Some("Refused by user"), true)
         };
-        let tx = self
-            .conn
-            .unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let n = tx.execute(
             "UPDATE agent_calls
              SET status = ?2,
@@ -493,17 +494,24 @@ impl AgentDb {
                                 .and_then(Value::as_str)
                                 .unwrap_or("attachment");
                             let size = item.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
-                            let lpath = item
+                            let pending = item
                                 .get("local_path")
                                 .and_then(Value::as_str)
-                                .unwrap_or("");
-                            att_identities.push(format!("{id}:{fname}:{size}:{lpath}"));
+                                .is_none_or(|p| p.trim().is_empty());
+                            // Hash stable attachment identity (`id:filename:size`) rather than
+                            // volatile `local_path` which transitions `None -> Some(path)` when a
+                            // forwarded attachment finishes downloading asynchronously.
+                            att_identities.push(format!("{id}:{fname}:{size}"));
+                            let suffix = if pending { " · downloading" } else { "" };
                             if size >= 1024 {
-                                att_display.push(format!("{fname} ({} KB)", (size + 512) / 1024));
+                                att_display.push(format!(
+                                    "{fname} ({} KB{suffix})",
+                                    (size + 512) / 1024
+                                ));
                             } else if size > 0 {
-                                att_display.push(format!("{fname} ({size} B)"));
+                                att_display.push(format!("{fname} ({size} B{suffix})"));
                             } else {
-                                att_display.push(fname.to_string());
+                                att_display.push(format!("{fname}{suffix}"));
                             }
                         }
                     }

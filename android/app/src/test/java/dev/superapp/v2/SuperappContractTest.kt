@@ -293,9 +293,14 @@ class SuperappContractTest {
         assertEquals(shortHeader, extractInsertedSubstring(longSelected, shortHeader))
         assertTrue(isValidPanelContextHeader(shortHeader))
 
-        // Invalid prose starting with `superapp-panel:` is NOT intercepted (zero data loss!)
+        // Invalid prose / malformed headers starting with `superapp-panel:` are NOT intercepted (zero data loss!)
         assertTrue(!isValidPanelContextHeader("superapp-panel: this is not a valid header"))
         assertTrue(!isValidPanelContextHeader("superapp-panel: mail.thread \"unterminated"))
+        assertTrue(!isValidPanelContextHeader("superapp-panel: mail.thread\"abc\""))
+        assertTrue(!isValidPanelContextHeader("superapp-panel: mail.thread \"\\q\""))
+        assertTrue(!isValidPanelContextHeader("superapp-panel: mail.thread \"t1\"\rgarbage"))
+        assertTrue(!isValidPanelContextHeader("superapp-panel:bad.kind \"x\""))
+        assertTrue(isValidPanelContextHeader("superapp-panel: mail.thread \"escaped \\\"quote\\\" \\u0041\""))
         // Pure deletion returns empty string
         assertEquals("", extractInsertedSubstring("hello world", "hello"))
     }

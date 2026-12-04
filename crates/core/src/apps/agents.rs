@@ -275,7 +275,7 @@ pub(super) fn execute_action(
                             .agents
                             .chat_details
                             .iter()
-                            .find(|d| d.summary.id == chat_id)
+                            .find(|d| d.summary.id == chat_id && d.active_status.is_live())
                             .and_then(|d| d.active_run_id)
                     {
                         ActionOutcome::none()
