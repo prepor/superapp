@@ -130,6 +130,9 @@ class MainActivity : ComponentActivity() {
                 pendingAttachmentTarget = panelId to draftId
                 openDocumentLauncher.launch(arrayOf("*/*"))
             },
+            onLaunchOAuthUrl = { url ->
+                MailPlatformBridge.openOAuthUrl(this, url)
+            },
         )
         lifecycleScope.launch {
             store.initMailEngineAsync()
@@ -155,6 +158,16 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         activityResumed = true
         syncWindowActive()
+        if (::store.isInitialized) {
+            store.pollMailIfNeeded()
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            OAuthKeepAliveService.stop(applicationContext)
+        }
+        super.onDestroy()
     }
 
     override fun onPause() {
@@ -185,13 +198,21 @@ class MainActivity : ComponentActivity() {
                 store.openMailtoUri(merged)
                 consumeIntent(intent)
             }
-            "dev.superapp.v2" -> if (data.path == "/oauth2redirect") {
-                val code = data.getQueryParameter("code")
-                val state = data.getQueryParameter("state")
-                if (!code.isNullOrBlank() && !state.isNullOrBlank()) {
-                    store.completeGmailOAuth(code, state)
+            "dev.superapp.v2" -> when (data.path) {
+                "/oauth2redirect" -> {
+                    OAuthKeepAliveService.stop(applicationContext)
+                    val code = data.getQueryParameter("code")
+                    val state = data.getQueryParameter("state")
+                    if (!code.isNullOrBlank() && !state.isNullOrBlank()) {
+                        store.completeGmailOAuth(code, state)
+                    }
+                    consumeIntent(intent)
                 }
-                consumeIntent(intent)
+                "/oauth2complete" -> {
+                    OAuthKeepAliveService.stop(applicationContext)
+                    store.pollMailIfNeeded()
+                    consumeIntent(intent)
+                }
             }
             else -> if (intent.action == Intent.ACTION_SENDTO) {
                 val extraTo = intent.getStringArrayExtra(Intent.EXTRA_EMAIL)?.joinToString(",")

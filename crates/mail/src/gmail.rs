@@ -128,7 +128,7 @@ pub fn build_oauth_url(
     Ok(url.into())
 }
 
-/// Binds an ephemeral `127.0.0.1:0` loopback listener on macOS for OAuth 2.0 PKCE callback.
+/// Binds an ephemeral `127.0.0.1:0` loopback listener for OAuth 2.0 PKCE callback.
 pub async fn bind_loopback_listener() -> Result<(TcpListener, String), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -140,83 +140,185 @@ pub async fn bind_loopback_listener() -> Result<(TcpListener, String), String> {
     Ok((listener, format!("http://127.0.0.1:{port}/callback")))
 }
 
+fn sanitize_return_deep_link(raw: Option<&str>) -> Option<String> {
+    let link = raw?.trim();
+    if link.starts_with("dev.superapp.v2:/")
+        && link.len() <= 128
+        && link
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        Some(link.to_string())
+    } else {
+        None
+    }
+}
+
+async fn handle_loopback_connection(
+    mut stream: tokio::net::TcpStream,
+    expected_state: std::sync::Arc<str>,
+    return_deep_link: Option<std::sync::Arc<str>>,
+    res_tx: tokio::sync::mpsc::Sender<Result<String, String>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let Some(remaining) = read_deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
+            return;
+        };
+        let n = match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => return,
+        };
+        if n == 0 {
+            break;
+        }
+        let take = n.min(8192usize.saturating_sub(buf.len()));
+        buf.extend_from_slice(&chunk[..take]);
+        // Drain the full HTTP header block (`\r\n\r\n`) before replying + closing so the OS TCP
+        // stack sends a clean FIN rather than a TCP RST on unread browser request headers.
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 8192 {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        return;
+    }
+
+    let req = String::from_utf8_lossy(&buf);
+    let path = req
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{path}")) else {
+        return;
+    };
+    if parsed.path() != "/callback" {
+        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
+    let mut code = None;
+    let mut state = None;
+    let mut err_param = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "error" => err_param = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    let ok =
+        err_param.is_none() && state.as_deref() == Some(expected_state.as_ref()) && code.is_some();
+    let (head_extra, body_action) = if let Some(link) = return_deep_link.as_deref() {
+        (
+            format!(
+                "<meta http-equiv=\"refresh\" content=\"0;url={link}\">\
+                 <script>try{{window.location.replace(\"{link}\");}}catch(_e){{}}</script>"
+            ),
+            format!(
+                "<p style=\"margin-top:24px\"><a href=\"{link}\" style=\"display:inline-block;\
+                 padding:12px 20px;background:#111;color:#fff;text-decoration:none;\
+                 font-weight:600\">Return to Superapp</a></p>"
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let html = if ok {
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\">{head_extra}</head>\
+             <body style=\"font-family:-apple-system,sans-serif;padding:48px;color:#111;background:#f2f2f2\">\
+             <h2>Authorization received</h2>\
+             <p>Returning to Superapp to finish connecting Gmail. You can close this tab.</p>\
+             {body_action}</body></html>"
+        )
+    } else {
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\">{head_extra}</head>\
+             <body style=\"font-family:-apple-system,sans-serif;padding:48px;color:#d9381e;background:#f2f2f2\">\
+             <h2>Sign-in cancelled or invalid</h2>\
+             <p>Return to Superapp to try again.</p>\
+             {body_action}</body></html>"
+        )
+    };
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+
+    let outcome = if let Some(err) = err_param {
+        Err(format!("Google OAuth error: {err}"))
+    } else if state.as_deref() != Some(expected_state.as_ref()) {
+        Err("OAuth state mismatch (CSRF check failed)".into())
+    } else {
+        code.ok_or_else(|| "OAuth callback missing authorization code".into())
+    };
+    let _ = res_tx.send(outcome).await;
+}
+
 /// Waits up to 3 minutes for the loopback OAuth callback and validates the CSRF `state`.
-/// Ignores stray preconnects and non-`/callback` browser probes (such as `/favicon.ico`).
+/// Handles accepted sockets concurrently so Chrome speculative preconnects and `/favicon.ico`
+/// probes never head-of-line block the real `/callback` request.
 pub async fn await_loopback_code(
     listener: TcpListener,
     expected_state: &str,
 ) -> Result<String, String> {
+    await_loopback_code_with_return(listener, expected_state, None).await
+}
+
+/// Same as [`await_loopback_code`], with an optional `dev.superapp.v2:/...` deep link embedded in
+/// the `200 OK` HTML callback response so Android Chrome Custom Tabs automatically return focus
+/// to Superapp.
+pub async fn await_loopback_code_with_return(
+    listener: TcpListener,
+    expected_state: &str,
+    return_deep_link: Option<&str>,
+) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let expected: std::sync::Arc<str> = std::sync::Arc::from(expected_state);
+    let return_link: Option<std::sync::Arc<str>> =
+        sanitize_return_deep_link(return_deep_link).map(std::sync::Arc::from);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
+    let (res_tx, mut res_rx) = tokio::sync::mpsc::channel::<Result<String, String>>(4);
 
     loop {
-        let remaining = deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .ok_or_else(|| "Gmail OAuth sign-in timed out".to_string())?;
-        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
-            .await
-            .map_err(|_| "Gmail OAuth sign-in timed out".to_string())?
-            .map_err(|e| format!("loopback accept failed: {e}"))?;
-
-        let mut buf = [0u8; 4096];
-        let n = match tokio::time::timeout(Duration::from_secs(15), stream.read(&mut buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) | Err(_) => continue,
-        };
-        if n == 0 {
-            continue;
-        }
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let path = req
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .unwrap_or("/");
-        let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{path}")) else {
-            continue;
-        };
-        if parsed.path() != "/callback" {
-            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes()).await;
-            let _ = stream.shutdown().await;
-            continue;
-        }
-
-        let mut code = None;
-        let mut state = None;
-        let mut err_param = None;
-        for (k, v) in parsed.query_pairs() {
-            match k.as_ref() {
-                "code" => code = Some(v.into_owned()),
-                "state" => state = Some(v.into_owned()),
-                "error" => err_param = Some(v.into_owned()),
-                _ => {}
+        tokio::select! {
+            biased;
+            Some(outcome) = res_rx.recv() => {
+                return outcome;
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                return Err("Gmail OAuth sign-in timed out".into());
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.map_err(|e| format!("loopback accept failed: {e}"))?;
+                let Ok(permit) = std::sync::Arc::clone(&sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                tokio::spawn(handle_loopback_connection(
+                    stream,
+                    std::sync::Arc::clone(&expected),
+                    return_link.clone(),
+                    res_tx.clone(),
+                    permit,
+                ));
             }
         }
-
-        let ok =
-            err_param.is_none() && state.as_deref() == Some(expected_state) && code.is_some();
-        let html = if ok {
-            "<!doctype html><html><body style=\"font-family:-apple-system,sans-serif;padding:48px;color:#111;background:#f2f2f2\">\
-             <h2>Authorization received</h2><p>Return to Superapp to finish connecting Gmail. You can close this tab.</p></body></html>"
-        } else {
-            "<!doctype html><html><body style=\"font-family:-apple-system,sans-serif;padding:48px;color:#d9381e;background:#f2f2f2\">\
-             <h2>Sign-in cancelled or invalid</h2><p>Return to Superapp to try again.</p></body></html>"
-        };
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            html.len(),
-            html
-        );
-        let _ = stream.write_all(resp.as_bytes()).await;
-        let _ = stream.shutdown().await;
-
-        if let Some(err) = err_param {
-            return Err(format!("Google OAuth error: {err}"));
-        }
-        if state.as_deref() != Some(expected_state) {
-            return Err("OAuth state mismatch (CSRF check failed)".into());
-        }
-        return code.ok_or_else(|| "OAuth callback missing authorization code".into());
     }
 }
 

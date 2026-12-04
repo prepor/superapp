@@ -449,6 +449,15 @@ impl BridgeRuntime {
                         });
                         changed = true;
                     }
+                    MailEvent::GmailOAuthFinished => {
+                        self.host_effects.push(EffectDto {
+                            kind: "oauthFinished".into(),
+                            label: "Gmail OAuth".into(),
+                            text: None,
+                            extra: None,
+                        });
+                        changed = true;
+                    }
                     MailEvent::OpenMailto(payload) => {
                         self.state.open_mailto_draft(payload);
                         changed = true;

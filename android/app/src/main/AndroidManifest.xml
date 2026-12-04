@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 
     <application
         android:allowBackup="false"
@@ -32,7 +33,7 @@
                 <data android:scheme="mailto" />
             </intent-filter>
 
-            <!-- Gmail OAuth 2.0 PKCE Redirect Callback -->
+            <!-- Gmail OAuth 2.0 PKCE Redirect / Loopback Completion Callback -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -40,8 +41,16 @@
                 <data
                     android:path="/oauth2redirect"
                     android:scheme="dev.superapp.v2" />
+                <data
+                    android:path="/oauth2complete"
+                    android:scheme="dev.superapp.v2" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".OAuthKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

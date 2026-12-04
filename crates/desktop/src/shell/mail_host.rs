@@ -169,6 +169,7 @@ impl SuperappShell {
                     MailEvent::GmailOAuthLaunch { auth_url, .. } => {
                         self.os_hooks.open_url(&auth_url);
                     }
+                    MailEvent::GmailOAuthFinished => {}
                     MailEvent::OpenMailto(payload) => {
                         self.state.open_mailto_draft(payload);
                         self.animate_camera_to_focus();
