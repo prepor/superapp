@@ -21,3 +21,4 @@ thiserror = "2"
 
 [dev-dependencies]
 tempfile = "3"
+superapp-sync = { path = "../sync" }

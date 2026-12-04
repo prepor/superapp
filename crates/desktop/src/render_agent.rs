@@ -114,6 +114,49 @@ where
         );
     }
 
+    if conv.active_run_is_remote {
+        let origin = conv
+            .active_origin_device_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("another device");
+        root = root.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(11.0))
+                .py(px(8.0))
+                .rounded(px(7.0))
+                .bg(theme.inset_bg)
+                .border_1()
+                .border_color(theme.border)
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(theme.ink_secondary)
+                .child(format!(
+                    "Running on {origin} · Stop, Refuse, or Continue Here from the footer"
+                )),
+        );
+    }
+
+    if conv.sync_excluded {
+        root = root.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(11.0))
+                .py(px(7.0))
+                .rounded(px(7.0))
+                .bg(theme.inset_bg)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(theme.ink_muted)
+                .child("Local only · not synced to other devices (use Share to Sync in footer to opt in)"),
+        );
+    }
+
     if conv.turns.is_empty() && conv.stream_tail.is_none() {
         root = root.child(
             div()
@@ -232,7 +275,7 @@ where
             if let Some(ref thinking) = turn.thinking
                 && !thinking.trim().is_empty()
             {
-                let turn_id = turn.id;
+                let turn_id = turn.id.clone();
                 let on_toggle = on_event.clone();
                 let arrow = if turn.thinking_expanded { "▾" } else { "▸" };
                 let char_count = thinking.chars().count();
@@ -258,7 +301,10 @@ where
                                     .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
                                         on_toggle(
-                                            BlockEvent::ToggleAgentThinking { panel_id, turn_id },
+                                            BlockEvent::ToggleAgentThinking {
+                                                panel_id,
+                                                turn_id: turn_id.clone(),
+                                            },
                                             window,
                                             cx,
                                         );
@@ -308,7 +354,7 @@ where
             for (ci, call) in turn.calls.iter().enumerate() {
                 col = col.child(render_tool_call_card(
                     panel_id,
-                    conv.chat_id,
+                    conv.chat_id.as_deref(),
                     &format!("{tid_key}-c{ci}"),
                     call,
                     interactive,
@@ -515,7 +561,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn render_tool_call_card<F>(
     panel_id: PanelId,
-    chat_id: Option<i64>,
+    chat_id: Option<&str>,
     cid: &str,
     call: &ToolCallCardView,
     interactive: bool,
@@ -529,9 +575,14 @@ where
     if call.status == AgentCallStatus::AwaitingApproval {
         let on_allow = on_event.clone();
         let on_refuse = on_event;
-        let resolved_chat_id = chat_id.unwrap_or(0);
-        let run_id = call.run_id;
-        let call_id = call.call_id;
+        let resolved_chat_id = chat_id.unwrap_or("").to_string();
+        let run_id_allow = call.run_id.clone();
+        let call_id_allow = call.call_id.clone();
+        let chat_id_allow = resolved_chat_id.clone();
+        let run_id_refuse = call.run_id.clone();
+        let call_id_refuse = call.call_id.clone();
+        let chat_id_refuse = resolved_chat_id;
+        let allow_enabled = call.allow_enabled;
 
         let args_block: AnyElement = if !call.input_fields.is_empty() {
             div()
@@ -652,6 +703,15 @@ where
                     ),
             )
             .child(args_block)
+            .when_some(call.remote_decision_note.clone(), |d, note| {
+                d.child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .text_color(theme.ink_secondary)
+                        .child(note),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -664,21 +724,29 @@ where
                             .h(px(28.0))
                             .px(px(12.0))
                             .rounded(px(6.0))
-                            .bg(theme.ink)
+                            .bg(if allow_enabled {
+                                theme.ink
+                            } else {
+                                theme.inset_bg
+                            })
                             .flex()
                             .items_center()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.ink_inverse)
-                            .when(interactive, |d| {
+                            .text_color(if allow_enabled {
+                                theme.ink_inverse
+                            } else {
+                                theme.ink_muted
+                            })
+                            .when(interactive && allow_enabled, |d| {
                                 d.cursor_pointer().hover(|s| s.opacity(0.84)).on_click(
                                     move |_, window, cx| {
                                         cx.stop_propagation();
                                         on_allow(
                                             BlockEvent::ResolveAgentApproval {
-                                                chat_id: resolved_chat_id,
-                                                run_id,
-                                                call_id,
+                                                chat_id: chat_id_allow.clone(),
+                                                run_id: run_id_allow.clone(),
+                                                call_id: call_id_allow.clone(),
                                                 allow: true,
                                             },
                                             window,
@@ -687,7 +755,11 @@ where
                                     },
                                 )
                             })
-                            .child("Allow"),
+                            .child(if allow_enabled {
+                                "Allow"
+                            } else {
+                                "Allow (origin device only)"
+                            }),
                     )
                     .child(
                         div()
@@ -709,9 +781,9 @@ where
                                         cx.stop_propagation();
                                         on_refuse(
                                             BlockEvent::ResolveAgentApproval {
-                                                chat_id: resolved_chat_id,
-                                                run_id,
-                                                call_id,
+                                                chat_id: chat_id_refuse.clone(),
+                                                run_id: run_id_refuse.clone(),
+                                                call_id: call_id_refuse.clone(),
                                                 allow: false,
                                             },
                                             window,
@@ -739,7 +811,7 @@ where
         format!("{} · {}", call.action_name, call.summary_label)
     };
     let arrow = if call.expanded { "▾" } else { "▸" };
-    let call_id = call.call_id;
+    let call_id = call.call_id.clone();
     let on_toggle = on_event;
 
     let mut card = div()
@@ -772,7 +844,14 @@ where
                         .hover(|s| s.bg(theme.hover_bg))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            on_toggle(BlockEvent::ToggleAgentCall { panel_id, call_id }, window, cx);
+                            on_toggle(
+                                BlockEvent::ToggleAgentCall {
+                                    panel_id,
+                                    call_id: call_id.clone(),
+                                },
+                                window,
+                                cx,
+                            );
                         })
                 })
                 .child(

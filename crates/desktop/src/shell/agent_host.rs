@@ -15,13 +15,26 @@ use super::SuperappShell;
 use super::deps::AgentRuntimeMode;
 
 impl SuperappShell {
-    pub(super) fn start_agent_runtime(&mut self, mode: AgentRuntimeMode, cx: &mut Context<Self>) {
+    pub(super) fn start_agent_runtime(
+        &mut self,
+        mode: AgentRuntimeMode,
+        defer_startup_sweep: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (engine, wake_rx) = match mode {
             AgentRuntimeMode::Disabled => return,
             AgentRuntimeMode::Injected { engine, wake_rx } => (engine, wake_rx),
             AgentRuntimeMode::Production => {
                 let (wake_tx, wake_rx) = smol::channel::bounded::<()>(1);
-                let config = AgentEngineConfig::macos_default();
+                let mut config = AgentEngineConfig::macos_default();
+                config.defer_startup_sweep = defer_startup_sweep;
+                // Ensure v2 -> v3 migration completed even if SyncRuntimeMode was Disabled.
+                if let Ok(db_path) = superapp_storage::ensure_unified_db(&config.data_dir) {
+                    let _ = superapp_agents::migrate_agents_schema_at_startup(
+                        &db_path,
+                        &config.data_dir,
+                    );
+                }
 
                 #[cfg(target_os = "macos")]
                 let vault = self.shared_secret_vault(&config.data_dir);
@@ -60,6 +73,10 @@ impl SuperappShell {
             }
         };
 
+        if let Some(ref sync_eng) = self.sync_engine {
+            let s = Arc::clone(sync_eng);
+            engine.set_on_db_mutated(Arc::new(move || s.kick()));
+        }
         self.agent_engine = Some(engine);
         self.sync_open_agent_chats();
         self.refresh_sql_explorer_snapshot_async(cx);
@@ -105,7 +122,7 @@ impl SuperappShell {
                     changed = true;
                 }
                 AgentEvent::StreamDelta { chat_id, tail } => {
-                    if self.state.apply_agent_stream_delta(chat_id, tail) {
+                    if self.state.apply_agent_stream_delta(&chat_id, tail) {
                         changed = true;
                     }
                 }
@@ -117,21 +134,19 @@ impl SuperappShell {
                     input_json,
                 } => {
                     // Guard against stale queued actions from timed-out, stopped, or deleted runs.
-                    if !engine.is_call_live(run_id, call_id) {
+                    if !engine.is_call_live(&run_id, &call_id) {
                         continue;
                     }
-                    // Synchronously persist any newly created/updated draft into unified
-                    // `superapp.db` directly from the returned record (immune to `EffectLog` cap)
-                    // before replying so a same-batch `mail.send_draft` approval card sees exact data!
-                    if let Some(saved_draft) = self.state.execute_agent_core_action(
-                        chat_id,
+                    // §5.6 Off-UI-Thread Draft Upsert Law: `execute_agent_core_action` embeds any
+                    // mutated draft directly inside `Effect::AgentCoreActionResult.draft_to_persist`
+                    // so `AgentEngine` persists it off the UI thread strictly BEFORE resolving
+                    // `core_waiters` (zero UI-thread SQLite stalls!).
+                    let _ = self.state.execute_agent_core_action(
+                        &chat_id,
                         call_id,
                         &action_name,
                         &input_json,
-                    ) && let Ok(mail_db) = superapp_mail::MailDb::open(engine.db_path())
-                    {
-                        let _ = mail_db.upsert_draft(&saved_draft);
-                    }
+                    );
                     self.animate_camera_to_focus();
                     changed = true;
                 }
@@ -148,7 +163,7 @@ impl SuperappShell {
                         cp_engine.notify_db_changed(reload_slug, closed_slug);
                     }
                     if let Some(ref open_json) = open_panel_input_json {
-                        self.state.open_panel_from_agent(chat_id, open_json);
+                        self.state.open_panel_from_agent(&chat_id, open_json);
                         self.animate_camera_to_focus();
                     }
                     self.refresh_sql_explorer_snapshot_async(cx);
@@ -165,7 +180,7 @@ impl SuperappShell {
                     }
                     self.state.register_transient_custom_panel(meta);
                     self.state
-                        .open_panel_from_agent(chat_id, &open_panel_input_json);
+                        .open_panel_from_agent(&chat_id, &open_panel_input_json);
                     self.sync_open_custom_panels();
                     self.animate_camera_to_focus();
                     changed = true;

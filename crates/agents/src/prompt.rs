@@ -269,7 +269,7 @@ pub fn freeze_context_pill(db_path: &Path, pill: &AgentSendPill) -> FrozenContex
     md.push_str("</panel>\n");
 
     FrozenContextPill {
-        id: 0,
+        id: String::new(),
         key: pill.key.clone(),
         title: pill.title.clone(),
         about: pill.about.clone(),

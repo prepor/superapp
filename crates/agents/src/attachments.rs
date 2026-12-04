@@ -115,6 +115,8 @@ pub async fn read_mail_attachment(
                 mime_type: "application/pdf".into(),
                 filename: filename.clone(),
                 block_kind: "document".into(),
+                message_id: Some(message_id.to_string()),
+                attachment_id: Some(attachment_id.to_string()),
             }],
             summary_label: format!("Read PDF · {filename}"),
         });
@@ -146,6 +148,8 @@ pub async fn read_mail_attachment(
                 mime_type: img_mime.to_string(),
                 filename: filename.clone(),
                 block_kind: "image".into(),
+                message_id: Some(message_id.to_string()),
+                attachment_id: Some(attachment_id.to_string()),
             }],
             summary_label: format!("View image · {filename}"),
         });

@@ -33,6 +33,10 @@ impl OsHooks for NoopSmokeOsHooks {
     fn is_control_key_currently_pressed(&self) -> Option<bool> {
         Some(false)
     }
+    fn copy_sensitive_local_only(&self, text: &str) -> Result<Vec<u8>, String> {
+        Ok(superapp_storage::sync_meta::sha256_bytes(text.as_bytes()).to_vec())
+    }
+    fn clear_clipboard_if_sha256_matches(&self, _expected_sha256: &[u8]) {}
 }
 
 /// Minimal zero-dependency valid RGBA PNG encoder (stored DEFLATE blocks) for `--smoke-window`
@@ -236,6 +240,7 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
         mail_mode: MailRuntimeMode::Disabled,
         agent_mode: super::deps::AgentRuntimeMode::Disabled,
         custom_panel_mode: super::deps::CustomPanelRuntimeMode::Disabled,
+        sync_mode: super::deps::SyncRuntimeMode::Disabled,
         os_hooks: Arc::new(NoopSmokeOsHooks),
         anim_mode: AnimMode::Instant,
         bench_overview: false,

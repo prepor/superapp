@@ -315,7 +315,8 @@ async fn opus_5_5_deferred_tool_search_frozen_pill_sql_query_and_approval_gate_e
                         for t in &d.turns {
                             for c in &t.calls {
                                 if c.status == AgentCallStatus::AwaitingApproval {
-                                    waiting_call = Some((d.summary.id, c.run_id, c.id));
+                                    waiting_call =
+                                        Some((d.summary.id.clone(), c.run_id.clone(), c.id.clone()));
                                     approval_fields = c.input_fields.clone();
                                 }
                             }
@@ -332,7 +333,7 @@ async fn opus_5_5_deferred_tool_search_frozen_pill_sql_query_and_approval_gate_e
     }
 
     let (cid, rid, call_id) = waiting_call.expect("run must pause in WaitingApproval on mail.send_draft");
-    assert_eq!(chat_id, Some(cid));
+    assert_eq!(chat_id.as_deref(), Some(cid.as_str()));
     // Verify approval card exposes human-readable draft metadata (never blind draft_id only!).
     assert!(
         approval_fields.iter().any(|(k, v)| k == "To" && v.contains("billing@acme.com")),
@@ -351,9 +352,9 @@ async fn opus_5_5_deferred_tool_search_frozen_pill_sql_query_and_approval_gate_e
     engine.dispatch_effect(
         Some(2),
         Effect::AgentResolveApproval {
-            chat_id: cid,
-            run_id: rid,
-            call_id,
+            chat_id: cid.clone(),
+            run_id: rid.clone(),
+            call_id: call_id.clone(),
             allow: false,
         },
     );
@@ -531,6 +532,7 @@ async fn automatic_4_tool_fallback_and_core_shell_action_and_native_pdf_attachme
                             ok: true,
                             output_json: json!({"opened": true, "panel_id": 42}).to_string(),
                             summary_label: "Opened mail.thread(t1)".into(),
+                            draft_to_persist: None,
                         },
                     );
                 }
@@ -576,7 +578,18 @@ async fn automatic_4_tool_fallback_and_core_shell_action_and_native_pdf_attachme
 
     // Verify raw base64 was NEVER stored in SQLite `agent_turns`!
     let db = AgentDb::open(&db_path).unwrap();
-    let turns = db.turns_for_chat(1).unwrap();
+    let hyd = db
+        .hydrate(
+            &[],
+            false,
+            String::new(),
+            String::new(),
+            None,
+            false,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+    let turns = db.turns_for_chat(&hyd.chats[0].id).unwrap();
     assert!(turns.iter().all(|t| !t.content_json.contains("JVBERi0")));
 }
 
@@ -703,7 +716,7 @@ async fn sse_split_utf8_chunks_premature_eof_max_tokens_and_pause_turn_regressio
     // Helper to wait for chat status.
     async fn wait_status(
         engine: &AgentEngine,
-        chat_id_hint: Option<i64>,
+        chat_id_hint: Option<&str>,
         wanted: AgentRunStatus,
     ) -> superapp_core::AgentChatDetail {
         for _ in 0..100 {
@@ -772,17 +785,20 @@ async fn sse_split_utf8_chunks_premature_eof_max_tokens_and_pause_turn_regressio
         },
     );
     let mut saw_core_action = false;
+    let mut chat3_id: Option<String> = None;
     let mut d3 = None;
     for _ in 0..100 {
         for ev in engine.drain_events() {
             match ev {
                 AgentEvent::ExecuteCoreAction { .. } => saw_core_action = true,
+                AgentEvent::ChatCreated { panel_id: 3, chat_id } => chat3_id = Some(chat_id),
                 AgentEvent::Hydrated(hyd) => {
-                    if let Some(d) = hyd
-                        .chat_details
-                        .iter()
-                        .find(|d| d.summary.id == 3 && d.active_status == AgentRunStatus::Done)
-                    {
+                    if let Some(d) = hyd.chat_details.iter().find(|d| {
+                        d.summary.id != d1.summary.id
+                            && d.summary.id != d2.summary.id
+                            && d.active_status == AgentRunStatus::Done
+                    }) {
+                        chat3_id.get_or_insert_with(|| d.summary.id.clone());
                         d3 = Some(d.clone());
                     }
                 }
@@ -796,11 +812,12 @@ async fn sse_split_utf8_chunks_premature_eof_max_tokens_and_pause_turn_regressio
     }
     assert!(!saw_core_action, "max_tokens must NEVER execute truncated tool calls");
     let d3 = d3.expect("max_tokens chat must reach Done");
+    let chat3_id = chat3_id.unwrap_or_else(|| d3.summary.id.clone());
     assert_eq!(d3.active_stop_reason.as_deref(), Some("max_tokens"));
     assert_eq!(d3.turns.last().unwrap().text, "Partial answer before cap.");
     // Verify completed server_tool_use + tool_search_tool_result pair was preserved intact (zero orphan!).
     let db_check = AgentDb::open(engine.db_path()).unwrap();
-    let d3_turns = db_check.turns_for_chat(3).unwrap();
+    let d3_turns = db_check.turns_for_chat(&chat3_id).unwrap();
     let d3_asst = d3_turns.last().unwrap();
     assert!(d3_asst.content_json.contains("\"server_tool_use\""));
     assert!(d3_asst.content_json.contains("\"tool_search_tool_result\""));
@@ -817,7 +834,26 @@ async fn sse_split_utf8_chunks_premature_eof_max_tokens_and_pause_turn_regressio
             pills: Vec::new(),
         },
     );
-    let d4 = wait_status(&engine, Some(4), AgentRunStatus::Done).await;
+    let mut d4 = None;
+    for _ in 0..100 {
+        for ev in engine.drain_events() {
+            if let AgentEvent::Hydrated(hyd) = ev
+                && let Some(d) = hyd.chat_details.iter().find(|d| {
+                    d.summary.id != d1.summary.id
+                        && d.summary.id != d2.summary.id
+                        && d.summary.id != chat3_id
+                        && d.active_status == AgentRunStatus::Done
+                })
+            {
+                d4 = Some(d.clone());
+            }
+        }
+        if d4.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let d4 = d4.expect("pause_turn chat must reach Done");
     assert_eq!(
         d4.turns.last().unwrap().text,
         "Resumed cleanly after pause_turn."
@@ -905,7 +941,7 @@ async fn double_conflicting_approval_clicks_execute_once_and_never_corrupt_trans
                 for t in &d.turns {
                     for c in &t.calls {
                         if c.status == AgentCallStatus::AwaitingApproval {
-                            target = Some((d.summary.id, c.run_id, c.id));
+                            target = Some((d.summary.id.clone(), c.run_id.clone(), c.id.clone()));
                         }
                     }
                 }
@@ -922,27 +958,27 @@ async fn double_conflicting_approval_clicks_execute_once_and_never_corrupt_trans
     engine.dispatch_effect(
         None,
         Effect::AgentResolveApproval {
-            chat_id: cid,
-            run_id: rid,
-            call_id,
+            chat_id: cid.clone(),
+            run_id: rid.clone(),
+            call_id: call_id.clone(),
             allow: true,
         },
     );
     engine.dispatch_effect(
         None,
         Effect::AgentResolveApproval {
-            chat_id: cid,
-            run_id: rid,
-            call_id,
+            chat_id: cid.clone(),
+            run_id: rid.clone(),
+            call_id: call_id.clone(),
             allow: true,
         },
     );
     engine.dispatch_effect(
         None,
         Effect::AgentResolveApproval {
-            chat_id: cid,
-            run_id: rid,
-            call_id,
+            chat_id: cid.clone(),
+            run_id: rid.clone(),
+            call_id: call_id.clone(),
             allow: false,
         },
     );
@@ -960,7 +996,7 @@ async fn double_conflicting_approval_clicks_execute_once_and_never_corrupt_trans
                     input_json,
                     ..
                 } => {
-                    assert!(engine.is_call_live(run_id, exec_cid));
+                    assert!(engine.is_call_live(&run_id, &exec_cid));
                     assert_eq!(action_name, "mail.send_draft");
                     let parsed: Value = serde_json::from_str(&input_json).unwrap();
                     if parsed
@@ -978,6 +1014,7 @@ async fn double_conflicting_approval_clicks_execute_once_and_never_corrupt_trans
                             ok: true,
                             output_json: json!({"queued_send": true}).to_string(),
                             summary_label: "Queued send".into(),
+                            draft_to_persist: None,
                         },
                     );
                 }
@@ -1003,7 +1040,7 @@ async fn double_conflicting_approval_clicks_execute_once_and_never_corrupt_trans
     // Verify strictly ONE `tool_results` turn was persisted (zero duplicates!).
     let db = AgentDb::open(&db_path).unwrap();
     let tool_result_turns = db
-        .turns_for_chat(cid)
+        .turns_for_chat(&cid)
         .unwrap()
         .into_iter()
         .filter(|t| t.role == "tool_results")
@@ -1266,8 +1303,8 @@ async fn custom_panel_exec_capability_requires_approval_on_create_and_subsequent
 
     async fn wait_for_approval(
         engine: &AgentEngine,
-        seen_call_ids: &mut std::collections::HashSet<i64>,
-    ) -> Option<(i64, i64, i64, Vec<(String, String)>)> {
+        seen_call_ids: &mut std::collections::HashSet<String>,
+    ) -> Option<(String, String, String, Vec<(String, String)>)> {
         for _ in 0..100 {
             for ev in engine.drain_events() {
                 if let AgentEvent::Hydrated(hyd) = ev
@@ -1279,8 +1316,13 @@ async fn custom_panel_exec_capability_requires_approval_on_create_and_subsequent
                             if c.status == AgentCallStatus::AwaitingApproval
                                 && !seen_call_ids.contains(&c.id)
                             {
-                                seen_call_ids.insert(c.id);
-                                return Some((d.summary.id, c.run_id, c.id, c.input_fields.clone()));
+                                seen_call_ids.insert(c.id.clone());
+                                return Some((
+                                    d.summary.id.clone(),
+                                    c.run_id.clone(),
+                                    c.id.clone(),
+                                    c.input_fields.clone(),
+                                ));
                             }
                         }
                     }
@@ -1341,7 +1383,7 @@ async fn custom_panel_exec_capability_requires_approval_on_create_and_subsequent
     engine.dispatch_effect(
         None,
         Effect::AgentResolveApproval {
-            chat_id: cid,
+            chat_id: cid.clone(),
             run_id: rid,
             call_id: call3,
             allow: true,
@@ -1471,8 +1513,8 @@ async fn custom_panel_p0_security_regression_same_batch_toctou_whitespace_slug_f
 
     async fn next_approval(
         engine: &AgentEngine,
-        seen: &mut std::collections::HashSet<i64>,
-    ) -> Option<(i64, i64, i64, String, Vec<(String, String)>)> {
+        seen: &mut std::collections::HashSet<String>,
+    ) -> Option<(String, String, String, String, Vec<(String, String)>)> {
         for _ in 0..120 {
             for ev in engine.drain_events() {
                 if let AgentEvent::Hydrated(hyd) = ev
@@ -1484,11 +1526,11 @@ async fn custom_panel_p0_security_regression_same_batch_toctou_whitespace_slug_f
                             if c.status == AgentCallStatus::AwaitingApproval
                                 && !seen.contains(&c.id)
                             {
-                                seen.insert(c.id);
+                                seen.insert(c.id.clone());
                                 return Some((
-                                    d.summary.id,
-                                    c.run_id,
-                                    c.id,
+                                    d.summary.id.clone(),
+                                    c.run_id.clone(),
+                                    c.id.clone(),
                                     c.action_name.clone(),
                                     c.input_fields.clone(),
                                 ));
@@ -1554,7 +1596,7 @@ async fn custom_panel_p0_security_regression_same_batch_toctou_whitespace_slug_f
     engine.dispatch_effect(
         None,
         Effect::AgentResolveApproval {
-            chat_id: cid,
+            chat_id: cid.clone(),
             run_id: rid,
             call_id: c3,
             allow: false,

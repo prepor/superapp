@@ -16,9 +16,8 @@ use crate::ui::{
 
 use super::{ActionOutcome, DemoStore, PanelInstance, PanelState, empty_panel_view, sql_escape};
 
-pub fn parse_chat_id(arg: &str) -> Option<i64> {
-    arg.strip_prefix("chat:")
-        .and_then(|s| s.parse::<i64>().ok())
+pub fn parse_chat_id(arg: &str) -> Option<&str> {
+    arg.strip_prefix("chat:").filter(|s| !s.is_empty())
 }
 
 pub(super) fn from_key(key: &PanelKey, store: &DemoStore) -> (PanelWidth, PanelState) {
@@ -124,6 +123,13 @@ pub(super) fn sessions_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<Filt
                     .with_bool_tag("failed", c.status == AgentRunStatus::Failed)
                     .with_field_tag("model", &model_lbl);
                 if let Some(badge) = c.status.badge_label() {
+                    let label = if c.status.is_live()
+                        && let Some(ref origin_lbl) = c.active_origin_label
+                    {
+                        format!("{badge} · {origin_lbl}")
+                    } else {
+                        badge.to_string()
+                    };
                     let tone = match c.status {
                         AgentRunStatus::Failed => Tone::Alert,
                         AgentRunStatus::WaitingApproval => Tone::Strong,
@@ -132,7 +138,9 @@ pub(super) fn sessions_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<Filt
                         | AgentRunStatus::WaitingTools => Tone::Signal,
                         _ => Tone::Neutral,
                     };
-                    row = row.badge(badge, tone);
+                    row = row.badge(label, tone);
+                } else if c.sync_excluded {
+                    row = row.badge("local only", Tone::Neutral);
                 }
                 row
             })
@@ -189,9 +197,9 @@ pub(super) fn execute_action(
                     false,
                 ),
                 "agents.delete" if store.agents_live_mode => {
-                    let chat_ids: Vec<i64> = targets
+                    let chat_ids: Vec<String> = targets
                         .iter()
-                        .filter_map(|k| parse_chat_id(k))
+                        .filter_map(|k| parse_chat_id(k).map(str::to_string))
                         .collect();
                     if chat_ids.is_empty() {
                         return ActionOutcome::none();
@@ -257,7 +265,7 @@ pub(super) fn execute_action(
                 return ActionOutcome::none();
             }
 
-            let cid = parse_chat_id(session_id);
+            let cid = parse_chat_id(session_id).map(str::to_string);
             match action_id {
                 "agent.settings" => ActionOutcome::open_child(
                     NavTarget::new("agent.settings", "anthropic", "Agent Settings"),
@@ -276,7 +284,7 @@ pub(super) fn execute_action(
                             .chat_details
                             .iter()
                             .find(|d| d.summary.id == chat_id && d.active_status.is_live())
-                            .and_then(|d| d.active_run_id)
+                            .and_then(|d| d.active_run_id.clone())
                     {
                         ActionOutcome::none()
                             .with_effect(Effect::AgentStopRun { chat_id, run_id })
@@ -298,13 +306,41 @@ pub(super) fn execute_action(
                         ActionOutcome::none()
                     }
                 }
+                "agent.continue_here" => {
+                    if let Some(chat_id) = cid
+                        && let Some(remote_run_id) = store
+                            .agents
+                            .chat_details
+                            .iter()
+                            .find(|d| d.summary.id == chat_id && d.active_run_is_remote)
+                            .and_then(|d| d.active_run_id.clone())
+                    {
+                        ActionOutcome::none().with_effect(Effect::AgentContinueHere {
+                            chat_id,
+                            remote_run_id,
+                        })
+                    } else {
+                        ActionOutcome::none()
+                    }
+                }
+                "agent.share_to_sync" => {
+                    if let Some(chat_id) = cid {
+                        ActionOutcome::none().with_effect(Effect::SyncShareLocalChat { chat_id })
+                    } else {
+                        ActionOutcome::none()
+                    }
+                }
                 "agent.approve_pending" | "agent.refuse_pending" => {
                     let allow = action_id == "agent.approve_pending";
                     if let Some(chat_id) = cid
-                        && let Some((run_id, call_id)) = find_awaiting_approval_call(store, chat_id)
+                        && let Some((run_id, call_id, allow_enabled)) =
+                            find_awaiting_approval_call(store, &chat_id)
                     {
-                        // Optimistically flip call status immediately so rapid `⌘⏎` presses
-                        // cannot re-dispatch the same approval before the next hydration.
+                        // Single-owner-per-run law: non-origin devices cannot execute Allow!
+                        if allow && !allow_enabled {
+                            return ActionOutcome::none();
+                        }
+                        // Optimistically flip call status on origin (or note refusal request on non-origin).
                         if let Some(detail) = store
                             .agents
                             .chat_details
@@ -316,11 +352,16 @@ pub(super) fn execute_action(
                                     if c.id == call_id
                                         && c.status == AgentCallStatus::AwaitingApproval
                                     {
-                                        c.status = if allow {
-                                            AgentCallStatus::Running
+                                        if allow_enabled {
+                                            c.status = if allow {
+                                                AgentCallStatus::Running
+                                            } else {
+                                                AgentCallStatus::Refused
+                                            };
                                         } else {
-                                            AgentCallStatus::Refused
-                                        };
+                                            c.remote_decision_note =
+                                                Some("Refusal requested…".into());
+                                        }
                                     }
                                 }
                             }
@@ -342,7 +383,10 @@ pub(super) fn execute_action(
     }
 }
 
-fn find_awaiting_approval_call(store: &DemoStore, chat_id: i64) -> Option<(i64, i64)> {
+fn find_awaiting_approval_call(
+    store: &DemoStore,
+    chat_id: &str,
+) -> Option<(String, String, bool)> {
     let detail = store
         .agents
         .chat_details
@@ -351,7 +395,7 @@ fn find_awaiting_approval_call(store: &DemoStore, chat_id: i64) -> Option<(i64, 
     for t in &detail.turns {
         for c in &t.calls {
             if c.status == AgentCallStatus::AwaitingApproval {
-                return Some((c.run_id, c.id));
+                return Some((c.run_id.clone(), c.id.clone(), c.allow_enabled));
             }
         }
     }
@@ -640,6 +684,9 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 .unwrap_or(AgentRunStatus::Done);
             let is_live = active_status.is_live();
             let waiting_approval = active_status == AgentRunStatus::WaitingApproval;
+            let active_run_is_remote = detail.is_some_and(|d| d.active_run_is_remote);
+            let active_origin_device_name = detail.and_then(|d| d.active_origin_device_name.clone());
+            let sync_excluded = detail.is_some_and(|d| d.sync_excluded);
 
             let turns: Vec<ConversationTurnView> = detail
                 .map(|d| {
@@ -659,7 +706,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                                 None
                             };
                             ConversationTurnView {
-                                id: t.id,
+                                id: t.id.clone(),
                                 is_user,
                                 text: t.text.clone(),
                                 rich_body,
@@ -671,8 +718,8 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                                     .calls
                                     .iter()
                                     .map(|c| ToolCallCardView {
-                                        call_id: c.id,
-                                        run_id: c.run_id,
+                                        call_id: c.id.clone(),
+                                        run_id: c.run_id.clone(),
                                         action_name: c.action_name.clone(),
                                         summary_label: c.summary_label.clone(),
                                         input_fields: c.input_fields.clone(),
@@ -683,6 +730,8 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                                         writes: c.writes,
                                         expanded: expanded_calls.contains(&c.id)
                                             || c.status == AgentCallStatus::AwaitingApproval,
+                                        allow_enabled: c.allow_enabled,
+                                        remote_decision_note: c.remote_decision_note.clone(),
                                     })
                                     .collect(),
                                 usage_label: t.usage_label.clone(),
@@ -700,14 +749,29 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 tone: Tone::Neutral,
             }];
             if let Some(badge) = active_status.badge_label() {
+                let status_val = if is_live
+                    && active_run_is_remote
+                    && let Some(ref origin_name) = active_origin_device_name
+                {
+                    format!("{badge} on {origin_name}")
+                } else {
+                    badge.to_string()
+                };
                 stats.push(InlineStat {
                     label: "status".into(),
-                    value: badge.into(),
+                    value: status_val,
                     tone: match active_status {
                         AgentRunStatus::Failed => Tone::Alert,
                         AgentRunStatus::WaitingApproval => Tone::Strong,
                         _ => Tone::Signal,
                     },
+                });
+            }
+            if sync_excluded {
+                stats.push(InlineStat {
+                    label: "sync".into(),
+                    value: "Local only".into(),
+                    tone: Tone::Neutral,
                 });
             }
 
@@ -727,7 +791,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 .map(|st| crate::markdown::parse_markdown_to_rich_doc(&st.text));
 
             let conversation = ConversationView {
-                chat_id: cid,
+                chat_id: cid.map(str::to_string),
                 turns,
                 stream_tail,
                 stream_rich_body,
@@ -738,6 +802,9 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 }),
                 api_key_missing: !store.agents.api_key_configured,
                 empty_hint: "Ask about your emails, query superapp.db, open panels, or paste panel context (⌘I → ⌘V).".into(),
+                active_run_is_remote,
+                active_origin_device_name,
+                sync_excluded,
             };
 
             let composer = ComposerView {
@@ -758,19 +825,27 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
             let mut actions = Vec::new();
             if waiting_approval {
                 actions.push(
-                    PanelAction::new("agent.approve_pending", "Allow").tone(Tone::Strong),
+                    PanelAction::new("agent.approve_pending", "Allow")
+                        .tone(Tone::Strong)
+                        .enabled(!active_run_is_remote),
                 );
                 actions.push(
                     PanelAction::new("agent.refuse_pending", "Refuse")
                         .shortcut("⌘⌫")
                         .tone(Tone::Alert),
                 );
+                if active_run_is_remote {
+                    actions.push(PanelAction::new("agent.continue_here", "Continue Here"));
+                }
             } else if is_live {
                 actions.push(
                     PanelAction::new("agent.stop", "Stop")
                         .shortcut("⌘.")
                         .tone(Tone::Alert),
                 );
+                if active_run_is_remote {
+                    actions.push(PanelAction::new("agent.continue_here", "Continue Here"));
+                }
             } else {
                 actions.push(
                     PanelAction::new("agent.send", "Send")
@@ -788,6 +863,9 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     actions.push(PanelAction::new("agent.continue", "Continue"));
                 }
             }
+            if sync_excluded {
+                actions.push(PanelAction::new("agent.share_to_sync", "Share to Sync"));
+            }
             actions.push(PanelAction::new("agent.add_context", "Add Context").shortcut("⌘P"));
             actions.push(PanelAction::new("agent.settings", "Settings"));
 
@@ -796,7 +874,8 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     vec![SqlQuery {
                         name: "load_chat_turns".into(),
                         sql: format!(
-                            "SELECT seq, role, text_preview, created_ms FROM agent_turns WHERE chat_id = {id} ORDER BY seq ASC;"
+                            "SELECT seq, role, text_preview, created_ms FROM agent_turns WHERE chat_id = '{}' ORDER BY seq ASC;",
+                            sql_escape(id)
                         ),
                         rows_returned: conversation.turns.len(),
                     }]

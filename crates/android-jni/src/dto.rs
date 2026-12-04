@@ -321,8 +321,8 @@ pub struct ToolCallFieldDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallCardViewDto {
-    pub call_id: i64,
-    pub run_id: i64,
+    pub call_id: String,
+    pub run_id: String,
     pub action_name: String,
     pub summary_label: String,
     pub input_fields: Vec<ToolCallFieldDto>,
@@ -331,12 +331,14 @@ pub struct ToolCallCardViewDto {
     pub status: String,
     pub writes: bool,
     pub expanded: bool,
+    pub allow_enabled: bool,
+    pub remote_decision_note: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationTurnViewDto {
-    pub id: i64,
+    pub id: String,
     pub is_user: bool,
     pub text: String,
     pub rich_body: Option<RichDocDto>,
@@ -353,7 +355,7 @@ pub struct ConversationTurnViewDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStreamTailDto {
-    pub run_id: i64,
+    pub run_id: String,
     pub thinking: String,
     pub text: String,
     pub server_searches: Vec<String>,
@@ -362,13 +364,16 @@ pub struct AgentStreamTailDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationViewDto {
-    pub chat_id: Option<i64>,
+    pub chat_id: Option<String>,
     pub turns: Vec<ConversationTurnViewDto>,
     pub stream_tail: Option<AgentStreamTailDto>,
     pub stream_rich_body: Option<RichDocDto>,
     pub error_banner: Option<String>,
     pub api_key_missing: bool,
     pub empty_hint: String,
+    pub active_run_is_remote: bool,
+    pub active_origin_device_name: Option<String>,
+    pub sync_excluded: bool,
 }
 
 #[derive(Serialize)]

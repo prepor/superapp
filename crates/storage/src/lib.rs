@@ -13,6 +13,7 @@
 
 pub mod explorer;
 pub mod query;
+pub mod sync_meta;
 pub mod validator;
 pub mod vault;
 
@@ -30,6 +31,11 @@ pub use explorer::{
 pub use query::{
     ReadOnlyQueryOpts, SqlQueryOutput, execute_readonly_sql, format_query_markdown_table,
 };
+pub use sync_meta::{
+    ApplyBatchInput, ApplyBatchOutcome, ApplyReport, BackfillStep, CommitOutcome, LwwCell,
+    MAX_VALID_HLC, MonotonicUuidV7Gen, RelayPresenceSet, SyncBatch, SyncOp, SyncSelfRow, SyncTx,
+    init_sync_schema, load_sync_self, new_uuidv7,
+};
 pub use validator::validate_json_schema;
 pub use vault::{
     LegacySecretBridge, MasterKeyStore, NoopLegacyBridge, SecretVault, VAULT_FILENAME,
@@ -44,6 +50,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("sync clock exhausted: {0}")]
+    ClockExhausted(String),
     #[error("{0}")]
     Message(String),
 }
@@ -75,7 +83,7 @@ pub fn ensure_unified_db(data_dir: &Path) -> StorageResult<PathBuf> {
     Ok(target)
 }
 
-/// Opens a read-write WAL connection to `db_path` with standard pragmas.
+/// Opens a read-write WAL connection to `db_path` with standard pragmas (`synchronous = NORMAL`).
 pub fn open_rw(db_path: &Path) -> StorageResult<Connection> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -85,6 +93,23 @@ pub fn open_rw(db_path: &Path) -> StorageResult<Connection> {
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
          PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    init_meta_tables(&conn)?;
+    Ok(conn)
+}
+
+/// Opens a power-loss-durable read-write WAL connection (`PRAGMA synchronous = FULL`) for
+/// `AgentDb` and `SyncEngine` writes (`docs/SYNC_SPEC.md` §5.4).
+pub fn open_sync_rw(db_path: &Path) -> StorageResult<Connection> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = FULL;
          PRAGMA busy_timeout = 5000;",
     )?;
     init_meta_tables(&conn)?;

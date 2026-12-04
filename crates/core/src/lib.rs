@@ -17,6 +17,7 @@ pub mod panel;
 pub mod registry;
 pub mod spring;
 pub mod state;
+pub mod sync_model;
 pub mod ui;
 
 pub use agent_model::{
@@ -67,9 +68,13 @@ pub use panel::{
 };
 pub use registry::{
     ActionGate, ActionLane, AppActionSpec, AppDescriptor, AppRegistry, ColumnDoc, PanelKindSpec,
-    TableSchemaDoc, canonical_to_wire_name, default_registry, wire_to_canonical_name,
+    SyncTablePolicy, TableSchemaDoc, canonical_to_wire_name, default_registry,
+    wire_to_canonical_name,
 };
 pub use spring::Spring;
+pub use sync_model::{
+    SyncConnectionState, SyncDeviceRecord, SyncHydration, SyncJoinPreview, SyncSecretHandle,
+};
 pub use state::{
     DropDestination, ExistingMatch, FooterSnapshot, GlobalAlert, GlobalAlertAction, LauncherItem,
     LocusSummary, LocusSwitcherState, OverlayMode, ShellState, SidebarHierarchyTab,

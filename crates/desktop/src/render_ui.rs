@@ -103,16 +103,16 @@ pub enum BlockEvent {
     },
     ToggleAgentThinking {
         panel_id: PanelId,
-        turn_id: i64,
+        turn_id: String,
     },
     ToggleAgentCall {
         panel_id: PanelId,
-        call_id: i64,
+        call_id: String,
     },
     ResolveAgentApproval {
-        chat_id: i64,
-        run_id: i64,
-        call_id: i64,
+        chat_id: String,
+        run_id: String,
+        call_id: String,
         allow: bool,
     },
     CustomPanelCallback {

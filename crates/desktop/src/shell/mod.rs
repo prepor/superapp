@@ -18,6 +18,7 @@ mod mail_host;
 mod metrics;
 mod sidebar;
 pub mod smoke;
+mod sync_host;
 mod workspace;
 
 use std::cell::{Cell, RefCell};
@@ -69,6 +70,8 @@ pub struct SuperappShell {
     #[cfg(target_os = "macos")]
     pub(super) secret_vault: Option<Arc<superapp_storage::SecretVault>>,
     pub(super) custom_panel_engine: Option<Arc<superapp_custom_panels::CustomPanelEngine>>,
+    pub(super) sync_engine: Option<Arc<superapp_sync::SyncEngine>>,
+    pub(super) sync_secret_vault: Arc<superapp_sync::SyncSecretVault>,
     pub(super) os_hooks: Arc<dyn OsHooks>,
     pub(super) anim_mode: AnimMode,
     pub(super) clock_base: Instant,
@@ -79,6 +82,8 @@ pub struct SuperappShell {
     pub(super) _mail_host_task: Option<Task<()>>,
     pub(super) _agent_host_task: Option<Task<()>>,
     pub(super) _custom_panel_host_task: Option<Task<()>>,
+    pub(super) _sync_host_task: Option<Task<()>>,
+    pub(super) _clipboard_clear_task: Option<Task<()>>,
     pub(super) _sql_refresh_task: Option<Task<()>>,
     pub(super) sql_refresh_in_flight: bool,
     pub(super) sql_page_tasks: HashMap<u64, (u64, std::sync::Arc<std::sync::atomic::AtomicBool>, Task<()>)>,
@@ -86,7 +91,7 @@ pub struct SuperappShell {
     pub(super) sql_row_gen: u64,
     pub(super) _inspect_preview_task: Option<Task<()>>,
     pub(super) inspect_preview_gen: u64,
-    pub(super) last_open_agent_chats: Vec<i64>,
+    pub(super) last_open_agent_chats: Vec<String>,
     pub(super) last_custom_panel_mounts: Vec<superapp_core::CustomPanelMountSpec>,
     pub(super) last_filter_focused_panel: Option<PanelId>,
     pub(super) text_kill_ring: String,
@@ -166,6 +171,7 @@ impl SuperappShell {
             mail_mode,
             agent_mode,
             custom_panel_mode,
+            sync_mode,
             os_hooks,
             anim_mode,
             bench_overview,
@@ -212,6 +218,9 @@ impl SuperappShell {
                 let now_ms = this.now_ms(cx);
                 this.state.schedule_auto_read_dwell(now_ms);
                 this.reschedule_core_timers(cx);
+                if let Some(ref sync) = this.sync_engine {
+                    sync.kick();
+                }
             } else {
                 this.state.pause_auto_read_dwell();
                 this.reschedule_core_timers(cx);
@@ -245,6 +254,8 @@ impl SuperappShell {
             #[cfg(target_os = "macos")]
             secret_vault: None,
             custom_panel_engine: None,
+            sync_engine: None,
+            sync_secret_vault: Arc::new(superapp_sync::SyncSecretVault::new()),
             os_hooks,
             anim_mode,
             clock_base,
@@ -255,6 +266,8 @@ impl SuperappShell {
             _mail_host_task: None,
             _agent_host_task: None,
             _custom_panel_host_task: None,
+            _sync_host_task: None,
+            _clipboard_clear_task: None,
             _sql_refresh_task: None,
             sql_refresh_in_flight: false,
             sql_page_tasks: HashMap::new(),
@@ -314,8 +327,9 @@ impl SuperappShell {
             _app_quit_sub: app_quit_sub,
         };
         shell.sync_macos_menu_bar(cx);
+        let defer_startup_sweep = shell.start_sync_runtime(sync_mode, cx);
         shell.start_mail_runtime(mail_mode, cx);
-        shell.start_agent_runtime(agent_mode, cx);
+        shell.start_agent_runtime(agent_mode, defer_startup_sweep, cx);
         shell.start_custom_panel_runtime(custom_panel_mode, cx);
         shell
     }
@@ -912,6 +926,11 @@ impl SuperappShell {
     #[cfg(feature = "test-harness")]
     pub fn poll_custom_panel_runtime_now(&mut self, cx: &mut Context<Self>) {
         self.poll_custom_panel_runtime(cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn set_form_field_for_test(&mut self, panel_id: PanelId, field_id: &str, value: String) -> bool {
+        self.set_form_field_or_secret(panel_id, field_id, value)
     }
 
     #[cfg(feature = "test-harness")]

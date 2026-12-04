@@ -7,6 +7,7 @@ use crate::custom_panel_model::{
     CustomPanelSnapshot, CustomPanelsHydration, TransientCustomPanelMeta,
 };
 use crate::mail_model::MailHydration;
+use crate::sync_model::SyncHydration;
 use crate::ui::FeedEntry;
 
 #[derive(Clone, Debug)]
@@ -677,6 +678,7 @@ pub struct DemoStore {
     pub custom_panels: CustomPanelsHydration,
     pub transient_custom_panels: HashMap<String, TransientCustomPanelMeta>,
     pub custom_snapshots: HashMap<u64, CustomPanelSnapshot>,
+    pub sync: SyncHydration,
 }
 
 impl Default for DemoStore {
@@ -1115,6 +1117,7 @@ impl DemoStore {
             custom_panels: CustomPanelsHydration::default(),
             transient_custom_panels: HashMap::new(),
             custom_snapshots: HashMap::new(),
+            sync: SyncHydration::default(),
         }
     }
 }

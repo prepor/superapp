@@ -90,6 +90,43 @@ internal fun ConversationBrick(
             }
         }
 
+        if (conv.activeRunIsRemote) {
+            val origin = conv.activeOriginDeviceName?.takeIf { it.isNotBlank() } ?: "another device"
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SuperappColors.InsetBg)
+                    .border(1.dp, SuperappColors.Border, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = "Running on $origin · Stop, Refuse, or Continue Here from the footer",
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 11.sp,
+                    color = SuperappColors.InkSecondary,
+                )
+            }
+        }
+
+        if (conv.syncExcluded) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SuperappColors.InsetBg)
+                    .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 11.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = "Local only · not synced to other devices (use Share to Sync in footer)",
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 11.sp,
+                    color = SuperappColors.InkMuted,
+                )
+            }
+        }
+
         if (conv.turns.isEmpty() && conv.streamTail == null) {
             Text(
                 text = conv.emptyHint,
@@ -216,7 +253,7 @@ internal fun ConversationBrick(
                     for (call in turn.calls) {
                         ToolCallCardCompose(
                             panelId = panelId,
-                            chatId = conv.chatId ?: 0L,
+                            chatId = conv.chatId ?: "",
                             call = call,
                             interactive = interactive,
                             store = store,
@@ -333,7 +370,7 @@ internal fun ConversationBrick(
 @Composable
 private fun ToolCallCardCompose(
     panelId: Long,
-    chatId: Long,
+    chatId: String,
     call: ToolCallCardViewDto,
     interactive: Boolean,
     store: CoreStore,
@@ -404,15 +441,40 @@ private fun ToolCallCardCompose(
                     )
                 }
             }
+            val decisionNote = call.remoteDecisionNote
+            if (!decisionNote.isNullOrBlank()) {
+                Text(
+                    text = decisionNote,
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 11.sp,
+                    color = SuperappColors.InkSecondary,
+                )
+            }
             if (interactive) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AgentPillAction(
-                        label = "Allow",
-                        strong = true,
-                        onClick = {
-                            store.resolveAgentApproval(chatId, call.runId, call.callId, allow = true)
-                        },
-                    )
+                    if (call.allowEnabled) {
+                        AgentPillAction(
+                            label = "Allow",
+                            strong = true,
+                            onClick = {
+                                store.resolveAgentApproval(chatId, call.runId, call.callId, allow = true)
+                            },
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(SuperappColors.InsetBg)
+                                .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(7.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = "Allow (origin device only)",
+                                fontSize = 11.5.sp,
+                                color = SuperappColors.InkMuted,
+                            )
+                        }
+                    }
                     AgentPillAction(
                         label = "Refuse",
                         strong = false,

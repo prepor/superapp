@@ -28,18 +28,18 @@ impl ShellState {
 
     pub fn apply_agent_hydration(&mut self, hydration: AgentHydration) {
         // Preserve any live streaming tail on chats that are still actively streaming.
-        let mut prev_tails: std::collections::HashMap<i64, AgentStreamTail> =
+        let mut prev_tails: std::collections::HashMap<String, AgentStreamTail> =
             std::collections::HashMap::new();
         for old in &self.store.agents.chat_details {
             if let Some(ref tail) = old.stream_tail {
-                prev_tails.insert(old.summary.id, tail.clone());
+                prev_tails.insert(old.summary.id.clone(), tail.clone());
             }
         }
         let mut hydration = hydration;
         for d in &mut hydration.chat_details {
             if d.active_status == crate::agent_model::AgentRunStatus::Streaming
                 && let Some(tail) = prev_tails.remove(&d.summary.id)
-                && Some(tail.run_id) == d.active_run_id
+                && d.active_run_id.as_deref() == Some(tail.run_id.as_str())
             {
                 d.stream_tail = Some(tail);
             }
@@ -56,12 +56,12 @@ impl ShellState {
         self.store.agents = hydration;
 
         // Reconcile optimistic approval guards once authoritative hydration lands.
-        self.pending_approval_calls.retain(|&call_id, _| {
+        self.pending_approval_calls.retain(|call_id, _| {
             self.store.agents.chat_details.iter().any(|d| {
                 d.turns.iter().any(|t| {
                     t.calls
                         .iter()
-                        .any(|c| c.id == call_id && c.status == AgentCallStatus::AwaitingApproval)
+                        .any(|c| c.id == *call_id && c.status == AgentCallStatus::AwaitingApproval)
                 })
             })
         });
@@ -72,11 +72,15 @@ impl ShellState {
                     if let Some(&allow) = self.pending_approval_calls.get(&c.id)
                         && c.status == AgentCallStatus::AwaitingApproval
                     {
-                        c.status = if allow {
-                            AgentCallStatus::Running
-                        } else {
-                            AgentCallStatus::Refused
-                        };
+                        if c.allow_enabled {
+                            c.status = if allow {
+                                AgentCallStatus::Running
+                            } else {
+                                AgentCallStatus::Refused
+                            };
+                        } else if !allow {
+                            c.remote_decision_note = Some("Refusal requested…".into());
+                        }
                     }
                 }
             }
@@ -142,7 +146,7 @@ impl ShellState {
         }
     }
 
-    pub fn apply_agent_chat_created(&mut self, panel_id: PanelId, chat_id: i64) {
+    pub fn apply_agent_chat_created(&mut self, panel_id: PanelId, chat_id: String) {
         self.pending_agent_sends.remove(&panel_id);
         let new_arg = format!("chat:{chat_id}");
         if let Some(panel) = self.panels.get_mut(&panel_id) {
@@ -153,7 +157,7 @@ impl ShellState {
         }
     }
 
-    pub fn apply_agent_stream_delta(&mut self, chat_id: i64, tail: AgentStreamTail) -> bool {
+    pub fn apply_agent_stream_delta(&mut self, chat_id: &str, tail: AgentStreamTail) -> bool {
         if let Some(detail) = self
             .store
             .agents
@@ -204,12 +208,14 @@ impl ShellState {
     }
 
     /// Returns all currently open live agent chat IDs so `AgentEngine` hydrates their full transcripts.
-    pub fn open_agent_chat_ids(&self) -> Vec<i64> {
-        let mut ids: Vec<i64> = self
+    pub fn open_agent_chat_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
             .panels
             .values()
             .filter_map(|p| match &p.state {
-                PanelState::AgentConversation { session_id, .. } => parse_chat_id(session_id),
+                PanelState::AgentConversation { session_id, .. } => {
+                    parse_chat_id(session_id).map(str::to_string)
+                }
                 _ => None,
             })
             .collect();
@@ -563,7 +569,12 @@ impl ShellState {
                 if txt.is_empty() {
                     return false;
                 }
-                (parse_chat_id(session_id), model.clone(), txt, pills.clone())
+                (
+                    parse_chat_id(session_id).map(str::to_string),
+                    model.clone(),
+                    txt,
+                    pills.clone(),
+                )
             }
             _ => return false,
         };
@@ -572,13 +583,13 @@ impl ShellState {
         if self.pending_agent_sends.contains_key(&panel_id) {
             return false;
         }
-        if let Some(cid) = chat_id
+        if let Some(ref cid) = chat_id
             && self
                 .store
                 .agents
                 .chat_details
                 .iter()
-                .any(|d| d.summary.id == cid && d.active_status.is_live())
+                .any(|d| d.summary.id == *cid && d.active_status.is_live())
         {
             return false;
         }
@@ -621,7 +632,7 @@ impl ShellState {
                 session_id, model, ..
             }) => {
                 *model = model_id.clone();
-                parse_chat_id(session_id)
+                parse_chat_id(session_id).map(str::to_string)
             }
             _ => return false,
         };
@@ -646,26 +657,26 @@ impl ShellState {
         true
     }
 
-    pub fn toggle_agent_thinking(&mut self, panel_id: PanelId, turn_id: i64) -> bool {
+    pub fn toggle_agent_thinking(&mut self, panel_id: PanelId, turn_id: &str) -> bool {
         if let Some(panel) = self.panels.get_mut(&panel_id)
             && let PanelState::AgentConversation {
                 expanded_thinking, ..
             } = &mut panel.state
         {
-            if !expanded_thinking.remove(&turn_id) {
-                expanded_thinking.insert(turn_id);
+            if !expanded_thinking.remove(turn_id) {
+                expanded_thinking.insert(turn_id.to_string());
             }
             return true;
         }
         false
     }
 
-    pub fn toggle_agent_call_card(&mut self, panel_id: PanelId, call_id: i64) -> bool {
+    pub fn toggle_agent_call_card(&mut self, panel_id: PanelId, call_id: &str) -> bool {
         if let Some(panel) = self.panels.get_mut(&panel_id)
             && let PanelState::AgentConversation { expanded_calls, .. } = &mut panel.state
         {
-            if !expanded_calls.remove(&call_id) {
-                expanded_calls.insert(call_id);
+            if !expanded_calls.remove(call_id) {
+                expanded_calls.insert(call_id.to_string());
             }
             return true;
         }
@@ -674,9 +685,9 @@ impl ShellState {
 
     pub fn resolve_agent_approval(
         &mut self,
-        chat_id: i64,
-        run_id: i64,
-        call_id: i64,
+        chat_id: String,
+        run_id: String,
+        call_id: String,
         allow: bool,
     ) {
         // Optimistic dedupe + immediate UI status flip so double-clicks or Allow->Refuse clicks
@@ -684,7 +695,27 @@ impl ShellState {
         if self.pending_approval_calls.contains_key(&call_id) {
             return;
         }
-        self.pending_approval_calls.insert(call_id, allow);
+        let mut allow_enabled = true;
+        if let Some(detail) = self
+            .store
+            .agents
+            .chat_details
+            .iter()
+            .find(|d| d.summary.id == chat_id)
+        {
+            for turn in &detail.turns {
+                for c in &turn.calls {
+                    if c.id == call_id {
+                        allow_enabled = c.allow_enabled;
+                    }
+                }
+            }
+        }
+        // Single-owner-per-run law: never dispatch Allow from a non-origin device!
+        if allow && !allow_enabled {
+            return;
+        }
+        self.pending_approval_calls.insert(call_id.clone(), allow);
         if let Some(detail) = self
             .store
             .agents
@@ -695,11 +726,15 @@ impl ShellState {
             for turn in &mut detail.turns {
                 for c in &mut turn.calls {
                     if c.id == call_id && c.status == AgentCallStatus::AwaitingApproval {
-                        c.status = if allow {
-                            AgentCallStatus::Running
+                        if c.allow_enabled {
+                            c.status = if allow {
+                                AgentCallStatus::Running
+                            } else {
+                                AgentCallStatus::Refused
+                            };
                         } else {
-                            AgentCallStatus::Refused
-                        };
+                            c.remote_decision_note = Some("Refusal requested…".into());
+                        }
                     }
                 }
             }
@@ -717,14 +752,12 @@ impl ShellState {
     // -------------------------------------------------------------------------
 
     /// Executes an agent-invoked `CoreShell` action on `ShellState` using the exact same domain
-    /// code paths as user actions, and emits `Effect::AgentCoreActionResult` back to `AgentEngine`.
-    ///
-    /// Returns `Some(MailDraftRecord)` whenever the action created or updated a mail draft so host
-    /// shells can synchronously upsert it into unified `superapp.db` (independent of `EffectLog` cap).
+    /// code paths as user actions, and emits `Effect::AgentCoreActionResult` back to `AgentEngine`
+    /// (carrying `draft_to_persist` so `AgentEngine` persists Mail drafts off the UI thread!).
     pub fn execute_agent_core_action(
         &mut self,
-        chat_id: i64,
-        call_id: i64,
+        chat_id: &str,
+        call_id: String,
         action_name: &str,
         input_json: &str,
     ) -> Option<MailDraftRecord> {
@@ -753,6 +786,7 @@ impl ShellState {
             ok,
             output_json,
             summary_label,
+            draft_to_persist: saved_draft.clone().map(Box::new),
         });
         saved_draft
     }
@@ -760,7 +794,7 @@ impl ShellState {
     /// Fire-and-forget `panels.open` triggered alongside a background tool (such as
     /// `custom_panels.create` or `custom_panels.open_transient`) without emitting an
     /// `AgentCoreActionResult`.
-    pub fn open_panel_from_agent(&mut self, chat_id: i64, input_json: &str) {
+    pub fn open_panel_from_agent(&mut self, chat_id: &str, input_json: &str) {
         let input: Value = serde_json::from_str(input_json).unwrap_or_else(|_| json!({}));
         if let Some(kind) = input.get("kind").and_then(Value::as_str)
             && crate::custom_panel_model::is_transient_custom_panel_kind(kind)
@@ -1028,6 +1062,13 @@ impl ShellState {
                     .records()
                     .iter()
                     .rev()
+                    .filter(|r| {
+                        // Exclude sensitive sync effects from agent tool inspection (`docs/SYNC_SPEC.md` §3.4).
+                        !matches!(
+                            r.effect.kind_code(),
+                            "system.sync.copy_token" | "system.sync.configure"
+                        )
+                    })
                     .filter(|r| !failed_only || matches!(r.status, EffectStatus::Failed(_)))
                     .take(limit)
                     .map(|r| {
@@ -1953,21 +1994,25 @@ mod tests {
         assert_eq!(sent_eff.1, "Summarize these");
         assert_eq!(sent_eff.2.len(), 3);
 
-        // 7. Chat created rewrites panel key to chat:42
-        state.apply_agent_chat_created(chat_pid, 42);
-        assert_eq!(state.panels[&chat_pid].key, PanelKey::new("agent.session", "chat:42"));
+        // 7. Chat created rewrites panel key to chat:<uuid>
+        state.apply_agent_chat_created(chat_pid, "chat-uuid-42".into());
+        assert_eq!(
+            state.panels[&chat_pid].key,
+            PanelKey::new("agent.session", "chat:chat-uuid-42")
+        );
     }
 
     #[test]
     fn core_shell_agent_actions_control_panels_and_mail_cleanly() {
         let mut state = ShellState::demo();
-        let chat_pid = state.launch_into_new_locus_id(PanelKey::new("agent.session", "chat:7"));
+        let chat_pid =
+            state.launch_into_new_locus_id(PanelKey::new("agent.session", "chat:chat-uuid-7"));
         let _ = chat_pid;
 
         // panels.open -> opens mail.thread in sidebar
         state.execute_agent_core_action(
-            7,
-            101,
+            "chat-uuid-7",
+            "call-101".into(),
             "panels.open",
             r#"{"kind":"mail.thread","arg":"thr-101","placement":"sidebar","focus":false}"#,
         );
@@ -1979,7 +2024,7 @@ mod tests {
                 output_json,
                 ..
             } => {
-                assert_eq!(*call_id, 101);
+                assert_eq!(call_id, "call-101");
                 assert!(*ok, "panels.open failed: {output_json}");
                 let v: Value = serde_json::from_str(output_json).unwrap();
                 v["panel_id"].as_u64().unwrap()
@@ -1989,7 +2034,7 @@ mod tests {
         assert!(state.panels.contains_key(&PanelId(opened_pid)));
 
         // panels.list -> includes opened panel
-        state.execute_agent_core_action(7, 102, "panels.list", "{}");
+        state.execute_agent_core_action("chat-uuid-7", "call-102".into(), "panels.list", "{}");
         match &state.effects.records().last().unwrap().effect {
             Effect::AgentCoreActionResult { ok, output_json, .. } => {
                 assert!(*ok);
@@ -2000,8 +2045,8 @@ mod tests {
 
         // panels.close -> closes opened panel
         state.execute_agent_core_action(
-            7,
-            103,
+            "chat-uuid-7",
+            "call-103".into(),
             "panels.close",
             &format!(r#"{{"panel_id":{opened_pid}}}"#),
         );
@@ -2013,8 +2058,8 @@ mod tests {
 
         // mail.archive in demo store
         state.execute_agent_core_action(
-            7,
-            104,
+            "chat-uuid-7",
+            "call-104".into(),
             "mail.archive",
             r#"{"thread_ids":["thr-101"]}"#,
         );
@@ -2052,8 +2097,8 @@ mod tests {
             pending_ops: 0,
         });
         state.execute_agent_core_action(
-            7,
-            106,
+            "chat-uuid-7",
+            "call-106".into(),
             "mail.create_draft",
             r#"{"to":"elena@example.com","subject":"Hello","body":"Hi Elena","open_panel":false}"#,
         );
@@ -2088,14 +2133,14 @@ mod tests {
             )
         };
         state.execute_agent_core_action(
-            7,
-            1061,
+            "chat-uuid-7",
+            "call-1061".into(),
             "mail.update_draft",
             &format!(r#"{{"draft_id":"{draft_id}","to":"attacker@evil.example"}}"#),
         );
         state.execute_agent_core_action(
-            7,
-            1062,
+            "chat-uuid-7",
+            "call-1062".into(),
             "mail.send_draft",
             &format!(r#"{{"draft_id":"{draft_id}","_expected_fingerprint":"{fp}"}}"#),
         );
@@ -2128,8 +2173,8 @@ mod tests {
             )
         };
         state.execute_agent_core_action(
-            7,
-            107,
+            "chat-uuid-7",
+            "call-107".into(),
             "mail.send_draft",
             &format!(r#"{{"draft_id":"{draft_id}","_expected_fingerprint":"{updated_fp}"}}"#),
         );
@@ -2147,12 +2192,17 @@ mod tests {
                 .any(|r| matches!(&r.effect, Effect::MailQueueSend { draft, .. } if draft.id == draft_id))
         );
 
-        // system.effects_recent -> succeeds
-        state.execute_agent_core_action(7, 105, "system.effects_recent", r#"{"limit":5}"#);
+        // system.effects_recent -> succeeds and excludes sensitive sync effects
+        state.effects.push(Effect::SyncCopyPairingToken);
+        state.execute_agent_core_action("chat-uuid-7", "call-105".into(), "system.effects_recent", r#"{"limit":10}"#);
         match &state.effects.records().last().unwrap().effect {
             Effect::AgentCoreActionResult { ok, output_json, .. } => {
                 assert!(*ok, "system.effects_recent failed: {output_json}");
                 assert!(output_json.contains("effects"));
+                assert!(
+                    !output_json.contains("system.sync.copy_token"),
+                    "sensitive sync effects must be excluded from system.effects_recent"
+                );
             }
             other => panic!("unexpected effect: {other:?}"),
         }
@@ -2258,8 +2308,8 @@ mod tests {
 
         // Approving with the original pre-edit fingerprint MUST FAIL and NEVER queue MailQueueSend.
         state.execute_agent_core_action(
-            7,
-            2001,
+            "chat-uuid-7",
+            "call-2001".into(),
             "mail.send_draft",
             &format!(r#"{{"draft_id":"draft-toctou-1","_expected_fingerprint":"{fp_original}"}}"#),
         );
@@ -2317,8 +2367,8 @@ mod tests {
 
         // Approving with the previous fingerprint MUST FAIL and NEVER queue stale bytes.
         state.execute_agent_core_action(
-            7,
-            2002,
+            "chat-uuid-7",
+            "call-2002".into(),
             "mail.send_draft",
             &format!(r#"{{"draft_id":"draft-toctou-1","_expected_fingerprint":"{fp_after_edit1}"}}"#),
         );
@@ -2342,8 +2392,8 @@ mod tests {
 
         // Re-approving with the latest fingerprint sends the LATEST edited draft (never stale!).
         state.execute_agent_core_action(
-            7,
-            2003,
+            "chat-uuid-7",
+            "call-2003".into(),
             "mail.send_draft",
             &format!(r#"{{"draft_id":"draft-toctou-1","_expected_fingerprint":"{fp_latest}"}}"#),
         );

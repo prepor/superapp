@@ -418,8 +418,8 @@ impl FeedEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ToolCallCardView {
-    pub call_id: i64,
-    pub run_id: i64,
+    pub call_id: String,
+    pub run_id: String,
     pub action_name: String,
     pub summary_label: String,
     pub input_fields: Vec<(String, String)>,
@@ -429,13 +429,22 @@ pub struct ToolCallCardView {
     pub status: AgentCallStatus,
     pub writes: bool,
     pub expanded: bool,
+    #[cfg_attr(feature = "serde", serde(default = "default_true_ui"))]
+    pub allow_enabled: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub remote_decision_note: Option<String>,
+}
+
+#[cfg(feature = "serde")]
+fn default_true_ui() -> bool {
+    true
 }
 
 /// One visible turn inside a `ConversationView`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ConversationTurnView {
-    pub id: i64,
+    pub id: String,
     pub is_user: bool,
     pub text: String,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -455,7 +464,7 @@ pub struct ConversationTurnView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ConversationView {
-    pub chat_id: Option<i64>,
+    pub chat_id: Option<String>,
     pub turns: Vec<ConversationTurnView>,
     pub stream_tail: Option<AgentStreamTail>,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -463,6 +472,12 @@ pub struct ConversationView {
     pub error_banner: Option<String>,
     pub api_key_missing: bool,
     pub empty_hint: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_run_is_remote: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub active_origin_device_name: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub sync_excluded: bool,
 }
 
 /// Semantic reusable chat composer brick (inspectable live context pills, inline panel picker,

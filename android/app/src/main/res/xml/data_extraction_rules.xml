@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Excludes local unified SQLite DB (`superapp.db*`) and Android Keystore-backed
+  encrypted preferences from Android cloud backup AND Device-to-Device (D2D) transfers
+  so a phone transfer never silently clones `device_id` or `sync_self` (`docs/SYNC_SPEC.md` §3.5).
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="mail/" />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="superapp_mail_keystore_v1.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="mail/" />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="superapp_mail_keystore_v1.xml" />
+    </device-transfer>
+</data-extraction-rules>

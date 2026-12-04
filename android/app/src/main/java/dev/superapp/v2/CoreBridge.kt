@@ -459,8 +459,8 @@ data class ToolCallFieldDto(
 @Immutable
 @Serializable
 data class ToolCallCardViewDto(
-    val callId: Long,
-    val runId: Long,
+    val callId: String,
+    val runId: String,
     val actionName: String,
     val summaryLabel: String,
     val inputFields: List<ToolCallFieldDto> = emptyList(),
@@ -469,12 +469,14 @@ data class ToolCallCardViewDto(
     val status: String,
     val writes: Boolean = false,
     val expanded: Boolean = false,
+    val allowEnabled: Boolean = true,
+    val remoteDecisionNote: String? = null,
 )
 
 @Immutable
 @Serializable
 data class ConversationTurnViewDto(
-    val id: Long,
+    val id: String,
     val isUser: Boolean,
     val text: String,
     val richBody: RichDocDto? = null,
@@ -491,7 +493,7 @@ data class ConversationTurnViewDto(
 @Immutable
 @Serializable
 data class AgentStreamTailDto(
-    val runId: Long,
+    val runId: String,
     val thinking: String = "",
     val text: String = "",
     val serverSearches: List<String> = emptyList(),
@@ -500,13 +502,16 @@ data class AgentStreamTailDto(
 @Immutable
 @Serializable
 data class ConversationViewDto(
-    val chatId: Long? = null,
+    val chatId: String? = null,
     val turns: List<ConversationTurnViewDto> = emptyList(),
     val streamTail: AgentStreamTailDto? = null,
     val streamRichBody: RichDocDto? = null,
     val errorBanner: String? = null,
     val apiKeyMissing: Boolean = false,
     val emptyHint: String = "",
+    val activeRunIsRemote: Boolean = false,
+    val activeOriginDeviceName: String? = null,
+    val syncExcluded: Boolean = false,
 )
 
 @Immutable
@@ -1284,18 +1289,18 @@ internal sealed interface CoreCommand {
 
     @Serializable
     @SerialName("toggleAgentThinking")
-    data class ToggleAgentThinking(val panelId: Long, val turnId: Long) : CoreCommand
+    data class ToggleAgentThinking(val panelId: Long, val turnId: String) : CoreCommand
 
     @Serializable
     @SerialName("toggleAgentCall")
-    data class ToggleAgentCall(val panelId: Long, val callId: Long) : CoreCommand
+    data class ToggleAgentCall(val panelId: Long, val callId: String) : CoreCommand
 
     @Serializable
     @SerialName("resolveAgentApproval")
     data class ResolveAgentApproval(
-        val chatId: Long,
-        val runId: Long,
-        val callId: Long,
+        val chatId: String,
+        val runId: String,
+        val callId: String,
         val allow: Boolean,
     ) : CoreCommand
 
@@ -1669,11 +1674,11 @@ class CoreStore(
     fun selectAgentModel(panelId: Long, modelId: String) =
         dispatch(CoreCommand.SelectAgentModel(panelId, modelId))
     fun sendAgentComposer(panelId: Long) = dispatch(CoreCommand.SendAgentComposer(panelId))
-    fun toggleAgentThinking(panelId: Long, turnId: Long) =
+    fun toggleAgentThinking(panelId: Long, turnId: String) =
         dispatch(CoreCommand.ToggleAgentThinking(panelId, turnId))
-    fun toggleAgentCall(panelId: Long, callId: Long) =
+    fun toggleAgentCall(panelId: Long, callId: String) =
         dispatch(CoreCommand.ToggleAgentCall(panelId, callId))
-    fun resolveAgentApproval(chatId: Long, runId: Long, callId: Long, allow: Boolean) =
+    fun resolveAgentApproval(chatId: String, runId: String, callId: String, allow: Boolean) =
         dispatch(CoreCommand.ResolveAgentApproval(chatId, runId, callId, allow))
     fun inspectLivePill(kind: String, arg: String) =
         dispatch(CoreCommand.InspectLivePill(kind, arg))

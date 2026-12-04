@@ -19,7 +19,7 @@
         "mainTitle": "inbox",
         "mainPanelIds": [
           1,
-          13
+          14
         ],
         "mainFocusedIndex": 1,
         "mainPreviewIndex": null,
@@ -112,7 +112,7 @@
         "mainFocusedIndex": 0,
         "mainPreviewIndex": 1,
         "sidebarOpen": false,
-        "sidebarCount": 1,
+        "sidebarCount": 2,
         "focusInSidebar": false,
         "sidebarInfo": {
           "activePanel": 12,
@@ -132,6 +132,17 @@
               "depth": 1,
               "isActive": true,
               "activePanelId": 12,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
               "depthIndex": 0,
               "leftParentTitle": null,
               "rightChildTitle": null
@@ -517,10 +528,10 @@
           }
         ]
       },
-      "13": {
-        "id": 13,
+      "14": {
+        "id": 14,
         "kind": "agent.session",
-        "arg": "chat:7",
+        "arg": "chat:0194b8c0-0000-7000-8000-000000000007",
         "kindLabel": "Agent Chat",
         "eyebrow": "AGENT",
         "title": "Invoice Check",
@@ -545,10 +556,10 @@
           {
             "type": "conversation",
             "conversation": {
-              "chatId": 7,
+              "chatId": "0194b8c0-0000-7000-8000-000000000007",
               "turns": [
                 {
-                  "id": 1,
+                  "id": "0194b8c0-0002-7000-8000-000000000001",
                   "isUser": true,
                   "text": "Summarize",
                   "richBody": null,
@@ -562,7 +573,7 @@
                   "createdLabel": "12:00"
                 },
                 {
-                  "id": 2,
+                  "id": "0194b8c0-0003-7000-8000-000000000002",
                   "isUser": false,
                   "text": "## Summary\n\n- **Total:** `420 EUR`\n",
                   "richBody": {
@@ -650,7 +661,10 @@
               "streamRichBody": null,
               "errorBanner": null,
               "apiKeyMissing": false,
-              "emptyHint": "Ask about your emails, query superapp.db, open panels, or paste panel context (⌘I → ⌘V)."
+              "emptyHint": "Ask about your emails, query superapp.db, open panels, or paste panel context (⌘I → ⌘V).",
+              "activeRunIsRemote": false,
+              "activeOriginDeviceName": null,
+              "syncExcluded": false
             }
           },
           {
@@ -711,7 +725,7 @@
                 {
                   "panelId": 4,
                   "kind": "agent.session",
-                  "arg": "chat:7",
+                  "arg": "chat:0194b8c0-0000-7000-8000-000000000007",
                   "title": "Invoice Check",
                   "kindLabel": "Agents",
                   "locationLabel": "Locus 1 (sidebar)",
@@ -788,6 +802,15 @@
                   "kindLabel": "Agents",
                   "locationLabel": "Locus 3 (sidebar)",
                   "alreadyAttached": false
+                },
+                {
+                  "panelId": 13,
+                  "kind": "system.sync",
+                  "arg": "overview",
+                  "title": "device sync",
+                  "kindLabel": "System",
+                  "locationLabel": "Locus 3 (sidebar)",
+                  "alreadyAttached": false
                 }
               ],
               "busy": false
@@ -798,7 +821,7 @@
       "4": {
         "id": 4,
         "kind": "agent.session",
-        "arg": "chat:7",
+        "arg": "chat:0194b8c0-0000-7000-8000-000000000007",
         "kindLabel": "Agent Chat",
         "eyebrow": "AGENT",
         "title": "Invoice Check",
@@ -823,10 +846,10 @@
           {
             "type": "conversation",
             "conversation": {
-              "chatId": 7,
+              "chatId": "0194b8c0-0000-7000-8000-000000000007",
               "turns": [
                 {
-                  "id": 1,
+                  "id": "0194b8c0-0002-7000-8000-000000000001",
                   "isUser": true,
                   "text": "Summarize",
                   "richBody": null,
@@ -840,7 +863,7 @@
                   "createdLabel": "12:00"
                 },
                 {
-                  "id": 2,
+                  "id": "0194b8c0-0003-7000-8000-000000000002",
                   "isUser": false,
                   "text": "## Summary\n\n- **Total:** `420 EUR`\n",
                   "richBody": {
@@ -928,7 +951,10 @@
               "streamRichBody": null,
               "errorBanner": null,
               "apiKeyMissing": false,
-              "emptyHint": "Ask about your emails, query superapp.db, open panels, or paste panel context (⌘I → ⌘V)."
+              "emptyHint": "Ask about your emails, query superapp.db, open panels, or paste panel context (⌘I → ⌘V).",
+              "activeRunIsRemote": false,
+              "activeOriginDeviceName": null,
+              "syncExcluded": false
             }
           },
           {
@@ -1507,7 +1533,7 @@
         ]
       }
     },
-    "focusedPanelId": 13,
+    "focusedPanelId": 14,
     "previewPanelId": null,
     "fullscreenPanelId": null,
     "footer": {
@@ -1660,7 +1686,7 @@
         "mainFocusedIndex": 0,
         "mainPreviewIndex": 1,
         "sidebarOpen": false,
-        "sidebarCount": 1,
+        "sidebarCount": 2,
         "focusInSidebar": false,
         "sidebarInfo": {
           "activePanel": 12,
@@ -1683,6 +1709,17 @@
               "depthIndex": 0,
               "leftParentTitle": null,
               "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
             }
           ]
         }
@@ -1692,7 +1729,7 @@
         "index": 3,
         "mainTitle": "Ops Board",
         "mainPanelIds": [
-          13
+          14
         ],
         "mainFocusedIndex": 0,
         "mainPreviewIndex": null,
@@ -2079,8 +2116,8 @@
           }
         ]
       },
-      "13": {
-        "id": 13,
+      "14": {
+        "id": 14,
         "kind": "custom.ops-board",
         "arg": "",
         "kindLabel": "Custom",
@@ -3244,7 +3281,7 @@
         ]
       }
     },
-    "focusedPanelId": 13,
+    "focusedPanelId": 14,
     "previewPanelId": null,
     "fullscreenPanelId": null,
     "footer": {
@@ -3390,7 +3427,7 @@
         "mainFocusedIndex": 0,
         "mainPreviewIndex": 1,
         "sidebarOpen": false,
-        "sidebarCount": 1,
+        "sidebarCount": 2,
         "focusInSidebar": false,
         "sidebarInfo": {
           "activePanel": 12,
@@ -3410,6 +3447,17 @@
               "depth": 1,
               "isActive": true,
               "activePanelId": 12,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
               "depthIndex": 0,
               "leftParentTitle": null,
               "rightChildTitle": null
@@ -4572,8 +4620,8 @@
         "mainTitle": "inbox",
         "mainPanelIds": [
           1,
-          13,
-          14
+          14,
+          15
         ],
         "mainFocusedIndex": 2,
         "mainPreviewIndex": null,
@@ -4666,7 +4714,7 @@
         "mainFocusedIndex": 0,
         "mainPreviewIndex": 1,
         "sidebarOpen": false,
-        "sidebarCount": 1,
+        "sidebarCount": 2,
         "focusInSidebar": false,
         "sidebarInfo": {
           "activePanel": 12,
@@ -4686,6 +4734,17 @@
               "depth": 1,
               "isActive": true,
               "activePanelId": 12,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
               "depthIndex": 0,
               "leftParentTitle": null,
               "rightChildTitle": null
@@ -5114,8 +5173,8 @@
           }
         ]
       },
-      "13": {
-        "id": 13,
+      "14": {
+        "id": 14,
         "kind": "mail.thread",
         "arg": "t-golden-1",
         "kindLabel": "Mail Thread",
@@ -5426,8 +5485,8 @@
           }
         ]
       },
-      "14": {
-        "id": 14,
+      "15": {
+        "id": 15,
         "kind": "mail.draft",
         "arg": "draft:d-golden-2",
         "kindLabel": "Draft",
@@ -6212,7 +6271,7 @@
         ]
       }
     },
-    "focusedPanelId": 14,
+    "focusedPanelId": 15,
     "previewPanelId": null,
     "fullscreenPanelId": null,
     "footer": {
@@ -6398,7 +6457,7 @@
         "mainFocusedIndex": 0,
         "mainPreviewIndex": 1,
         "sidebarOpen": false,
-        "sidebarCount": 1,
+        "sidebarCount": 2,
         "focusInSidebar": false,
         "sidebarInfo": {
           "activePanel": 12,
@@ -6418,6 +6477,17 @@
               "depth": 1,
               "isActive": true,
               "activePanelId": 12,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
               "depthIndex": 0,
               "leftParentTitle": null,
               "rightChildTitle": null
@@ -7569,7 +7639,7 @@
         "mainTitle": "inbox",
         "mainPanelIds": [
           1,
-          13
+          14
         ],
         "mainFocusedIndex": 1,
         "mainPreviewIndex": null,
@@ -7662,7 +7732,7 @@
         "mainFocusedIndex": 0,
         "mainPreviewIndex": 1,
         "sidebarOpen": false,
-        "sidebarCount": 1,
+        "sidebarCount": 2,
         "focusInSidebar": false,
         "sidebarInfo": {
           "activePanel": 12,
@@ -7682,6 +7752,17 @@
               "depth": 1,
               "isActive": true,
               "activePanelId": 12,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
               "depthIndex": 0,
               "leftParentTitle": null,
               "rightChildTitle": null
@@ -8093,8 +8174,8 @@
           }
         ]
       },
-      "13": {
-        "id": 13,
+      "14": {
+        "id": 14,
         "kind": "mail.thread",
         "arg": "t-golden-1",
         "kindLabel": "Mail Thread",
@@ -9044,7 +9125,7 @@
         ]
       }
     },
-    "focusedPanelId": 13,
+    "focusedPanelId": 14,
     "previewPanelId": null,
     "fullscreenPanelId": null,
     "footer": {
@@ -9287,6 +9368,20 @@
         "existing": null
       },
       {
+        "kind": "system.sync",
+        "arg": "overview",
+        "title": "Device Sync",
+        "kindLabel": "System",
+        "subtitle": "E2EE multi-device sync · pair devices, rotate key, status",
+        "existing": {
+          "panelId": 13,
+          "locusId": 3,
+          "locusIndex": 2,
+          "inSidebar": true,
+          "descendantCount": 0
+        }
+      },
+      {
         "kind": "system.effects",
         "arg": "all",
         "title": "Effects",
@@ -9499,7 +9594,7 @@
         "mainFocusedIndex": 0,
         "mainPreviewIndex": 1,
         "sidebarOpen": false,
-        "sidebarCount": 1,
+        "sidebarCount": 2,
         "focusInSidebar": false,
         "sidebarInfo": {
           "activePanel": 12,
@@ -9519,6 +9614,17 @@
               "depth": 1,
               "isActive": true,
               "activePanelId": 12,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
               "depthIndex": 0,
               "leftParentTitle": null,
               "rightChildTitle": null
@@ -10774,7 +10880,7 @@
         "mainFocusedIndex": 0,
         "mainPreviewIndex": 1,
         "sidebarOpen": false,
-        "sidebarCount": 1,
+        "sidebarCount": 2,
         "focusInSidebar": false,
         "sidebarInfo": {
           "activePanel": 12,
@@ -10794,6 +10900,17 @@
               "depth": 1,
               "isActive": true,
               "activePanelId": 12,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
               "depthIndex": 0,
               "leftParentTitle": null,
               "rightChildTitle": null

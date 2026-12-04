@@ -490,3 +490,95 @@ pub fn dispatch_native_key_down(_chars: &str, _key_code: u16) -> bool {
 pub fn is_control_key_currently_pressed() -> Option<bool> {
     None
 }
+
+/// Copies a sensitive secret (e.g. Device Sync pairing token) to the macOS pasteboard strictly
+/// on the local host (`NSPasteboardContentsCurrentHostOnly` — disables Universal Clipboard /
+/// Handoff) with `org.nspasteboard.ConcealedType` and `org.nspasteboard.TransientType` markers
+/// (`docs/SYNC_SPEC.md` §3.4 & §7). Returns SHA-256 of the copied UTF-8 bytes so the caller can
+/// conditionally clear the pasteboard after 60 seconds ONLY if unchanged.
+#[cfg(target_os = "macos")]
+pub fn copy_sensitive_local_only(text: &str) -> Result<Vec<u8>, String> {
+    use cocoa::base::{BOOL, YES, id, nil};
+    use cocoa::foundation::{NSString, NSUInteger};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    let digest = superapp_storage::sync_meta::sha256_bytes(text.as_bytes()).to_vec();
+
+    unsafe {
+        let pb: id = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pb == nil {
+            return Err("NSPasteboard.generalPasteboard unavailable".into());
+        }
+        // NSPasteboardContentsCurrentHostOnly = 1 << 0 (prevents Universal Clipboard sync).
+        const CURRENT_HOST_ONLY: NSUInteger = 1;
+        let _: isize = msg_send![pb, prepareForNewContentsWithOptions: CURRENT_HOST_ONLY];
+
+        // Atomically populate a single NSPasteboardItem with UTF-8 text + ConcealedType +
+        // TransientType BEFORE publishing via `writeObjects:`, eliminating any race window
+        // where clipboard history managers observe the secret without Concealed/Transient flags!
+        let item_alloc: id = msg_send![class!(NSPasteboardItem), alloc];
+        let item: id = msg_send![item_alloc, init];
+        let ns_str = NSString::alloc(nil).init_str(text);
+        let uti_utf8 = NSString::alloc(nil).init_str("public.utf8-plain-text");
+        let empty_data: id = msg_send![class!(NSData), data];
+        let concealed = NSString::alloc(nil).init_str("org.nspasteboard.ConcealedType");
+        let transient = NSString::alloc(nil).init_str("org.nspasteboard.TransientType");
+
+        let ok_str: BOOL = msg_send![item, setString: ns_str forType: uti_utf8];
+        let _: BOOL = msg_send![item, setData: empty_data forType: concealed];
+        let _: BOOL = msg_send![item, setData: empty_data forType: transient];
+        let items: id = msg_send![class!(NSArray), arrayWithObject: item];
+        let ok_write: BOOL = msg_send![pb, writeObjects: items];
+
+        let _: () = msg_send![item, release];
+        let _: () = msg_send![ns_str, release];
+        let _: () = msg_send![uti_utf8, release];
+        let _: () = msg_send![concealed, release];
+        let _: () = msg_send![transient, release];
+
+        if ok_str != YES || ok_write != YES {
+            return Err("NSPasteboard writeObjects: failed".into());
+        }
+    }
+
+    Ok(digest)
+}
+
+/// Clears the macOS general pasteboard ONLY if its current UTF-8 text still hashes to
+/// `expected_sha256` (so anything else the user copied since is never clobbered).
+#[cfg(target_os = "macos")]
+pub fn clear_clipboard_if_sha256_matches(expected_sha256: &[u8]) {
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::NSString;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    unsafe {
+        let pb: id = msg_send![class!(NSPasteboard), generalPasteboard];
+        if pb == nil {
+            return;
+        }
+        let uti_utf8 = NSString::alloc(nil).init_str("public.utf8-plain-text");
+        let current: id = msg_send![pb, stringForType: uti_utf8];
+        let _: () = msg_send![uti_utf8, release];
+        if current == nil {
+            return;
+        }
+        let cstr: *const std::ffi::c_char = msg_send![current, UTF8String];
+        if cstr.is_null() {
+            return;
+        }
+        let bytes = std::ffi::CStr::from_ptr(cstr).to_bytes();
+        let digest = superapp_storage::sync_meta::sha256_bytes(bytes);
+        if digest.as_slice() == expected_sha256 {
+            let _: isize = msg_send![pb, clearContents];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn copy_sensitive_local_only(text: &str) -> Result<Vec<u8>, String> {
+    Ok(superapp_storage::sync_meta::sha256_bytes(text.as_bytes()).to_vec())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clear_clipboard_if_sha256_matches(_expected_sha256: &[u8]) {}

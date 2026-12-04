@@ -342,4 +342,42 @@ class SuperappContractTest {
         // Pure deletion returns empty string
         assertEquals("", extractInsertedSubstring("hello world", "hello"))
     }
+
+    @Test
+    fun syncKeystoreExceptionClassifierAndSensitiveClipboardGuardWork() {
+        // AEADBadTagException / UnrecoverableKeyException MUST map to KEY_INVALIDATED
+        assertTrue(
+            classifyKeystoreReadException(javax.crypto.AEADBadTagException("bad tag"))
+                .startsWith("KEY_INVALIDATED:"),
+        )
+        assertTrue(
+            classifyKeystoreReadException(java.security.UnrecoverableKeyException("missing"))
+                .startsWith("KEY_INVALIDATED:"),
+        )
+        // Generic I/O / runtime errors map to ERROR (not KEY_INVALIDATED)
+        assertTrue(
+            classifyKeystoreReadException(IllegalStateException("io fail"))
+                .startsWith("ERROR:"),
+        )
+
+        // Conditional sensitive clipboard auto-clear only clears when SHA-256 still matches!
+        val token = "superapp-sync-v1:fake-pairing-token-for-sha-test"
+        val expectedSha = sha256HexUtf8(token)
+        assertTrue(shouldClearSensitiveClipboard(token, expectedSha))
+        assertTrue(!shouldClearSensitiveClipboard("user copied something else", expectedSha))
+        assertTrue(!shouldClearSensitiveClipboard(null, expectedSha))
+        assertTrue(!shouldClearSensitiveClipboard("", expectedSha))
+
+        // UUIDv7 String IDs serialize cleanly in agent approval commands
+        val resolveJson = SnapshotCodec.encodeCommand(
+            CoreCommand.ResolveAgentApproval(
+                chatId = "0194b8c0-0000-7000-8000-000000000007",
+                runId = "0194b8c0-0001-7000-8000-000000000001",
+                callId = "0194b8c0-0002-7000-8000-000000000003",
+                allow = false,
+            ),
+        )
+        assertTrue(resolveJson.contains("\"chatId\":\"0194b8c0-0000-7000-8000-000000000007\""))
+        assertTrue(resolveJson.contains("\"allow\":false"))
+    }
 }

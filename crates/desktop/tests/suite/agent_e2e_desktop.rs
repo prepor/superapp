@@ -320,3 +320,191 @@ fn desktop_agents_ask_about_panel_paste_pill_picker_inspector_and_live_sse_core_
         );
     });
 }
+
+#[gpui::test]
+fn desktop_system_sync_create_copy_redacted_and_two_step_join_e2e(cx: &mut TestAppContext) {
+    use superapp_core::SyncConnectionState;
+    use superapp_desktop::{RecordingOsHooks, SyncRuntimeMode};
+    use superapp_sync::{
+        InMemoryRelay, MemorySyncCredentialStore, SyncEngine, SyncEngineConfig, SyncEvent,
+    };
+
+    let relay = InMemoryRelay::new(None);
+
+    // Start Device A SyncEngine against a temp unified DB.
+    let dir_a = tempfile::tempdir().unwrap();
+    let db_a = superapp_storage::ensure_unified_db(dir_a.path()).unwrap();
+    superapp_agents::migrate_agents_schema_at_startup(&db_a, dir_a.path()).unwrap();
+    let (ev_tx_a, ev_rx_a) = smol::channel::unbounded::<SyncEvent>();
+    let mut cfg_a = SyncEngineConfig::new(db_a, "MacBook Pro", "macOS", "hw-fp-desktop-a");
+    cfg_a.enable_background_ws = false;
+    let eng_a = Arc::new(
+        SyncEngine::start(
+            cfg_a,
+            Arc::new(MemorySyncCredentialStore::new()),
+            Arc::new(relay.transport()),
+            Arc::new(move |ev| {
+                let _ = ev_tx_a.try_send(ev);
+            }),
+        )
+        .unwrap(),
+    );
+
+    let hooks_a = RecordingOsHooks::new();
+    let mut deps_a = ShellDeps::for_test(ShellState::demo(), MailRuntimeMode::Disabled)
+        .with_sync_mode(SyncRuntimeMode::Injected {
+            engine: Arc::clone(&eng_a),
+            event_rx: ev_rx_a,
+        });
+    deps_a.os_hooks = Arc::clone(&hooks_a) as Arc<dyn superapp_desktop::OsHooks>;
+
+    let (shell_a, vcx_a) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps_a));
+    vcx_a.simulate_resize(size(px(1440.0), px(900.0)));
+    vcx_a.simulate_frame();
+
+    // Open `system.sync`, fill relay URL + secret relay token -> Create Account!
+    shell_a.update(vcx_a, |s, cx| {
+        s.state_mut().open_sync_panel(true);
+        let pid = s.state().focused_panel_id().unwrap();
+        assert!(s.set_form_field_for_test(pid, "relay_url", "https://sync.example.com".into()));
+        assert!(s.set_form_field_for_test(pid, "relay_token", "super-secret-relay-tok".into()));
+        s.state_mut().run_panel_action(pid, "sync.create_account");
+        s.notify_state_changed_now(cx);
+    });
+
+    // Wait for SyncEngine to report configured + Synced.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx_a.run_until_parked();
+        vcx_a.simulate_frame();
+        let ok = shell_a.read_with(vcx_a, |s, _| {
+            s.state().store.sync.configured
+                && s.state().store.sync.state == SyncConnectionState::Synced
+        });
+        if ok {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for CreateAccount");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Verify ZERO plaintext secret leaked into ShellState, PanelView, or EffectLog!
+    shell_a.read_with(vcx_a, |s, _| {
+        let pid = s.state().focused_panel_id().unwrap();
+        let view_dbg = format!("{:?}", s.state().panel_view(pid));
+        assert!(!view_dbg.contains("super-secret-relay-tok"));
+        for rec in s.state().effects.records() {
+            assert!(!rec.effect.payload_text().contains("super-secret-relay-tok"));
+            assert!(!format!("{:?}", rec.effect).contains("super-secret-relay-tok"));
+        }
+    });
+
+    // Trigger `sync.copy_token` -> copies via `copy_sensitive_local_only` with zero token in EffectLog!
+    shell_a.update(vcx_a, |s, cx| {
+        let pid = s.state().focused_panel_id().unwrap();
+        s.state_mut().run_panel_action(pid, "sync.copy_token");
+        s.notify_state_changed_now(cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx_a.run_until_parked();
+        vcx_a.simulate_frame();
+        if !hooks_a.sensitive_copy_digests.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for sensitive token copy");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let exported_token = eng_a.export_pairing_token_blocking().unwrap();
+    let expected_digest =
+        superapp_storage::sync_meta::sha256_bytes(exported_token.as_bytes()).to_vec();
+    assert_eq!(
+        hooks_a.sensitive_copy_digests.lock().unwrap()[0],
+        expected_digest,
+        "Copy Pairing Token must invoke hardened sensitive clipboard with exact token digest"
+    );
+
+    // Mount Device B -> two-step Preview Join -> Confirm Join (Download Only)!
+    let dir_b = tempfile::tempdir().unwrap();
+    let db_b = superapp_storage::ensure_unified_db(dir_b.path()).unwrap();
+    superapp_agents::migrate_agents_schema_at_startup(&db_b, dir_b.path()).unwrap();
+    let (ev_tx_b, ev_rx_b) = smol::channel::unbounded::<SyncEvent>();
+    let mut cfg_b = SyncEngineConfig::new(db_b, "Mac Studio", "macOS", "hw-fp-desktop-b");
+    cfg_b.enable_background_ws = false;
+    let eng_b = Arc::new(
+        SyncEngine::start(
+            cfg_b,
+            Arc::new(MemorySyncCredentialStore::new()),
+            Arc::new(relay.transport()),
+            Arc::new(move |ev| {
+                let _ = ev_tx_b.try_send(ev);
+            }),
+        )
+        .unwrap(),
+    );
+    let deps_b = ShellDeps::for_test(ShellState::demo(), MailRuntimeMode::Disabled)
+        .with_sync_mode(SyncRuntimeMode::Injected {
+            engine: Arc::clone(&eng_b),
+            event_rx: ev_rx_b,
+        });
+    let (shell_b, vcx_b) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps_b));
+    vcx_b.simulate_resize(size(px(1440.0), px(900.0)));
+    vcx_b.simulate_frame();
+
+    shell_b.update(vcx_b, |s, cx| {
+        s.state_mut().open_sync_panel(true);
+        let pid = s.state().focused_panel_id().unwrap();
+        assert!(s.set_form_field_for_test(pid, "pairing_token", exported_token.to_string()));
+        s.state_mut().run_panel_action(pid, "sync.preview_join");
+        s.notify_state_changed_now(cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx_b.run_until_parked();
+        vcx_b.simulate_frame();
+        if shell_b.read_with(vcx_b, |s, _| s.state().store.sync.join_preview.is_some()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for JoinPreviewReady");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Confirm Download Only -> Device B transitions cleanly to configured + Synced!
+    shell_b.update(vcx_b, |s, cx| {
+        let pid = s.state().focused_panel_id().unwrap();
+        s.state_mut()
+            .run_panel_action(pid, "sync.confirm_join_download_only");
+        s.notify_state_changed_now(cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx_b.run_until_parked();
+        vcx_b.simulate_frame();
+        let ok = shell_b.read_with(vcx_b, |s, _| {
+            s.state().store.sync.configured
+                && s.state().store.sync.state == SyncConnectionState::Synced
+                && s.state().store.sync.join_preview.is_none()
+        });
+        if ok {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let dbg = shell_b.read_with(vcx_b, |s, _| {
+                format!("sync={:?}\neffects={:?}", s.state().store.sync, s.state().effects.records())
+            });
+            panic!("timed out waiting for ConfirmJoin:\n{dbg}");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Verify ZERO pairing token bytes leaked anywhere in Device B's EffectLog or PanelView!
+    shell_b.read_with(vcx_b, |s, _| {
+        let tok_str = exported_token.as_str();
+        for rec in s.state().effects.records() {
+            assert!(!rec.effect.payload_text().contains(tok_str));
+            assert!(!format!("{:?}", rec.effect).contains(tok_str));
+        }
+    });
+}

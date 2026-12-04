@@ -25,10 +25,16 @@ use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jlong, jstring};
 use superapp_agents::{
     AgentEngine, AgentEngineConfig, AgentEvent, CallbackAgentCredentialStore,
+    migrate_agents_schema_at_startup,
 };
 use superapp_core::{CustomPanelMountSpec, Effect, PanelId, PanelState, ShellState};
 use superapp_custom_panels::{CustomPanelConfig, CustomPanelEngine, CustomPanelEvent};
 use superapp_mail::{CallbackCredentialStore, MailEngine, MailEngineConfig, MailEvent};
+use superapp_sync::{
+    CallbackSyncCredentialStore, GetSecretResult, HttpWsTransport, SyncCommand, SyncEngine,
+    SyncEngineConfig, SyncEvent, SyncJoinMode, SyncSecretVault, hash_install_fingerprint,
+};
+use zeroize::Zeroizing;
 
 pub use command::{CoreCommand, LaunchDestination, OverlayTarget, RelocateDestination};
 pub use dispatch::apply_command;
@@ -76,7 +82,11 @@ pub struct BridgeRuntime {
     pub(crate) engine: Option<Arc<MailEngine>>,
     pub(crate) agent_engine: Option<Arc<AgentEngine>>,
     pub(crate) custom_panel_engine: Option<Arc<CustomPanelEngine>>,
-    pub(crate) last_open_agent_chats: Vec<i64>,
+    pub(crate) sync_engine: Option<Arc<SyncEngine>>,
+    pub(crate) sync_events: Arc<Mutex<Vec<SyncEvent>>>,
+    pub(crate) sync_secret_vault: Arc<SyncSecretVault>,
+    pub(crate) android_creds_bridge: Option<(Arc<jni::JavaVM>, Arc<GlobalRef>)>,
+    pub(crate) last_open_agent_chats: Vec<String>,
     pub(crate) last_custom_panel_mounts: Vec<CustomPanelMountSpec>,
     pub(crate) viewport_posture: String,
     pub(crate) wake_seq: Arc<AtomicU64>,
@@ -112,6 +122,10 @@ impl BridgeRuntime {
             engine: None,
             agent_engine: None,
             custom_panel_engine: None,
+            sync_engine: None,
+            sync_events: Arc::new(Mutex::new(Vec::new())),
+            sync_secret_vault: Arc::new(SyncSecretVault::new()),
+            android_creds_bridge: None,
             last_open_agent_chats: Vec::new(),
             last_custom_panel_mounts: Vec::new(),
             viewport_posture: "fold_inner".into(),
@@ -376,7 +390,8 @@ impl BridgeRuntime {
         let seq_before_drain = self.wake_seq.load(Ordering::Acquire);
         let drained_any_engine = self.engine.is_some()
             || self.agent_engine.is_some()
-            || self.custom_panel_engine.is_some();
+            || self.custom_panel_engine.is_some()
+            || self.sync_engine.is_some();
 
         if let Some(engine) = self.engine.clone() {
             for ev in engine.drain_events() {
@@ -484,7 +499,7 @@ impl BridgeRuntime {
                         changed = true;
                     }
                     AgentEvent::StreamDelta { chat_id, tail } => {
-                        if self.state.apply_agent_stream_delta(chat_id, tail) {
+                        if self.state.apply_agent_stream_delta(&chat_id, tail) {
                             changed = true;
                         }
                     }
@@ -496,21 +511,19 @@ impl BridgeRuntime {
                         input_json,
                     } => {
                         // Guard against stale queued actions from timed-out, stopped, or deleted runs.
-                        if !agent_engine.is_call_live(run_id, call_id) {
+                        if !agent_engine.is_call_live(&run_id, &call_id) {
                             continue;
                         }
-                        // Synchronously upsert newly created/updated drafts directly from the
-                        // returned record (immune to `EffectLog` cap) before replying to AgentEngine.
-                        if let Some(saved_draft) = self.state.execute_agent_core_action(
-                            chat_id,
+                        // §5.6 Off-UI-Thread Draft Upsert Law: `execute_agent_core_action` embeds
+                        // any mutated draft directly inside `Effect::AgentCoreActionResult.draft_to_persist`
+                        // so `AgentEngine` persists it off the Android main thread strictly BEFORE
+                        // resolving `core_waiters` (zero UI-thread SQLite stalls / ANRs!).
+                        let _ = self.state.execute_agent_core_action(
+                            &chat_id,
                             call_id,
                             &action_name,
                             &input_json,
-                        ) && let Ok(mail_db) =
-                            superapp_mail::MailDb::open(agent_engine.db_path())
-                        {
-                            let _ = mail_db.upsert_draft(&saved_draft);
-                        }
+                        );
                         changed = true;
                     }
                     AgentEvent::CustomPanelsChanged {
@@ -526,7 +539,7 @@ impl BridgeRuntime {
                             cp_engine.notify_db_changed(reload_slug, closed_slug);
                         }
                         if let Some(ref open_json) = open_panel_input_json {
-                            self.state.open_panel_from_agent(chat_id, open_json);
+                            self.state.open_panel_from_agent(&chat_id, open_json);
                         }
                         self.spawn_sql_explorer_refresh_async(agent_engine.db_path().to_path_buf());
                         changed = true;
@@ -542,7 +555,7 @@ impl BridgeRuntime {
                         }
                         self.state.register_transient_custom_panel(meta);
                         self.state
-                            .open_panel_from_agent(chat_id, &open_panel_input_json);
+                            .open_panel_from_agent(&chat_id, &open_panel_input_json);
                         changed = true;
                     }
                     AgentEvent::EffectOutcome {
@@ -629,6 +642,73 @@ impl BridgeRuntime {
                         changed = true;
                     }
                 }
+            }
+        }
+
+        // Drain queued `SyncEvent`s from `SyncEngine`!
+        let sync_evs: Vec<SyncEvent> = {
+            let mut q = self
+                .sync_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        if !sync_evs.is_empty() {
+            let mut need_sql_refresh = false;
+            for ev in sync_evs {
+                match ev {
+                    SyncEvent::Hydrated(hyd) => {
+                        self.state.apply_sync_hydration(*hyd);
+                        changed = true;
+                    }
+                    SyncEvent::RemoteApplied {
+                        touched_tables,
+                        touched_chat_ids,
+                    } => {
+                        if let Some(ref agent) = self.agent_engine {
+                            agent.notify_external_db_change(touched_tables, touched_chat_ids);
+                        }
+                        need_sql_refresh = true;
+                        changed = true;
+                    }
+                    SyncEvent::CatchupComplete { .. } => {
+                        if let Some(ref agent) = self.agent_engine {
+                            agent.notify_sync_catchup_complete();
+                        }
+                        changed = true;
+                    }
+                    SyncEvent::DeviceIdentityRotated { old_device_id, .. } => {
+                        if let Some(ref agent) = self.agent_engine {
+                            agent.notify_device_identity_rotated(old_device_id);
+                        }
+                        changed = true;
+                    }
+                    SyncEvent::JoinPreviewReady { preview, effect_id } => {
+                        if let Some(eid) = effect_id {
+                            self.state.effects.mark_applied(eid);
+                        }
+                        self.state.apply_sync_join_preview(preview);
+                        changed = true;
+                    }
+                    SyncEvent::EffectOutcome {
+                        effect_id,
+                        ok,
+                        detail,
+                    } => {
+                        self.state
+                            .apply_sync_effect_outcome(Some(effect_id), ok, detail);
+                        changed = true;
+                    }
+                }
+            }
+            if need_sql_refresh
+                && let Some(db_path) = self
+                    .agent_engine
+                    .as_ref()
+                    .map(|e| e.db_path().to_path_buf())
+                    .or_else(|| self.engine.as_ref().map(|e| e.db_path().to_path_buf()))
+            {
+                self.spawn_sql_explorer_refresh_async(db_path);
             }
         }
 
@@ -734,7 +814,12 @@ impl BridgeRuntime {
         let mail_engine = self.engine.clone();
         let agent_engine = self.agent_engine.clone();
         let custom_panel_engine = self.custom_panel_engine.clone();
-        if mail_engine.is_none() && agent_engine.is_none() && custom_panel_engine.is_none() {
+        let sync_engine = self.sync_engine.clone();
+        if mail_engine.is_none()
+            && agent_engine.is_none()
+            && custom_panel_engine.is_none()
+            && sync_engine.is_none()
+        {
             return;
         }
         let mut remaining_host = Vec::new();
@@ -766,6 +851,7 @@ impl BridgeRuntime {
                 | Effect::AgentStopRun { .. }
                 | Effect::AgentRetryRun { .. }
                 | Effect::AgentContinueRun { .. }
+                | Effect::AgentContinueHere { .. }
                 | Effect::AgentResolveApproval { .. }
                 | Effect::AgentSetChatModel { .. }
                 | Effect::AgentDeleteChats { .. }
@@ -787,6 +873,20 @@ impl BridgeRuntime {
                     if let Some(ref engine) = custom_panel_engine {
                         engine.dispatch_effect(Some(eid), eff);
                     }
+                }
+                Effect::SyncNow
+                | Effect::SyncCreateAccount { .. }
+                | Effect::SyncPreviewJoin { .. }
+                | Effect::SyncConfirmJoin { .. }
+                | Effect::SyncDisconnect
+                | Effect::SyncSaveDeviceName { .. }
+                | Effect::SyncCopyPairingToken
+                | Effect::SyncRotateKey { .. }
+                | Effect::SyncRetryQuarantined
+                | Effect::SyncShareLocalChat { .. }
+                | Effect::SyncImportRebaseBuffer
+                | Effect::SyncDiscardRebaseBuffer => {
+                    self.dispatch_sync_effect(eid, eff);
                 }
                 Effect::CopyToClipboard { label, text } => {
                     remaining_host.push(EffectDto {
@@ -868,6 +968,172 @@ impl BridgeRuntime {
         }
         self.host_effects.extend(remaining_host);
     }
+
+    fn dispatch_sync_effect(&mut self, eid: u64, eff: Effect) {
+        let Some(sync_engine) = self.sync_engine.clone() else {
+            self.state.apply_sync_effect_outcome(
+                Some(eid),
+                false,
+                "Device Sync engine is not running".into(),
+            );
+            return;
+        };
+        match eff {
+            Effect::SyncNow => {
+                sync_engine.send(SyncCommand::SyncNow { reply: None });
+            }
+            Effect::SyncCreateAccount {
+                relay_url,
+                relay_token_handle,
+                device_name,
+            } => {
+                let relay_access_token =
+                    relay_token_handle.and_then(|h| self.sync_secret_vault.take_handle(h));
+                sync_engine.send(SyncCommand::CreateAccount {
+                    relay_url,
+                    relay_access_token,
+                    device_name: (!device_name.trim().is_empty()).then_some(device_name),
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            Effect::SyncPreviewJoin { token_handle } => {
+                let Some(token) = self.sync_secret_vault.peek_handle(token_handle) else {
+                    self.state.apply_sync_effect_outcome(
+                        Some(eid),
+                        false,
+                        "Pairing token expired — paste it again to preview".into(),
+                    );
+                    return;
+                };
+                sync_engine.send(SyncCommand::PreviewJoin {
+                    pairing_token: token,
+                    preview_handle: token_handle,
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            Effect::SyncConfirmJoin {
+                token_handle,
+                upload_local_chats,
+                device_name,
+            } => {
+                let Some(token) = self.sync_secret_vault.take_handle(token_handle) else {
+                    self.state.apply_sync_effect_outcome(
+                        Some(eid),
+                        false,
+                        "Pairing token expired — paste and preview again".into(),
+                    );
+                    return;
+                };
+                let mode = if upload_local_chats {
+                    SyncJoinMode::UploadLocalChats
+                } else {
+                    SyncJoinMode::DownloadOnly
+                };
+                sync_engine.send(SyncCommand::ConfirmJoin {
+                    pairing_token: token,
+                    mode,
+                    device_name: (!device_name.trim().is_empty()).then_some(device_name),
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            Effect::SyncDisconnect => {
+                sync_engine.send(SyncCommand::Disconnect {
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            Effect::SyncSaveDeviceName { name } => {
+                sync_engine.send(SyncCommand::SaveDeviceName {
+                    name,
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            Effect::SyncCopyPairingToken => {
+                // Export token and copy directly to Android's `EXTRA_IS_SENSITIVE` clipboard via
+                // JNI on a background thread so plaintext NEVER enters `EffectDto` or `AppSnapshot`!
+                let bridge_opt = self.android_creds_bridge.clone();
+                let ev_q = Arc::clone(&self.sync_events);
+                let wake = Arc::clone(&self.wake_seq);
+                std::thread::spawn(move || {
+                    let outcome = match sync_engine.export_pairing_token_blocking() {
+                        Ok(token) => {
+                            let res = match bridge_opt {
+                                Some((jvm, bridge)) => {
+                                    call_android_copy_sensitive(&jvm, &bridge, &token, 60_000)
+                                }
+                                None => Err("Android clipboard bridge unavailable".into()),
+                            };
+                            drop(token); // Immediately zeroize!
+                            match res {
+                                Ok(()) => (
+                                    true,
+                                    "Pairing token copied (sensitive · auto-clears in 60s)".into(),
+                                ),
+                                Err(e) => (false, e),
+                            }
+                        }
+                        Err(e) => (false, e),
+                    };
+                    ev_q.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(SyncEvent::EffectOutcome {
+                            effect_id: eid,
+                            ok: outcome.0,
+                            detail: outcome.1,
+                        });
+                    wake.fetch_add(1, Ordering::Release);
+                });
+            }
+            Effect::SyncRotateKey {
+                retire_old_account,
+                rebase_clocks,
+            } => {
+                if rebase_clocks {
+                    sync_engine.send(SyncCommand::RotateAndRebaseClocks {
+                        retire_old_account,
+                        effect_id: Some(eid),
+                        reply: None,
+                    });
+                } else {
+                    sync_engine.send(SyncCommand::RotateSyncKey {
+                        retire_old_account,
+                        effect_id: Some(eid),
+                        reply: None,
+                    });
+                }
+            }
+            Effect::SyncRetryQuarantined => {
+                sync_engine.send(SyncCommand::RetryQuarantined {
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            Effect::SyncShareLocalChat { chat_id } => {
+                sync_engine.send(SyncCommand::ShareLocalChat {
+                    chat_id,
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            Effect::SyncImportRebaseBuffer => {
+                sync_engine.send(SyncCommand::ImportRebaseBuffer {
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            Effect::SyncDiscardRebaseBuffer => {
+                sync_engine.send(SyncCommand::DiscardRebaseBuffer {
+                    effect_id: Some(eid),
+                    reply: None,
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 static RUNTIME: OnceLock<Mutex<BridgeRuntime>> = OnceLock::new();
@@ -899,12 +1165,18 @@ pub(crate) fn lock_runtime_with(
             let prev_agent = guard.agent_engine.clone();
             let prev_custom = guard.custom_panel_engine.clone();
             let prev_posture = guard.viewport_posture.clone();
+            let prev_sync = guard.sync_engine.clone();
+            let prev_sync_events = Arc::clone(&guard.sync_events);
+            let prev_bridge = guard.android_creds_bridge.clone();
             let prev_wake = Arc::clone(&guard.wake_seq);
             let mut fresh = BridgeRuntime::fresh_with_wake(next_rev, prev_wake);
             fresh.engine = prev_engine;
             fresh.agent_engine = prev_agent;
             fresh.custom_panel_engine = prev_custom;
             fresh.viewport_posture = prev_posture;
+            fresh.sync_engine = prev_sync;
+            fresh.sync_events = prev_sync_events;
+            fresh.android_creds_bridge = prev_bridge;
             *guard = fresh;
             mutex.clear_poison();
             (
@@ -921,7 +1193,11 @@ pub(crate) fn serialize_and_clear_pending(
 ) -> Result<String, String> {
     rt.sync_open_agent_chats();
     rt.sync_open_custom_panels();
-    if rt.engine.is_some() || rt.agent_engine.is_some() || rt.custom_panel_engine.is_some() {
+    if rt.engine.is_some()
+        || rt.agent_engine.is_some()
+        || rt.custom_panel_engine.is_some()
+        || rt.sync_engine.is_some()
+    {
         rt.forward_mail_effects();
     }
     let now_ms = rt.current_now_ms();
@@ -1002,6 +1278,9 @@ pub fn dispatch_on_runtime(
                 }
             } else if !prev {
                 rt.state.schedule_auto_read_dwell(now_ms);
+                if let Some(ref sync) = rt.sync_engine {
+                    sync.kick();
+                }
                 if rt.drain_mail_into_state_at(now_ms, true) {
                     changed = true;
                 }
@@ -1067,7 +1346,46 @@ pub fn dispatch_on_runtime(
             let prev_focused = rt.state.focused_panel_id();
             let now_ms = rt.current_now_ms();
             rt.state.note_user_interaction(now_ms);
-            apply_command(&mut rt.state, cmd);
+            // Intercept sensitive `system.sync` form fields (`pairing_token`, `relay_token`)
+            // into process-local `Zeroizing` `SyncSecretVault` so plaintext secrets NEVER enter
+            // `ShellState`, `PanelState`, or Android `AppSnapshot` JSON!
+            let handled_secret_field = match &cmd {
+                CoreCommand::SetFormField {
+                    panel_id,
+                    field_id,
+                    value,
+                } if matches!(
+                    rt.state.panels.get(&PanelId(*panel_id)).map(|p| &p.state),
+                    Some(PanelState::SystemSync { .. })
+                ) && matches!(field_id.as_str(), "relay_token" | "pairing_token") =>
+                {
+                    let (handle, char_len) =
+                        rt.sync_secret_vault
+                            .set_field_secret(*panel_id, field_id, value.clone());
+                    rt.state
+                        .set_sync_secret_handle(PanelId(*panel_id), field_id, handle, char_len);
+                    true
+                }
+                CoreCommand::RunPanelAction {
+                    panel_id,
+                    action_id,
+                } if matches!(
+                    action_id.as_str(),
+                    "sync.cancel_join_preview" | "sync.confirm_disconnect"
+                ) =>
+                {
+                    rt.sync_secret_vault.clear_panel(*panel_id);
+                    false
+                }
+                CoreCommand::ClosePanel { panel_id } => {
+                    rt.sync_secret_vault.clear_panel(*panel_id);
+                    false
+                }
+                _ => false,
+            };
+            if !handled_secret_field {
+                apply_command(&mut rt.state, cmd);
+            }
             if invalidates_live_preview {
                 rt.inspect_preview_gen = rt.inspect_preview_gen.wrapping_add(1);
             }
@@ -1202,16 +1520,22 @@ fn build_android_cred_store(
             let jval = env
                 .new_string(value)
                 .map_err(|e| format!("JNI new_string failed: {e}"))?;
-            env.call_method(
-                br_s.as_obj(),
-                "setSecret",
-                "(Ljava/lang/String;Ljava/lang/String;)V",
-                &[JValue::Object(&jkey), JValue::Object(&jval)],
-            )
-            .map_err(|e| {
-                let _ = env.exception_clear();
-                format!("Android Keystore setSecret failed: {e}")
-            })?;
+            let ok = env
+                .call_method(
+                    br_s.as_obj(),
+                    "setSecret",
+                    "(Ljava/lang/String;Ljava/lang/String;)Z",
+                    &[JValue::Object(&jkey), JValue::Object(&jval)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("Android Keystore setSecret failed: {e}")
+                })?
+                .z()
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err("Android Keystore setSecret commit() returned false".into());
+            }
             Ok(())
         },
         move |key: &str| {
@@ -1221,16 +1545,22 @@ fn build_android_cred_store(
             let jkey = env
                 .new_string(key)
                 .map_err(|e| format!("JNI new_string failed: {e}"))?;
-            env.call_method(
-                br_d.as_obj(),
-                "deleteSecret",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&jkey)],
-            )
-            .map_err(|e| {
-                let _ = env.exception_clear();
-                format!("Android Keystore deleteSecret failed: {e}")
-            })?;
+            let ok = env
+                .call_method(
+                    br_d.as_obj(),
+                    "deleteSecret",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&jkey)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("Android Keystore deleteSecret failed: {e}")
+                })?
+                .z()
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err("Android Keystore deleteSecret commit() returned false".into());
+            }
             Ok(())
         },
     ))
@@ -1285,16 +1615,22 @@ fn build_android_agent_cred_store(
             let jval = env
                 .new_string(value.trim())
                 .map_err(|e| format!("JNI new_string failed: {e}"))?;
-            env.call_method(
-                br_s.as_obj(),
-                "setSecret",
-                "(Ljava/lang/String;Ljava/lang/String;)V",
-                &[JValue::Object(&jkey), JValue::Object(&jval)],
-            )
-            .map_err(|e| {
-                let _ = env.exception_clear();
-                format!("Android Keystore setSecret failed: {e}")
-            })?;
+            let ok = env
+                .call_method(
+                    br_s.as_obj(),
+                    "setSecret",
+                    "(Ljava/lang/String;Ljava/lang/String;)Z",
+                    &[JValue::Object(&jkey), JValue::Object(&jval)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("Android Keystore setSecret failed: {e}")
+                })?
+                .z()
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err("Android Keystore setSecret commit() returned false".into());
+            }
             Ok(())
         },
         move || {
@@ -1304,19 +1640,191 @@ fn build_android_agent_cred_store(
             let jkey = env
                 .new_string(AGENT_KEY_NAME)
                 .map_err(|e| format!("JNI new_string failed: {e}"))?;
-            env.call_method(
-                br_d.as_obj(),
-                "deleteSecret",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&jkey)],
-            )
-            .map_err(|e| {
-                let _ = env.exception_clear();
-                format!("Android Keystore deleteSecret failed: {e}")
-            })?;
+            let ok = env
+                .call_method(
+                    br_d.as_obj(),
+                    "deleteSecret",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&jkey)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("Android Keystore deleteSecret failed: {e}")
+                })?
+                .z()
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err("Android Keystore deleteSecret commit() returned false".into());
+            }
             Ok(())
         },
     ))
+}
+
+fn build_android_sync_cred_store(
+    jvm: Arc<jni::JavaVM>,
+    bridge: Arc<GlobalRef>,
+) -> Arc<dyn superapp_sync::SyncCredentialStore> {
+    let jvm_g = Arc::clone(&jvm);
+    let br_g = Arc::clone(&bridge);
+    let jvm_s = Arc::clone(&jvm);
+    let br_s = Arc::clone(&bridge);
+    let jvm_d = Arc::clone(&jvm);
+    let br_d = Arc::clone(&bridge);
+
+    Arc::new(CallbackSyncCredentialStore::new(
+        move |key: &str| {
+            let mut env = match jvm_g.attach_current_thread() {
+                Ok(e) => e,
+                Err(e) => return GetSecretResult::Error(format!("JNI attach failed: {e}")),
+            };
+            let jkey = match env.new_string(key) {
+                Ok(s) => s,
+                Err(e) => return GetSecretResult::Error(format!("JNI new_string failed: {e}")),
+            };
+            let res = match env.call_method(
+                br_g.as_obj(),
+                "getSecretWithStatus",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&jkey)],
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = env.exception_clear();
+                    return GetSecretResult::Error(format!(
+                        "Android Keystore getSecretWithStatus failed: {e}"
+                    ));
+                }
+            };
+            let Ok(obj) = res.l() else {
+                return GetSecretResult::Error("getSecretWithStatus returned non-object".into());
+            };
+            if obj.is_null() {
+                return GetSecretResult::NotFound;
+            }
+            let jstr = JString::from(obj);
+            let status: String = match env.get_string(&jstr) {
+                Ok(s) => s.into(),
+                Err(e) => return GetSecretResult::Error(format!("JNI get_string failed: {e}")),
+            };
+            if status == "NOT_FOUND" {
+                GetSecretResult::NotFound
+            } else if let Some(val) = status.strip_prefix("FOUND:") {
+                GetSecretResult::Found(Zeroizing::new(val.to_string()))
+            } else if let Some(reason) = status.strip_prefix("KEY_INVALIDATED:") {
+                GetSecretResult::KeyInvalidated(reason.to_string())
+            } else if let Some(err) = status.strip_prefix("ERROR:") {
+                GetSecretResult::Error(err.to_string())
+            } else {
+                GetSecretResult::Error(format!("unexpected keystore status: {status}"))
+            }
+        },
+        move |key: &str, value: &str| {
+            let mut env = jvm_s
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach failed: {e}"))?;
+            let jkey = env
+                .new_string(key)
+                .map_err(|e| format!("JNI new_string failed: {e}"))?;
+            let jval = env
+                .new_string(value)
+                .map_err(|e| format!("JNI new_string failed: {e}"))?;
+            let ok = env
+                .call_method(
+                    br_s.as_obj(),
+                    "setSecret",
+                    "(Ljava/lang/String;Ljava/lang/String;)Z",
+                    &[JValue::Object(&jkey), JValue::Object(&jval)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("Android Keystore setSecret failed: {e}")
+                })?
+                .z()
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err("Android Keystore setSecret commit() returned false".into());
+            }
+            Ok(())
+        },
+        move |key: &str| {
+            let mut env = jvm_d
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach failed: {e}"))?;
+            let jkey = env
+                .new_string(key)
+                .map_err(|e| format!("JNI new_string failed: {e}"))?;
+            let ok = env
+                .call_method(
+                    br_d.as_obj(),
+                    "deleteSecret",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&jkey)],
+                )
+                .map_err(|e| {
+                    let _ = env.exception_clear();
+                    format!("Android Keystore deleteSecret failed: {e}")
+                })?
+                .z()
+                .map_err(|e| e.to_string())?;
+            if !ok {
+                return Err("Android Keystore deleteSecret commit() returned false".into());
+            }
+            Ok(())
+        },
+    ))
+}
+
+fn call_android_string_getter(
+    jvm: &jni::JavaVM,
+    bridge: &GlobalRef,
+    method: &str,
+) -> Option<String> {
+    let mut env = jvm.attach_current_thread().ok()?;
+    let res = env
+        .call_method(bridge.as_obj(), method, "()Ljava/lang/String;", &[])
+        .map_err(|_| {
+            let _ = env.exception_clear();
+        })
+        .ok()?;
+    let obj = res.l().ok()?;
+    if obj.is_null() {
+        return None;
+    }
+    let jstr = JString::from(obj);
+    let s: String = env.get_string(&jstr).ok()?.into();
+    (!s.trim().is_empty()).then_some(s)
+}
+
+fn call_android_copy_sensitive(
+    jvm: &jni::JavaVM,
+    bridge: &GlobalRef,
+    text: &str,
+    clear_after_ms: i64,
+) -> Result<(), String> {
+    let mut env = jvm
+        .attach_current_thread()
+        .map_err(|e| format!("JNI attach failed: {e}"))?;
+    let jtext = env
+        .new_string(text)
+        .map_err(|e| format!("JNI new_string failed: {e}"))?;
+    let ok = env
+        .call_method(
+            bridge.as_obj(),
+            "copySensitiveText",
+            "(Ljava/lang/String;J)Z",
+            &[JValue::Object(&jtext), JValue::Long(clear_after_ms)],
+        )
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            format!("Android copySensitiveText failed: {e}")
+        })?
+        .z()
+        .map_err(|e| e.to_string())?;
+    if !ok {
+        return Err("Android clipboard copySensitiveText failed".into());
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -1387,15 +1895,26 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let (need_mail, need_agent, need_custom, wake_seq) = {
-            let (rt, _) = lock_runtime_with(runtime());
+        let (need_mail, need_sync, need_agent, need_custom, wake_seq, sync_events_q) = {
+            let (mut rt, _) = lock_runtime_with(runtime());
+            rt.android_creds_bridge = Some((Arc::clone(&jvm), Arc::clone(&bridge_ref)));
             (
                 rt.engine.is_none(),
+                rt.sync_engine.is_none(),
                 rt.agent_engine.is_none(),
                 rt.custom_panel_engine.is_none(),
                 Arc::clone(&rt.wake_seq),
+                Arc::clone(&rt.sync_events),
             )
         };
+
+        // 1) Synchronous startup barrier: ensure unified superapp.db & lossless v2 -> v3 migration
+        //    STRICTLY BEFORE starting SyncEngine or AgentEngine!
+        let db_path = superapp_storage::ensure_unified_db(&data_path)
+            .map_err(|e| format!("ensure_unified_db failed: {e}"))?;
+        migrate_agents_schema_at_startup(&db_path, &data_path)
+            .map_err(|e| format!("agents v3 migration failed: {e}"))?;
+
         if need_mail {
             let ws = Arc::clone(&wake_seq);
             let eng = Arc::new(MailEngine::start(
@@ -1405,27 +1924,84 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                     ws.fetch_add(1, Ordering::Release);
                 },
             )?);
-            // Install MailEngine immediately so an AgentEngine error never discards Mail!
+            // Install MailEngine immediately so an AgentEngine/SyncEngine error never discards Mail!
             let (mut rt, _) = lock_runtime_with(runtime());
             if rt.engine.is_none() {
                 rt.engine = Some(eng);
             }
         }
+
+        // 2) Start SyncEngine BEFORE AgentEngine so `startup_catchup_required` arms the
+        //    deferred startup sweep barrier before AgentEngine inspects interrupted runs!
+        let mut sync_init_err: Option<String> = None;
+        // Fail-closed startup catch-up barrier: read directly from `superapp.db` BEFORE
+        // `SyncEngine::start` so a Keystore/startup error on a configured/cloned DB NEVER lets
+        // `AgentEngine` sweep a source device's live runs!
+        let mut defer_startup_sweep =
+            superapp_storage::sync_meta::db_has_configured_sync_account(&db_path);
+        let mut active_sync_engine: Option<Arc<SyncEngine>> = None;
+        if need_sync {
+            let raw_hw = call_android_string_getter(&jvm, &bridge_ref, "getInstallFingerprint")
+                .unwrap_or_default();
+            let install_fp = hash_install_fingerprint(&raw_hw);
+            let dev_name = call_android_string_getter(&jvm, &bridge_ref, "getDeviceDisplayName")
+                .unwrap_or_else(|| "Android".into());
+            let sync_creds = build_android_sync_cred_store(Arc::clone(&jvm), Arc::clone(&bridge_ref));
+            let sync_cfg = SyncEngineConfig::new(db_path.clone(), dev_name, "Android", install_fp);
+            let transport = Arc::new(HttpWsTransport::new());
+            let ev_q = Arc::clone(&sync_events_q);
+            let ws = Arc::clone(&wake_seq);
+            match SyncEngine::start(
+                sync_cfg,
+                sync_creds,
+                transport,
+                Arc::new(move |ev| {
+                    ev_q.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+                    ws.fetch_add(1, Ordering::Release);
+                }),
+            ) {
+                Ok(seng) => {
+                    defer_startup_sweep = seng.startup_catchup_required;
+                    let seng = Arc::new(seng);
+                    let (mut rt, _) = lock_runtime_with(runtime());
+                    if rt.sync_engine.is_none() {
+                        rt.sync_engine = Some(Arc::clone(&seng));
+                    }
+                    active_sync_engine = rt.sync_engine.clone();
+                }
+                Err(err) => {
+                    sync_init_err = Some(format!("Device Sync failed to start: {err}"));
+                }
+            }
+        } else {
+            let (rt, _) = lock_runtime_with(runtime());
+            active_sync_engine = rt.sync_engine.clone();
+            if let Some(ref seng) = active_sync_engine {
+                defer_startup_sweep = seng.startup_catchup_required;
+            }
+        }
+
+        // 3) Start AgentEngine AFTER SyncEngine and wire local DB mutations -> `sync_engine.kick()`.
         let mut agent_init_err: Option<String> = None;
         if need_agent {
             let ws = Arc::clone(&wake_seq);
             let agent_creds = build_android_agent_cred_store(jvm, bridge_ref, data_path.clone());
-            let agent_cfg = AgentEngineConfig::android(data_path.clone(), cache_path);
+            let mut agent_cfg = AgentEngineConfig::android(data_path.clone(), cache_path);
+            agent_cfg.defer_startup_sweep = defer_startup_sweep;
             match AgentEngine::start(agent_cfg, agent_creds, Some(creds), move || {
                 ws.fetch_add(1, Ordering::Release);
             }) {
                 Ok(aeng) => {
+                    if let Some(ref seng) = active_sync_engine {
+                        let s = Arc::clone(seng);
+                        aeng.set_on_db_mutated(Arc::new(move || s.kick()));
+                    }
                     let aeng = Arc::new(aeng);
-                    let db_path = aeng.db_path().to_path_buf();
+                    let adb_path = aeng.db_path().to_path_buf();
                     let (mut rt, _) = lock_runtime_with(runtime());
                     if rt.agent_engine.is_none() {
                         rt.agent_engine = Some(aeng);
-                        rt.spawn_sql_explorer_refresh_async(db_path);
+                        rt.spawn_sql_explorer_refresh_async(adb_path);
                     }
                 }
                 Err(err) => {
@@ -1450,6 +2026,9 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
         };
 
         let (mut rt, recovery_err) = lock_runtime_with(runtime());
+        if let Some(err) = sync_init_err {
+            rt.state.apply_sync_effect_outcome(None, false, err);
+        }
         if let Some(err) = agent_init_err {
             rt.state.apply_agent_effect_outcome(None, false, err);
         }

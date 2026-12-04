@@ -1,15 +1,18 @@
-//! System introspection panels: Isolated Effects log, Effect detail inspector,
-//! and Navigation History timeline panel.
+//! System introspection & control panels: Isolated Effects log, Effect detail inspector,
+//! Navigation History timeline, and E2EE Device Sync (`system.sync`).
 
 use crate::effects::{Effect, EffectLog, EffectStatus};
 use crate::history::{NavEventKind, NavHistory};
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::panel::{PanelAction, PanelKey, PanelView, PanelWidth, SqlQuery};
-use crate::ui::{Brick, InlineStat, MetaEntry, NavTarget, TextKind, TextRunBlock, Tone, UiDocument};
+use crate::sync_model::SyncConnectionState;
+use crate::ui::{
+    Brick, FormField, InlineStat, MetaEntry, NavTarget, TextKind, TextRunBlock, Tone, UiDocument,
+};
 
-use super::{ActionEffect, ActionOutcome, PanelInstance, PanelState, empty_panel_view};
+use super::{ActionEffect, ActionOutcome, DemoStore, PanelInstance, PanelState, empty_panel_view};
 
-pub(super) fn from_key(key: &PanelKey) -> (PanelWidth, PanelState) {
+pub(super) fn from_key(key: &PanelKey, store: &DemoStore) -> (PanelWidth, PanelState) {
     match key.kind.as_str() {
         "system.effects" => (
             PanelWidth::new(5),
@@ -27,6 +30,24 @@ pub(super) fn from_key(key: &PanelKey) -> (PanelWidth, PanelState) {
                     "history",
                     "Filter (@current @past @future @kind: @locus:)",
                 ),
+            },
+        ),
+        "system.sync" => (
+            PanelWidth::new(5),
+            PanelState::SystemSync {
+                device_name_input: store.sync.device_name.clone(),
+                relay_url_input: if store.sync.relay_host.is_empty() {
+                    String::new()
+                } else {
+                    format!("https://{}", store.sync.relay_host)
+                },
+                relay_token_handle: None,
+                relay_token_len: 0,
+                pairing_token_handle: None,
+                pairing_token_len: 0,
+                submitted: false,
+                confirm_rotate: false,
+                confirm_disconnect: false,
             },
         ),
         _ => (
@@ -177,12 +198,13 @@ pub(super) fn effects_list_source(effects: &EffectLog) -> (Vec<ListRow>, Vec<Fil
 }
 
 pub(super) fn execute_action(
-    panel: &PanelInstance,
+    panel: &mut PanelInstance,
     action_id: &str,
+    store: &mut DemoStore,
     effects: &EffectLog,
     history: &NavHistory,
 ) -> ActionOutcome {
-    match &panel.state {
+    match &mut panel.state {
         PanelState::EffectsLog { .. } => match action_id {
             "effects.retry_failed" => ActionOutcome {
                 effect_action: ActionEffect::RetryAllFailedEffects,
@@ -246,12 +268,142 @@ pub(super) fn execute_action(
                 _ => ActionOutcome::none(),
             }
         }
+        PanelState::SystemSync {
+            device_name_input,
+            relay_url_input,
+            relay_token_handle,
+            relay_token_len,
+            pairing_token_handle,
+            pairing_token_len,
+            submitted,
+            confirm_rotate,
+            confirm_disconnect,
+        } => match action_id {
+            "sync.now" => ActionOutcome::none().with_effect(Effect::SyncNow),
+            "sync.copy_token" => ActionOutcome::none().with_effect(Effect::SyncCopyPairingToken),
+            "sync.retry_quarantined" => {
+                ActionOutcome::none().with_effect(Effect::SyncRetryQuarantined)
+            }
+            "sync.import_rebase_buffer" => {
+                *submitted = true;
+                ActionOutcome::none().with_effect(Effect::SyncImportRebaseBuffer)
+            }
+            "sync.discard_rebase_buffer" => {
+                *submitted = true;
+                ActionOutcome::none().with_effect(Effect::SyncDiscardRebaseBuffer)
+            }
+            "sync.save_name" => {
+                let name = device_name_input.trim().to_string();
+                if name.is_empty() {
+                    return ActionOutcome::none();
+                }
+                *submitted = true;
+                ActionOutcome::none().with_effect(Effect::SyncSaveDeviceName { name })
+            }
+            "sync.create_account" => {
+                let url = relay_url_input.trim().to_string();
+                if url.is_empty() {
+                    return ActionOutcome::none();
+                }
+                let tok_handle = relay_token_handle.take();
+                *relay_token_len = 0;
+                *pairing_token_handle = None;
+                *pairing_token_len = 0;
+                *submitted = true;
+                *confirm_rotate = false;
+                *confirm_disconnect = false;
+                let dev_name = if device_name_input.trim().is_empty() {
+                    store.sync.device_name.clone()
+                } else {
+                    device_name_input.trim().to_string()
+                };
+                ActionOutcome::none().with_effect(Effect::SyncCreateAccount {
+                    relay_url: url,
+                    relay_token_handle: tok_handle,
+                    device_name: dev_name,
+                })
+            }
+            "sync.preview_join" => {
+                let Some(tok_handle) = pairing_token_handle.take() else {
+                    return ActionOutcome::none();
+                };
+                *pairing_token_len = 0;
+                *submitted = true;
+                *confirm_rotate = false;
+                *confirm_disconnect = false;
+                ActionOutcome::none().with_effect(Effect::SyncPreviewJoin {
+                    token_handle: tok_handle,
+                })
+            }
+            "sync.confirm_join_upload" | "sync.confirm_join_download_only" => {
+                let Some(preview) = store.sync.join_preview.take() else {
+                    return ActionOutcome::none();
+                };
+                let upload_local_chats = action_id == "sync.confirm_join_upload";
+                *submitted = true;
+                let dev_name = if device_name_input.trim().is_empty() {
+                    store.sync.device_name.clone()
+                } else {
+                    device_name_input.trim().to_string()
+                };
+                ActionOutcome::none().with_effect(Effect::SyncConfirmJoin {
+                    token_handle: preview.preview_token_handle,
+                    upload_local_chats,
+                    device_name: dev_name,
+                })
+            }
+            "sync.cancel_join_preview" => {
+                store.sync.join_preview = None;
+                *submitted = false;
+                ActionOutcome::none()
+            }
+            "sync.rotate_key" => {
+                *confirm_rotate = true;
+                *confirm_disconnect = false;
+                ActionOutcome::none()
+            }
+            "sync.confirm_rotate_key" => {
+                *confirm_rotate = false;
+                *submitted = true;
+                ActionOutcome::none().with_effect(Effect::SyncRotateKey {
+                    retire_old_account: true,
+                    rebase_clocks: false,
+                })
+            }
+            "sync.confirm_rotate_rebase" => {
+                *confirm_rotate = false;
+                *submitted = true;
+                ActionOutcome::none().with_effect(Effect::SyncRotateKey {
+                    retire_old_account: true,
+                    rebase_clocks: true,
+                })
+            }
+            "sync.disconnect" => {
+                *confirm_disconnect = true;
+                *confirm_rotate = false;
+                ActionOutcome::none()
+            }
+            "sync.confirm_disconnect" => {
+                *confirm_disconnect = false;
+                *confirm_rotate = false;
+                *submitted = true;
+                store.sync.join_preview = None;
+                ActionOutcome::none().with_effect(Effect::SyncDisconnect)
+            }
+            "sync.cancel_confirm" => {
+                *confirm_rotate = false;
+                *confirm_disconnect = false;
+                ActionOutcome::none()
+            }
+            _ => ActionOutcome::none(),
+        },
         _ => ActionOutcome::none(),
     }
 }
 
 pub(super) fn render_view(
     panel: &PanelInstance,
+    store: &DemoStore,
     effects: &EffectLog,
     history: &NavHistory,
 ) -> PanelView {
@@ -467,6 +619,477 @@ pub(super) fn render_view(
                 custom_panel_generation: 0,
             }
         }
+        PanelState::SystemSync {
+            device_name_input,
+            relay_url_input,
+            relay_token_len,
+            pairing_token_handle,
+            pairing_token_len,
+            submitted,
+            confirm_rotate,
+            confirm_disconnect,
+            ..
+        } => render_sync_view(
+            panel,
+            store,
+            device_name_input,
+            relay_url_input,
+            *relay_token_len,
+            pairing_token_handle.is_some(),
+            *pairing_token_len,
+            *submitted,
+            *confirm_rotate,
+            *confirm_disconnect,
+        ),
         _ => empty_panel_view(panel, "System panel"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sync_view(
+    panel: &PanelInstance,
+    store: &DemoStore,
+    device_name_input: &str,
+    relay_url_input: &str,
+    relay_token_len: usize,
+    has_pairing_token: bool,
+    pairing_token_len: usize,
+    submitted: bool,
+    confirm_rotate: bool,
+    confirm_disconnect: bool,
+) -> PanelView {
+    let sync = &store.sync;
+    let state_tone = if sync.state.is_alert() {
+        Tone::Alert
+    } else if sync.state == SyncConnectionState::Syncing {
+        Tone::Signal
+    } else {
+        Tone::Neutral
+    };
+
+    let mut stats = vec![InlineStat {
+        label: "status".into(),
+        value: sync.state.label(),
+        tone: state_tone,
+    }];
+    if sync.configured {
+        let visible_devices = sync.devices.iter().filter(|d| !d.hidden).count().max(1);
+        stats.push(InlineStat {
+            label: "devices".into(),
+            value: visible_devices.to_string(),
+            tone: Tone::Neutral,
+        });
+        if sync.pending_outbox_count > 0 {
+            stats.push(InlineStat {
+                label: "pending".into(),
+                value: sync.pending_outbox_count.to_string(),
+                tone: Tone::Strong,
+            });
+        }
+        if sync.quarantined_count > 0 {
+            stats.push(InlineStat {
+                label: "quarantined".into(),
+                value: sync.quarantined_count.to_string(),
+                tone: Tone::Alert,
+            });
+        }
+    }
+
+    let mut bricks = vec![Brick::Header {
+        eyebrow: Some("SYSTEM".into()),
+        title: "device sync".into(),
+        stats,
+    }];
+    let mut actions = Vec::new();
+
+    // Step-2 Join Preview (shown BEFORE any local data is uploaded — works both from initial
+    // setup and during inline re-pair after key rotation / account retirement!).
+    if let Some(ref preview) = sync.join_preview {
+        bricks.push(Brick::Text(vec![TextRunBlock {
+            kind: TextKind::Callout(if preview.clock_rebase {
+                Tone::Strong
+            } else {
+                Tone::Neutral
+            }),
+            content: if preview.clock_rebase {
+                "Verified clock-rebase pairing token. Confirm below to adopt the authoritative rebased baseline."
+                    .into()
+            } else {
+                "Verified pairing token. Review the target account below before choosing whether to upload local chats."
+                    .into()
+            },
+        }]));
+        bricks.push(Brick::Meta(vec![
+            MetaEntry {
+                key: "ACCOUNT FINGERPRINT".into(),
+                value: preview.account_fingerprint.clone(),
+                link: None,
+            },
+            MetaEntry {
+                key: "RELAY HOST".into(),
+                value: preview.relay_host.clone(),
+                link: None,
+            },
+            MetaEntry {
+                key: "LOCAL CHATS".into(),
+                value: preview.local_chat_count.to_string(),
+                link: None,
+            },
+            MetaEntry {
+                key: "PAIRED DEVICES".into(),
+                value: if preview.paired_devices.is_empty() {
+                    "None reported yet".into()
+                } else {
+                    preview
+                        .paired_devices
+                        .iter()
+                        .map(|d| format!("{} ({})", d.name, d.platform))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                },
+                link: None,
+            },
+        ]));
+        bricks.push(Brick::Form(vec![FormField::TextLine {
+            id: "device_name".into(),
+            label: "DEVICE NAME".into(),
+            value: device_name_input.to_string(),
+            placeholder: "This device's display name".into(),
+            secret: false,
+            read_only: submitted,
+            suggestions: Vec::new(),
+        }]));
+        actions.push(
+            PanelAction::new(
+                "sync.confirm_join_upload",
+                format!("Join & Upload {} Chat(s)", preview.local_chat_count),
+            )
+            .shortcut("⏎")
+            .tone(Tone::Strong)
+            .enabled(!submitted),
+        );
+        actions.push(
+            PanelAction::new("sync.confirm_join_download_only", "Join & Download Only")
+                .enabled(!submitted),
+        );
+        actions.push(PanelAction::new("sync.cancel_join_preview", "Cancel"));
+    } else if !sync.configured {
+        bricks.push(Brick::Meta(vec![
+            MetaEntry {
+                key: "ENCRYPTION".into(),
+                value: "End-to-End Encrypted (XChaCha20-Poly1305 · Zero-Knowledge Relay)".into(),
+                link: None,
+            },
+            MetaEntry {
+                key: "THIS DEVICE".into(),
+                value: if sync.device_short_id.is_empty() {
+                    "Initializing local identity…".into()
+                } else {
+                    format!("{} ({})", sync.device_name, sync.device_short_id)
+                },
+                link: None,
+            },
+            MetaEntry {
+                key: "SCOPE".into(),
+                value: "Syncs Agents chats, runs, turns, tool history, and preferences. Mail caches & layout stay local.".into(),
+                link: None,
+            },
+        ]));
+        if let Some(ref detail) = sync.status_detail {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(if sync.state.is_alert() {
+                    Tone::Alert
+                } else {
+                    Tone::Neutral
+                }),
+                content: detail.clone(),
+            }]));
+        }
+        bricks.push(Brick::Form(vec![
+            FormField::TextLine {
+                id: "device_name".into(),
+                label: "DEVICE NAME".into(),
+                value: device_name_input.to_string(),
+                placeholder: "MacBook Pro / Galaxy Fold 8".into(),
+                secret: false,
+                read_only: submitted,
+                suggestions: Vec::new(),
+            },
+            FormField::TextLine {
+                id: "relay_url".into(),
+                label: "RELAY URL".into(),
+                value: relay_url_input.to_string(),
+                placeholder: "https://sync.example.com".into(),
+                secret: false,
+                read_only: submitted,
+                suggestions: Vec::new(),
+            },
+            FormField::TextLine {
+                id: "relay_token".into(),
+                label: "RELAY TOKEN".into(),
+                value: "•".repeat(relay_token_len),
+                placeholder: "Optional relay access token (Keychain only)".into(),
+                secret: true,
+                read_only: submitted,
+                suggestions: Vec::new(),
+            },
+            FormField::TextLine {
+                id: "pairing_token".into(),
+                label: "PAIRING TOKEN".into(),
+                value: "•".repeat(pairing_token_len),
+                placeholder: "Paste superapp-sync-v1:… token to join existing account".into(),
+                secret: true,
+                read_only: submitted,
+                suggestions: Vec::new(),
+            },
+        ]));
+        if has_pairing_token {
+            actions.push(
+                PanelAction::new("sync.preview_join", "Preview Account")
+                    .shortcut("⏎")
+                    .tone(Tone::Strong)
+                    .enabled(!submitted),
+            );
+        }
+        actions.push(
+            PanelAction::new("sync.create_account", "Create Account")
+                .tone(if has_pairing_token {
+                    Tone::Neutral
+                } else {
+                    Tone::Strong
+                })
+                .enabled(!relay_url_input.trim().is_empty() && !submitted),
+        );
+    } else {
+        // Configured sync account view.
+        bricks.push(Brick::Meta(vec![
+            MetaEntry {
+                key: "ACCOUNT".into(),
+                value: sync.account_fingerprint.clone(),
+                link: None,
+            },
+            MetaEntry {
+                key: "RELAY".into(),
+                value: sync.relay_host.clone(),
+                link: None,
+            },
+            MetaEntry {
+                key: "THIS DEVICE".into(),
+                value: format!("{} ({})", sync.device_name, sync.device_short_id),
+                link: None,
+            },
+            MetaEntry {
+                key: "PROGRESS".into(),
+                value: format!(
+                    "seq {} · {} pending · last sync {}",
+                    sync.applied_server_seq, sync.pending_outbox_count, sync.last_sync_label
+                ),
+                link: None,
+            },
+        ]));
+
+        if let Some(ref detail) = sync.status_detail {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(if sync.state.is_alert() {
+                    Tone::Alert
+                } else {
+                    Tone::Neutral
+                }),
+                content: detail.clone(),
+            }]));
+        }
+        if sync.high_water_warning {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(Tone::Alert),
+                content: "Relay account storage is above 80% capacity.".into(),
+            }]));
+        }
+        if let Some(ref skew) = sync.clock_skew_notice {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(Tone::Neutral),
+                content: skew.clone(),
+            }]));
+        }
+        if sync.quarantined_count > 0 {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(Tone::Alert),
+                content: format!(
+                    "{} remote batch(es) quarantined. Update Superapp and run Retry Quarantined.",
+                    sync.quarantined_count
+                ),
+            }]));
+        }
+        if sync.local_dead_letter_count > 0 {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(Tone::Alert),
+                content: format!(
+                    "{} local batch(es) permanently rejected and moved to dead-letter.",
+                    sync.local_dead_letter_count
+                ),
+            }]));
+        }
+        if sync.rebase_buffer_count > 0 {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(Tone::Strong),
+                content: format!(
+                    "{} local pre-rebase edit(s) buffered before adopting the rebased baseline. Import them with fresh clocks or discard.",
+                    sync.rebase_buffer_count
+                ),
+            }]));
+        }
+
+        // Paired devices list.
+        let device_entries: Vec<MetaEntry> = sync
+            .devices
+            .iter()
+            .filter(|d| !d.hidden)
+            .map(|d| MetaEntry {
+                key: if d.is_this_device {
+                    format!("{} (THIS)", d.name.to_uppercase())
+                } else {
+                    d.name.to_uppercase()
+                },
+                value: format!("{} · {} · {}", d.platform, d.short_id, d.last_seen_label),
+                link: None,
+            })
+            .collect();
+        if !device_entries.is_empty() {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Subheading,
+                content: "Paired Devices".into(),
+            }]));
+            bricks.push(Brick::Meta(device_entries));
+        }
+
+        // Rename form (+ inline re-pair token field if account retired / key mismatch).
+        let needs_repair = matches!(
+            sync.state,
+            SyncConnectionState::AccountRetired
+                | SyncConnectionState::WrongSyncKey
+                | SyncConnectionState::RelayKeycheckTampered
+        );
+        let mut form_fields = vec![FormField::TextLine {
+            id: "device_name".into(),
+            label: "DEVICE NAME".into(),
+            value: device_name_input.to_string(),
+            placeholder: "Display name shown to paired devices".into(),
+            secret: false,
+            read_only: submitted,
+            suggestions: Vec::new(),
+        }];
+        if needs_repair {
+            form_fields.push(FormField::TextLine {
+                id: "pairing_token".into(),
+                label: "NEW TOKEN".into(),
+                value: "•".repeat(pairing_token_len),
+                placeholder: "Paste new superapp-sync-v1:… pairing token to re-pair".into(),
+                secret: true,
+                read_only: submitted,
+                suggestions: Vec::new(),
+            });
+        }
+        bricks.push(Brick::Form(form_fields));
+
+        if confirm_rotate {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(Tone::Alert),
+                content: "Rotating generates a new E2EE sync key and permanently retires the old relay account. Other devices must re-pair with the new pairing token. Choose Rebase Clocks only if recovering from clock exhaustion.".into(),
+            }]));
+            actions.push(
+                PanelAction::new("sync.confirm_rotate_key", "Confirm Rotate Key")
+                    .tone(Tone::Alert)
+                    .enabled(!submitted),
+            );
+            actions.push(
+                PanelAction::new("sync.confirm_rotate_rebase", "Rotate & Rebase Clocks")
+                    .tone(Tone::Alert)
+                    .enabled(!submitted),
+            );
+            actions.push(PanelAction::new("sync.cancel_confirm", "Cancel"));
+        } else if confirm_disconnect {
+            bricks.push(Brick::Text(vec![TextRunBlock {
+                kind: TextKind::Callout(Tone::Alert),
+                content: "Disconnect stops syncing and wipes the local sync key from Keychain/Keystore. Local chats remain intact.".into(),
+            }]));
+            actions.push(
+                PanelAction::new("sync.confirm_disconnect", "Confirm Disconnect")
+                    .tone(Tone::Alert)
+                    .enabled(!submitted),
+            );
+            actions.push(PanelAction::new("sync.cancel_confirm", "Cancel"));
+        } else {
+            if needs_repair && has_pairing_token {
+                actions.push(
+                    PanelAction::new("sync.preview_join", "Preview Re-Pair")
+                        .shortcut("⏎")
+                        .tone(Tone::Strong)
+                        .enabled(!submitted),
+                );
+            }
+            actions.push(
+                PanelAction::new("sync.now", "Sync Now")
+                    .shortcut("r")
+                    .tone(if needs_repair {
+                        Tone::Neutral
+                    } else {
+                        Tone::Strong
+                    }),
+            );
+            actions.push(
+                PanelAction::new("sync.copy_token", "Copy Pairing Token").shortcut("c"),
+            );
+            let name_changed = !device_name_input.trim().is_empty()
+                && device_name_input.trim() != sync.device_name;
+            if name_changed {
+                actions.push(
+                    PanelAction::new("sync.save_name", "Save Name").enabled(!submitted),
+                );
+            }
+            if sync.quarantined_count > 0 {
+                actions.push(
+                    PanelAction::new(
+                        "sync.retry_quarantined",
+                        format!("Retry Quarantined ({})", sync.quarantined_count),
+                    )
+                    .tone(Tone::Alert),
+                );
+            }
+            if sync.rebase_buffer_count > 0 {
+                actions.push(
+                    PanelAction::new(
+                        "sync.import_rebase_buffer",
+                        format!("Import Local Edits ({})", sync.rebase_buffer_count),
+                    )
+                    .tone(Tone::Strong)
+                    .enabled(!submitted),
+                );
+                actions.push(
+                    PanelAction::new("sync.discard_rebase_buffer", "Discard Local Buffer")
+                        .enabled(!submitted),
+                );
+            }
+            actions.push(PanelAction::new("sync.rotate_key", "Rotate Sync Key"));
+            actions.push(PanelAction::new("sync.disconnect", "Disconnect").tone(Tone::Alert));
+        }
+    }
+
+    PanelView {
+        id: panel.id,
+        key: panel.key.clone(),
+        kind_label: "Sync".into(),
+        eyebrow: "SYSTEM".into(),
+        title: "device sync".into(),
+        about: format!("Zero-knowledge E2EE device sync ({})", sync.state.label()),
+        max_width: panel.max_width,
+        document: UiDocument::new(bricks),
+        actions,
+        sql_queries: vec![SqlQuery {
+            name: "list_sync_devices".into(),
+            sql: "SELECT device_id, name, platform, last_seen_ms FROM sync_devices WHERE hidden = 0 ORDER BY last_seen_ms DESC;".into(),
+            rows_returned: sync.devices.iter().filter(|d| !d.hidden).count(),
+        }],
+        supports_local_undo: false,
+        is_editable: false,
+        custom_panel_generation: 0,
     }
 }
