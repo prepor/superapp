@@ -1,6 +1,6 @@
 use crate::{
     AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, DevicePixels,
-    DummyKeyboardMapper, ForegroundExecutor, Keymap, NoopTextSystem, Platform, PlatformDisplay,
+    DummyKeyboardMapper, ForegroundExecutor, Keymap, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PromptButton,
     ScreenCaptureFrame, ScreenCaptureSource, ScreenCaptureStream, SourceMetadata, Task,
     TestDisplay, TestWindow, WindowAppearance, WindowParams, size,
@@ -102,7 +102,10 @@ impl TestPlatform {
             )
         };
 
-        let text_system = Arc::new(NoopTextSystem);
+        #[cfg(all(target_os = "macos", feature = "font-kit"))]
+        let text_system: Arc<dyn PlatformTextSystem> = Arc::new(crate::MacTextSystem::new());
+        #[cfg(not(all(target_os = "macos", feature = "font-kit")))]
+        let text_system: Arc<dyn PlatformTextSystem> = Arc::new(crate::NoopTextSystem);
 
         Rc::new_cyclic(|weak| TestPlatform {
             background_executor: executor,

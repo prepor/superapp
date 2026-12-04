@@ -1,6 +1,6 @@
 //! Notes application panels: Index, local-undo Editor, and Backlinks.
 
-use crate::effects::{Effect, EffectLog};
+use crate::effects::Effect;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::panel::{LocalUndoStack, PanelAction, PanelKey, PanelView, PanelWidth, SqlQuery};
 use crate::ui::{Brick, InlineStat, NavTarget, Tone, UiDocument};
@@ -154,14 +154,10 @@ pub(super) fn execute_action(
     }
 }
 
-pub(super) fn render_view(
-    panel: &PanelInstance,
-    store: &DemoStore,
-    effects: &EffectLog,
-) -> PanelView {
+pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
     match &panel.state {
         PanelState::NotesIndex { list } => {
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = notes_list_source(store);
             let vm = list.project(&rows, &tags);
             PanelView {
                 id: panel.id,
@@ -203,14 +199,7 @@ pub(super) fn render_view(
             saved_body,
         } => {
             let dirty = body.current() != saved_body;
-            let words = body.current().split_whitespace().count();
-            let status = format!(
-                "{} words · {} · undo {} / redo {}",
-                words,
-                if dirty { "modified" } else { "saved" },
-                body.undo_depth(),
-                body.redo_depth()
-            );
+            let status = if dirty { "modified" } else { "saved" }.into();
 
             PanelView {
                 id: panel.id,
@@ -218,17 +207,13 @@ pub(super) fn render_view(
                 kind_label: "Note".into(),
                 eyebrow: "NOTE".into(),
                 title: title.clone(),
-                about: format!("Note '{}' ({} words)", title, words),
+                about: format!("Note '{}'", title),
                 max_width: panel.max_width,
                 document: UiDocument::new(vec![
                     Brick::Header {
                         eyebrow: Some("NOTE · LOCAL ⌘Z".into()),
                         title: title.clone(),
-                        stats: vec![InlineStat {
-                            label: "words".into(),
-                            value: words.to_string(),
-                            tone: Tone::Neutral,
-                        }],
+                        stats: Vec::new(),
                     },
                     Brick::Editor {
                         label: "DOCUMENT".into(),
@@ -247,13 +232,7 @@ pub(super) fn render_view(
                     PanelAction::new("note.append_thought", "Append").shortcut("a"),
                     PanelAction::new("note.backlinks", "Backlinks")
                         .shortcut("b")
-                        .preview_shortcut("⇧B"),
-                    PanelAction::new("note.undo", "Undo")
-                        .shortcut("⌘Z")
-                        .enabled(body.can_undo()),
-                    PanelAction::new("note.redo", "Redo")
-                        .shortcut("⇧⌘Z")
-                        .enabled(body.can_redo()),
+                        .preview_shortcut("b"),
                 ],
                 sql_queries: vec![SqlQuery {
                     name: "load_note".into(),
@@ -268,7 +247,7 @@ pub(super) fn render_view(
             }
         }
         PanelState::NoteBacklinks { note_id, list } => {
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = backlinks_list_source(note_id, store);
             let vm = list.project(&rows, &tags);
             PanelView {
                 id: panel.id,

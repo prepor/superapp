@@ -9,23 +9,28 @@
 
 mod actions;
 mod bench;
+pub mod deps;
 mod footer;
 mod input;
+mod mail_host;
 mod metrics;
 mod sidebar;
+pub mod smoke;
 mod workspace;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, FocusHandle, Focusable, Menu, Pixels, Point, ScrollHandle, Subscription,
-    Window, div, prelude::*,
+    AnyElement, Context, FocusHandle, Focusable, Menu, Pixels, Point, ScrollHandle, ScrollStrategy,
+    Subscription, Task, UniformListScrollHandle, Window, div, point, prelude::*, px,
 };
 use superapp_core::{
-    FooterSnapshot, HierarchyId, LocusId, OverlayMode, PanelId, PanelView, ShellState, Spring,
+    Brick, FooterSnapshot, HierarchyId, LocusId, OverlayMode, PanelId, PanelView, ShellState,
+    Spring,
 };
 
 use crate::overlays::{
@@ -33,8 +38,10 @@ use crate::overlays::{
     render_locus_switcher,
 };
 use crate::selectable::{SharedSelection, TextSelectionState};
+use crate::text_input::{SharedCursor, TextCursorState};
 use crate::theme::{FONT_SANS, Theme};
 
+use self::deps::{AnimMode, OsHooks, ShellDeps};
 use self::metrics::AnimMetrics;
 
 /// Single-row Shared Footer bar height (the ONLY persistent bar in the entire app).
@@ -49,8 +56,25 @@ pub struct SuperappShell {
     pub(super) focus_handle: FocusHandle,
     pub(super) selection: SharedSelection,
     pub(super) editing_panel: Option<PanelId>,
+    pub(super) active_form_field: Option<(PanelId, String)>,
+    pub(super) editor_cursor: SharedCursor,
+    pub(super) filter_cursor: SharedCursor,
+    pub(super) form_cursor: SharedCursor,
+    pub(super) launcher_cursor: SharedCursor,
+    pub(super) mail_engine: Option<Arc<superapp_mail::MailEngine>>,
+    pub(super) os_hooks: Arc<dyn OsHooks>,
+    pub(super) anim_mode: AnimMode,
+    pub(super) clock_base: Instant,
+    pub(super) window_active: bool,
+    pub(super) timer_generation: u64,
+    pub(super) scheduled_timer_deadline_ms: Option<u64>,
+    pub(super) _core_timer_task: Option<Task<()>>,
+    pub(super) _mail_host_task: Option<Task<()>>,
+    pub(super) last_filter_focused_panel: Option<PanelId>,
+    pub(super) text_kill_ring: String,
     pub(super) last_viewport_width: f32,
     pub(super) last_viewport_height: f32,
+    pub(super) measured_footer_height: Rc<Cell<f32>>,
     pub(super) overview_spring: Spring,
     pub(super) overview_scroll_y: f32,
     pub(super) sidebar_spring: Spring,
@@ -72,6 +96,14 @@ pub struct SuperappShell {
     pub(super) pointer_hover_enabled: bool,
     pub(super) last_pointer_pos: Option<Point<Pixels>>,
     pub(super) help_scroll: ScrollHandle,
+    pub(super) help_query: String,
+    pub(super) help_cursor: SharedCursor,
+    pub(super) context_scroll: ScrollHandle,
+    pub(super) launcher_scroll: ScrollHandle,
+    pub(super) history_scroll: ScrollHandle,
+    pub(super) panel_scrolls: RefCell<HashMap<PanelId, ScrollHandle>>,
+    pub(super) list_scrolls: RefCell<HashMap<PanelId, UniformListScrollHandle>>,
+    pub(super) history_selected: usize,
     /// Delayed HUD reveal so a quick `Ctrl+Tab` tap switches instantly with zero popup flash.
     pub(super) switcher_hud_visible: bool,
     pub(super) switcher_generation: u64,
@@ -93,9 +125,29 @@ impl SuperappShell {
         bench_sidebar: bool,
         perf_log: bool,
     ) -> Self {
+        Self::new_with_deps(
+            window,
+            cx,
+            ShellDeps::production(bench_overview, bench_sidebar, perf_log),
+        )
+    }
+
+    pub fn new_with_deps(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        deps: ShellDeps,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
-        let mut state = ShellState::demo();
+        let ShellDeps {
+            initial_state: mut state,
+            mail_mode,
+            os_hooks,
+            anim_mode,
+            bench_overview,
+            bench_sidebar,
+            perf_log,
+        } = deps;
         let vw: f32 = window.viewport_size().width.into();
         let vh: f32 = window.viewport_size().height.into();
         let vw = if vw > 200.0 { vw } else { 1440.0 };
@@ -125,12 +177,24 @@ impl SuperappShell {
             bench::spawn_sidebar_bench(cx);
         }
 
+        let initial_window_active = window.is_window_active();
+        let clock_base = cx.background_executor().now();
+
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            this.window_active = active;
+            if active {
                 window.focus(&this.focus_handle);
-            } else if this.state.locus_switcher.is_some() {
-                this.cancel_switcher_now();
-                this.notify_ui_only_changed(cx);
+                let now_ms = this.now_ms(cx);
+                this.state.schedule_auto_read_dwell(now_ms);
+                this.reschedule_core_timers(cx);
+            } else {
+                this.state.pause_auto_read_dwell();
+                this.reschedule_core_timers(cx);
+                if this.state.locus_switcher.is_some() {
+                    this.cancel_switcher_now();
+                    this.notify_ui_only_changed(cx);
+                }
             }
         });
 
@@ -139,8 +203,25 @@ impl SuperappShell {
             focus_handle,
             selection: Rc::new(RefCell::new(TextSelectionState::default())),
             editing_panel: None,
+            active_form_field: None,
+            editor_cursor: Rc::new(RefCell::new(TextCursorState::default())),
+            filter_cursor: Rc::new(RefCell::new(TextCursorState::default())),
+            form_cursor: Rc::new(RefCell::new(TextCursorState::default())),
+            launcher_cursor: Rc::new(RefCell::new(TextCursorState::default())),
+            mail_engine: None,
+            os_hooks,
+            anim_mode,
+            clock_base,
+            window_active: initial_window_active,
+            timer_generation: 0,
+            scheduled_timer_deadline_ms: None,
+            _core_timer_task: None,
+            _mail_host_task: None,
+            last_filter_focused_panel: None,
+            text_kill_ring: String::new(),
             last_viewport_width: vw,
             last_viewport_height: vh,
+            measured_footer_height: Rc::new(Cell::new(FOOTER_HEIGHT)),
             overview_spring: Spring::critically_damped(0.0, 280.0, 0.0015),
             overview_scroll_y: 0.0,
             sidebar_spring: Spring::critically_damped(initial_sidebar, 780.0, 0.002),
@@ -155,7 +236,7 @@ impl SuperappShell {
                 OverlayMode::None,
                 false,
             ),
-            last_frame_at: Instant::now(),
+            last_frame_at: clock_base,
             was_animating: false,
             perf_log,
             metrics: AnimMetrics::default(),
@@ -165,6 +246,14 @@ impl SuperappShell {
             pointer_hover_enabled: true,
             last_pointer_pos: None,
             help_scroll: ScrollHandle::new(),
+            help_query: String::new(),
+            help_cursor: Rc::new(RefCell::new(TextCursorState::default())),
+            context_scroll: ScrollHandle::new(),
+            launcher_scroll: ScrollHandle::new(),
+            history_scroll: ScrollHandle::new(),
+            panel_scrolls: RefCell::new(HashMap::new()),
+            list_scrolls: RefCell::new(HashMap::new()),
+            history_selected: 0,
             switcher_hud_visible: false,
             switcher_generation: 0,
             switcher_return_to_overview: false,
@@ -172,11 +261,67 @@ impl SuperappShell {
             sidebar_hscroll_accum: 0.0,
             sidebar_hscroll_locked: false,
             sidebar_hscroll_in_momentum: false,
-            sidebar_hscroll_last_at: Instant::now(),
+            sidebar_hscroll_last_at: clock_base,
             _window_activation_sub: window_activation_sub,
         };
         shell.sync_macos_menu_bar(cx);
+        shell.start_mail_runtime(mail_mode, cx);
         shell
+    }
+
+    pub(super) fn open_help_overlay(&mut self) -> bool {
+        self.help_query.clear();
+        self.help_cursor.borrow_mut().move_to_end("");
+        Self::scroll_handle_to_top(&self.help_scroll);
+        self.state.overlay = OverlayMode::Help;
+        self.editing_panel = None;
+        self.state.blur_all_list_filters(None)
+    }
+
+    pub(super) fn now_ms(&self, cx: &Context<Self>) -> u64 {
+        cx.background_executor()
+            .now()
+            .saturating_duration_since(self.clock_base)
+            .as_millis() as u64
+    }
+
+    pub(super) fn reschedule_core_timers(&mut self, cx: &mut Context<Self>) {
+        let next_dwell = if self.window_active {
+            self.state.next_auto_read_deadline_ms()
+        } else {
+            None
+        };
+        let next_save = self.state.next_draft_autosave_deadline_ms();
+        let earliest = match (next_dwell, next_save) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+
+        if earliest == self.scheduled_timer_deadline_ms {
+            return;
+        }
+        self.scheduled_timer_deadline_ms = earliest;
+        self.timer_generation = self.timer_generation.wrapping_add(1);
+        let Some(deadline_ms) = earliest else {
+            self._core_timer_task = None;
+            return;
+        };
+
+        let now_ms = self.now_ms(cx);
+        let wait_ms = deadline_ms.saturating_sub(now_ms);
+        let token = self.timer_generation;
+        self._core_timer_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(wait_ms))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.timer_generation == token {
+                    shell.scheduled_timer_deadline_ms = None;
+                    shell.poll_mail_runtime(cx);
+                }
+            });
+        }));
     }
 
     pub(super) fn sync_macos_menu_bar(&mut self, cx: &mut Context<Self>) {
@@ -219,7 +364,7 @@ impl SuperappShell {
         self.state_dirty = true;
     }
 
-    pub(super) fn reconcile_focus_state(&mut self) {
+    pub(super) fn reconcile_focus_state(&mut self, now_ms: u64) {
         let cur_locus_id = self.state.current_locus().id;
         let cur_focused = self.state.focused_panel_id();
         let cur_overlay = self.state.overlay;
@@ -236,13 +381,84 @@ impl SuperappShell {
                     .is_some_and(|p| p.is_editable());
             if !still_valid {
                 self.editing_panel = None;
+                *self.editor_cursor.borrow_mut() = TextCursorState::default();
+            } else if let Some(text) = self.state.panels.get(&ed_id).and_then(|p| p.editor_text())
+            {
+                self.editor_cursor.borrow_mut().clamp(text);
             }
+        }
+
+        if let Some((ref fpid, _)) = self.active_form_field {
+            let still_valid = cur_overlay == OverlayMode::None
+                && !cur_overview
+                && Some(*fpid) == cur_focused
+                && self.state.panels.contains_key(fpid);
+            if !still_valid {
+                self.active_form_field = None;
+                *self.form_cursor.borrow_mut() = TextCursorState::default();
+            }
+        }
+
+        let active_filter_panel = if cur_overlay == OverlayMode::None
+            && !cur_overview
+            && self.state.is_focused_filter_active()
+        {
+            cur_focused
+        } else {
+            None
+        };
+        if active_filter_panel != self.last_filter_focused_panel {
+            self.last_filter_focused_panel = active_filter_panel;
+            if let Some(pid) = active_filter_panel
+                && let Some(ft) = self
+                    .state
+                    .panels
+                    .get(&pid)
+                    .and_then(|p| p.list_state())
+                    .map(|l| l.filter_text.as_str())
+            {
+                self.filter_cursor.borrow_mut().move_to_end(ft);
+            } else {
+                *self.filter_cursor.borrow_mut() = TextCursorState::default();
+            }
+        } else if let Some(pid) = active_filter_panel
+            && let Some(ft) = self
+                .state
+                .panels
+                .get(&pid)
+                .and_then(|p| p.list_state())
+                .map(|l| l.filter_text.as_str())
+        {
+            self.filter_cursor.borrow_mut().clamp(ft);
+        }
+
+        if cur_overlay == OverlayMode::Launcher {
+            self.launcher_cursor
+                .borrow_mut()
+                .clamp(&self.state.launcher_query);
+        } else {
+            *self.launcher_cursor.borrow_mut() = TextCursorState::default();
         }
 
         let cur_ctx = (cur_locus_id, cur_focused, cur_overlay, cur_overview);
         if cur_ctx != self.last_focus_context {
             self.selection.borrow_mut().clear();
             self.last_focus_context = cur_ctx;
+        }
+
+        // Prune scroll handles belonging to closed panels so handle maps stay bounded.
+        self.panel_scrolls
+            .borrow_mut()
+            .retain(|pid, _| self.state.panels.contains_key(pid));
+        self.list_scrolls
+            .borrow_mut()
+            .retain(|pid, _| self.state.panels.contains_key(pid));
+
+        // Track dwell auto-mark-read via core logical clock when the window is active.
+        if self.window_active {
+            self.state.schedule_auto_read_dwell(now_ms);
+        } else {
+            self.state.pause_auto_read_dwell();
         }
     }
 
@@ -256,8 +472,8 @@ impl SuperappShell {
             .map(|h| h.focused_index as f32)
             .unwrap_or(0.0);
 
-        if cur_locus.id != self.last_active_locus_id {
-            // Switched to a different Locus -> snap all sidebar springs immediately (no cross-locus slide).
+        if self.anim_mode == AnimMode::Instant || cur_locus.id != self.last_active_locus_id {
+            // Instant mode or switched to a different Locus -> snap all sidebar springs immediately.
             self.last_active_locus_id = cur_locus.id;
             self.last_sidebar_hierarchy_id = active_hid;
             self.sidebar_spring.snap(target);
@@ -291,7 +507,10 @@ impl SuperappShell {
     }
 
     pub(super) fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
-        self.reconcile_focus_state();
+        self.flush_effects(cx);
+        let now_ms = self.now_ms(cx);
+        self.reconcile_focus_state(now_ms);
+        self.reschedule_core_timers(cx);
         self.sync_sidebar_spring();
         self.sync_macos_menu_bar(cx);
         self.invalidate_view_caches();
@@ -302,7 +521,9 @@ impl SuperappShell {
     /// overlay sheets, Help scroll, Ctrl+Tab HUD) that do NOT mutate panel contents,
     /// keeping `view_cache` warm across frame-1 zoom animations.
     pub(super) fn notify_ui_only_changed(&mut self, cx: &mut Context<Self>) {
-        self.reconcile_focus_state();
+        let now_ms = self.now_ms(cx);
+        self.reconcile_focus_state(now_ms);
+        self.reschedule_core_timers(cx);
         self.sync_sidebar_spring();
         self.sync_macos_menu_bar(cx);
         *self.footer_cache.borrow_mut() = None;
@@ -336,7 +557,11 @@ impl SuperappShell {
         self.state.overview_open = open;
         self.state.overlay = OverlayMode::None;
         self.state.launcher_query.clear();
-        self.overview_spring.set_target(if open { 1.0 } else { 0.0 });
+        if self.anim_mode == AnimMode::Instant {
+            self.overview_spring.snap(if open { 1.0 } else { 0.0 });
+        } else {
+            self.overview_spring.set_target(if open { 1.0 } else { 0.0 });
+        }
         self.editing_panel = None;
         *self.footer_cache.borrow_mut() = None;
         if self.perf_log {
@@ -353,12 +578,236 @@ impl SuperappShell {
 
     pub(super) fn animate_camera_to_focus(&mut self) {
         let target = self.state.ensure_focus_visible(self.last_viewport_width);
-        self.camera_spring.set_target(target);
+        if self.anim_mode == AnimMode::Instant {
+            self.camera_spring.snap(target);
+        } else {
+            self.camera_spring.set_target(target);
+        }
+    }
+
+    pub(super) fn panel_scroll_handle(&self, id: PanelId) -> ScrollHandle {
+        self.panel_scrolls
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .clone()
+    }
+
+    pub(super) fn list_scroll_handle(&self, id: PanelId) -> UniformListScrollHandle {
+        self.list_scrolls
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .clone()
+    }
+
+    pub(super) fn focused_panel_is_list(&self) -> bool {
+        let Some(fid) = self.state.focused_panel_id() else {
+            return false;
+        };
+        if let Some(view) = self.cached_panel_view(fid) {
+            return view
+                .document
+                .bricks
+                .iter()
+                .any(|b| matches!(b, Brick::ListView(_)));
+        }
+        self.state
+            .panels
+            .get(&fid)
+            .is_some_and(|p| p.list_state().is_some())
+    }
+
+    pub(super) fn scroll_handle_by(handle: &ScrollHandle, delta_y: f32) {
+        let cur: f32 = handle.offset().y.into();
+        let max_h: f32 = handle.max_offset().height.into();
+        let next = if max_h > 0.0 {
+            (cur - delta_y).clamp(-max_h, 0.0)
+        } else {
+            // Preserve downward scroll before first layout so GPUI's prepaint clamps to `-scroll_max`.
+            (cur - delta_y).min(0.0)
+        };
+        handle.set_offset(point(px(0.0), px(next)));
+    }
+
+    pub(super) fn scroll_handle_to_top(handle: &ScrollHandle) {
+        handle.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    pub(super) fn scroll_handle_to_bottom(handle: &ScrollHandle) {
+        let max_h: f32 = handle.max_offset().height.into();
+        let target = if max_h > 0.0 { -max_h } else { -1_000_000.0 };
+        handle.set_offset(point(px(0.0), px(target)));
+    }
+
+    pub(super) fn scroll_list_to_cursor(&self, panel_id: PanelId, strategy: ScrollStrategy) {
+        let cursor_idx = self
+            .state
+            .panels
+            .get(&panel_id)
+            .and_then(|p| p.list_state())
+            .map(|ls| ls.cursor_index)
+            .unwrap_or(0);
+        let handle = self.list_scroll_handle(panel_id);
+        if cursor_idx == 0 {
+            handle
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.0), px(0.0)));
+            handle.scroll_to_item(0, ScrollStrategy::Top);
+        } else {
+            handle.scroll_to_item(cursor_idx, strategy);
+        }
+    }
+
+    pub(super) fn scroll_focused_list_to_cursor(&self, strategy: ScrollStrategy) {
+        if let Some(fid) = self.state.focused_panel_id() {
+            self.scroll_list_to_cursor(fid, strategy);
+        }
+    }
+
+    pub(super) fn reset_list_scroll(&self, panel_id: PanelId) {
+        let handle = self.list_scroll_handle(panel_id);
+        handle
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.0), px(0.0)));
+    }
+
+    pub(super) fn scroll_focused_panel_by(&self, delta_y: f32) -> bool {
+        let Some(fid) = self.state.focused_panel_id() else {
+            return false;
+        };
+        let handle = self.panel_scroll_handle(fid);
+        Self::scroll_handle_by(&handle, delta_y);
+        true
+    }
+
+    pub(super) fn scroll_focused_panel_edge(&self, to_bottom: bool) -> bool {
+        let Some(fid) = self.state.focused_panel_id() else {
+            return false;
+        };
+        let handle = self.panel_scroll_handle(fid);
+        if to_bottom {
+            Self::scroll_handle_to_bottom(&handle);
+        } else {
+            Self::scroll_handle_to_top(&handle);
+        }
+        true
+    }
+
+    pub(super) fn scroll_launcher_to_selected(&self) {
+        if self.state.launcher_selected == 0 {
+            self.launcher_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        } else {
+            self.launcher_scroll
+                .scroll_to_item(self.state.launcher_selected);
+        }
+    }
+
+    pub(super) fn scroll_history_to_selected(&self) {
+        if self.history_selected == 0 {
+            self.history_scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        } else {
+            self.history_scroll.scroll_to_item(self.history_selected);
+        }
+    }
+
+    pub(super) fn sync_history_selection_to_cursor(&mut self) {
+        let len = self.state.history.entries().len();
+        self.history_selected = len
+            .saturating_sub(1)
+            .saturating_sub(self.state.history.cursor().min(len.saturating_sub(1)));
+        self.scroll_history_to_selected();
     }
 
     pub(super) fn snap_camera_to_active_locus(&mut self) {
         let target = self.state.ensure_focus_visible(self.last_viewport_width);
         self.camera_spring.snap(target);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn state(&self) -> &ShellState {
+        &self.state
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn state_mut(&mut self) -> &mut ShellState {
+        &mut self.state
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn poll_mail_runtime_now(&mut self, cx: &mut Context<Self>) {
+        self.poll_mail_runtime(cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn notify_state_changed_now(&mut self, cx: &mut Context<Self>) {
+        self.animate_camera_to_focus();
+        self.flush_effects(cx);
+        self.notify_state_changed(cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn list_scroll_offset(&self, id: PanelId) -> (f32, f32) {
+        let handle = self.list_scroll_handle(id);
+        let base = &handle.0.borrow().base_handle;
+        (base.offset().y.into(), base.max_offset().height.into())
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn panel_scroll_offset(&self, id: PanelId) -> (f32, f32) {
+        let handle = self.panel_scroll_handle(id);
+        (handle.offset().y.into(), handle.max_offset().height.into())
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn help_query(&self) -> &str {
+        &self.help_query
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn help_scroll_offset(&self) -> (f32, f32) {
+        (
+            self.help_scroll.offset().y.into(),
+            self.help_scroll.max_offset().height.into(),
+        )
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn context_scroll_offset(&self) -> (f32, f32) {
+        (
+            self.context_scroll.offset().y.into(),
+            self.context_scroll.max_offset().height.into(),
+        )
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn history_scroll_offset(&self) -> (f32, f32) {
+        (
+            self.history_scroll.offset().y.into(),
+            self.history_scroll.max_offset().height.into(),
+        )
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn launcher_scroll_offset(&self) -> (f32, f32) {
+        (
+            self.launcher_scroll.offset().y.into(),
+            self.launcher_scroll.max_offset().height.into(),
+        )
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn overview_scroll_y(&self) -> f32 {
+        self.overview_scroll_y
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn history_selected(&self) -> usize {
+        self.history_selected
     }
 }
 
@@ -370,6 +819,10 @@ impl Focusable for SuperappShell {
 
 impl Render for SuperappShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "test-harness")]
+        if let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>() {
+            probe.begin_frame();
+        }
         let render_start = Instant::now();
         if self.state_dirty {
             self.view_cache.borrow_mut().clear();
@@ -385,11 +838,24 @@ impl Render for SuperappShell {
             1.0 / 120.0
         };
 
-        let ov_moving = self.overview_spring.step(dt);
-        let sb_moving = self.sidebar_spring.step(dt);
-        let sb_depth_moving = self.sidebar_depth_spring.step(dt);
-        let sb_tab_moving = self.sidebar_tab_spring.step(dt);
-        let cam_moving = self.camera_spring.step(dt);
+        let (ov_moving, sb_moving, sb_depth_moving, sb_tab_moving, cam_moving) =
+            if self.anim_mode == AnimMode::Instant {
+                self.overview_spring.snap(self.overview_spring.target);
+                self.sidebar_spring.snap(self.sidebar_spring.target);
+                self.sidebar_depth_spring
+                    .snap(self.sidebar_depth_spring.target);
+                self.sidebar_tab_spring.snap(self.sidebar_tab_spring.target);
+                self.camera_spring.snap(self.camera_spring.target);
+                (false, false, false, false, false)
+            } else {
+                (
+                    self.overview_spring.step(dt),
+                    self.sidebar_spring.step(dt),
+                    self.sidebar_depth_spring.step(dt),
+                    self.sidebar_tab_spring.step(dt),
+                    self.camera_spring.step(dt),
+                )
+            };
         self.was_animating =
             ov_moving || sb_moving || sb_depth_moving || sb_tab_moving || cam_moving;
         if self.was_animating {
@@ -415,25 +881,38 @@ impl Render for SuperappShell {
         let entity_ol = cx.entity().clone();
         let overlay_el: Option<AnyElement> = match self.state.overlay {
             OverlayMode::None => None,
-            OverlayMode::Launcher => Some(render_launcher(&self.state, &theme, move |act, w, cx| {
-                entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
-            })),
-            OverlayMode::ContextInspector => Some(render_context_inspector(
+            OverlayMode::Launcher => Some(render_launcher(
                 &self.state,
                 &theme,
-                &self.selection,
+                &self.launcher_cursor,
+                &self.launcher_scroll,
                 move |act, w, cx| {
                     entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
                 },
             )),
-            OverlayMode::History => {
-                Some(render_history_overlay(&self.state, &theme, move |act, w, cx| {
+            OverlayMode::ContextInspector => Some(render_context_inspector(
+                &self.state,
+                &theme,
+                &self.selection,
+                &self.context_scroll,
+                move |act, w, cx| {
                     entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
-                }))
-            }
+                },
+            )),
+            OverlayMode::History => Some(render_history_overlay(
+                &self.state,
+                &theme,
+                self.history_selected,
+                &self.history_scroll,
+                move |act, w, cx| {
+                    entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
+                },
+            )),
             OverlayMode::Help => Some(render_help_overlay(
                 &self.state,
                 &theme,
+                &self.help_query,
+                &self.help_cursor,
                 &self.help_scroll,
                 move |act, w, cx| {
                     entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
@@ -446,7 +925,8 @@ impl Render for SuperappShell {
                 let target_lid = *sw.order.get(sw.selected)?;
                 let target_idx = self.state.loci.iter().position(|l| l.id == target_lid)?;
                 let vw = self.last_viewport_width;
-                let stage_h = (self.last_viewport_height - FOOTER_HEIGHT).max(200.0);
+                let stage_h =
+                    (self.last_viewport_height - self.effective_footer_height()).max(200.0);
                 let max_pw = (vw * 0.62).max(320.0);
                 let max_ph = (stage_h * 0.60).max(200.0);
                 let preview_scale = (max_pw / vw).min(max_ph / stage_h).clamp(0.32, 0.62);

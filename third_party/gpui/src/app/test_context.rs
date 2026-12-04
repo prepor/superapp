@@ -2,10 +2,10 @@ use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, DrawPhase, Drawable,
     Element, Empty, EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Platform, Point, Render, Result, Size, Task, TestDispatcher, TestPlatform,
-    TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window, WindowBounds,
-    WindowHandle, WindowOptions,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintedImageSprite, Pixels, Platform, PlatformWindow, Point, Render, Result, Size, Task,
+    TestDispatcher, TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem, VisualContext,
+    Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -850,6 +850,23 @@ impl VisualTestContext {
             self.test_platform.set_active_window(None)
         }
         self.background_executor.run_until_parked();
+    }
+
+    /// Simulates the user focusing/activating the window so `window.is_window_active()` is true.
+    pub fn activate_window(&mut self) {
+        self.test_window(self.window).activate();
+        self.background_executor.run_until_parked();
+    }
+
+    /// Pumps a full GPUI frame (next-frame callbacks, layout, paint, and `TestWindow::draw`).
+    pub fn simulate_frame(&mut self) {
+        self.test_window(self.window).simulate_frame();
+        self.background_executor.run_until_parked();
+    }
+
+    /// Returns all polychrome image sprites recorded by the last `simulate_frame()` presentation.
+    pub fn painted_image_sprites(&self) -> Vec<PaintedImageSprite> {
+        self.test_window(self.window).last_scene_images()
     }
 
     /// Simulates the user closing the window.

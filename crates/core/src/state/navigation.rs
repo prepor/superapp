@@ -54,6 +54,7 @@ impl ShellState {
             FocusRegion::Main => FocusRegion::Sidebar,
             FocusRegion::Sidebar => FocusRegion::Main,
         };
+        self.mark_focused_thread_read_if_mail();
         self.record_current_nav(NavEventKind::FocusedPanel);
     }
 
@@ -62,6 +63,7 @@ impl ShellState {
         if can {
             self.blur_all_list_filters(None);
             self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
     }
@@ -79,6 +81,7 @@ impl ShellState {
         };
         if activated {
             self.blur_all_list_filters(None);
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedHierarchy);
         }
     }
@@ -96,6 +99,7 @@ impl ShellState {
         };
         if activated {
             self.blur_all_list_filters(None);
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedHierarchy);
         }
     }
@@ -105,6 +109,7 @@ impl ShellState {
             self.blur_all_list_filters(None);
             self.current_locus_mut().sidebar_open = true;
             self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedHierarchy);
         }
     }
@@ -183,7 +188,15 @@ impl ShellState {
             }
         }
         self.touch_active_locus_mru();
+        if let Some(crate::apps::PanelState::MailThread { thread_id, .. }) =
+            self.panels.get(&panel_id).map(|p| &p.state)
+        {
+            let tid = thread_id.clone();
+            self.request_thread_load_if_needed(&tid);
+            self.ensure_thread_images_requested(&tid);
+        }
         if record_nav {
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
     }
@@ -197,17 +210,20 @@ impl ShellState {
                 .is_some();
             if stepped {
                 self.blur_all_list_filters(None);
+                self.mark_focused_thread_read_if_mail();
                 self.record_current_nav(NavEventKind::FocusedPanel);
             } else if !self.current_locus().main.is_empty() {
                 // At leftmost root of sidebar -> cross back into Main Stage.
                 self.blur_all_list_filters(None);
                 self.current_locus_mut().focus_region = FocusRegion::Main;
+                self.mark_focused_thread_read_if_mail();
                 self.record_current_nav(NavEventKind::FocusedPanel);
             }
             return;
         }
         if self.current_locus_mut().main.focus_left().is_some() {
             self.blur_all_list_filters(None);
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
     }
@@ -221,6 +237,7 @@ impl ShellState {
                 .is_some()
             {
                 self.blur_all_list_filters(None);
+                self.mark_focused_thread_read_if_mail();
                 self.record_current_nav(NavEventKind::FocusedPanel);
             }
             return;
@@ -229,6 +246,7 @@ impl ShellState {
         let was_preview = self.main_hierarchy().preview_active;
         if self.current_locus_mut().main.focus_right().is_some() {
             self.blur_all_list_filters(None);
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(if was_preview {
                 NavEventKind::PromotedPreview
             } else {
@@ -238,6 +256,7 @@ impl ShellState {
             // Past rightmost panel of Main -> enter Sidebar.
             self.blur_all_list_filters(None);
             self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
     }
@@ -248,6 +267,7 @@ impl ShellState {
         }
         if self.current_locus_mut().main.promote_preview().is_some() {
             self.blur_all_list_filters(None);
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::PromotedPreview);
             return true;
         }
@@ -277,6 +297,14 @@ impl ShellState {
             });
 
         if let Some((cid, is_prev)) = existing_match {
+            if target.kind == "mail.thread" {
+                self.request_thread_load_if_needed(&target.arg);
+                if effective_preview {
+                    self.ensure_thread_images_requested(&target.arg);
+                } else {
+                    self.ensure_thread_images_requested_on_open(&target.arg);
+                }
+            }
             if !effective_preview {
                 self.blur_all_list_filters(None);
                 self.active_locus = l_idx;
@@ -289,6 +317,7 @@ impl ShellState {
                 };
                 if promoted {
                     self.touch_active_locus_mru();
+                    self.mark_focused_thread_read_if_mail();
                     self.record_current_nav(NavEventKind::PromotedPreview);
                 } else {
                     self.focus_panel(cid);
@@ -309,6 +338,7 @@ impl ShellState {
             self.blur_all_list_filters(None);
         }
 
+        let thread_to_load = (target.kind == "mail.thread").then(|| target.arg.clone());
         let child_id = self.spawn_panel(PanelKey::new(target.kind, target.arg));
         let replaced = match side {
             None => {
@@ -331,7 +361,17 @@ impl ShellState {
         };
 
         for dead in replaced {
+            self.flush_closing_panel_draft(dead);
             self.panels.remove(&dead);
+        }
+
+        if let Some(tid) = thread_to_load {
+            self.request_thread_load_if_needed(&tid);
+            if effective_preview {
+                self.ensure_thread_images_requested(&tid);
+            } else {
+                self.ensure_thread_images_requested_on_open(&tid);
+            }
         }
 
         if effective_preview {
@@ -351,6 +391,7 @@ impl ShellState {
                 );
             }
         } else {
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::OpenedPanel);
         }
     }
@@ -370,6 +411,7 @@ impl ShellState {
                     return;
                 };
                 for id in detached {
+                    self.flush_closing_panel_draft(id);
                     self.panels.remove(&id);
                 }
                 if !survives {
@@ -383,6 +425,7 @@ impl ShellState {
                     return;
                 };
                 for id in detached {
+                    self.flush_closing_panel_draft(id);
                     self.panels.remove(&id);
                 }
             }

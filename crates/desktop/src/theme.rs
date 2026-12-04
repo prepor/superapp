@@ -141,4 +141,38 @@ impl Theme {
             spread_radius: px(-6.0),
         }]
     }
+
+    /// Layered leftward elevation shadow giving the Sidebar an "above floating" plane
+    /// feel over the Main stage, scaled smoothly by slide progress and Overview zoom.
+    pub fn sidebar_shadow(&self, open_progress: f32, scale: f32) -> Vec<BoxShadow> {
+        let s = open_progress.clamp(0.0, 1.0);
+        if s <= 0.01 {
+            return Vec::new();
+        }
+        let sc = scale.clamp(0.15, 1.0);
+        vec![
+            BoxShadow {
+                color: Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 0.10 * s,
+                },
+                offset: point(px(-2.0 * sc), px(0.0)),
+                blur_radius: px(8.0 * sc),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: Hsla {
+                    h: 0.0,
+                    s: 0.0,
+                    l: 0.0,
+                    a: 0.16 * s,
+                },
+                offset: point(px(-10.0 * sc), px(0.0)),
+                blur_radius: px(32.0 * sc),
+                spread_radius: px(-2.0 * sc),
+            },
+        ]
+    }
 }

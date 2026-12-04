@@ -249,29 +249,33 @@ internal fun TextBrick(blocks: List<TextBlockDto>, interactive: Boolean) {
 }
 
 // =============================================================================
-// 5. Feed Brick (Chronological attributed messages & transcripts)
+// 5. Feed Brick (Chronological attributed messages, collapsible RichDoc & attachments)
 // =============================================================================
 
 @Composable
-internal fun FeedBrick(entries: List<FeedEntryDto>, interactive: Boolean) {
+internal fun FeedBrick(
+    panelId: Long,
+    entries: List<FeedEntryDto>,
+    isCompactWidth: Boolean,
+    interactive: Boolean,
+    store: CoreStore,
+) {
     val visibleEntries = if (interactive) entries else entries.take(3)
-    val content: @Composable () -> Unit = {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            for (entry in visibleEntries) {
-                key(entry.id) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        for (entry in visibleEntries) {
+            key(entry.id) {
+                val shape = RoundedCornerShape(SuperappDimens.InnerCardCorner)
+                val canToggle = interactive && (entry.collapsed || entries.size > 1)
+                if (entry.isDraft) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(SuperappDimens.InnerCardCorner))
-                            .background(if (entry.emphasized) SuperappColors.InsetBg else SuperappColors.Surface)
-                            .border(
-                                1.dp,
-                                if (entry.emphasized) SuperappColors.Border else SuperappColors.BorderSubtle,
-                                RoundedCornerShape(SuperappDimens.InnerCardCorner),
-                            )
+                            .clip(shape)
+                            .background(SuperappColors.AlertSoft)
+                            .border(1.dp, SuperappColors.Alert.copy(alpha = 0.38f), shape)
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -283,50 +287,319 @@ internal fun FeedBrick(entries: List<FeedEntryDto>, interactive: Boolean) {
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .then(
+                                        if (canToggle) {
+                                            Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
+                                        } else {
+                                            Modifier
+                                        }
+                                    ),
                             ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(SuperappColors.Alert)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = "DRAFT",
+                                        color = SuperappColors.InkInverse,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                    )
+                                }
                                 Text(
-                                    text = entry.author,
-                                    color = SuperappColors.Ink,
-                                    fontSize = 13.sp,
+                                    text = entry.draftStatus ?: "Unsent draft",
+                                    color = SuperappColors.Alert,
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
-                                if (!entry.role.isNullOrBlank()) {
+                            }
+                            val target = entry.draftTarget
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (target != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(SuperappColors.Ink)
+                                            .then(
+                                                if (interactive) {
+                                                    Modifier.clickable {
+                                                        store.openNavTarget(
+                                                            panelId = panelId,
+                                                            target = target,
+                                                            asPreview = false,
+                                                        )
+                                                    }
+                                                } else {
+                                                    Modifier
+                                                }
+                                            )
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = "Edit Draft",
+                                            color = SuperappColors.InkInverse,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                val discardActionId = target?.arg
+                                    ?.takeIf { it.startsWith("draft:") }
+                                    ?.removePrefix("draft:")
+                                    ?.let { "thread.discard_draft:$it" }
+                                    ?: "thread.discard_draft"
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(SuperappColors.Surface)
+                                        .border(
+                                            1.dp,
+                                            SuperappColors.Alert.copy(alpha = 0.45f),
+                                            RoundedCornerShape(6.dp),
+                                        )
+                                        .then(
+                                            if (interactive) {
+                                                Modifier.clickable {
+                                                    store.runPanelAction(panelId, discardActionId)
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                ) {
                                     Text(
-                                        text = entry.role,
-                                        color = SuperappColors.InkMuted,
-                                        fontSize = 11.5.sp,
+                                        text = "Discard",
+                                        color = SuperappColors.Alert,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
+                        }
+
+                        if (entry.collapsed) {
+                            val snip = entry.previewSnippet.ifBlank {
+                                entry.body.lineSequence().firstOrNull().orEmpty().ifBlank { "Empty draft" }
+                            }
                             Text(
-                                text = entry.timestamp,
-                                fontFamily = SuperappColors.Mono,
-                                fontSize = 10.5.sp,
-                                color = SuperappColors.InkMuted,
+                                text = snip,
+                                color = SuperappColors.InkSecondary,
+                                fontSize = 12.sp,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (interactive) {
+                                            Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
+                                        } else {
+                                            Modifier
+                                        }
+                                    ),
                             )
+                        } else {
+                            val fromSummary = buildString {
+                                if (entry.author.isNotBlank()) {
+                                    append("from ")
+                                    append(entry.author)
+                                    if (!entry.role.isNullOrBlank() && entry.role != entry.author) {
+                                        append(" <")
+                                        append(entry.role)
+                                        append(">")
+                                    }
+                                }
+                                if (!entry.recipientsSummary.isNullOrBlank()) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append(entry.recipientsSummary)
+                                }
+                            }
+                            if (fromSummary.isNotBlank()) {
+                                Text(
+                                    text = fromSummary,
+                                    color = SuperappColors.InkSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (entry.body.isBlank()) {
+                                Text(
+                                    text = "Empty draft — tap Edit Draft to continue writing",
+                                    color = SuperappColors.InkMuted,
+                                    fontSize = 12.5.sp,
+                                )
+                            } else {
+                                val plainBody: @Composable () -> Unit = {
+                                    Text(
+                                        text = entry.body,
+                                        color = SuperappColors.Ink,
+                                        fontSize = 13.5.sp,
+                                        lineHeight = 20.sp,
+                                    )
+                                }
+                                if (interactive) {
+                                    SelectionContainer { plainBody() }
+                                } else {
+                                    plainBody()
+                                }
+                            }
+                            if (entry.attachments.isNotEmpty()) {
+                                AttachmentsStrip(
+                                    panelId = panelId,
+                                    messageId = entry.id,
+                                    attachments = entry.attachments,
+                                    interactive = interactive,
+                                    store = store,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(
+                            when {
+                                entry.collapsed -> SuperappColors.InsetBg
+                                entry.emphasized -> SuperappColors.InsetBg
+                                else -> SuperappColors.Surface
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            if (entry.emphasized && !entry.collapsed) SuperappColors.Border else SuperappColors.BorderSubtle,
+                            shape,
+                        )
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                if (canToggle) {
+                                    Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
+                                } else {
+                                    Modifier
+                                }
+                            ),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = entry.author,
+                                color = SuperappColors.Ink,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (!entry.role.isNullOrBlank()) {
+                                Text(
+                                    text = entry.role,
+                                    color = SuperappColors.InkMuted,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         Text(
-                            text = entry.body,
-                            color = SuperappColors.Ink,
-                            fontSize = 13.5.sp,
-                            lineHeight = 20.sp,
+                            text = entry.timestamp,
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 10.5.sp,
+                            color = SuperappColors.InkMuted,
+                            maxLines = 1,
                         )
                     }
+
+                    if (entry.collapsed) {
+                        val snip = entry.previewSnippet.ifBlank {
+                            entry.body.lineSequence().firstOrNull().orEmpty()
+                        }
+                        Text(
+                            text = snip,
+                            color = SuperappColors.InkMuted,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (interactive) {
+                                        Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
+                                    } else {
+                                        Modifier
+                                    }
+                                ),
+                        )
+                    } else {
+                        if (!entry.recipientsSummary.isNullOrBlank()) {
+                            Text(
+                                text = entry.recipientsSummary,
+                                color = SuperappColors.InkMuted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (entry.richBody != null) {
+                            RichDocumentBrick(
+                                panelId = panelId,
+                                doc = entry.richBody,
+                                isCompactWidth = isCompactWidth,
+                                interactive = interactive,
+                                store = store,
+                            )
+                        } else {
+                            val plainBody: @Composable () -> Unit = {
+                                Text(
+                                    text = entry.body,
+                                    color = SuperappColors.Ink,
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 20.sp,
+                                )
+                            }
+                            if (interactive) {
+                                SelectionContainer { plainBody() }
+                            } else {
+                                plainBody()
+                            }
+                        }
+                        if (entry.attachments.isNotEmpty()) {
+                            AttachmentsStrip(
+                                panelId = panelId,
+                                messageId = entry.id,
+                                attachments = entry.attachments,
+                                interactive = interactive,
+                                store = store,
+                            )
+                        }
+                    }
+                }
                 }
             }
         }
-    }
-
-    if (interactive) {
-        SelectionContainer { content() }
-    } else {
-        content()
     }
 }

@@ -1,5 +1,6 @@
 //! In-memory seeded prototype store and domain records for Superapp v2.
 
+use crate::mail_model::MailHydration;
 use crate::ui::FeedEntry;
 
 #[derive(Clone, Debug)]
@@ -106,6 +107,9 @@ pub struct AgentSessionData {
 #[derive(Clone, Debug)]
 pub struct DemoStore {
     pub threads: Vec<MailThreadData>,
+    pub mail: MailHydration,
+    pub mail_live_mode: bool,
+    pub mail_fts_matches: Option<Vec<String>>,
     pub files: Vec<FileEntryData>,
     pub contacts: Vec<ContactData>,
     pub notes: Vec<NoteMeta>,
@@ -560,22 +564,22 @@ impl DemoStore {
                 summary: "Verified 12-unit bounds, right 1/3 live sidebar, and non-snapping horizontal scroll.".into(),
                 attached_context: "mail.inbox(primary) -> mail.thread(thr-101) [preview]".into(),
                 turns: vec![
-                    FeedEntry {
-                        id: "at1".into(),
-                        author: "You".into(),
-                        role: Some("Context: mail.inbox(primary)".into()),
-                        timestamp: "16:20".into(),
-                        body: "Verify that manual horizontal scrolling pans freely across a 3-panel chain while focus hops restore full focus + preview visibility.".into(),
-                        emphasized: false,
-                    },
-                    FeedEntry {
-                        id: "at2".into(),
-                        author: "Shell Auditor".into(),
-                        role: Some("Headless verifier".into()),
-                        timestamp: "16:21".into(),
-                        body: "Confirmed: manual scroll passes ensure_focus_visible=false and persists camera_x across frames; navigation commands pass ensure_focus_visible=true and keep focused + preview 100% on screen.".into(),
-                        emphasized: true,
-                    },
+                    FeedEntry::plain(
+                        "at1",
+                        "You",
+                        Some("Context: mail.inbox(primary)".into()),
+                        "16:20",
+                        "Verify that manual horizontal scrolling pans freely across a 3-panel chain while focus hops restore full focus + preview visibility.",
+                        false,
+                    ),
+                    FeedEntry::plain(
+                        "at2",
+                        "Shell Auditor",
+                        Some("Headless verifier".into()),
+                        "16:21",
+                        "Confirmed: manual scroll passes ensure_focus_visible=false and persists camera_x across frames; navigation commands pass ensure_focus_visible=true and keep focused + preview 100% on screen.",
+                        true,
+                    ),
                 ],
             },
             AgentSessionData {
@@ -585,19 +589,22 @@ impl DemoStore {
                 status: "Idle".into(),
                 summary: "Synthesizes unread threads into a compact digest.".into(),
                 attached_context: "mail.thread(thr-101), mail.thread(thr-102)".into(),
-                turns: vec![FeedEntry {
-                    id: "at3".into(),
-                    author: "Assistant".into(),
-                    role: Some("3 unread scanned".into()),
-                    timestamp: "16:45".into(),
-                    body: "Key items:\n1. True monochrome palette with zero redundant chrome.\n2. Live in-place sidebar navigation with left/right indicators.\n3. Smooth zoom-out overview replacing modal dialogs.".into(),
-                    emphasized: true,
-                }],
+                turns: vec![FeedEntry::plain(
+                    "at3",
+                    "Assistant",
+                    Some("3 unread scanned".into()),
+                    "16:45",
+                    "Key items:\n1. True monochrome palette with zero redundant chrome.\n2. Live in-place sidebar navigation with left/right indicators.\n3. Smooth zoom-out overview replacing modal dialogs.",
+                    true,
+                )],
             },
         ];
 
         Self {
             threads,
+            mail: MailHydration::default(),
+            mail_live_mode: false,
+            mail_fts_matches: None,
             files,
             contacts,
             notes,

@@ -1,13 +1,20 @@
 //! `⌘K` Command Launcher overlay for opening or relocating panels into Main, Sidebar, or New Locus.
 
-use gpui::{AnyElement, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, FontWeight, ScrollHandle, SharedString, Window, div, prelude::*, px};
 use superapp_core::ShellState;
 
+use crate::text_input::{EditableText, SharedCursor};
 use crate::theme::{FONT_MONO, Theme};
 
 use super::{OverlayAction, mono_pill};
 
-pub fn render_launcher<F>(state: &ShellState, theme: &Theme, on_action: F) -> AnyElement
+pub fn render_launcher<F>(
+    state: &ShellState,
+    theme: &Theme,
+    launcher_cursor: &SharedCursor,
+    scroll_handle: &ScrollHandle,
+    on_action: F,
+) -> AnyElement
 where
     F: Fn(OverlayAction, &mut Window, &mut gpui::App) + Clone + 'static,
 {
@@ -18,6 +25,7 @@ where
 
     div()
         .id("launcher-scrim")
+        .occlude()
         .absolute()
         .inset_0()
         .bg(theme.overlay_scrim)
@@ -27,6 +35,7 @@ where
         .px(px(24.0))
         .pt(px(80.0))
         .pb(px(24.0))
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| close_cb(OverlayAction::Close, window, cx))
         .child(
             div()
@@ -61,18 +70,20 @@ where
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(22.0))
                                 .font_weight(FontWeight::LIGHT)
-                                .text_color(if state.launcher_query.is_empty() {
-                                    theme.ink_muted
-                                } else {
-                                    theme.ink
-                                })
-                                .child(if state.launcher_query.is_empty() {
-                                    "launch or relocate panel...".into()
-                                } else {
-                                    format!("{}▏", state.launcher_query)
-                                }),
+                                .text_color(theme.ink)
+                                .child(EditableText::new(
+                                    "launcher-query-input",
+                                    state.launcher_query.clone(),
+                                    Some("launch or relocate panel...".into()),
+                                    launcher_cursor.clone(),
+                                    true,
+                                    theme.text_selection_bg,
+                                    theme.ink,
+                                    theme.ink_muted,
+                                )),
                         )
                         .child(
                             div()
@@ -89,6 +100,7 @@ where
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(scroll_handle)
                         .p(px(8.0))
                         .flex()
                         .flex_col()
@@ -120,13 +132,8 @@ where
                                     cx.stop_propagation();
                                     let act = if let Some(pid) = row_existing_pid {
                                         OverlayAction::SwitchExisting(pid)
-                                    } else if main_is_empty {
-                                        OverlayAction::LaunchMain(row_tpl_key.clone())
                                     } else {
-                                        OverlayAction::LaunchSidebar {
-                                            key: row_tpl_key.clone(),
-                                            focus_sidebar: true,
-                                        }
+                                        OverlayAction::LaunchNewLocus(row_tpl_key.clone())
                                     };
                                     on_row(act, window, cx);
                                 })
@@ -248,6 +255,8 @@ where
                                     let k1 = tpl.key.clone();
                                     let k2 = tpl.key.clone();
                                     let k3 = tpl.key.clone();
+                                    let k_main = tpl.key.clone();
+                                    let on_main = on_action.clone();
                                     div()
                                         .flex()
                                         .flex_row()
@@ -255,20 +264,32 @@ where
                                         .gap(px(5.0))
                                         .flex_none()
                                         .child(mono_pill(
-                                            format!("lr-sb-{}", idx),
-                                            if main_is_empty { "Main ⏎" } else { "Sidebar ⏎" },
+                                            format!("lr-nl-{}", idx),
+                                            "New Locus ⏎",
                                             true,
                                             theme,
                                             move |w, cx| {
-                                                let act = if main_is_empty {
-                                                    OverlayAction::LaunchMain(k1.clone())
-                                                } else {
+                                                on_primary(
+                                                    OverlayAction::LaunchNewLocus(k1.clone()),
+                                                    w,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                        .child(mono_pill(
+                                            format!("lr-sb-{}", idx),
+                                            "Sidebar ⌘⏎",
+                                            false,
+                                            theme,
+                                            move |w, cx| {
+                                                on_secondary(
                                                     OverlayAction::LaunchSidebar {
-                                                        key: k1.clone(),
+                                                        key: k2.clone(),
                                                         focus_sidebar: true,
-                                                    }
-                                                };
-                                                on_primary(act, w, cx);
+                                                    },
+                                                    w,
+                                                    cx,
+                                                )
                                             },
                                         ))
                                         .child(mono_pill(
@@ -277,9 +298,9 @@ where
                                             false,
                                             theme,
                                             move |w, cx| {
-                                                on_secondary(
+                                                on_tertiary(
                                                     OverlayAction::LaunchSidebar {
-                                                        key: k2.clone(),
+                                                        key: k3.clone(),
                                                         focus_sidebar: false,
                                                     },
                                                     w,
@@ -287,19 +308,21 @@ where
                                                 )
                                             },
                                         ))
-                                        .child(mono_pill(
-                                            format!("lr-nl-{}", idx),
-                                            "New Locus ⌘⏎",
-                                            false,
-                                            theme,
-                                            move |w, cx| {
-                                                on_tertiary(
-                                                    OverlayAction::LaunchNewLocus(k3.clone()),
-                                                    w,
-                                                    cx,
-                                                )
-                                            },
-                                        ))
+                                        .when(main_is_empty, |row| {
+                                            row.child(mono_pill(
+                                                format!("lr-mn-{}", idx),
+                                                "Main ⇧⏎",
+                                                false,
+                                                theme,
+                                                move |w, cx| {
+                                                    on_main(
+                                                        OverlayAction::LaunchMain(k_main.clone()),
+                                                        w,
+                                                        cx,
+                                                    )
+                                                },
+                                            ))
+                                        })
                                 })
                         })),
                 )
@@ -322,7 +345,7 @@ where
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .child("⏎ switch/sidebar · ⌘⏎ to sidebar / new locus · ⇧⏎ extract · ⌥⏎ park"),
+                                .child("⏎ switch / new locus · ⌘⏎ sidebar · ⇧⏎ extract · ⌥⏎ park"),
                         )
                         .child(div().flex_none().child("Esc")),
                 ),

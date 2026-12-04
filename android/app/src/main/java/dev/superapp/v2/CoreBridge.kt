@@ -13,13 +13,15 @@ package dev.superapp.v2
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 
 object CoreBridge {
     init {
@@ -27,6 +29,13 @@ object CoreBridge {
     }
 
     external fun nativeInit(): String?
+    external fun nativeInitMail(
+        dataDir: String,
+        cacheDir: String,
+        gmailClientId: String?,
+        credsBridge: AndroidCredentialBridge,
+    ): String?
+    external fun nativeMailWakeSeq(): Long
     external fun nativeDispatch(commandJson: String): String?
 }
 
@@ -59,6 +68,8 @@ data class AppSnapshot(
     val effectsTotal: Int = 0,
     val effectsFailed: Int = 0,
     val pendingEffects: List<EffectDto> = emptyList(),
+    val mailWakeSeq: Long = 0,
+    val nextTimerDelayMs: Long? = null,
     val lastError: String? = null,
 ) {
     fun currentLocus(): LocusDto? = loci.getOrNull(activeLocus)
@@ -176,6 +187,20 @@ sealed interface BrickDto {
         val canUndo: Boolean,
         val canRedo: Boolean,
     ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("richDocument")
+    data class RichDocument(
+        val doc: RichDocDto,
+    ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("form")
+    data class Form(
+        val fields: List<FormFieldDto>,
+    ) : BrickDto
 }
 
 @Immutable
@@ -214,6 +239,216 @@ data class TextBlockDto(
 
 @Immutable
 @Serializable
+data class AttachmentChipDto(
+    val id: String,
+    val filename: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val downloaded: Boolean = false,
+    val localPath: String? = null,
+    val removable: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class SelectOptionDto(
+    val value: String,
+    val label: String,
+    val detail: String? = null,
+)
+
+@Immutable
+@Serializable
+sealed interface FormFieldDto {
+    @Immutable
+    @Serializable
+    @SerialName("select")
+    data class Select(
+        val id: String,
+        val label: String,
+        val selectedValue: String,
+        val options: List<SelectOptionDto> = emptyList(),
+    ) : FormFieldDto
+
+    @Immutable
+    @Serializable
+    @SerialName("textLine")
+    data class TextLine(
+        val id: String,
+        val label: String,
+        val value: String,
+        val placeholder: String,
+        val secret: Boolean = false,
+        val readOnly: Boolean = false,
+        val suggestions: List<String> = emptyList(),
+    ) : FormFieldDto
+
+    @Immutable
+    @Serializable
+    @SerialName("attachmentList")
+    data class AttachmentList(
+        val id: String,
+        val label: String,
+        val items: List<AttachmentChipDto> = emptyList(),
+        val canAdd: Boolean = false,
+    ) : FormFieldDto
+}
+
+@Immutable
+@Serializable
+sealed interface InlineSpanDto {
+    @Immutable
+    @Serializable
+    @SerialName("text")
+    data class Text(
+        val text: String,
+        val bold: Boolean = false,
+        val italic: Boolean = false,
+        val underline: Boolean = false,
+        val strike: Boolean = false,
+        val code: Boolean = false,
+        val color: Long? = null,
+        val link: String? = null,
+    ) : InlineSpanDto
+
+    @Immutable
+    @Serializable
+    @SerialName("inlineImage")
+    data class InlineImage(
+        val hash: String,
+        val sourceUrl: String? = null,
+        val localPath: String? = null,
+        val alt: String = "",
+        val width: Int = 0,
+        val height: Int = 0,
+        val link: String? = null,
+        val failed: Boolean = false,
+    ) : InlineSpanDto
+
+    @Immutable
+    @Serializable
+    @SerialName("lineBreak")
+    data object LineBreak : InlineSpanDto
+}
+
+@Immutable
+@Serializable
+sealed interface DocBlockDto {
+    @Immutable
+    @Serializable
+    @SerialName("paragraph")
+    data class Paragraph(
+        val align: String = "left",
+        val spans: List<InlineSpanDto> = emptyList(),
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("heading")
+    data class Heading(
+        val level: Int,
+        val align: String = "left",
+        val spans: List<InlineSpanDto> = emptyList(),
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("quote")
+    data class Quote(
+        val toggleId: String,
+        val collapsedLabel: String? = null,
+        val expanded: Boolean = false,
+        val blocks: List<DocBlockDto> = emptyList(),
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("list")
+    data class ListBlock(
+        val ordered: Boolean,
+        val items: List<List<DocBlockDto>> = emptyList(),
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("codeBlock")
+    data class CodeBlock(
+        val text: String,
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("rule")
+    data object Rule : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("image")
+    data class Image(
+        val hash: String,
+        val sourceUrl: String? = null,
+        val localPath: String? = null,
+        val alt: String = "",
+        val width: Int? = null,
+        val height: Int? = null,
+        val link: String? = null,
+        val align: String = "left",
+        val isAvatar: Boolean = false,
+        val failed: Boolean = false,
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("table")
+    data class Table(
+        val headers: List<List<InlineSpanDto>> = emptyList(),
+        val rows: List<List<List<InlineSpanDto>>> = emptyList(),
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("card")
+    data class Card(
+        val bg: Long? = null,
+        val fg: Long? = null,
+        val border: Long? = null,
+        val paddingPx: Int = 12,
+        val radiusPx: Int = 0,
+        val maxWidthPx: Int? = null,
+        val align: String = "left",
+        val blocks: List<DocBlockDto> = emptyList(),
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("columns")
+    data class Columns(
+        val cols: List<List<DocBlockDto>> = emptyList(),
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("buttonLink")
+    data class ButtonLink(
+        val label: String,
+        val href: String,
+        val bg: Long? = null,
+        val fg: Long? = null,
+        val align: String = "left",
+        val fullWidth: Boolean = false,
+    ) : DocBlockDto
+}
+
+@Immutable
+@Serializable
+data class RichDocDto(
+    val mode: String = "original",
+    val fallbackNote: String? = null,
+    val blocks: List<DocBlockDto> = emptyList(),
+)
+
+@Immutable
+@Serializable
 data class FeedEntryDto(
     val id: String,
     val author: String,
@@ -221,6 +456,14 @@ data class FeedEntryDto(
     val timestamp: String,
     val body: String,
     val emphasized: Boolean,
+    val richBody: RichDocDto? = null,
+    val collapsed: Boolean = false,
+    val previewSnippet: String = "",
+    val recipientsSummary: String? = null,
+    val attachments: List<AttachmentChipDto> = emptyList(),
+    val isDraft: Boolean = false,
+    val draftStatus: String? = null,
+    val draftTarget: NavTargetDto? = null,
 )
 
 @Immutable
@@ -357,6 +600,7 @@ data class EffectDto(
     val kind: String,
     val label: String,
     val text: String? = null,
+    val extra: String? = null,
 )
 
 // =============================================================================
@@ -364,7 +608,7 @@ data class EffectDto(
 // =============================================================================
 
 @Serializable
-private sealed interface CoreCommand {
+internal sealed interface CoreCommand {
     @Serializable
     @SerialName("tapListRow")
     data class TapListRow(val panelId: Long, val rowKey: String, val openFocused: Boolean) : CoreCommand
@@ -563,18 +807,81 @@ private sealed interface CoreCommand {
     @Serializable
     @SerialName("simulateSyncError")
     data object SimulateSyncError : CoreCommand
+
+    @Serializable
+    @SerialName("setFormField")
+    data class SetFormField(val panelId: Long, val fieldId: String, val value: String) : CoreCommand
+
+    @Serializable
+    @SerialName("selectFormOption")
+    data class SelectFormOption(val panelId: Long, val fieldId: String, val value: String) : CoreCommand
+
+    @Serializable
+    @SerialName("removeDraftAttachment")
+    data class RemoveDraftAttachment(val panelId: Long, val attachmentId: String) : CoreCommand
+
+    @Serializable
+    @SerialName("addDraftAttachment")
+    data class AddDraftAttachment(
+        val panelId: Long,
+        val draftId: String,
+        val filename: String,
+        val mimeType: String,
+        val sizeBytes: Long,
+        val localPath: String,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleFeedEntry")
+    data class ToggleFeedEntry(val panelId: Long, val messageId: String) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleRichQuote")
+    data class ToggleRichQuote(val panelId: Long, val quoteKey: String) : CoreCommand
+
+    @Serializable
+    @SerialName("openExternalUrl")
+    data class OpenExternalUrl(val url: String) : CoreCommand
+
+    @Serializable
+    @SerialName("clickAttachment")
+    data class ClickAttachment(val panelId: Long, val messageId: String, val attachmentId: String) : CoreCommand
+
+    @Serializable
+    @SerialName("openMailtoUri")
+    data class OpenMailtoUri(val uri: String) : CoreCommand
+
+    @Serializable
+    @SerialName("completeGmailOAuth")
+    data class CompleteGmailOAuth(val code: String, val state: String) : CoreCommand
+
+    @Serializable
+    @SerialName("pollMailEvents")
+    data object PollMailEvents : CoreCommand
+
+    @Serializable
+    @SerialName("setWindowActive")
+    data class SetWindowActive(val active: Boolean) : CoreCommand
+
+    @Serializable
+    @SerialName("tick")
+    data class Tick(val nowMs: Long? = null, val windowActive: Boolean = true) : CoreCommand
 }
 
 // =============================================================================
-// Reactive Store wrapping Rust CoreBridge + Android Clipboard Effects
+// Reactive Store wrapping Rust CoreBridge + Android Mail / OS Effects
 // =============================================================================
 
-class CoreStore(private val appContext: Context) {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-        classDiscriminator = "type"
-    }
+class CoreStore(
+    private val appContext: Context,
+    private val onPickAttachmentRequest: (panelId: Long, draftId: String) -> Unit = { _, _ -> },
+) {
+    private val credsBridge = AndroidCredentialBridge(appContext)
+    private var lastMailWakeSeq: Long = -1L
+    private var nextTimerAtElapsedMs: Long? = null
+
+    private val _windowActive = mutableStateOf(true)
+    val windowActiveState: State<Boolean> = _windowActive
 
     private val _snapshot = mutableStateOf(AppSnapshot())
     val snapshot: State<AppSnapshot> = _snapshot
@@ -585,8 +892,61 @@ class CoreStore(private val appContext: Context) {
             .getOrNull()
         val initial = decodeSnapshot(raw, currentRevision = 0L)
         if (initial != null) {
-            _snapshot.value = initial
-            flushEffectsSafely(initial.pendingEffects)
+            commitSnapshot(initial)
+        }
+    }
+
+    private fun commitSnapshot(next: AppSnapshot) {
+        _snapshot.value = next
+        // Atomically track the exact wake sequence drained by this snapshot (sampled BEFORE
+        // `drain_events()` in Rust), so any wake emitted in the drain-to-commit gap stays pending.
+        lastMailWakeSeq = next.mailWakeSeq
+        nextTimerAtElapsedMs = next.nextTimerDelayMs?.let { delayMs ->
+            SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(0L)
+        }
+        flushEffectsSafely(next.pendingEffects)
+    }
+
+    suspend fun initMailEngineAsync() {
+        val raw = withContext(Dispatchers.IO) {
+            val dataDir = java.io.File(appContext.filesDir, "mail").apply { mkdirs() }.absolutePath
+            val cacheDir = java.io.File(appContext.cacheDir, "mail").apply { mkdirs() }.absolutePath
+            runCatching {
+                CoreBridge.nativeInitMail(dataDir, cacheDir, null, credsBridge)
+            }.onFailure { err ->
+                Log.e(TAG, "nativeInitMail failed", err)
+            }.getOrNull()
+        }
+        val next = decodeSnapshot(raw, currentRevision = _snapshot.value.revision) ?: return
+        commitSnapshot(next)
+    }
+
+    fun setWindowActive(active: Boolean) {
+        if (_windowActive.value == active) return
+        _windowActive.value = active
+        dispatch(CoreCommand.SetWindowActive(active))
+    }
+
+    fun recommendedPollIntervalMs(): Long {
+        val active = _windowActive.value
+        val idleCap = if (active) 500L else 1000L
+        val timerCap = if (active) 350L else 1000L
+        val deadline = nextTimerAtElapsedMs ?: return idleCap
+        val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(50L)
+        return minOf(remaining, timerCap)
+    }
+
+    fun pollMailIfNeeded() {
+        val nowMs = SystemClock.elapsedRealtime()
+        val seq = runCatching { CoreBridge.nativeMailWakeSeq() }.getOrDefault(lastMailWakeSeq)
+        val timerDue = nextTimerAtElapsedMs?.let { nowMs >= it } == true
+        if (seq != lastMailWakeSeq || timerDue) {
+            if (timerDue) {
+                nextTimerAtElapsedMs = null
+            }
+            // Passes current `windowActive` so auto-read dwell stays strictly paused when
+            // inactive/unfocused while incoming mail wakes and draft autosaves still drain!
+            dispatch(CoreCommand.Tick(nowMs = null, windowActive = _windowActive.value))
         }
     }
 
@@ -596,7 +956,7 @@ class CoreStore(private val appContext: Context) {
             return null
         }
         val decoded = runCatching {
-            json.decodeFromString(AppSnapshot.serializer(), raw)
+            SnapshotCodec.decodeSnapshot(raw)
         }.onFailure { err ->
             Log.e(TAG, "Failed to decode AppSnapshot JSON", err)
         }.getOrNull() ?: return null
@@ -615,9 +975,21 @@ class CoreStore(private val appContext: Context) {
         if (effects.isEmpty()) return
         runCatching {
             for (eff in effects) {
-                if (eff.kind == "copyToClipboard" && eff.text != null) {
-                    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText(eff.label, eff.text))
+                when (eff.kind) {
+                    "copyToClipboard" -> if (eff.text != null) {
+                        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText(eff.label, eff.text))
+                    }
+                    "openUrl" -> if (eff.text != null) {
+                        MailPlatformBridge.openExternalUrl(appContext, eff.text)
+                    }
+                    "openFile" -> if (eff.text != null) {
+                        MailPlatformBridge.openLocalFile(appContext, eff.text, eff.label)
+                    }
+                    "pickAttachment" -> if (eff.text != null) {
+                        val pid = eff.label.toLongOrNull() ?: 0L
+                        onPickAttachmentRequest(pid, eff.text)
+                    }
                 }
             }
         }.onFailure { err ->
@@ -626,13 +998,12 @@ class CoreStore(private val appContext: Context) {
     }
 
     private fun dispatch(command: CoreCommand) {
-        val payload = json.encodeToString(CoreCommand.serializer(), command)
+        val payload = SnapshotCodec.encodeCommand(command)
         val raw = runCatching { CoreBridge.nativeDispatch(payload) }
-            .onFailure { Log.e(TAG, "nativeDispatch failed for $payload", it) }
+            .onFailure { Log.e(TAG, "nativeDispatch failed for ${command::class.simpleName}", it) }
             .getOrNull()
         val next = decodeSnapshot(raw, currentRevision = _snapshot.value.revision) ?: return
-        _snapshot.value = next
-        flushEffectsSafely(next.pendingEffects)
+        commitSnapshot(next)
     }
 
     fun tapListRow(panelId: Long, rowKey: String, openFocused: Boolean) =
@@ -709,9 +1080,54 @@ class CoreStore(private val appContext: Context) {
     fun moveExistingToSidebar(panelId: Long) = dispatch(CoreCommand.MoveExistingToSidebar(panelId))
     fun extractExistingToNewLocus(panelId: Long) = dispatch(CoreCommand.ExtractExistingToNewLocus(panelId))
 
-    fun editPanelText(panelId: Long, text: String) = dispatch(CoreCommand.EditPanelText(panelId, text))
+    fun editPanelText(panelId: Long, text: String) {
+        dispatch(CoreCommand.EditPanelText(panelId, text))
+    }
     fun localUndoPanel(panelId: Long) = dispatch(CoreCommand.LocalUndoPanel(panelId))
     fun localRedoPanel(panelId: Long) = dispatch(CoreCommand.LocalRedoPanel(panelId))
+
+    fun setFormField(panelId: Long, fieldId: String, value: String) {
+        dispatch(CoreCommand.SetFormField(panelId, fieldId, value))
+    }
+
+    fun selectFormOption(panelId: Long, fieldId: String, value: String) {
+        dispatch(CoreCommand.SelectFormOption(panelId, fieldId, value))
+    }
+
+    fun removeDraftAttachment(panelId: Long, attachmentId: String) {
+        dispatch(CoreCommand.RemoveDraftAttachment(panelId, attachmentId))
+    }
+
+    fun addDraftAttachment(panelId: Long, draftId: String, picked: PickedAttachmentFile) {
+        dispatch(
+            CoreCommand.AddDraftAttachment(
+                panelId = panelId,
+                draftId = draftId,
+                filename = picked.filename,
+                mimeType = picked.mimeType,
+                sizeBytes = picked.sizeBytes,
+                localPath = picked.localPath,
+            ),
+        )
+    }
+
+    fun toggleFeedEntry(panelId: Long, messageId: String) =
+        dispatch(CoreCommand.ToggleFeedEntry(panelId, messageId))
+
+    fun toggleRichQuote(panelId: Long, quoteKey: String) =
+        dispatch(CoreCommand.ToggleRichQuote(panelId, quoteKey))
+
+    fun openExternalUrl(url: String) =
+        dispatch(CoreCommand.OpenExternalUrl(url))
+
+    fun clickAttachment(panelId: Long, messageId: String, attachmentId: String) =
+        dispatch(CoreCommand.ClickAttachment(panelId, messageId, attachmentId))
+
+    fun openMailtoUri(uri: String) =
+        dispatch(CoreCommand.OpenMailtoUri(uri))
+
+    fun completeGmailOAuth(code: String, state: String) =
+        dispatch(CoreCommand.CompleteGmailOAuth(code, state))
 
     fun copyFocusedContext() = dispatch(CoreCommand.CopyFocusedContext)
     fun navBack() = dispatch(CoreCommand.NavBack)

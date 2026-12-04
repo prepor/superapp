@@ -44,10 +44,16 @@ impl TextSelectionState {
 
 pub type SharedSelection = Rc<RefCell<TextSelectionState>>;
 
-/// Multi-line wrapped GPUI text element with built-in mouse selection.
+pub type LinkClickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Multi-line wrapped GPUI text element with built-in mouse selection and optional
+/// rich inline styling (`HighlightStyle` runs) + click-without-drag link activation.
 pub struct SelectableText {
     block_id: String,
     text: SharedString,
+    base_highlights: Vec<(Range<usize>, HighlightStyle)>,
+    link_runs: Vec<(Range<usize>, String)>,
+    on_link: Option<LinkClickCallback>,
     styled: StyledText,
     selection: SharedSelection,
     highlight_bg: Hsla,
@@ -60,12 +66,27 @@ impl SelectableText {
         selection: SharedSelection,
         highlight_bg: Hsla,
     ) -> Self {
+        Self::rich(block_id, text, Vec::new(), Vec::new(), None, selection, highlight_bg)
+    }
+
+    pub fn rich(
+        block_id: impl Into<String>,
+        text: impl Into<SharedString>,
+        base_highlights: Vec<(Range<usize>, HighlightStyle)>,
+        link_runs: Vec<(Range<usize>, String)>,
+        on_link: Option<LinkClickCallback>,
+        selection: SharedSelection,
+        highlight_bg: Hsla,
+    ) -> Self {
         let block_id = block_id.into();
         let text: SharedString = text.into();
         let styled = StyledText::new(text.clone());
         Self {
             block_id,
             text,
+            base_highlights,
+            link_runs,
+            on_link,
             styled,
             selection,
             highlight_bg,
@@ -108,14 +129,14 @@ impl Element for SelectableText {
             .filter(|r| r.start < r.end);
 
         let mut styled = StyledText::new(self.text.clone());
-        if let Some(range) = highlight_range {
-            styled = styled.with_highlights(vec![(
-                range,
-                HighlightStyle {
-                    background_color: Some(self.highlight_bg),
-                    ..Default::default()
-                },
-            )]);
+        let merged = merge_highlights(
+            &self.base_highlights,
+            highlight_range,
+            self.highlight_bg,
+            self.text.len(),
+        );
+        if !merged.is_empty() {
+            styled = styled.with_highlights(merged);
         }
         self.styled = styled;
         self.styled.request_layout(None, inspector_id, window, cx)
@@ -227,15 +248,40 @@ impl Element for SelectableText {
             });
         }
 
-        // Mouse up ends active drag.
+        // Mouse up ends active drag, and activates a link if clicked cleanly without dragging.
         {
+            let hitbox = hitbox.clone();
+            let layout = layout.clone();
             let selection = self.selection.clone();
             let block_id = self.block_id.clone();
-            window.on_mouse_event(move |_event: &MouseUpEvent, phase, _window, _cx| {
+            let text = self.text.clone();
+            let link_runs = self.link_runs.clone();
+            let on_link = self.on_link.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
-                    let mut sel = selection.borrow_mut();
-                    if sel.dragging && sel.active_block.as_deref() == Some(&block_id) {
-                        sel.dragging = false;
+                    let mut clicked_link: Option<String> = None;
+                    {
+                        let mut sel = selection.borrow_mut();
+                        if sel.dragging && sel.active_block.as_deref() == Some(&block_id) {
+                            sel.dragging = false;
+                            if sel.anchor == sel.head
+                                && !link_runs.is_empty()
+                                && hitbox.is_hovered(window)
+                            {
+                                let raw_idx = match layout.index_for_position(event.position) {
+                                    Ok(i) | Err(i) => i,
+                                };
+                                let idx = clamp_char_boundary(&text, raw_idx);
+                                if let Some((_, href)) =
+                                    link_runs.iter().find(|(r, _)| idx >= r.start && idx < r.end)
+                                {
+                                    clicked_link = Some(href.clone());
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(href), Some(cb)) = (clicked_link, on_link.as_ref()) {
+                        cb(href, window, cx);
                     }
                 }
             });
@@ -244,6 +290,69 @@ impl Element for SelectableText {
         self.styled
             .paint(None, inspector_id, bounds, state, &mut (), window, cx);
     }
+}
+
+/// Merges sorted non-overlapping `base` highlight runs with an optional active selection
+/// range into strictly sorted, non-overlapping runs suitable for `StyledText::with_highlights`.
+fn merge_highlights(
+    base: &[(Range<usize>, HighlightStyle)],
+    sel_range: Option<Range<usize>>,
+    sel_bg: Hsla,
+    text_len: usize,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let Some(sel) = sel_range.filter(|r| r.start < r.end && r.end <= text_len) else {
+        return base.to_vec();
+    };
+    if base.is_empty() {
+        return vec![(
+            sel,
+            HighlightStyle {
+                background_color: Some(sel_bg),
+                ..Default::default()
+            },
+        )];
+    }
+    let mut pts = Vec::with_capacity(base.len() * 2 + 2);
+    pts.push(sel.start);
+    pts.push(sel.end);
+    for (r, _) in base {
+        let s = r.start.min(text_len);
+        let e = r.end.min(text_len);
+        if s < e {
+            pts.push(s);
+            pts.push(e);
+        }
+    }
+    pts.sort_unstable();
+    pts.dedup();
+
+    let mut out = Vec::with_capacity(pts.len());
+    for pair in pts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b {
+            continue;
+        }
+        let base_st = base
+            .iter()
+            .find(|(r, _)| r.start <= a && r.end >= b)
+            .map(|(_, st)| *st);
+        let in_sel = a >= sel.start && b <= sel.end;
+        if let Some(mut st) = base_st {
+            if in_sel {
+                st.background_color = Some(sel_bg);
+            }
+            out.push((a..b, st));
+        } else if in_sel {
+            out.push((
+                a..b,
+                HighlightStyle {
+                    background_color: Some(sel_bg),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    out
 }
 
 fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
@@ -304,5 +413,42 @@ mod tests {
         let s = "alpha café_123 beta";
         let b = word_bounds_at(s, 8);
         assert_eq!(&s[b], "café_123");
+    }
+
+    #[test]
+    fn merge_highlights_splits_overlapping_styled_and_selection_ranges_cleanly() {
+        let sel_bg = gpui::hsla(0.6, 0.8, 0.5, 0.3);
+        let base = vec![
+            (
+                0..5,
+                HighlightStyle {
+                    font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            ),
+            (
+                8..14,
+                HighlightStyle {
+                    font_style: Some(gpui::FontStyle::Italic),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let merged = merge_highlights(&base, Some(3..10), sel_bg, 16);
+        assert_eq!(merged.len(), 5);
+        assert_eq!(merged[0].0, 0..3);
+        assert_eq!(merged[0].1.background_color, None);
+        assert_eq!(merged[0].1.font_weight, Some(gpui::FontWeight::SEMIBOLD));
+        assert_eq!(merged[1].0, 3..5);
+        assert_eq!(merged[1].1.background_color, Some(sel_bg));
+        assert_eq!(merged[1].1.font_weight, Some(gpui::FontWeight::SEMIBOLD));
+        assert_eq!(merged[2].0, 5..8);
+        assert_eq!(merged[2].1.background_color, Some(sel_bg));
+        assert_eq!(merged[3].0, 8..10);
+        assert_eq!(merged[3].1.background_color, Some(sel_bg));
+        assert_eq!(merged[3].1.font_style, Some(gpui::FontStyle::Italic));
+        assert_eq!(merged[4].0, 10..14);
+        assert_eq!(merged[4].1.background_color, None);
+        assert_eq!(merged[4].1.font_style, Some(gpui::FontStyle::Italic));
     }
 }

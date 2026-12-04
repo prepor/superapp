@@ -227,10 +227,8 @@ private fun LauncherSheet(
                                     val ex = first.existing
                                     if (ex != null) {
                                         store.switchExistingPanel(ex.panelId)
-                                    } else if (mainIsEmpty) {
-                                        store.launchTemplate(first.kind, first.arg, "Main")
                                     } else {
-                                        store.launchTemplate(first.kind, first.arg, "Sidebar")
+                                        store.launchTemplate(first.kind, first.arg, "NewLocus")
                                     }
                                 }
                             },
@@ -341,32 +339,32 @@ private fun LauncherSheet(
                                         },
                                     )
                                 } else {
+                                    MonochromePillButton(
+                                        label = "+ New Locus",
+                                        strong = true,
+                                        onClick = {
+                                            hideIme()
+                                            store.launchTemplate(item.kind, item.arg, "NewLocus")
+                                        },
+                                    )
+                                    MonochromePillButton(
+                                        label = "Sidebar",
+                                        strong = false,
+                                        onClick = {
+                                            hideIme()
+                                            store.launchTemplate(item.kind, item.arg, "Sidebar")
+                                        },
+                                    )
                                     if (mainIsEmpty) {
                                         MonochromePillButton(
                                             label = "Open Main",
-                                            strong = true,
+                                            strong = false,
                                             onClick = {
                                                 hideIme()
                                                 store.launchTemplate(item.kind, item.arg, "Main")
                                             },
                                         )
                                     }
-                                    MonochromePillButton(
-                                        label = "Sidebar",
-                                        strong = !mainIsEmpty,
-                                        onClick = {
-                                            hideIme()
-                                            store.launchTemplate(item.kind, item.arg, "Sidebar")
-                                        },
-                                    )
-                                    MonochromePillButton(
-                                        label = "+ New Locus",
-                                        strong = false,
-                                        onClick = {
-                                            hideIme()
-                                            store.launchTemplate(item.kind, item.arg, "NewLocus")
-                                        },
-                                    )
                                 }
                             }
                         }

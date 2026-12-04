@@ -1,6 +1,13 @@
 //! Single-row Shared Footer bar (Focused Actions | Preview Actions | Global Alerts | `?` Help).
 
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, point, prelude::*, px};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Bounds, Context, Element, ElementId, FontWeight, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Pixels, ScrollStrategy, SharedString, Window, div,
+    prelude::*, px,
+};
 use superapp_core::{OverlayMode, PanelAction, Tone};
 
 use crate::theme::{FONT_KEYCAP, FONT_MONO, Theme};
@@ -8,34 +15,58 @@ use crate::theme::{FONT_KEYCAP, FONT_MONO, Theme};
 use super::{FOOTER_HEIGHT, SuperappShell};
 
 impl SuperappShell {
+    pub(super) fn effective_footer_height(&self) -> f32 {
+        self.measured_footer_height.get().max(FOOTER_HEIGHT)
+    }
+
     pub(super) fn render_footer(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let footer = self.cached_footer_snapshot();
         let focused_id = self.state.focused_panel_id();
         let preview_id = self.state.preview_panel_id();
         let show_preview_group = footer.has_preview && !footer.preview_actions.is_empty();
 
-        div()
-            .h(px(FOOTER_HEIGHT))
+        // Consolidate multiple error alerts into one calm pill showing the latest error + count,
+        // while keeping active non-error alerts (e.g. Undo-Send countdown) independently visible.
+        let mut visible_alerts: Vec<(&superapp_core::GlobalAlert, usize)> = Vec::new();
+        let mut latest_err: Option<&superapp_core::GlobalAlert> = None;
+        let mut err_count: usize = 0;
+        for alert in &footer.global_alerts {
+            if alert.tone == Tone::Alert {
+                err_count += 1;
+                latest_err = Some(alert);
+            } else {
+                visible_alerts.push((alert, 0));
+            }
+        }
+        if let Some(err_alert) = latest_err {
+            visible_alerts.push((err_alert, err_count.saturating_sub(1)));
+        }
+
+        let footer_el = div()
+            .min_h(px(FOOTER_HEIGHT))
             .flex_none()
             .bg(theme.footer_bg)
             .border_t_1()
             .border_color(theme.border)
             .px(px(16.0))
+            .py(px(8.0))
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .justify_between()
             .gap(px(14.0))
-            // Left: Focused Actions + (optional) Preview Actions — zero panel title duplication!
+            // Left: Focused Actions + (optional) Preview Actions — wraps smoothly onto a 2nd line
+            // only in rare cases where combined actions exceed the available width.
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap_x(px(6.0))
+                    .gap_y(px(6.0))
                     .min_w_0()
                     .flex_1()
-                    .overflow_hidden()
                     .children(footer.focused_actions.iter().enumerate().map(|(i, act)| {
                         render_footer_chip(format!("fa-{}", i), act, false, theme, {
                             let aid = act.id.clone();
@@ -43,6 +74,19 @@ impl SuperappShell {
                                 window.focus(&this.focus_handle);
                                 if let Some(pid) = focused_id {
                                     this.state.run_panel_action(pid, &aid);
+                                    if matches!(
+                                        aid.as_str(),
+                                        "draft.append_bullet" | "note.append_thought"
+                                    ) && this.editing_panel == Some(pid)
+                                        && let Some(text) = this
+                                            .state
+                                            .panels
+                                            .get(&pid)
+                                            .and_then(|p| p.editor_text())
+                                    {
+                                        this.editor_cursor.borrow_mut().move_to_end(text);
+                                    }
+                                    this.scroll_focused_list_to_cursor(ScrollStrategy::Center);
                                     this.flush_effects(cx);
                                     this.animate_camera_to_focus();
                                     this.notify_state_changed(cx);
@@ -53,38 +97,35 @@ impl SuperappShell {
                     .when(show_preview_group, |this| {
                         this.child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .ml(px(8.0))
-                                .pl(px(12.0))
+                                .flex_none()
+                                .h(px(20.0))
+                                .ml(px(4.0))
+                                .pl(px(10.0))
+                                .pr(px(2.0))
                                 .border_l_1()
                                 .border_color(theme.border)
-                                .flex_none()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.ink_muted)
-                                        .child("›"),
-                                )
-                                .children(footer.preview_actions.iter().enumerate().map(
-                                    |(i, act)| {
-                                        render_footer_chip(format!("pa-{}", i), act, true, theme, {
-                                            let aid = act.id.clone();
-                                            cx.listener(move |this, _, window, cx| {
-                                                window.focus(&this.focus_handle);
-                                                if let Some(pid) = preview_id {
-                                                    this.state.run_panel_action(pid, &aid);
-                                                    this.flush_effects(cx);
-                                                    this.animate_camera_to_focus();
-                                                    this.notify_state_changed(cx);
-                                                }
-                                            })
-                                        })
-                                    },
-                                )),
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .text_color(theme.ink_muted)
+                                .child("›"),
                         )
+                        .children(footer.preview_actions.iter().enumerate().map(
+                            |(i, act)| {
+                                render_footer_chip(format!("pa-{}", i), act, true, theme, {
+                                    let aid = act.id.clone();
+                                    cx.listener(move |this, _, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        if let Some(pid) = preview_id {
+                                            this.state.run_panel_action(pid, &aid);
+                                            this.flush_effects(cx);
+                                            this.animate_camera_to_focus();
+                                            this.notify_state_changed(cx);
+                                        }
+                                    })
+                                })
+                            },
+                        ))
                     }),
             )
             // Right: Global Errors & Actionable Global Notifications ONLY + quiet `?` Help button
@@ -95,87 +136,8 @@ impl SuperappShell {
                     .items_center()
                     .gap(px(8.0))
                     .flex_none()
-                    .children(footer.global_alerts.iter().map(|alert| {
-                        let aid = alert.id;
-                        let is_err = alert.tone == Tone::Alert;
-                        div()
-                            .id(SharedString::from(format!("ga-{}", aid)))
-                            .h(px(26.0))
-                            .pl(px(9.0))
-                            .pr(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(if is_err {
-                                theme.alert_soft
-                            } else {
-                                theme.inset_bg
-                            })
-                            .border_1()
-                            .border_color(if is_err {
-                                theme.alert.opacity(0.45)
-                            } else {
-                                theme.border_focused
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .when(is_err, |d| {
-                                d.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(theme.alert),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .max_w(px(260.0))
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_err { theme.alert } else { theme.ink })
-                                    .child(alert.message.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ga-act-{}", aid)))
-                                    .h(px(18.0))
-                                    .px(px(6.0))
-                                    .rounded(px(4.0))
-                                    .bg(if is_err { theme.alert } else { theme.ink })
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.ink_inverse)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.85))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        window.focus(&this.focus_handle);
-                                        this.overview_spring.set_target(0.0);
-                                        this.state.trigger_global_alert(aid);
-                                        this.flush_effects(cx);
-                                        this.animate_camera_to_focus();
-                                        this.notify_state_changed(cx);
-                                    }))
-                                    .child(alert.action_label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ga-dis-{}", aid)))
-                                    .px(px(3.0))
-                                    .text_size(px(11.0))
-                                    .text_color(theme.ink_muted)
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(theme.ink))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        window.focus(&this.focus_handle);
-                                        this.state.dismiss_global_alert(aid);
-                                        this.notify_state_changed(cx);
-                                    }))
-                                    .child("×"),
-                            )
+                    .children(visible_alerts.into_iter().map(|(alert, extra_count)| {
+                        render_footer_alert_pill(alert, extra_count, theme, cx)
                     }))
                     .child(
                         div()
@@ -204,11 +166,10 @@ impl SuperappShell {
                                 this.overview_spring.set_target(0.0);
                                 let blurred = if this.state.overlay == OverlayMode::Help {
                                     this.state.overlay = OverlayMode::None;
+                                    this.help_query.clear();
                                     false
                                 } else {
-                                    this.help_scroll.set_offset(point(px(0.0), px(0.0)));
-                                    this.state.overlay = OverlayMode::Help;
-                                    this.state.blur_all_list_filters(None)
+                                    this.open_help_overlay()
                                 };
                                 if blurred {
                                     this.notify_state_changed(cx);
@@ -219,7 +180,86 @@ impl SuperappShell {
                             .child("?"),
                     ),
             )
-            .into_any_element()
+            .into_any_element();
+
+        FooterHeightTracker {
+            child: footer_el,
+            measured: self.measured_footer_height.clone(),
+        }
+        .into_any_element()
+    }
+}
+
+/// Zero-Taffy-node pass-through wrapper that captures the footer's exact rendered height
+/// (42px single-line vs ~71px wrapped 2-line) so Overview / Sidebar / page-scroll stage math
+/// stays pixel-exact when rare action-heavy views wrap onto a second row.
+struct FooterHeightTracker {
+    child: AnyElement,
+    measured: Rc<Cell<f32>>,
+}
+
+impl IntoElement for FooterHeightTracker {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for FooterHeightTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+        let h: f32 = bounds.size.height.into();
+        if h.is_finite() && h >= FOOTER_HEIGHT && (h - self.measured.get()).abs() > 0.5 {
+            self.measured.set(h);
+            window.refresh();
+        }
+        #[cfg(feature = "test-harness")]
+        if let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>() {
+            probe.record_footer_bounds(bounds);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 
@@ -230,8 +270,8 @@ fn render_footer_chip(
     theme: &Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    // Preview actions ONLY display an explicit Shift-prefixed `preview_shortcut`
-    // (never fall back to the focused panel's unshifted shortcut!).
+    // Preview actions ONLY display an explicit `preview_shortcut`
+    // (never implicitly fall back to the focused panel's shortcut).
     let key_hint = if is_preview {
         act.preview_shortcut.as_ref()
     } else {
@@ -253,6 +293,7 @@ fn render_footer_chip(
 
     div()
         .id(SharedString::from(id))
+        .flex_none()
         .h(px(24.0))
         .px(px(8.0))
         .rounded(px(6.0))
@@ -311,4 +352,155 @@ fn render_footer_chip(
                 .child(act.label.clone()),
         )
         .into_any_element()
+}
+
+fn render_footer_alert_pill(
+    alert: &superapp_core::GlobalAlert,
+    extra_count: usize,
+    theme: &Theme,
+    cx: &mut Context<SuperappShell>,
+) -> AnyElement {
+    let aid = alert.id;
+    let is_err = alert.tone == Tone::Alert;
+    let msg_single = alert.message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let action_text = if extra_count > 0 {
+        format!("{} ({})", alert.action_label, extra_count + 1)
+    } else {
+        alert.action_label.clone()
+    };
+
+    let border_col = if is_err {
+        theme.alert.opacity(0.28)
+    } else {
+        theme.border_preview
+    };
+    let divider_col = if is_err {
+        theme.alert.opacity(0.20)
+    } else {
+        theme.border
+    };
+    let hover_bg = if is_err {
+        theme.alert.opacity(0.09)
+    } else {
+        theme.cursor_bg
+    };
+
+    let pill = div()
+        .id(SharedString::from(format!("ga-{}", aid)))
+        .h(px(24.0))
+        .flex_none()
+        .overflow_hidden()
+        .rounded(px(6.0))
+        .bg(if is_err {
+            theme.alert_soft
+        } else {
+            theme.panel_focused_bg
+        })
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(
+            div()
+                .id(SharedString::from(format!("ga-msg-{}", aid)))
+                .h_full()
+                .px(px(8.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus_handle);
+                    this.overview_spring.set_target(0.0);
+                    this.state.trigger_global_alert(aid);
+                    this.flush_effects(cx);
+                    this.animate_camera_to_focus();
+                    this.notify_state_changed(cx);
+                }))
+                .child(
+                    div()
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(if is_err { theme.alert } else { theme.signal }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(240.0))
+                        .h(px(16.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .line_clamp(1)
+                        .text_size(px(11.5))
+                        .leading(px(16.0))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme.ink)
+                        .child(msg_single),
+                ),
+        )
+        .child(div().w(px(1.0)).h(px(12.0)).flex_none().bg(divider_col))
+        .child(
+            div()
+                .id(SharedString::from(format!("ga-act-{}", aid)))
+                .h_full()
+                .px(px(8.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .leading(px(14.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_err { theme.alert } else { theme.ink })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus_handle);
+                    this.overview_spring.set_target(0.0);
+                    this.state.trigger_global_alert(aid);
+                    this.flush_effects(cx);
+                    this.animate_camera_to_focus();
+                    this.notify_state_changed(cx);
+                }))
+                .child(action_text),
+        )
+        .child(div().w(px(1.0)).h(px(12.0)).flex_none().bg(divider_col))
+        .child(
+            div()
+                .id(SharedString::from(format!("ga-dis-{}", aid)))
+                .w(px(22.0))
+                .h_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .leading(px(12.0))
+                .text_color(theme.ink_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(theme.ink))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus_handle);
+                    this.state.dismiss_global_alert(aid);
+                    this.notify_state_changed(cx);
+                }))
+                .child("×"),
+        )
+        .into_any_element();
+
+    #[cfg(feature = "test-harness")]
+    {
+        crate::test_probe::probe_layout(pill, |bounds, _clip, _window, cx| {
+            if let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>() {
+                probe.record_footer_alert_bounds(bounds);
+            }
+        })
+    }
+    #[cfg(not(feature = "test-harness"))]
+    pill
 }

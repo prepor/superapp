@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,7 +65,9 @@ fun PanelCard(
     }
     val borderWidth = if (isFocused) 1.5.dp else 1.dp
     val shape = RoundedCornerShape(SuperappDimens.CardCorner)
-    val scrollState: ScrollState? = if (interactive) rememberScrollState() else null
+    val hasListView = interactive && panel.bricks.any { it is BrickDto.ListView }
+    val scrollState: ScrollState? = if (interactive && !hasListView) rememberScrollState() else null
+    val listState: LazyListState? = if (hasListView) rememberLazyListState() else null
     val focusManager = if (interactive) LocalFocusManager.current else null
     val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
     val haptics = if (interactive) LocalHapticFeedback.current else null
@@ -103,7 +107,9 @@ fun PanelCard(
                         inSidebar = inSidebar,
                         interactive = interactive,
                         panelScrollState = scrollState,
+                        lazyListState = listState,
                         store = store,
+                        modifier = if (hasListView) Modifier.weight(1f) else Modifier,
                     )
                     is BrickDto.Meta -> MetaBrick(
                         panelId = panel.id,
@@ -114,7 +120,13 @@ fun PanelCard(
                         store = store,
                     )
                     is BrickDto.Text -> TextBrick(brick.blocks, interactive = interactive)
-                    is BrickDto.Feed -> FeedBrick(brick.entries, interactive = interactive)
+                    is BrickDto.Feed -> FeedBrick(
+                        panelId = panel.id,
+                        entries = brick.entries,
+                        isCompactWidth = isCoverMode || inSidebar,
+                        interactive = interactive,
+                        store = store,
+                    )
                     is BrickDto.Editor -> EditorBrick(
                         panelId = panel.id,
                         editor = brick,
@@ -122,9 +134,24 @@ fun PanelCard(
                         interactive = interactive,
                         store = store,
                     )
+                    is BrickDto.RichDocument -> RichDocumentBrick(
+                        panelId = panel.id,
+                        doc = brick.doc,
+                        isCompactWidth = isCoverMode || inSidebar,
+                        interactive = interactive,
+                        store = store,
+                    )
+                    is BrickDto.Form -> FormBrick(
+                        panelId = panel.id,
+                        fields = brick.fields,
+                        interactive = interactive,
+                        store = store,
+                    )
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
+            if (!hasListView) {
+                Spacer(modifier = Modifier.height(8.dp))
+            }
         }
 
         // Whisper-quiet 1-tap panel close button isolated in its own recomposition scope so
@@ -132,6 +159,7 @@ fun PanelCard(
         if (interactive) {
             PanelCloseButton(
                 scrollState = scrollState,
+                listState = listState,
                 cardBg = bg,
                 onClick = {
                     focusManager?.clearFocus()
@@ -150,12 +178,17 @@ fun PanelCard(
 @Composable
 private fun PanelCloseButton(
     scrollState: ScrollState?,
+    listState: LazyListState?,
     cardBg: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val scrolled by remember(scrollState) {
-        derivedStateOf { (scrollState?.value ?: 0) > 6 }
+    val scrolled by remember(scrollState, listState) {
+        derivedStateOf {
+            (scrollState?.value ?: 0) > 6 ||
+                (listState != null &&
+                    (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 6))
+        }
     }
 
     Box(
@@ -222,12 +255,14 @@ internal fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (stat.tone == "signal") {
+                        if (stat.tone == "signal" || stat.tone == "alert") {
                             Box(
                                 modifier = Modifier
                                     .size(6.dp)
                                     .clip(CircleShape)
-                                    .background(SuperappColors.Signal),
+                                    .background(
+                                        if (stat.tone == "alert") SuperappColors.Alert else SuperappColors.Signal
+                                    ),
                             )
                         }
                         Text(

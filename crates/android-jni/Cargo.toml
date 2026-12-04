@@ -8,8 +8,22 @@ license.workspace = true
 name = "superapp_android"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+test-harness = ["superapp-mail/test-harness"]
+
 [dependencies]
 superapp-core = { path = "../core", features = ["serde"] }
+superapp-mail = { path = "../mail" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jni = "0.21.1"
+
+[dev-dependencies]
+mail-test-support = { path = "../mail-test-support" }
+superapp-mail = { path = "../mail", features = ["test-harness"] }
+tempfile = "3"
+
+[[test]]
+name = "mail_bridge"
+required-features = ["test-harness"]

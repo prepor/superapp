@@ -1,19 +1,19 @@
 //! Unified continuous spatial workspace renderer (1:1 Stage <-> Smooth Live Zoom Overview).
 
 use gpui::{AnyElement, Context, FontWeight, Point, SharedString, div, prelude::*, px, size};
-use superapp_core::{DropDestination, OverlayMode, PanelPlacement, StageLayout};
+use superapp_core::{Brick, DropDestination, OverlayMode, PanelPlacement, StageLayout};
 
 use crate::overview::{DragPanelSubtree, compute_overview_grid};
 use crate::render_ui::render_document;
 use crate::scaled::ScaledSubtree;
 use crate::theme::{FONT_KEYCAP, FONT_MONO, Theme};
 
-use super::{FOOTER_HEIGHT, SuperappShell};
+use super::SuperappShell;
 
 impl SuperappShell {
     pub(super) fn render_workspace(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let vw = self.last_viewport_width;
-        let stage_h = (self.last_viewport_height - FOOTER_HEIGHT).max(200.0);
+        let stage_h = (self.last_viewport_height - self.effective_footer_height()).max(200.0);
         let t = self.overview_spring.value.clamp(0.0, 1.0);
         let is_zoomed = t > 0.001;
         let overview_interactive = t > 0.25;
@@ -263,17 +263,33 @@ impl SuperappShell {
                 let has_preview_child = hierarchy.preview_index() == Some(placement.index + 1);
                 let child_count = hierarchy.panels.len().saturating_sub(placement.index + 1);
 
+                let has_list_view = view
+                    .document
+                    .bricks
+                    .iter()
+                    .any(|b| matches!(b, Brick::ListView(_)));
+                let panel_scroll = self.panel_scroll_handle(panel_id);
+                let list_scroll = (panel_interactive && has_list_view)
+                    .then(|| self.list_scroll_handle(panel_id));
+
                 let entity_for_blocks = entity.clone();
                 let doc_elements = render_document(
                     panel_id,
-                    &view.document,
+                    &view,
+                    placement.width,
                     is_focused,
                     has_preview_child,
+                    view.is_editable,
                     self.editing_panel,
+                    self.active_form_field.as_ref(),
                     panel_interactive,
                     panel_interactive && self.pointer_hover_enabled,
                     theme,
                     &self.selection,
+                    &self.editor_cursor,
+                    &self.filter_cursor,
+                    &self.form_cursor,
+                    list_scroll.as_ref(),
                     move |ev, window, cx| {
                         entity_for_blocks.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);
@@ -282,28 +298,107 @@ impl SuperappShell {
                 );
 
                 // Exact native 1:1 live panel body (NEVER reflows during zoom!)
-                let body = div()
-                    .id(SharedString::from(format!("pb-{}-{}", locus_id.0, panel_id.0)))
-                    .flex_1()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .when(panel_interactive, |d| {
-                        let mut d = d.overflow_y_scroll();
-                        d.style().restrict_scroll_to_axis = Some(true);
-                        d
-                    })
-                    .when(!panel_interactive, |d| d.overflow_hidden())
-                    .px(px(24.0))
-                    .py(px(20.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .children(doc_elements);
+                // Pin `Brick::Header` identically at the top of EVERY panel so titles across adjacent
+                // panels (ListView + Email Thread + Draft + Detail) stay 100% horizontally aligned
+                // even while scrolling, and the full email title remains visible & selectable!
+                let starts_with_header = matches!(
+                    view.document.bricks.first(),
+                    Some(superapp_core::Brick::Header { .. })
+                );
+                let mut doc_iter = doc_elements.into_iter();
+                let pinned_header = if starts_with_header {
+                    doc_iter.next()
+                } else {
+                    None
+                };
+                let rest_elements: Vec<AnyElement> = doc_iter.collect();
+
+                let body: AnyElement = if let Some(hdr) = pinned_header {
+                    let content_area = if panel_interactive && !has_list_view {
+                        let mut sc = div()
+                            .id(SharedString::from(format!("pb-{}-{}", locus_id.0, panel_id.0)))
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&panel_scroll)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(20.0))
+                                    .pt(px(2.0))
+                                    .pb(px(20.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .children(rest_elements),
+                            );
+                        sc.style().restrict_scroll_to_axis = Some(true);
+                        sc.into_any_element()
+                    } else {
+                        div()
+                            .id(SharedString::from(format!("pb-{}-{}", locus_id.0, panel_id.0)))
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .px(px(20.0))
+                            .pt(px(2.0))
+                            .pb(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .children(rest_elements)
+                            .into_any_element()
+                    };
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(20.0))
+                                .pt(px(18.0))
+                                .pb(px(10.0))
+                                .child(hdr),
+                        )
+                        .child(content_area)
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("pb-{}-{}", locus_id.0, panel_id.0)))
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .when(panel_interactive && !has_list_view, |d| {
+                            let mut d = d.overflow_y_scroll().track_scroll(&panel_scroll);
+                            d.style().restrict_scroll_to_axis = Some(true);
+                            d
+                        })
+                        .when(!panel_interactive || has_list_view, |d| d.overflow_hidden())
+                        .px(px(20.0))
+                        .py(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .children(rest_elements)
+                        .into_any_element()
+                };
 
                 let card_1x1 = div()
                     .w(px(placement.width))
-                    .h(px(card_1x1_h))
+                    .when(is_zoomed, |d| d.h(px(card_1x1_h)))
                     .rounded(px(12.0))
                     .bg(if is_focused || is_preview {
                         theme.panel_focused_bg
@@ -369,6 +464,8 @@ impl SuperappShell {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 window.focus(&this.focus_handle);
+                                let now_ms = this.now_ms(cx);
+                                this.state.note_user_interaction(now_ms);
                                 this.editing_panel = None;
                                 this.state.focus_panel(panel_id);
                                 this.trigger_overview_toggle(false);
@@ -383,11 +480,14 @@ impl SuperappShell {
                             .id(SharedString::from(format!("sp-{}-{}", locus_id.0, panel_id.0)))
                             .absolute()
                             .top(px(12.0))
+                            .bottom(px(12.0))
                             .left(px(left_px))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
                                     window.focus(&this.focus_handle);
+                                    let now_ms = this.now_ms(cx);
+                                    this.state.note_user_interaction(now_ms);
                                     if this.state.focused_panel_id() != Some(panel_id) {
                                         this.editing_panel = None;
                                         this.state.focus_panel(panel_id);
@@ -529,7 +629,12 @@ impl SuperappShell {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             window.focus(&this.focus_handle);
                                             this.state.launcher_selected = 0;
+                                            this.launcher_scroll
+                                                .set_offset(gpui::point(px(0.0), px(0.0)));
                                             this.state.overlay = OverlayMode::Launcher;
+                                            this.launcher_cursor
+                                                .borrow_mut()
+                                                .move_to_end(&this.state.launcher_query);
                                             this.notify_ui_only_changed(cx);
                                         }))
                                         .child("Launch ⌘K"),
@@ -829,10 +934,13 @@ impl SuperappShell {
         div()
             .id(SharedString::from(format!("locus-frame-{}", locus_id.0)))
             .absolute()
-            .left(px(locus_x))
-            .top(px(locus_y))
-            .w(px(locus_w))
-            .h(px(locus_h))
+            .when(is_zoomed, |d| {
+                d.left(px(locus_x))
+                    .top(px(locus_y))
+                    .w(px(locus_w))
+                    .h(px(locus_h))
+            })
+            .when(!is_zoomed, |d| d.inset_0())
             .rounded(px(12.0 * t))
             .bg(theme.canvas)
             .when(t > 0.05, |d| {
@@ -846,7 +954,16 @@ impl SuperappShell {
             .flex_row()
             .overflow_hidden()
             .child(main_stage)
-            .when_some(sidebar_el, |d, sb| d.child(sb))
+            .when_some(sidebar_el, |d, sb| {
+                d.child(
+                    div()
+                        .w(px(sidebar_w_scaled))
+                        .h_full()
+                        .flex_none()
+                        .shadow(theme.sidebar_shadow(s, scale))
+                        .child(sb),
+                )
+            })
             .when_some(title_overlay, |d, ov| d.child(ov))
             .into_any_element()
     }

@@ -1,6 +1,5 @@
 //! Tasks application panels: Roadmap overview and checkable Milestone detail.
 
-use crate::effects::EffectLog;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::panel::{LocalUndoStack, PanelAction, PanelKey, PanelView, PanelWidth, SqlQuery};
 use crate::ui::{Brick, InlineStat, NavTarget, Tone, UiDocument};
@@ -88,16 +87,11 @@ pub(super) fn milestone_list_source(tasks: &[TaskEntry]) -> (Vec<ListRow>, Vec<F
     (rows, tags)
 }
 
-pub(super) fn execute_action(
-    panel: &mut PanelInstance,
-    action_id: &str,
-    store: &mut DemoStore,
-    effects: &EffectLog,
-) -> ActionOutcome {
-    if !matches!(panel.state, PanelState::MilestoneDetail { .. }) {
+pub(super) fn execute_action(panel: &mut PanelInstance, action_id: &str) -> ActionOutcome {
+    let PanelState::MilestoneDetail { tasks, .. } = &panel.state else {
         return ActionOutcome::none();
-    }
-    let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+    };
+    let (rows, tags) = milestone_list_source(tasks.current());
     let targets = panel
         .list_state()
         .map(|ls| ls.action_target_keys(&rows, &tags))
@@ -140,14 +134,10 @@ pub(super) fn execute_action(
     }
 }
 
-pub(super) fn render_view(
-    panel: &PanelInstance,
-    store: &DemoStore,
-    effects: &EffectLog,
-) -> PanelView {
+pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
     match &panel.state {
         PanelState::RoadmapIndex { list } => {
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = roadmap_list_source(store);
             let vm = list.project(&rows, &tags);
             PanelView {
                 id: panel.id,
@@ -187,7 +177,7 @@ pub(super) fn render_view(
             list,
             tasks,
         } => {
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = milestone_list_source(tasks.current());
             let vm = list.project(&rows, &tags);
             let ms = store.milestones.iter().find(|m| m.id == *milestone_id);
             let title = ms
@@ -209,12 +199,6 @@ pub(super) fn render_view(
                 .shortcut("t")
                 .tone(Tone::Strong),
                 PanelAction::new("milestone.add_task", "Add Task").shortcut("n"),
-                PanelAction::new("milestone.undo", "Undo")
-                    .shortcut("⌘Z")
-                    .enabled(tasks.can_undo()),
-                PanelAction::new("milestone.redo", "Redo")
-                    .shortcut("⇧⌘Z")
-                    .enabled(tasks.can_redo()),
             ];
 
             PanelView {
@@ -229,18 +213,11 @@ pub(super) fn render_view(
                     Brick::Header {
                         eyebrow: Some("MILESTONE · LOCAL ⌘Z".into()),
                         title,
-                        stats: vec![
-                            InlineStat {
-                                label: "done".into(),
-                                value: format!("{}/{}", done, total),
-                                tone: Tone::Strong,
-                            },
-                            InlineStat {
-                                label: "undo".into(),
-                                value: tasks.undo_depth().to_string(),
-                                tone: Tone::Neutral,
-                            },
-                        ],
+                        stats: vec![InlineStat {
+                            label: "done".into(),
+                            value: format!("{}/{}", done, total),
+                            tone: Tone::Strong,
+                        }],
                     },
                     Brick::ListView(vm),
                 ]),

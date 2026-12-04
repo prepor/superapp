@@ -55,6 +55,7 @@ fun Text(
  */
 object SuperappColors {
     val Canvas = Color(0xFFF2F2F2)
+    val SidebarBg = Color(0xFFEBEBEB)
     val Surface = Color(0xFFFFFFFF)
     val SurfacePreview = Color(0xFFFAFAFA)
     val InsetBg = Color(0xFFF5F5F5)

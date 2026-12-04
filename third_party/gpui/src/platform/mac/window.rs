@@ -1482,6 +1482,17 @@ impl PlatformWindow for MacWindow {
         this.renderer.draw(scene);
     }
 
+    fn read_rendered_pixel_bgra(
+        &self,
+        scene: &crate::Scene,
+        device_x: u32,
+        device_y: u32,
+    ) -> Option<[u8; 4]> {
+        let mut this = self.0.lock();
+        this.renderer
+            .read_rendered_pixel_bgra(scene, device_x, device_y)
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }

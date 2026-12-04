@@ -1,6 +1,5 @@
 //! Data Explorer panels: SQL tables, tabular query results, and row inspector.
 
-use crate::effects::EffectLog;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::panel::{PanelAction, PanelKey, PanelView, PanelWidth, SqlQuery};
 use crate::ui::{Brick, InlineStat, MetaEntry, NavTarget, TextKind, TextRunBlock, Tone, UiDocument};
@@ -90,14 +89,10 @@ pub(super) fn query_list_source(
     (rows, Vec::new())
 }
 
-pub(super) fn render_view(
-    panel: &PanelInstance,
-    store: &DemoStore,
-    effects: &EffectLog,
-) -> PanelView {
+pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
     match &panel.state {
         PanelState::SqlTables { list } => {
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = tables_list_source(store);
             let vm = list.project(&rows, &tags);
             PanelView {
                 id: panel.id,
@@ -136,7 +131,7 @@ pub(super) fn render_view(
             if !store.sql_tables.iter().any(|t| t.name == *table_name) {
                 return empty_panel_view(panel, "Table not found");
             }
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = query_list_source(table_name, store);
             let vm = list.project(&rows, &tags);
             let esc_table = sql_escape(table_name);
             let query_sql = format!("SELECT * FROM {} LIMIT 50;", esc_table);

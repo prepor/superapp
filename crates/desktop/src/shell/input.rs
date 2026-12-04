@@ -6,14 +6,15 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, KeyDownEvent, ModifiersChangedEvent, MouseMoveEvent, ScrollDelta, ScrollWheelEvent,
-    TouchPhase, Window, point, px,
+    Context, KeyDownEvent, ModifiersChangedEvent, MouseMoveEvent, ScrollDelta, ScrollStrategy,
+    ScrollWheelEvent, TouchPhase, Window, point, px,
 };
 use superapp_core::OverlayMode;
 
 use crate::overview::compute_overview_grid;
+use crate::text_input::{TextKeyInput, apply_macos_text_key};
 
-use super::{FOOTER_HEIGHT, SWITCHER_HUD_DELAY_MS, SuperappShell};
+use super::{SWITCHER_HUD_DELAY_MS, SuperappShell};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KeyOutcome {
@@ -25,21 +26,35 @@ pub(super) enum KeyOutcome {
     Handled,
 }
 
-fn sanitize_single_line_paste(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = false;
-    for ch in raw.chars() {
-        if ch == '\n' || ch == '\r' || ch == '\t' {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else if !ch.is_control() {
-            out.push(ch);
-            prev_space = false;
-        }
+fn text_key_input<'a>(
+    ks: &'a gpui::Keystroke,
+    multiline: bool,
+    clipboard_text: Option<&'a str>,
+) -> TextKeyInput<'a> {
+    TextKeyInput {
+        key: ks.key.as_str(),
+        key_char: ks.key_char.as_deref(),
+        cmd: ks.modifiers.platform,
+        ctrl: ks.modifiers.control,
+        alt: ks.modifiers.alt,
+        shift: ks.modifiers.shift,
+        multiline,
+        clipboard_text,
     }
-    out
+}
+
+fn is_editor_auto_entry_shortcut(ks: &gpui::Keystroke) -> bool {
+    let key = ks.key.as_str();
+    let m = &ks.modifiers;
+    if m.platform && !m.control && !m.alt {
+        // Never auto-enter an editor on `Cmd+Backspace` / `Cmd+Delete` — those discard a draft
+        // when not actively editing text!
+        return matches!(key, "a" | "v") && !m.shift;
+    }
+    if m.control && !m.platform && !m.alt {
+        return matches!(key, "a" | "e");
+    }
+    false
 }
 
 impl SuperappShell {
@@ -88,7 +103,7 @@ impl SuperappShell {
         {
             return;
         }
-        let stage_h = (self.last_viewport_height - FOOTER_HEIGHT).max(200.0);
+        let stage_h = (self.last_viewport_height - self.effective_footer_height()).max(200.0);
         let grid = compute_overview_grid(
             self.state.loci.len().max(1),
             self.last_viewport_width,
@@ -199,7 +214,7 @@ impl SuperappShell {
     }
 
     pub(super) fn ensure_active_locus_visible_in_overview(&mut self) {
-        let stage_h = (self.last_viewport_height - FOOTER_HEIGHT).max(200.0);
+        let stage_h = (self.last_viewport_height - self.effective_footer_height()).max(200.0);
         let grid = compute_overview_grid(
             self.state.loci.len().max(1),
             self.last_viewport_width,
@@ -219,6 +234,317 @@ impl SuperappShell {
         } else if tile_bottom - self.overview_scroll_y > stage_h - pad {
             self.overview_scroll_y = (tile_bottom - stage_h + pad).clamp(0.0, max_scroll);
         }
+    }
+
+    /// Dispatches standard macOS text editing shortcuts (`Cmd+A/C/X/V`, `Cmd/Opt+Arrows/Delete`,
+    /// `Ctrl+A/E/B/F/P/N/H/D/K/U/W/T/O/Y`, `Shift` selection) when Launcher, Filter, or an
+    /// Editor surface is active. Returns `None` for shell-owned keys so normal routing proceeds.
+    fn process_active_text_input(
+        &mut self,
+        ks: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> Option<KeyOutcome> {
+        let cmd = ks.modifiers.platform;
+        let ctrl = ks.modifiers.control;
+        let alt = ks.modifiers.alt;
+        let shift = ks.modifiers.shift;
+        let key = ks.key.as_str();
+
+        let clipboard_owned = if cmd && !ctrl && !alt && !shift && key == "v" {
+            cx.read_from_clipboard().and_then(|c| c.text())
+        } else {
+            None
+        };
+
+        // 1. Launcher query input (single-line)
+        if self.state.overlay == OverlayMode::Launcher {
+            // Cmd+Up / Cmd+Down jump Launcher selection to top/bottom (handled in global Cmd block).
+            // Unmodified Home / End also jump Launcher selection when the query is empty.
+            if (cmd && !ctrl && !alt && matches!(key, "up" | "down"))
+                || (!cmd
+                    && !ctrl
+                    && !alt
+                    && !shift
+                    && matches!(key, "home" | "end")
+                    && self.state.launcher_query.is_empty())
+            {
+                return None;
+            }
+            let outcome = {
+                let mut cur = self.launcher_cursor.borrow_mut();
+                apply_macos_text_key(
+                    &mut self.state.launcher_query,
+                    &mut cur,
+                    &mut self.text_kill_ring,
+                    text_key_input(ks, false, clipboard_owned.as_deref()),
+                )
+            };
+            if !outcome.handled {
+                return None;
+            }
+            if outcome.text_changed {
+                self.state.launcher_selected = 0;
+                self.launcher_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
+            if let Some(copied) = outcome.copy_to_clipboard {
+                self.state.emit_copy_text(copied);
+                return Some(KeyOutcome::Handled);
+            }
+            return Some(KeyOutcome::HandledUiOnly);
+        }
+
+        // 1.5 Help modal focused-by-open search input (single-line)
+        if self.state.overlay == OverlayMode::Help {
+            let is_help_scroll_key = (cmd && !ctrl && !alt && matches!(key, "up" | "down"))
+                || (!cmd && !ctrl && !alt && matches!(key, "up" | "down" | "pageup" | "pagedown"))
+                || (ctrl && !cmd && !alt && matches!(key, "d" | "u"))
+                || (!cmd
+                    && !ctrl
+                    && !alt
+                    && self.help_query.is_empty()
+                    && (matches!(key, "home" | "end" | "space" | "?" | "f1")
+                        || (key == "/" && shift)));
+            if is_help_scroll_key {
+                return None;
+            }
+            let outcome = {
+                let mut cur = self.help_cursor.borrow_mut();
+                apply_macos_text_key(
+                    &mut self.help_query,
+                    &mut cur,
+                    &mut self.text_kill_ring,
+                    text_key_input(ks, false, clipboard_owned.as_deref()),
+                )
+            };
+            if !outcome.handled {
+                return None;
+            }
+            if outcome.text_changed {
+                self.help_scroll.set_offset(point(px(0.0), px(0.0)));
+            }
+            if let Some(copied) = outcome.copy_to_clipboard {
+                self.state.emit_copy_text(copied);
+                return Some(KeyOutcome::Handled);
+            }
+            return Some(KeyOutcome::HandledUiOnly);
+        }
+
+        if self.state.overlay != OverlayMode::None || self.state.overview_open {
+            return None;
+        }
+
+        // 2. ListView filter input (single-line)
+        if self.state.is_focused_filter_active()
+            && let Some(fid) = self.state.focused_panel_id()
+            && let Some(mut text) = self
+                .state
+                .panels
+                .get(&fid)
+                .and_then(|p| p.list_state())
+                .map(|l| l.filter_text.clone())
+        {
+            let outcome = {
+                let mut cur = self.filter_cursor.borrow_mut();
+                apply_macos_text_key(
+                    &mut text,
+                    &mut cur,
+                    &mut self.text_kill_ring,
+                    text_key_input(ks, false, clipboard_owned.as_deref()),
+                )
+            };
+            if !outcome.handled {
+                return None;
+            }
+            if outcome.text_changed {
+                self.state.set_list_filter_text(fid, text);
+                self.reset_list_scroll(fid);
+                self.refresh_mail_fts(fid);
+            }
+            if let Some(copied) = outcome.copy_to_clipboard {
+                self.state.emit_copy_text(copied);
+                return Some(KeyOutcome::Handled);
+            }
+            if outcome.text_changed {
+                return Some(KeyOutcome::Handled);
+            }
+            if cmd && !ctrl && !alt && !shift && key == "c" && self.copy_selected_text(cx) {
+                return Some(KeyOutcome::Handled);
+            }
+            return Some(KeyOutcome::HandledUiOnly);
+        }
+
+        // 2.5 Active Form TextLine input (To / Cc / Subject / Fastmail Token / Gmail Client ID)
+        if let Some((fpid, field_id)) = self.active_form_field.clone()
+            && Some(fpid) == self.state.focused_panel_id()
+            && let Some(mut text) = self.form_field_value(fpid, &field_id)
+        {
+            // Tab / Shift+Tab cycles cleanly across form fields and into the draft body editor!
+            if key == "tab" && !cmd && !ctrl && !alt {
+                let order: &[&str] = match self.state.panels.get(&fpid).map(|p| &p.state) {
+                    Some(superapp_core::PanelState::MailDraft { .. }) => &["to", "cc", "subject", "__body__"],
+                    Some(superapp_core::PanelState::MailAccountSetup {
+                        provider: superapp_core::MailProviderKind::Fastmail,
+                        ..
+                    }) => &["display_name", "token"],
+                    Some(superapp_core::PanelState::MailAccountSetup {
+                        provider: superapp_core::MailProviderKind::Gmail,
+                        ..
+                    }) => &["client_id", "client_secret"],
+                    _ => &[],
+                };
+                if let Some(pos) = order.iter().position(|f| *f == field_id.as_str()) {
+                    let next_idx = if shift {
+                        (pos + order.len() - 1) % order.len()
+                    } else {
+                        (pos + 1) % order.len()
+                    };
+                    let next_field = order[next_idx];
+                    if next_field == "__body__" {
+                        self.active_form_field = None;
+                        self.editing_panel = Some(fpid);
+                        if let Some(body) = self
+                            .state
+                            .panels
+                            .get(&fpid)
+                            .and_then(|p| p.editor_text())
+                        {
+                            self.editor_cursor.borrow_mut().move_to_end(body);
+                        }
+                    } else if let Some(val) = self.form_field_value(fpid, next_field) {
+                        self.active_form_field = Some((fpid, next_field.to_string()));
+                        self.form_cursor.borrow_mut().move_to_end(&val);
+                    }
+                    return Some(KeyOutcome::HandledUiOnly);
+                }
+            }
+
+            let outcome = {
+                let mut cur = self.form_cursor.borrow_mut();
+                apply_macos_text_key(
+                    &mut text,
+                    &mut cur,
+                    &mut self.text_kill_ring,
+                    text_key_input(ks, false, clipboard_owned.as_deref()),
+                )
+            };
+            if !outcome.handled {
+                return None;
+            }
+            if outcome.text_changed {
+                self.state.set_panel_form_field(fpid, &field_id, text);
+                if let Some(updated) = self.form_field_value(fpid, &field_id) {
+                    self.form_cursor.borrow_mut().clamp(&updated);
+                }
+                let now_ms = self.now_ms(cx);
+                self.state.note_draft_edited(now_ms);
+            }
+            if let Some(copied) = outcome.copy_to_clipboard {
+                self.state.emit_copy_text(copied);
+                return Some(KeyOutcome::Handled);
+            }
+            if outcome.text_changed {
+                return Some(KeyOutcome::Handled);
+            }
+            return Some(KeyOutcome::HandledUiOnly);
+        }
+
+        // 3. Editable panel surface (MailDraft / NoteEditor — multiline)
+        let fid = self.state.focused_panel_id()?;
+        let is_editable = self
+            .state
+            .panels
+            .get(&fid)
+            .is_some_and(|p| p.is_editable());
+        if !is_editable {
+            return None;
+        }
+
+        let already_editing = self.editing_panel == Some(fid);
+        if !already_editing && !is_editor_auto_entry_shortcut(ks) {
+            return None;
+        }
+
+        let mut text = self
+            .state
+            .panels
+            .get(&fid)
+            .and_then(|p| p.editor_text())
+            .map(|s| s.to_string())?;
+
+        if !already_editing {
+            self.selection.borrow_mut().clear();
+            self.editing_panel = Some(fid);
+            self.editor_cursor.borrow_mut().move_to_end(&text);
+        }
+
+        let outcome = {
+            let mut cur = self.editor_cursor.borrow_mut();
+            apply_macos_text_key(
+                &mut text,
+                &mut cur,
+                &mut self.text_kill_ring,
+                text_key_input(ks, true, clipboard_owned.as_deref()),
+            )
+        };
+        if !outcome.handled {
+            return None;
+        }
+        if outcome.text_changed {
+            self.state.edit_focused_text(text);
+            let now_ms = self.now_ms(cx);
+            self.state.note_draft_edited(now_ms);
+        }
+        if let Some(copied) = outcome.copy_to_clipboard {
+            self.state.emit_copy_text(copied);
+            return Some(KeyOutcome::Handled);
+        }
+        if outcome.text_changed {
+            return Some(KeyOutcome::Handled);
+        }
+        if cmd && !ctrl && !alt && !shift && key == "c" && self.copy_selected_text(cx) {
+            return Some(KeyOutcome::Handled);
+        }
+        Some(KeyOutcome::HandledUiOnly)
+    }
+
+    fn try_run_cmd_backspace_action(&mut self, include_disconnect: bool) -> bool {
+        let matches_action = |id: &str| {
+            matches!(id, "draft.discard" | "thread.discard_draft")
+                || (include_disconnect && id == "accounts.disconnect")
+        };
+        if let Some(fid) = self.state.focused_panel_id()
+            && let Some(aid) = self.state.panel_view(fid).and_then(|v| {
+                v.actions
+                    .iter()
+                    .find(|a| a.enabled && matches_action(a.id.as_str()))
+                    .map(|a| a.id.clone())
+            })
+        {
+            self.active_form_field = None;
+            self.editing_panel = None;
+            self.state.run_panel_action(fid, &aid);
+            self.animate_camera_to_focus();
+            return true;
+        }
+        if !self.state.focused_has_marks()
+            && let Some(prev_id) = self.state.preview_panel_id()
+            && let Some(aid) = self.state.panel_view(prev_id).and_then(|v| {
+                v.actions
+                    .iter()
+                    .find(|a| {
+                        a.enabled
+                            && matches!(a.id.as_str(), "draft.discard" | "thread.discard_draft")
+                    })
+                    .map(|a| a.id.clone())
+            })
+        {
+            self.active_form_field = None;
+            self.editing_panel = None;
+            self.state.run_panel_action(prev_id, &aid);
+            self.animate_camera_to_focus();
+            return true;
+        }
+        false
     }
 
     /// Processes a keystroke and returns whether it was handled (suppressing macOS `NSBeep`).
@@ -267,7 +593,7 @@ impl SuperappShell {
                         if shell.switcher_generation == token
                             && shell.state.locus_switcher.is_some()
                         {
-                            if crate::macos::is_control_key_currently_pressed().unwrap_or(true) {
+                            if shell.os_hooks.is_control_key_currently_pressed().unwrap_or(true) {
                                 shell.switcher_hud_visible = true;
                                 cx.notify();
                             } else {
@@ -330,6 +656,29 @@ impl SuperappShell {
             }
         }
 
+        // Shift+Cmd+Backspace (`⇧⌘⌫`) discards the active/previewed draft even while actively
+        // typing in To/Cc/Subject/Body (plain `⌘⌫` while typing remains macOS delete-to-line-start,
+        // and plain `⌘⌫` when NOT typing also discards the draft below).
+        if cmd
+            && shift
+            && !ctrl
+            && !alt
+            && matches!(key, "backspace" | "delete")
+            && self.state.overlay == OverlayMode::None
+            && !self.state.overview_open
+            && self.try_run_cmd_backspace_action(false)
+        {
+            return KeyOutcome::Handled;
+        }
+
+        // Active native macOS text inputs (Launcher, ListView Filter, Editor) take precedence
+        // for standard Cocoa / Emacs text editing shortcuts (Cmd+A/C/X/V, Cmd/Opt+Arrows/Delete,
+        // Ctrl+A/E/B/F/P/N/H/D/K/U/W/T/O/Y, Shift selection) while passing shell Cmd shortcuts
+        // (Cmd+Z/S/Enter/K/O/W/Y/I/1..9, Esc, OS Cmd+Tab/H/M) straight through below.
+        if let Some(outcome) = self.process_active_text_input(ks, cx) {
+            return outcome;
+        }
+
         // Global Cmd shortcuts
         if cmd {
             let modal_open = self.state.overlay != OverlayMode::None;
@@ -343,7 +692,11 @@ impl SuperappShell {
                         false
                     } else {
                         self.state.launcher_selected = 0;
+                        self.launcher_scroll.set_offset(point(px(0.0), px(0.0)));
                         self.state.overlay = OverlayMode::Launcher;
+                        self.launcher_cursor
+                            .borrow_mut()
+                            .move_to_end(&self.state.launcher_query);
                         self.state.blur_all_list_filters(None)
                     };
                     self.editing_panel = None;
@@ -366,6 +719,7 @@ impl SuperappShell {
                         false
                     } else {
                         self.state.overlay = OverlayMode::History;
+                        self.sync_history_selection_to_cursor();
                         self.state.blur_all_list_filters(None)
                     };
                     self.editing_panel = None;
@@ -380,11 +734,10 @@ impl SuperappShell {
                     self.overview_spring.set_target(0.0);
                     let blurred = if self.state.overlay == OverlayMode::Help {
                         self.state.overlay = OverlayMode::None;
+                        self.help_query.clear();
                         false
                     } else {
-                        self.help_scroll.set_offset(point(px(0.0), px(0.0)));
-                        self.state.overlay = OverlayMode::Help;
-                        self.state.blur_all_list_filters(None)
+                        self.open_help_overlay()
                     };
                     self.editing_panel = None;
                     return if blurred {
@@ -411,6 +764,7 @@ impl SuperappShell {
                             self.state.overlay = OverlayMode::None;
                             false
                         } else {
+                            Self::scroll_handle_to_top(&self.context_scroll);
                             self.state.overlay = OverlayMode::ContextInspector;
                             self.state.blur_all_list_filters(None)
                         };
@@ -431,36 +785,7 @@ impl SuperappShell {
                     };
                 }
                 "v" => {
-                    if let Some(pasted) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        if self.state.overlay == OverlayMode::Launcher {
-                            let clean = sanitize_single_line_paste(&pasted);
-                            if !clean.is_empty() {
-                                self.state.launcher_query.push_str(&clean);
-                                self.state.launcher_selected = 0;
-                            }
-                            return KeyOutcome::HandledUiOnly;
-                        }
-                        if self.state.overlay == OverlayMode::None && !self.state.overview_open {
-                            if self.state.is_focused_filter_active() {
-                                let clean = sanitize_single_line_paste(&pasted);
-                                if !clean.is_empty() {
-                                    self.state.list_filter_type(&clean);
-                                    return KeyOutcome::Handled;
-                                }
-                            } else if let Some(ed_id) = self.editing_panel
-                                && Some(ed_id) == self.state.focused_panel_id()
-                                && let Some(cur) = self
-                                    .state
-                                    .panels
-                                    .get(&ed_id)
-                                    .and_then(|p| p.editor_text())
-                                    .map(|s| s.to_string())
-                            {
-                                self.state.edit_focused_text(format!("{}{}", cur, pasted));
-                                return KeyOutcome::Handled;
-                            }
-                        }
-                    }
+                    // Active Launcher, Filter, and Editor paste are handled above in `process_active_text_input`.
                     return KeyOutcome::HandledUiOnly;
                 }
                 "enter" if self.state.overlay == OverlayMode::Launcher => {
@@ -477,6 +802,9 @@ impl SuperappShell {
                             self.overview_spring.set_target(0.0);
                         }
                         self.state.nav_back();
+                        if self.state.overlay == OverlayMode::History {
+                            self.sync_history_selection_to_cursor();
+                        }
                         self.snap_camera_to_active_locus();
                         return KeyOutcome::Handled;
                     }
@@ -492,6 +820,9 @@ impl SuperappShell {
                             self.overview_spring.set_target(0.0);
                         }
                         self.state.nav_forward();
+                        if self.state.overlay == OverlayMode::History {
+                            self.sync_history_selection_to_cursor();
+                        }
                         self.snap_camera_to_active_locus();
                         return KeyOutcome::Handled;
                     }
@@ -530,6 +861,85 @@ impl SuperappShell {
                     }
                     return KeyOutcome::Handled;
                 }
+                "up" if !alt => {
+                    if self.state.overview_open {
+                        self.state.switch_locus_index(0);
+                        self.snap_camera_to_active_locus();
+                        self.ensure_active_locus_visible_in_overview();
+                        return KeyOutcome::HandledUiOnly;
+                    }
+                    match self.state.overlay {
+                        OverlayMode::Help => {
+                            Self::scroll_handle_to_top(&self.help_scroll);
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        OverlayMode::ContextInspector => {
+                            Self::scroll_handle_to_top(&self.context_scroll);
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        OverlayMode::History => {
+                            self.history_selected = 0;
+                            self.scroll_history_to_selected();
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        OverlayMode::Launcher => {
+                            self.state.launcher_selected = 0;
+                            self.scroll_launcher_to_selected();
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        OverlayMode::None => {
+                            if self.focused_panel_is_list() {
+                                self.state.move_focused_selection(isize::MIN / 2, shift);
+                                self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                                self.animate_camera_to_focus();
+                                return KeyOutcome::Handled;
+                            }
+                            self.scroll_focused_panel_edge(false);
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                    }
+                }
+                "down" if !alt => {
+                    if self.state.overview_open {
+                        let last = self.state.loci.len().saturating_sub(1);
+                        self.state.switch_locus_index(last);
+                        self.snap_camera_to_active_locus();
+                        self.ensure_active_locus_visible_in_overview();
+                        return KeyOutcome::HandledUiOnly;
+                    }
+                    match self.state.overlay {
+                        OverlayMode::Help => {
+                            Self::scroll_handle_to_bottom(&self.help_scroll);
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        OverlayMode::ContextInspector => {
+                            Self::scroll_handle_to_bottom(&self.context_scroll);
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        OverlayMode::History => {
+                            let last = self.state.history.entries().len().saturating_sub(1);
+                            self.history_selected = last;
+                            self.scroll_history_to_selected();
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        OverlayMode::Launcher => {
+                            let last = self.state.launcher_results().len().saturating_sub(1);
+                            self.state.launcher_selected = last;
+                            self.scroll_launcher_to_selected();
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        OverlayMode::None => {
+                            if self.focused_panel_is_list() {
+                                self.state.move_focused_selection(isize::MAX / 2, shift);
+                                self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
+                                self.animate_camera_to_focus();
+                                return KeyOutcome::Handled;
+                            }
+                            self.scroll_focused_panel_edge(true);
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                    }
+                }
                 "up" if alt => {
                     if modal_open || self.state.overview_open {
                         return KeyOutcome::HandledUiOnly;
@@ -551,13 +961,34 @@ impl SuperappShell {
                         && !self.state.overview_open
                         && !self.state.is_focused_filter_active()
                         && self.editing_panel != self.state.focused_panel_id()
+                        && self.active_form_field.is_none()
                     {
                         if shift {
+                            if let Some(fid) = self.state.focused_panel_id()
+                                && self
+                                    .state
+                                    .panel_view(fid)
+                                    .is_some_and(|v| v.actions.iter().any(|a| a.id == "draft.attach" && a.enabled))
+                            {
+                                self.state.run_panel_action(fid, "draft.attach");
+                                return KeyOutcome::Handled;
+                            }
                             self.state.clear_marks_in_focused_list();
                             return KeyOutcome::Handled;
                         } else if self.state.toggle_mark_all_in_focused_list() {
                             return KeyOutcome::Handled;
                         }
+                    } else if shift
+                        && !modal_open
+                        && !self.state.overview_open
+                        && let Some(fid) = self.state.focused_panel_id()
+                        && self
+                            .state
+                            .panel_view(fid)
+                            .is_some_and(|v| v.actions.iter().any(|a| a.id == "draft.attach" && a.enabled))
+                    {
+                        self.state.run_panel_action(fid, "draft.attach");
+                        return KeyOutcome::Handled;
                     }
                     return KeyOutcome::HandledUiOnly;
                 }
@@ -583,6 +1014,16 @@ impl SuperappShell {
                         self.state.dispatch_local_redo();
                     } else {
                         self.state.dispatch_local_undo();
+                    }
+                    if let Some(fid) = self.state.focused_panel_id()
+                        && self.editing_panel == Some(fid)
+                        && let Some(text) = self
+                            .state
+                            .panels
+                            .get(&fid)
+                            .and_then(|p| p.editor_text())
+                    {
+                        self.editor_cursor.borrow_mut().collapse_to_clamped(text);
                     }
                     return KeyOutcome::Handled;
                 }
@@ -624,7 +1065,15 @@ impl SuperappShell {
                         return KeyOutcome::HandledUiOnly;
                     }
                     if let Some(fid) = self.state.focused_panel_id() {
-                        self.state.run_panel_action(fid, "note.save");
+                        if self
+                            .state
+                            .panel_view(fid)
+                            .is_some_and(|v| v.actions.iter().any(|a| a.id == "draft.save" && a.enabled))
+                        {
+                            self.state.run_panel_action(fid, "draft.save");
+                        } else {
+                            self.state.run_panel_action(fid, "note.save");
+                        }
                     }
                     return KeyOutcome::Handled;
                 }
@@ -662,9 +1111,33 @@ impl SuperappShell {
                 }
                 "enter" if !modal_open && !self.state.overview_open => {
                     if let Some(fid) = self.state.focused_panel_id() {
-                        self.state.run_panel_action(fid, "draft.send");
+                        let primary_cmd_enter = self.state.panel_view(fid).and_then(|v| {
+                            v.actions
+                                .iter()
+                                .find(|a| {
+                                    a.enabled
+                                        && matches!(
+                                            a.id.as_str(),
+                                            "draft.send"
+                                                | "setup.connect_fastmail"
+                                                | "setup.start_gmail_oauth"
+                                        )
+                                })
+                                .map(|a| a.id.clone())
+                        });
+                        if let Some(aid) = primary_cmd_enter {
+                            self.active_form_field = None;
+                            self.editing_panel = None;
+                            self.state.run_panel_action(fid, &aid);
+                        }
                     }
                     return KeyOutcome::Handled;
+                }
+                "backspace" | "delete" if !modal_open && !self.state.overview_open => {
+                    if self.try_run_cmd_backspace_action(true) {
+                        return KeyOutcome::Handled;
+                    }
+                    return KeyOutcome::HandledUiOnly;
                 }
                 // Let unhandled OS shortcuts (Cmd+Tab, Cmd+H, Cmd+M, Ctrl+Cmd+F, etc.) pass cleanly to macOS.
                 _ => return KeyOutcome::Ignored,
@@ -673,9 +1146,16 @@ impl SuperappShell {
 
         // Escape
         if key == "escape" {
+            if self.state.overlay == OverlayMode::Help && !self.help_query.is_empty() {
+                self.help_query.clear();
+                self.help_cursor.borrow_mut().move_to_end("");
+                Self::scroll_handle_to_top(&self.help_scroll);
+                return KeyOutcome::HandledUiOnly;
+            }
             if self.state.overlay != OverlayMode::None {
                 self.state.overlay = OverlayMode::None;
                 self.state.launcher_query.clear();
+                self.help_query.clear();
                 return KeyOutcome::HandledUiOnly;
             }
             if self.state.overview_open {
@@ -684,6 +1164,10 @@ impl SuperappShell {
             }
             if self.state.blur_focused_list_filter() {
                 return KeyOutcome::Handled;
+            }
+            if self.active_form_field.is_some() {
+                self.active_form_field = None;
+                return KeyOutcome::HandledUiOnly;
             }
             if self.editing_panel.is_some()
                 && self.editing_panel == self.state.focused_panel_id()
@@ -700,7 +1184,7 @@ impl SuperappShell {
 
         // Overview 2D grid keyboard controls
         if self.state.overview_open {
-            let stage_h = (self.last_viewport_height - FOOTER_HEIGHT).max(200.0);
+            let stage_h = (self.last_viewport_height - self.effective_footer_height()).max(200.0);
             let grid = compute_overview_grid(
                 self.state.loci.len().max(1),
                 self.last_viewport_width,
@@ -735,80 +1219,232 @@ impl SuperappShell {
                     self.snap_camera_to_active_locus();
                     self.ensure_active_locus_visible_in_overview();
                 }
+                "pagedown" | "space" if !shift => {
+                    let next = (self.state.active_locus + grid.cols * 2).min(max_idx);
+                    self.state.switch_locus_index(next);
+                    self.snap_camera_to_active_locus();
+                    self.ensure_active_locus_visible_in_overview();
+                }
+                "pageup" | "space" => {
+                    let prev = self.state.active_locus.saturating_sub(grid.cols * 2);
+                    self.state.switch_locus_index(prev);
+                    self.snap_camera_to_active_locus();
+                    self.ensure_active_locus_visible_in_overview();
+                }
+                "home" => {
+                    self.state.switch_locus_index(0);
+                    self.snap_camera_to_active_locus();
+                    self.ensure_active_locus_visible_in_overview();
+                }
+                "end" => {
+                    self.state.switch_locus_index(max_idx);
+                    self.snap_camera_to_active_locus();
+                    self.ensure_active_locus_visible_in_overview();
+                }
                 _ => {}
             }
             return KeyOutcome::HandledUiOnly;
         }
 
-        // Launcher keyboard controls
+        // Launcher navigation controls (all text-input editing is handled in `process_active_text_input`)
         if self.state.overlay == OverlayMode::Launcher {
             let results = self.state.launcher_results();
+            let last = results.len().saturating_sub(1);
             match key {
                 "down" => {
                     if !results.is_empty() {
-                        self.state.launcher_selected =
-                            (self.state.launcher_selected + 1).min(results.len() - 1);
+                        self.state.launcher_selected = (self.state.launcher_selected + 1).min(last);
+                        self.scroll_launcher_to_selected();
+                    }
+                    return KeyOutcome::HandledUiOnly;
+                }
+                "n" if ctrl && !alt => {
+                    if !results.is_empty() {
+                        self.state.launcher_selected = (self.state.launcher_selected + 1).min(last);
+                        self.scroll_launcher_to_selected();
                     }
                     return KeyOutcome::HandledUiOnly;
                 }
                 "up" => {
                     self.state.launcher_selected = self.state.launcher_selected.saturating_sub(1);
+                    self.scroll_launcher_to_selected();
                     return KeyOutcome::HandledUiOnly;
                 }
-                "backspace" => {
-                    self.state.launcher_query.pop();
-                    self.state.launcher_selected = 0;
+                "p" if ctrl && !alt => {
+                    self.state.launcher_selected = self.state.launcher_selected.saturating_sub(1);
+                    self.scroll_launcher_to_selected();
                     return KeyOutcome::HandledUiOnly;
                 }
-                "space" => {
-                    self.state.launcher_query.push(' ');
+                "pagedown" => {
+                    if !results.is_empty() {
+                        self.state.launcher_selected = (self.state.launcher_selected + 6).min(last);
+                        self.scroll_launcher_to_selected();
+                    }
+                    return KeyOutcome::HandledUiOnly;
+                }
+                "pageup" => {
+                    self.state.launcher_selected = self.state.launcher_selected.saturating_sub(6);
+                    self.scroll_launcher_to_selected();
+                    return KeyOutcome::HandledUiOnly;
+                }
+                "home" => {
                     self.state.launcher_selected = 0;
+                    self.scroll_launcher_to_selected();
+                    return KeyOutcome::HandledUiOnly;
+                }
+                "end" => {
+                    if !results.is_empty() {
+                        self.state.launcher_selected = last;
+                        self.scroll_launcher_to_selected();
+                    }
                     return KeyOutcome::HandledUiOnly;
                 }
                 "enter" => {
                     self.confirm_launcher(false, shift, alt);
                     return KeyOutcome::Handled;
                 }
-                _ => {
-                    if !ks.modifiers.control
-                        && let Some(ch) = &ks.key_char
-                        && !ch.chars().any(|c| c.is_control())
-                    {
-                        self.state.launcher_query.push_str(ch);
-                        self.state.launcher_selected = 0;
-                    }
-                    return KeyOutcome::HandledUiOnly;
-                }
+                _ => return KeyOutcome::HandledUiOnly,
             }
         }
 
         if self.state.overlay != OverlayMode::None {
+            if self.state.overlay == OverlayMode::History {
+                let len = self.state.history.entries().len();
+                let last = len.saturating_sub(1);
+                match key {
+                    "down" | "j" => {
+                        if len > 0 {
+                            self.history_selected = (self.history_selected + 1).min(last);
+                            self.scroll_history_to_selected();
+                        }
+                    }
+                    "n" if ctrl && !alt => {
+                        if len > 0 {
+                            self.history_selected = (self.history_selected + 1).min(last);
+                            self.scroll_history_to_selected();
+                        }
+                    }
+                    "up" | "k" => {
+                        self.history_selected = self.history_selected.saturating_sub(1);
+                        self.scroll_history_to_selected();
+                    }
+                    "p" if ctrl && !alt => {
+                        self.history_selected = self.history_selected.saturating_sub(1);
+                        self.scroll_history_to_selected();
+                    }
+                    "pagedown" => {
+                        if len > 0 {
+                            self.history_selected = (self.history_selected + 8).min(last);
+                            self.scroll_history_to_selected();
+                        }
+                    }
+                    "pageup" => {
+                        self.history_selected = self.history_selected.saturating_sub(8);
+                        self.scroll_history_to_selected();
+                    }
+                    "home" => {
+                        self.history_selected = 0;
+                        self.scroll_history_to_selected();
+                    }
+                    "end" => {
+                        self.history_selected = last;
+                        self.scroll_history_to_selected();
+                    }
+                    "left" => {
+                        self.state.nav_back();
+                        self.sync_history_selection_to_cursor();
+                        self.snap_camera_to_active_locus();
+                        return KeyOutcome::Handled;
+                    }
+                    "right" => {
+                        self.state.nav_forward();
+                        self.sync_history_selection_to_cursor();
+                        self.snap_camera_to_active_locus();
+                        return KeyOutcome::Handled;
+                    }
+                    "enter" if len > 0 => {
+                        let sel = self.history_selected.min(last);
+                        let real_idx = last - sel;
+                        self.state.nav_jump_to(real_idx);
+                        self.editing_panel = None;
+                        self.snap_camera_to_active_locus();
+                        return KeyOutcome::Handled;
+                    }
+                    _ => {}
+                }
+                return KeyOutcome::HandledUiOnly;
+            }
             if self.state.overlay == OverlayMode::Help {
                 match key {
                     "?" | "f1" => {
                         self.state.overlay = OverlayMode::None;
+                        self.help_query.clear();
                     }
                     "/" if shift => {
                         self.state.overlay = OverlayMode::None;
+                        self.help_query.clear();
                     }
-                    "down" | "j" => {
+                    "down" => {
                         self.scroll_help_by(48.0);
                     }
-                    "up" | "k" => {
+                    "up" => {
                         self.scroll_help_by(-48.0);
                     }
-                    "pagedown" | "space" => {
+                    "d" if ctrl && !alt => {
                         self.scroll_help_by(240.0);
+                    }
+                    "u" if ctrl && !alt => {
+                        self.scroll_help_by(-240.0);
+                    }
+                    "pagedown" => {
+                        self.scroll_help_by(240.0);
+                    }
+                    "space" => {
+                        self.scroll_help_by(if shift { -240.0 } else { 240.0 });
                     }
                     "pageup" => {
                         self.scroll_help_by(-240.0);
                     }
                     "home" => {
-                        self.help_scroll.set_offset(point(px(0.0), px(0.0)));
+                        Self::scroll_handle_to_top(&self.help_scroll);
                     }
                     "end" => {
-                        let max_h = self.help_scroll.max_offset().height;
-                        self.help_scroll.set_offset(point(px(0.0), -max_h));
+                        Self::scroll_handle_to_bottom(&self.help_scroll);
+                    }
+                    _ => {}
+                }
+            }
+            if self.state.overlay == OverlayMode::ContextInspector {
+                match key {
+                    "down" | "j" => {
+                        Self::scroll_handle_by(&self.context_scroll, 48.0);
+                    }
+                    "up" | "k" => {
+                        Self::scroll_handle_by(&self.context_scroll, -48.0);
+                    }
+                    "d" if ctrl && !alt => {
+                        Self::scroll_handle_by(&self.context_scroll, 260.0);
+                    }
+                    "u" if ctrl && !alt => {
+                        Self::scroll_handle_by(&self.context_scroll, -260.0);
+                    }
+                    "pagedown" => {
+                        Self::scroll_handle_by(&self.context_scroll, 260.0);
+                    }
+                    "space" => {
+                        Self::scroll_handle_by(
+                            &self.context_scroll,
+                            if shift { -260.0 } else { 260.0 },
+                        );
+                    }
+                    "pageup" => {
+                        Self::scroll_handle_by(&self.context_scroll, -260.0);
+                    }
+                    "home" => {
+                        Self::scroll_handle_to_top(&self.context_scroll);
+                    }
+                    "end" => {
+                        Self::scroll_handle_to_bottom(&self.context_scroll);
                     }
                     _ => {}
                 }
@@ -816,48 +1452,78 @@ impl SuperappShell {
             return KeyOutcome::HandledUiOnly;
         }
 
-        // ListView filter typing mode
+        // ListView filter navigation/autocomplete (text editing is handled in `process_active_text_input`)
         if self.state.is_focused_filter_active()
             && let Some(fid) = self.state.focused_panel_id()
         {
             match key {
-                "backspace" => {
-                    self.state.list_filter_backspace();
-                }
                 "down" => {
                     if !self.state.list_autocomplete_step(1) {
                         self.state.blur_focused_list_filter();
                         self.state.move_focused_selection(0, false);
+                        self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
                         self.animate_camera_to_focus();
                     }
+                    return KeyOutcome::Handled;
+                }
+                "n" if ctrl && !alt => {
+                    if !self.state.list_autocomplete_step(1) {
+                        self.state.blur_focused_list_filter();
+                        self.state.move_focused_selection(0, false);
+                        self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                        self.animate_camera_to_focus();
+                    }
+                    return KeyOutcome::Handled;
                 }
                 "up" => {
                     self.state.list_autocomplete_step(-1);
+                    return KeyOutcome::Handled;
+                }
+                "p" if ctrl && !alt => {
+                    self.state.list_autocomplete_step(-1);
+                    return KeyOutcome::Handled;
                 }
                 "tab" => {
-                    self.state.list_autocomplete_accept(fid, None);
+                    if self.state.list_autocomplete_accept(fid, None)
+                        && let Some(ft) = self
+                            .state
+                            .panels
+                            .get(&fid)
+                            .and_then(|p| p.list_state())
+                            .map(|l| l.filter_text.as_str())
+                    {
+                        self.filter_cursor.borrow_mut().move_to_end(ft);
+                    }
+                    return KeyOutcome::Handled;
                 }
                 "enter" => {
-                    if !self.state.list_autocomplete_accept(fid, None) {
+                    if self.state.list_autocomplete_accept(fid, None) {
+                        if let Some(ft) = self
+                            .state
+                            .panels
+                            .get(&fid)
+                            .and_then(|p| p.list_state())
+                            .map(|l| l.filter_text.as_str())
+                        {
+                            self.filter_cursor.borrow_mut().move_to_end(ft);
+                        }
+                    } else {
                         self.state.blur_focused_list_filter();
                     }
+                    return KeyOutcome::Handled;
                 }
-                "space" => {
-                    self.state.list_filter_type(" ");
-                }
-                _ => {
-                    if !ks.modifiers.control
-                        && let Some(ch) = &ks.key_char
-                        && !ch.chars().any(|c| c.is_control())
-                    {
-                        self.state.list_filter_type(ch);
-                    }
-                }
+                _ => return KeyOutcome::HandledUiOnly,
             }
-            return KeyOutcome::Handled;
         }
 
-        // Direct text editing inside Editor panels
+        // Consume any remaining unbound non-Cmd keys while actively typing in a form field or editor.
+        if self
+            .active_form_field
+            .as_ref()
+            .is_some_and(|(pid, _)| Some(*pid) == self.state.focused_panel_id())
+        {
+            return KeyOutcome::HandledUiOnly;
+        }
         if let Some(ed_id) = self.editing_panel
             && Some(ed_id) == self.state.focused_panel_id()
             && self
@@ -865,56 +1531,24 @@ impl SuperappShell {
                 .panels
                 .get(&ed_id)
                 .is_some_and(|p| p.is_editable())
-            && let Some(mut text) = self
-                .state
-                .panels
-                .get(&ed_id)
-                .and_then(|p| p.editor_text())
-                .map(|s| s.to_string())
         {
-            match key {
-                "backspace" => {
-                    text.pop();
-                    self.state.edit_focused_text(text);
-                }
-                "enter" => {
-                    text.push('\n');
-                    self.state.edit_focused_text(text);
-                }
-                "space" => {
-                    text.push(' ');
-                    self.state.edit_focused_text(text);
-                }
-                _ => {
-                    if !ks.modifiers.control
-                        && let Some(ch) = &ks.key_char
-                        && !ch.chars().any(|c| c.is_control())
-                    {
-                        text.push_str(ch);
-                        self.state.edit_focused_text(text);
-                    }
-                }
-            }
-            return KeyOutcome::Handled;
+            return KeyOutcome::HandledUiOnly;
         }
 
         // Normal stage & sidebar keyboard navigation (never falls through -> ZERO macOS beep!)
+        let is_list = self.focused_panel_is_list();
+        let page_px =
+            ((self.last_viewport_height - self.effective_footer_height() - 120.0).max(240.0)) * 0.8;
         match key {
             "?" | "f1" => {
-                self.help_scroll.set_offset(point(px(0.0), px(0.0)));
-                self.state.overlay = OverlayMode::Help;
-                self.editing_panel = None;
-                if self.state.blur_all_list_filters(None) {
+                if self.open_help_overlay() {
                     KeyOutcome::Handled
                 } else {
                     KeyOutcome::HandledUiOnly
                 }
             }
             "/" if shift => {
-                self.help_scroll.set_offset(point(px(0.0), px(0.0)));
-                self.state.overlay = OverlayMode::Help;
-                self.editing_panel = None;
-                if self.state.blur_all_list_filters(None) {
+                if self.open_help_overlay() {
                     KeyOutcome::Handled
                 } else {
                     KeyOutcome::HandledUiOnly
@@ -927,14 +1561,92 @@ impl SuperappShell {
                 KeyOutcome::Handled
             }
             "down" | "j" => {
-                self.state.move_focused_selection(1, shift);
-                self.animate_camera_to_focus();
-                KeyOutcome::Handled
+                if is_list {
+                    self.state.move_focused_selection(1, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_by(72.0);
+                    KeyOutcome::HandledUiOnly
+                }
             }
             "up" | "k" => {
-                self.state.move_focused_selection(-1, shift);
-                self.animate_camera_to_focus();
-                KeyOutcome::Handled
+                if is_list {
+                    self.state.move_focused_selection(-1, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_by(-72.0);
+                    KeyOutcome::HandledUiOnly
+                }
+            }
+            "pagedown" => {
+                if is_list {
+                    self.state.move_focused_selection(10, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_by(page_px);
+                    KeyOutcome::HandledUiOnly
+                }
+            }
+            "pageup" => {
+                if is_list {
+                    self.state.move_focused_selection(-10, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_by(-page_px);
+                    KeyOutcome::HandledUiOnly
+                }
+            }
+            "d" if ctrl && !alt => {
+                if is_list {
+                    self.state.move_focused_selection(10, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_by(page_px * 0.65);
+                    KeyOutcome::HandledUiOnly
+                }
+            }
+            "u" if ctrl && !alt => {
+                if is_list {
+                    self.state.move_focused_selection(-10, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_by(-page_px * 0.65);
+                    KeyOutcome::HandledUiOnly
+                }
+            }
+            "home" => {
+                if is_list {
+                    self.state.move_focused_selection(isize::MIN / 2, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_edge(false);
+                    KeyOutcome::HandledUiOnly
+                }
+            }
+            "end" => {
+                if is_list {
+                    self.state.move_focused_selection(isize::MAX / 2, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_edge(true);
+                    KeyOutcome::HandledUiOnly
+                }
             }
             "left" | "h" if !shift => {
                 self.state.focus_left();
@@ -947,8 +1659,13 @@ impl SuperappShell {
                 KeyOutcome::Handled
             }
             "space" => {
-                self.state.trigger_space_action();
-                KeyOutcome::Handled
+                if is_list {
+                    self.state.trigger_space_action();
+                    KeyOutcome::Handled
+                } else {
+                    self.scroll_focused_panel_by(if shift { -page_px } else { page_px });
+                    KeyOutcome::HandledUiOnly
+                }
             }
             "enter" => {
                 if let Some(fid) = self.state.focused_panel_id()
@@ -959,7 +1676,11 @@ impl SuperappShell {
                         .get(&fid)
                         .is_some_and(|p| p.is_editable())
                 {
+                    self.selection.borrow_mut().clear();
                     self.editing_panel = Some(fid);
+                    if let Some(text) = self.state.panels.get(&fid).and_then(|p| p.editor_text()) {
+                        self.editor_cursor.borrow_mut().move_to_end(text);
+                    }
                     KeyOutcome::HandledUiOnly
                 } else {
                     self.state.trigger_primary_open();
@@ -981,10 +1702,33 @@ impl SuperappShell {
                 }
                 KeyOutcome::Handled
             }
-            _ => {
-                if !ks.modifiers.control && self.state.run_focused_shortcut(key, shift) {
+            "backspace" | "delete" if !ctrl && !alt => {
+                if self.state.run_focused_shortcut("backspace", shift) {
+                    if is_list {
+                        self.scroll_focused_list_to_cursor(ScrollStrategy::Center);
+                    }
                     self.animate_camera_to_focus();
                     return KeyOutcome::Handled;
+                }
+                KeyOutcome::HandledUiOnly
+            }
+            _ => {
+                if !ks.modifiers.control {
+                    let sym = ks.key_char.as_deref().unwrap_or(key);
+                    if sym == "!" && self.state.run_focused_shortcut(sym, false) {
+                        if is_list {
+                            self.scroll_focused_list_to_cursor(ScrollStrategy::Center);
+                        }
+                        self.animate_camera_to_focus();
+                        return KeyOutcome::Handled;
+                    }
+                    if self.state.run_focused_shortcut(key, shift) {
+                        if is_list {
+                            self.scroll_focused_list_to_cursor(ScrollStrategy::Center);
+                        }
+                        self.animate_camera_to_focus();
+                        return KeyOutcome::Handled;
+                    }
                 }
                 // Consume unbound non-Cmd keys (including unbound Ctrl+*) so macOS never beeps.
                 KeyOutcome::HandledUiOnly
@@ -998,6 +1742,8 @@ impl SuperappShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now_ms = self.now_ms(cx);
+        self.state.note_user_interaction(now_ms);
         match self.process_key_down(event, cx) {
             KeyOutcome::Ignored => {}
             KeyOutcome::HandledUiOnly => {
@@ -1016,10 +1762,7 @@ impl SuperappShell {
     }
 
     pub(super) fn scroll_help_by(&self, delta_y: f32) {
-        let cur: f32 = self.help_scroll.offset().y.into();
-        let max_h: f32 = self.help_scroll.max_offset().height.into();
-        let next = (cur - delta_y).clamp(-max_h.max(0.0), 0.0);
-        self.help_scroll.set_offset(point(px(0.0), px(next)));
+        Self::scroll_handle_by(&self.help_scroll, delta_y);
     }
 
     pub(super) fn on_modifiers_changed(

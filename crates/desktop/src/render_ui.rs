@@ -3,11 +3,18 @@
 //! Current bricks: `Header`, `ListView`, `Meta`, `Text`, `Feed`, `Editor`.
 //! True monochrome palette + default multi-line text selection everywhere.
 
-use gpui::{AnyElement, FontWeight, SharedString, div, prelude::*, px, relative};
-use superapp_core::{Brick, NavTarget, PanelId, TextKind, Tone, UiDocument};
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, FontWeight, MouseButton, SharedString, UniformListScrollHandle, div, prelude::*,
+    px, relative,
+};
+use superapp_core::{Brick, NavTarget, PanelId, PanelView, TextKind, Tone};
 
 use crate::list_widget::{ListWidgetEvent, render_list_view};
+use crate::render_rich::{render_attachments_strip, render_form, render_rich_doc};
 use crate::selectable::{SelectableText, SharedSelection};
+use crate::text_input::{EditableText, SharedCursor};
 use crate::theme::{FONT_MONO, Theme};
 
 #[derive(Clone, Debug)]
@@ -20,39 +27,100 @@ pub enum BlockEvent {
     FocusEditor {
         panel_id: PanelId,
     },
+    FocusEditorAtCaret {
+        panel_id: PanelId,
+    },
+    FocusFormField {
+        panel_id: PanelId,
+        field_id: String,
+    },
+    FocusFormFieldAtCaret {
+        panel_id: PanelId,
+        field_id: String,
+    },
+    SelectFormOption {
+        panel_id: PanelId,
+        field_id: String,
+        value: String,
+    },
+    AcceptFormSuggestion {
+        panel_id: PanelId,
+        field_id: String,
+        value: String,
+    },
+    RemoveDraftAttachment {
+        panel_id: PanelId,
+        attachment_id: String,
+    },
+    ToggleFeedEntry {
+        panel_id: PanelId,
+        message_id: String,
+    },
+    ToggleRichQuote {
+        panel_id: PanelId,
+        quote_key: String,
+    },
+    OpenExternalUrl {
+        url: String,
+    },
+    ClickAttachment {
+        panel_id: PanelId,
+        message_id: String,
+        attachment_id: String,
+    },
+    TriggerPanelAction {
+        panel_id: PanelId,
+        action_id: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_document<F>(
     panel_id: PanelId,
-    doc: &UiDocument,
+    view: &Rc<PanelView>,
+    panel_width_px: f32,
     is_focused: bool,
     has_preview_child: bool,
+    is_editable: bool,
     editing_panel: Option<PanelId>,
+    active_form_field: Option<&(PanelId, String)>,
     interactive: bool,
     allow_hover: bool,
     theme: &Theme,
     selection: &SharedSelection,
+    editor_cursor: &SharedCursor,
+    filter_cursor: &SharedCursor,
+    form_cursor: &SharedCursor,
+    list_scroll: Option<&UniformListScrollHandle>,
     on_event: F,
 ) -> Vec<AnyElement>
 where
     F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 {
-    doc.bricks
+    view.document
+        .bricks
         .iter()
         .enumerate()
         .map(|(brick_idx, brick)| {
             render_brick(
                 panel_id,
+                view,
                 brick_idx,
                 brick,
+                panel_width_px,
                 is_focused,
                 has_preview_child,
+                is_editable,
                 editing_panel == Some(panel_id),
+                active_form_field,
                 interactive,
                 allow_hover,
                 theme,
                 selection,
+                editor_cursor,
+                filter_cursor,
+                form_cursor,
+                list_scroll,
                 on_event.clone(),
             )
         })
@@ -76,15 +144,23 @@ fn text_node(
 #[allow(clippy::too_many_arguments)]
 fn render_brick<F>(
     panel_id: PanelId,
+    view: &Rc<PanelView>,
     brick_idx: usize,
     brick: &Brick,
+    panel_width_px: f32,
     is_focused: bool,
     has_preview_child: bool,
+    is_editable: bool,
     is_editing_active: bool,
+    active_form_field: Option<&(PanelId, String)>,
     interactive: bool,
     allow_hover: bool,
     theme: &Theme,
     selection: &SharedSelection,
+    editor_cursor: &SharedCursor,
+    filter_cursor: &SharedCursor,
+    form_cursor: &SharedCursor,
+    list_scroll: Option<&UniformListScrollHandle>,
     on_event: F,
 ) -> AnyElement
 where
@@ -102,18 +178,18 @@ where
             stats,
         } => {
             let mut col = div()
+                .flex_none()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
-                .mb(px(4.0));
+                .gap(px(3.0));
             col = col.child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(30.0))
-                    .line_height(relative(1.1))
+                    .text_size(px(28.0))
+                    .line_height(relative(1.14))
                     .font_weight(FontWeight::LIGHT)
                     .text_color(theme.ink)
                     .child(text_node(
@@ -139,32 +215,52 @@ where
                                 .flex_row()
                                 .items_center()
                                 .gap(px(5.0))
-                                .when(s.tone == Tone::Signal, |d| {
+                                .when(matches!(s.tone, Tone::Signal | Tone::Alert), |d| {
                                     d.child(
                                         div()
                                             .w(px(5.5))
                                             .h(px(5.5))
                                             .rounded_full()
-                                            .bg(theme.signal),
+                                            .bg(if s.tone == Tone::Alert {
+                                                theme.alert
+                                            } else {
+                                                theme.signal
+                                            }),
                                     )
                                 })
                                 .child(
                                     div()
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.ink)
+                                        .text_color(if s.tone == Tone::Alert {
+                                            theme.alert
+                                        } else {
+                                            theme.ink
+                                        })
                                         .child(s.value.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.ink_muted)
-                                        .child(s.label.clone()),
-                                )
+                                .when(!s.label.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.ink_muted)
+                                            .child(s.label.clone()),
+                                    )
+                                })
                         })),
                 );
             }
-            col.into_any_element()
+            let header_el = col.into_any_element();
+            #[cfg(feature = "test-harness")]
+            let header_el = crate::test_probe::probe_layout(
+                header_el,
+                move |bounds, _clip, _window, cx| {
+                    if let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>() {
+                        probe.record_header_bounds(panel_id, bounds);
+                    }
+                },
+            );
+            header_el
         }
 
         // 2. Universal ListView brick
@@ -172,18 +268,23 @@ where
             let on_event = on_event.clone();
             render_list_view(
                 panel_id,
+                view,
+                brick_idx,
                 vm,
                 is_focused,
                 has_preview_child,
                 interactive,
                 allow_hover,
                 theme,
+                filter_cursor,
+                list_scroll,
                 move |lv_ev, window, cx| on_event(BlockEvent::List(lv_ev), window, cx),
             )
         }
 
         // 3. Meta key-value strip
         Brick::Meta(entries) => div()
+            .flex_none()
             .w_full()
             .min_w_0()
             .overflow_hidden()
@@ -267,6 +368,7 @@ where
 
         // 4. Unified Selectable Text brick (Body, Subheading, Quote, Code, Callout)
         Brick::Text(runs) => div()
+            .flex_none()
             .w_full()
             .min_w_0()
             .flex()
@@ -307,6 +409,7 @@ where
                         ))
                         .into_any_element(),
                     TextKind::Code { language, caption } => div()
+                        .flex_none()
                         .w_full()
                         .min_w_0()
                         .rounded(px(8.0))
@@ -391,76 +494,440 @@ where
             }))
             .into_any_element(),
 
-        // 5. Feed (chronological attributed entries, selectable by default)
+        // 5. Feed (chronological attributed entries: collapsible messages, RichDoc body, attachments, unsent drafts)
         Brick::Feed(entries) => div()
+            .flex_none()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .children(entries.iter().enumerate().map(|(i, e)| {
-                div()
+                if e.is_draft {
+                    let entry_id = e.id.clone();
+                    let on_toggle = on_event.clone();
+                    let status_text = e
+                        .draft_status
+                        .clone()
+                        .unwrap_or_else(|| "Unsent draft".into());
+                    let mut draft_top = div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{}-fdh-{}", bid, i)))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .when(interactive && (e.collapsed || entries.len() > 1), |d| {
+                                    d.cursor_pointer().on_click(move |_, window, cx| {
+                                        on_toggle(
+                                            BlockEvent::ToggleFeedEntry {
+                                                panel_id,
+                                                message_id: entry_id.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                })
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.alert)
+                                        .text_color(theme.ink_inverse)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("DRAFT"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.alert)
+                                        .child(status_text),
+                                )
+                                .when(!e.timestamp.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.ink_muted)
+                                            .child(e.timestamp.clone()),
+                                    )
+                                }),
+                        );
+
+                    let mut draft_actions = div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0));
+                    if let Some(target) = e.draft_target.clone() {
+                        let on_open = on_event.clone();
+                        draft_actions = draft_actions.child(
+                            div()
+                                .id(SharedString::from(format!("{}-fdd-{}", bid, i)))
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(theme.ink)
+                                .text_color(theme.ink_inverse)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(interactive, |d| {
+                                    d.cursor_pointer()
+                                        .when(allow_hover, |d| d.hover(|s| s.opacity(0.84)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_open(
+                                                BlockEvent::OpenLink {
+                                                    panel_id,
+                                                    target: target.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                })
+                                .child("Edit Draft")
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(theme.ink_inverse.opacity(0.7))
+                                        .child("d"),
+                                ),
+                        );
+                    }
+                    let discard_action_id = e
+                        .draft_target
+                        .as_ref()
+                        .and_then(|t| t.arg.strip_prefix("draft:"))
+                        .map(|did| format!("thread.discard_draft:{did}"))
+                        .unwrap_or_else(|| "thread.discard_draft".into());
+                    let on_discard = on_event.clone();
+                    draft_actions = draft_actions.child(
+                        div()
+                            .id(SharedString::from(format!("{}-fdel-{}", bid, i)))
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(theme.panel_focused_bg)
+                            .border_1()
+                            .border_color(theme.alert.opacity(0.45))
+                            .text_color(theme.alert)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(interactive, |d| {
+                                d.cursor_pointer()
+                                    .when(allow_hover, |d| {
+                                        d.hover(|s| s.bg(theme.alert).text_color(theme.ink_inverse))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        on_discard(
+                                            BlockEvent::TriggerPanelAction {
+                                                panel_id,
+                                                action_id: discard_action_id.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                            })
+                            .child("Discard"),
+                    );
+                    draft_top = draft_top.child(draft_actions);
+
+                    if e.collapsed {
+                        let snip = if e.preview_snippet.is_empty() {
+                            e.body.lines().next().unwrap_or("Empty draft").to_string()
+                        } else {
+                            e.preview_snippet.clone()
+                        };
+                        return div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .px(px(13.0))
+                            .py(px(10.0))
+                            .rounded(px(9.0))
+                            .bg(theme.alert_soft)
+                            .border_1()
+                            .border_color(theme.alert.opacity(0.38))
+                            .child(draft_top)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.ink_secondary)
+                                    .child(snip),
+                            );
+                    }
+
+                    let mut subline_parts = Vec::new();
+                    if !e.author.trim().is_empty() {
+                        if let Some(ref role) = e.role
+                            && !role.trim().is_empty()
+                            && role != &e.author
+                        {
+                            subline_parts.push(format!("from {} <{}>", e.author, role));
+                        } else {
+                            subline_parts.push(format!("from {}", e.author));
+                        }
+                    }
+                    if let Some(ref recips) = e.recipients_summary
+                        && !recips.trim().is_empty()
+                    {
+                        subline_parts.push(recips.clone());
+                    }
+
+                    let mut card = div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
+                        .p(px(13.0))
+                        .rounded(px(9.0))
+                        .bg(theme.alert_soft)
+                        .border_1()
+                        .border_color(theme.alert.opacity(0.38))
+                        .child(draft_top);
+
+                    if !subline_parts.is_empty() {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme.ink_secondary)
+                                .child(subline_parts.join(" · ")),
+                        );
+                    }
+
+                    if e.body.trim().is_empty() {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(theme.ink_muted)
+                                .child("Empty draft — click Edit Draft or press d to continue writing"),
+                        );
+                    } else {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(13.5))
+                                .line_height(relative(1.58))
+                                .text_color(theme.ink)
+                                .child(text_node(
+                                    format!("{}-fd-{}", bid, i),
+                                    e.body.clone(),
+                                    interactive,
+                                    selection,
+                                    theme,
+                                )),
+                        );
+                    }
+
+                    if !e.attachments.is_empty() {
+                        card = card.child(render_attachments_strip(
+                            panel_id,
+                            e.id.clone(),
+                            format!("{}-fda-{}", bid, i),
+                            &e.attachments,
+                            interactive,
+                            allow_hover,
+                            theme,
+                            on_event.clone(),
+                        ));
+                    }
+
+                    return card;
+                }
+
+                let entry_id = e.id.clone();
+                let on_toggle = on_event.clone();
+                let mut header_row = div()
+                    .id(SharedString::from(format!("{}-fdh-{}", bid, i)))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .when(interactive && (e.collapsed || entries.len() > 1), |d| {
+                        d.cursor_pointer().on_click(move |_, window, cx| {
+                            on_toggle(
+                                BlockEvent::ToggleFeedEntry {
+                                    panel_id,
+                                    message_id: entry_id.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex_shrink()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child(e.author.clone()),
+                            )
+                            .when_some(e.role.clone(), |d, role| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.ink_muted)
+                                        .child(role),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .text_color(theme.ink_muted)
+                            .child(e.timestamp.clone()),
+                    );
+
+                if e.collapsed {
+                    let snip = if e.preview_snippet.is_empty() {
+                        e.body.lines().next().unwrap_or("").to_string()
+                    } else {
+                        e.preview_snippet.clone()
+                    };
+                    header_row = header_row.pb(px(1.0));
+                    return div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .px(px(13.0))
+                        .py(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(theme.inset_bg)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(header_row)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(theme.ink_muted)
+                                .child(snip),
+                        );
+                }
+
+                let has_rich = e.rich_body.is_some();
+                let mut card = div()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(7.0))
                     .p(px(13.0))
                     .rounded(px(9.0))
-                    .bg(if e.emphasized {
+                    .bg(if has_rich {
+                        theme.panel_focused_bg
+                    } else if e.emphasized {
                         theme.cursor_bg
                     } else {
                         theme.inset_bg
                     })
-                    .child(
+                    .when(has_rich, |d| d.border_1().border_color(theme.border_subtle))
+                    .child(header_row);
+
+                if let Some(ref recips) = e.recipients_summary {
+                    card = card.child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_baseline()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_row()
-                                    .items_baseline()
-                                    .gap(px(7.0))
-                                    .child(
-                                        div()
-                                            .flex_shrink()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.ink)
-                                            .child(e.author.clone()),
-                                    )
-                                    .when_some(e.role.clone(), |d, role| {
-                                        d.child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(11.0))
-                                                .text_color(theme.ink_muted)
-                                                .child(role),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.ink_muted)
-                                    .child(e.timestamp.clone()),
-                            ),
-                    )
-                    .child(
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(theme.ink_muted)
+                            .child(recips.clone()),
+                    );
+                }
+
+                if let Some(ref rich) = e.rich_body {
+                    card = card.child(render_rich_doc(
+                        panel_id,
+                        format!("{}-fdr-{}", bid, i),
+                        rich,
+                        (panel_width_px - 74.0).max(200.0),
+                        interactive,
+                        allow_hover,
+                        theme,
+                        selection,
+                        on_event.clone(),
+                    ));
+                } else {
+                    card = card.child(
                         div()
                             .w_full()
                             .min_w_0()
@@ -474,11 +941,53 @@ where
                                 selection,
                                 theme,
                             )),
-                    )
+                    );
+                }
+
+                if !e.attachments.is_empty() {
+                    card = card.child(render_attachments_strip(
+                        panel_id,
+                        e.id.clone(),
+                        format!("{}-fda-{}", bid, i),
+                        &e.attachments,
+                        interactive,
+                        allow_hover,
+                        theme,
+                        on_event.clone(),
+                    ));
+                }
+
+                card
             }))
             .into_any_element(),
 
-        // 6. Editor (live editable surface with local Cmd+Z / Cmd+Shift+Z)
+        // 7. Native RichDocument brick (Reader / Original View, zero WebView)
+        Brick::RichDocument(rich_doc) => render_rich_doc(
+            panel_id,
+            format!("{}-rd", bid),
+            rich_doc,
+            (panel_width_px - 48.0).max(200.0),
+            interactive,
+            allow_hover,
+            theme,
+            selection,
+            on_event,
+        ),
+
+        // 8. Structured Form brick (From alias picker, To/Cc/Subject/Token inputs, Attachments)
+        Brick::Form(fields) => render_form(
+            panel_id,
+            format!("{}-fm", bid),
+            fields,
+            active_form_field,
+            interactive,
+            allow_hover,
+            theme,
+            form_cursor,
+            on_event,
+        ),
+
+        // 6. Editor (live editable surface with native macOS shortcuts & local Cmd+Z)
         Brick::Editor {
             label,
             content,
@@ -486,21 +995,14 @@ where
             status,
             ..
         } => {
-            let on_event = on_event.clone();
-            let display_text = if content.is_empty() {
-                if is_editing_active && interactive {
-                    "▏".into()
-                } else {
-                    placeholder.clone()
-                }
-            } else if is_editing_active && interactive {
-                format!("{}▏", content)
-            } else {
-                content.clone()
-            };
+            let can_edit = interactive && is_editable;
+            let show_editing = can_edit && is_editing_active;
+            let on_body_down = on_event.clone();
+            let on_caret_focus = on_event.clone();
 
             div()
                 .id(SharedString::from(format!("{}-ed", bid)))
+                .flex_none()
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
@@ -509,15 +1011,10 @@ where
                 .rounded(px(9.0))
                 .bg(theme.inset_bg)
                 .border_1()
-                .border_color(if is_editing_active && interactive {
+                .border_color(if show_editing {
                     theme.border_focused
                 } else {
                     theme.border_subtle
-                })
-                .when(interactive, |d| {
-                    d.cursor_text().on_click(move |_, window, cx| {
-                        on_event(BlockEvent::FocusEditor { panel_id }, window, cx);
-                    })
                 })
                 .child(
                     div()
@@ -536,46 +1033,86 @@ where
                                 .truncate()
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if is_editing_active {
+                                .text_color(if show_editing {
                                     theme.ink
                                 } else {
                                     theme.ink_muted
                                 })
-                                .child(if is_editing_active {
+                                .child(if show_editing {
                                     format!("{} · TYPING", label)
                                 } else {
                                     label.clone()
                                 }),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(10.5))
-                                .font_family(FONT_MONO)
-                                .text_color(theme.ink_muted)
-                                .child(status.clone()),
-                        ),
+                        .when(!status.is_empty(), |hdr| {
+                            hdr.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.5))
+                                    .font_family(FONT_MONO)
+                                    .text_color(theme.ink_muted)
+                                    .child(status.clone()),
+                            )
+                        }),
                 )
                 .child(
                     div()
+                        .id(SharedString::from(format!("{}-ed-body", bid)))
                         .w_full()
                         .min_w_0()
                         .p(px(14.0))
                         .min_h(px(220.0))
                         .text_size(px(14.0))
                         .line_height(relative(1.62))
-                        .text_color(if content.is_empty() && !(is_editing_active && interactive) {
+                        .text_color(if !can_edit && content.is_empty() {
                             theme.ink_muted
+                        } else if !is_editable {
+                            theme.ink_secondary
                         } else {
                             theme.ink
                         })
-                        .child(text_node(
-                            format!("{}-ed-txt", bid),
-                            display_text,
-                            interactive,
-                            selection,
-                            theme,
-                        )),
+                        .when(can_edit, |d| {
+                            d.cursor_text().on_mouse_down(
+                                MouseButton::Left,
+                                move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_body_down(BlockEvent::FocusEditor { panel_id }, window, cx);
+                                },
+                            )
+                        })
+                        .child(if can_edit {
+                            EditableText::new(
+                                format!("{}-ed-txt", bid),
+                                content.clone(),
+                                Some(SharedString::from(placeholder.clone())),
+                                editor_cursor.clone(),
+                                show_editing,
+                                theme.text_selection_bg,
+                                theme.ink,
+                                theme.ink_muted,
+                            )
+                            .on_focus(move |window, cx| {
+                                on_caret_focus(
+                                    BlockEvent::FocusEditorAtCaret { panel_id },
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .into_any_element()
+                        } else {
+                            let readonly_text = if content.is_empty() {
+                                placeholder.clone()
+                            } else {
+                                content.clone()
+                            };
+                            text_node(
+                                format!("{}-ed-txt", bid),
+                                readonly_text,
+                                interactive,
+                                selection,
+                                theme,
+                            )
+                        }),
                 )
                 .into_any_element()
         }

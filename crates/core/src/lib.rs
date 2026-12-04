@@ -9,12 +9,13 @@ pub mod history;
 pub mod layout;
 pub mod listview;
 pub mod locus;
+pub mod mail_model;
 pub mod panel;
 pub mod spring;
 pub mod state;
 pub mod ui;
 
-pub use apps::{DemoStore, LaunchTemplate, PanelInstance};
+pub use apps::{DemoStore, LaunchTemplate, PanelInstance, PanelState};
 pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeClock};
 pub use headless::{HeadlessSession, run_builtin_headless_suite};
 pub use hierarchy::{Hierarchy, HierarchyId};
@@ -27,6 +28,11 @@ pub use listview::{
     AutocompleteItem, FilterTagDef, ListRow, ListState, ListViewModel, ProjectedRow, TagKind,
 };
 pub use locus::{FocusRegion, Locus, LocusId};
+pub use mail_model::{
+    DraftLifecycle, MailAccount, MailAlias, MailDraftRecord, MailFolder, MailHydration,
+    MailInlinePart, MailMessageRecord, MailProviderKind, MailThreadRecord, MailtoPayload,
+    QuotedKind, QuotedRichContent,
+};
 pub use panel::{
     ChildRef, LocalUndoStack, PanelAction, PanelContext, PanelId, PanelKey, PanelRef, PanelView,
     PanelWidth, SqlQuery,
@@ -38,7 +44,8 @@ pub use state::{
     SidebarViewInfo,
 };
 pub use ui::{
-    Brick, FeedEntry, InlineStat, MetaEntry, NavTarget, TextKind, TextRunBlock, Tone, UiDocument,
+    Align, AttachmentChip, Brick, DocBlock, DocMode, FeedEntry, FormField, InlineSpan, InlineStat,
+    MetaEntry, NavTarget, RichDoc, SelectOption, TextKind, TextRunBlock, Tone, UiDocument,
 };
 
 #[cfg(test)]

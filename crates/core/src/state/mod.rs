@@ -12,6 +12,7 @@
 mod history_ops;
 mod launcher;
 mod listview_ops;
+mod mail_ops;
 mod mru;
 mod navigation;
 mod relocate;
@@ -24,7 +25,7 @@ pub use types::{
     SidebarViewInfo,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::apps::{DemoStore, PanelInstance};
 use crate::effects::{Effect, EffectLog, EffectStatus};
@@ -56,6 +57,26 @@ pub struct ShellState {
     pub(super) next_hierarchy_id: u64,
     pub(super) next_locus_id: u64,
     pub(super) next_alert_id: u64,
+    /// Thread explicitly marked Unread by the user — suppresses immediate auto-read
+    /// until the user navigates to a different thread.
+    pub(super) manual_unread_thread: Option<String>,
+    /// Logical-clock auto-read dwell & draft autosave debounce state (shared by Desktop & Android).
+    pub(super) has_user_interacted: bool,
+    pub(super) pending_auto_read: Option<(String, u64)>,
+    pub(super) last_draft_edit_ms: Option<u64>,
+    /// Remote image URLs already requested via `Effect::MailFetchImages` in this session.
+    pub(super) requested_image_urls: HashSet<String>,
+    /// Threads already checked for missing inline `cid:` parts at `(thread_id, last_message_at, message_count)`.
+    pub(super) requested_cid_threads: HashSet<(String, i64, u32)>,
+    /// Thread IDs currently awaiting lazy message-body hydration from local SQLite.
+    pub(super) pending_thread_loads: HashSet<String>,
+    /// Optimistic mail status intents (`thread_id -> (desired_value, effect_id)`) kept across
+    /// stale `Hydrated` / `ThreadLoaded` events until acknowledged by `EffectOutcome(ok: true)`
+    /// or permanent failure.
+    pub(super) optimistic_unread: HashMap<String, (bool, u64)>,
+    pub(super) optimistic_folder: HashMap<String, (crate::mail_model::MailFolder, u64)>,
+    pub(super) optimistic_deleted: HashMap<String, u64>,
+    pub(super) optimistic_discarded_drafts: HashMap<String, (Option<String>, u64)>,
 }
 
 impl Default for ShellState {
@@ -84,6 +105,17 @@ impl ShellState {
             next_hierarchy_id: 1,
             next_locus_id: 1,
             next_alert_id: 1,
+            manual_unread_thread: None,
+            has_user_interacted: false,
+            pending_auto_read: None,
+            last_draft_edit_ms: None,
+            requested_image_urls: HashSet::new(),
+            requested_cid_threads: HashSet::new(),
+            pending_thread_loads: HashSet::new(),
+            optimistic_unread: HashMap::new(),
+            optimistic_folder: HashMap::new(),
+            optimistic_deleted: HashMap::new(),
+            optimistic_discarded_drafts: HashMap::new(),
         };
 
         // --- Locus 1: comms ---
@@ -176,7 +208,23 @@ impl ShellState {
     pub fn spawn_panel(&mut self, key: PanelKey) -> PanelId {
         let id = self.alloc_panel_id();
         let inst = PanelInstance::from_key(id, key, &self.store);
+        let draft_to_restore = if self.store.mail_live_mode {
+            match &inst.state {
+                crate::apps::PanelState::MailDraft { draft, .. }
+                    if draft.forwarding_attachments_pending =>
+                {
+                    Some(draft.id.clone())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.panels.insert(id, inst);
+        if let Some(draft_id) = draft_to_restore {
+            self.effects
+                .push(Effect::MailEnsureDraftAttachments { draft_id });
+        }
         id
     }
 
@@ -190,9 +238,10 @@ impl ShellState {
     ) -> u64 {
         let id = self.next_alert_id;
         self.next_alert_id += 1;
+        let normalized = sanitize_single_line(&message.into(), 120);
         self.global_alerts.push(GlobalAlert {
             id,
-            message: message.into(),
+            message: normalized,
             tone,
             action_label: action_label.into(),
             action,
@@ -219,6 +268,28 @@ impl ShellState {
             }
             GlobalAlertAction::OpenPanel(target) => {
                 self.launch_into_sidebar(PanelKey::new(target.kind, target.arg), true);
+            }
+            GlobalAlertAction::CancelPendingSend { draft_id } => {
+                for panel in self.panels.values_mut() {
+                    if let crate::apps::PanelState::MailDraft {
+                        draft,
+                        undo_requested,
+                        ..
+                    } = &mut panel.state
+                        && draft.id == draft_id
+                    {
+                        *undo_requested = true;
+                    }
+                }
+                self.effects.push(Effect::MailCancelSend {
+                    draft_id: draft_id.clone(),
+                });
+                let key = PanelKey::new("mail.draft", format!("draft:{}", draft_id));
+                if let Some(existing) = self.find_existing_by_key(&key) {
+                    self.focus_panel(existing.panel_id);
+                } else {
+                    self.launch_into_sidebar(key, true);
+                }
             }
         }
     }
@@ -323,7 +394,7 @@ impl ShellState {
     pub fn panel_view(&self, id: PanelId) -> Option<PanelView> {
         self.panels
             .get(&id)
-            .map(|p| p.render_view(&self.store, &self.effects))
+            .map(|p| p.render_view(&self.store, &self.effects, &self.history))
     }
 
     pub fn panel_title(&self, id: PanelId) -> String {
@@ -410,6 +481,19 @@ impl ShellState {
         let (l_idx, side, _) = self.locate_panel(panel_id)?;
         self.hierarchy_at(l_idx, side)?.child_of(panel_id)
     }
+}
+
+/// Collapses all whitespace/newlines into single spaces and truncates cleanly with `…`
+/// so global alerts are always crisp single-line summaries on macOS and Android.
+pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = collapsed.chars().take(keep).collect();
+    let trimmed = prefix.trim_end();
+    format!("{trimmed}…")
 }
 
 #[cfg(test)]

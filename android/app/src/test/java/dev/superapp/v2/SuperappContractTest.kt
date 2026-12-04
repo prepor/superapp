@@ -1,0 +1,256 @@
+/**
+ * Strict Rust <-> Kotlin contract tests and pure layout/scroll math verification:
+ * - Decodes Rust-generated `golden_snapshots.json` with `ignoreUnknownKeys = false` so ANY
+ *   DTO drift between `crates/android-jni/src/dto.rs` and `CoreBridge.kt` fails immediately.
+ * - Verifies minimal-scroll cursor math (`computeMinimalScrollTarget`) and aspect-preserving
+ *   non-upscaling image display sizing (`computeImageDisplaySize`).
+ * - Verifies `CoreCommand` wire serialization including logical-clock `Tick`.
+ */
+package dev.superapp.v2
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SuperappContractTest {
+    private fun stripRustSkippedNulls(
+        el: JsonElement,
+        isSnapshotRoot: Boolean = false,
+        inPendingEffects: Boolean = false,
+    ): JsonElement =
+        when (el) {
+            is JsonObject -> JsonObject(
+                el.entries
+                    .filterNot { (k, v) ->
+                        v is JsonNull && (
+                            (isSnapshotRoot && (k == "lastError" || k == "nextTimerDelayMs")) ||
+                                (inPendingEffects && k == "extra")
+                            )
+                    }
+                    .associate { (k, v) ->
+                        k to stripRustSkippedNulls(
+                            v,
+                            isSnapshotRoot = false,
+                            inPendingEffects = isSnapshotRoot && k == "pendingEffects",
+                        )
+                    },
+            )
+            is JsonArray -> JsonArray(
+                el.map { stripRustSkippedNulls(it, isSnapshotRoot = false, inPendingEffects = inPendingEffects) },
+            )
+            else -> el
+        }
+
+    @Test
+    fun goldenSnapshotsDecodeStrictlyAndRoundtripWithZeroFieldDrift() {
+        val stream = javaClass.classLoader?.getResourceAsStream("golden_snapshots.json")
+        assertNotNull("golden_snapshots.json test resource must exist", stream)
+        val raw = stream!!.bufferedReader().use { it.readText() }
+        val suite = SnapshotCodec.decodeGoldenSuiteStrict(raw)
+
+        val expectedKeys = setOf(
+            "initial",
+            "mail_filtered",
+            "mail_thread_rich_images",
+            "mail_draft_form",
+            "overlay_launcher",
+            "overview_open",
+        )
+        assertEquals(expectedKeys, suite.keys)
+
+        // Re-encode roundtrip check: catches ANY field removed on Rust side that still had a Kotlin default!
+        val rawRoot = SnapshotCodec.parseJsonElement(raw) as JsonObject
+        val reencodedRoot = SnapshotCodec.encodeGoldenSuiteStrict(suite) as JsonObject
+        for (key in expectedKeys) {
+            val expectedSnapJson = rawRoot.getValue(key)
+            val actualSnapJson = stripRustSkippedNulls(reencodedRoot.getValue(key), isSnapshotRoot = true)
+            assertEquals(
+                "Kotlin re-encoded DTO drifted from Rust golden for '$key'",
+                expectedSnapJson,
+                actualSnapJson,
+            )
+        }
+
+        // Verify all 25 polymorphic DTO variants decoded cleanly across the golden suite
+        val allBricks = suite.values.flatMap { it.panels.values }.flatMap { it.bricks }
+        assertTrue(allBricks.any { it is BrickDto.Header })
+        assertTrue(allBricks.any { it is BrickDto.ListView })
+        assertTrue(allBricks.any { it is BrickDto.Meta })
+        assertTrue(allBricks.any { it is BrickDto.Text })
+        assertTrue(allBricks.any { it is BrickDto.Feed })
+        assertTrue(allBricks.any { it is BrickDto.Editor })
+        assertTrue(allBricks.any { it is BrickDto.RichDocument })
+        assertTrue(allBricks.any { it is BrickDto.Form })
+
+        val formFields = allBricks.filterIsInstance<BrickDto.Form>().flatMap { it.fields }
+        assertTrue(formFields.any { it is FormFieldDto.Select })
+        assertTrue(formFields.any { it is FormFieldDto.TextLine })
+        assertTrue(formFields.any { it is FormFieldDto.AttachmentList })
+
+        val threadSnap = suite.getValue("mail_thread_rich_images")
+        val richDocs = threadSnap.panels.values
+            .flatMap { it.bricks }
+            .flatMap { brick ->
+                when (brick) {
+                    is BrickDto.RichDocument -> listOf(brick.doc)
+                    is BrickDto.Feed -> brick.entries.mapNotNull { it.richBody }
+                    else -> emptyList()
+                }
+            }
+        assertTrue("expected RichDoc in mail_thread_rich_images", richDocs.isNotEmpty())
+        val blocks = richDocs.flatMap { it.blocks }
+        assertTrue(blocks.any { it is DocBlockDto.Paragraph })
+        assertTrue(blocks.any { it is DocBlockDto.Heading })
+        assertTrue(blocks.any { it is DocBlockDto.Quote })
+        assertTrue(blocks.any { it is DocBlockDto.ListBlock })
+        assertTrue(blocks.any { it is DocBlockDto.CodeBlock })
+        assertTrue(blocks.any { it is DocBlockDto.Rule })
+        assertTrue(blocks.any { it is DocBlockDto.Image })
+        assertTrue(blocks.any { it is DocBlockDto.Table })
+        assertTrue(blocks.any { it is DocBlockDto.Card })
+        assertTrue(blocks.any { it is DocBlockDto.Columns })
+
+        val imageBlocks = blocks.filterIsInstance<DocBlockDto.Image>()
+        assertTrue(imageBlocks.any { it.hash == "h-ready" && it.localPath != null && !it.failed })
+        assertTrue(imageBlocks.any { it.hash == "h-loading" && it.localPath == null && !it.failed })
+        assertTrue(imageBlocks.any { it.hash == "h-failed" && it.localPath == null && it.failed })
+
+        val tableInlineImgs = blocks
+            .filterIsInstance<DocBlockDto.Table>()
+            .flatMap { it.rows }
+            .flatten()
+            .flatten()
+            .filterIsInstance<InlineSpanDto.InlineImage>()
+        assertTrue(tableInlineImgs.any { it.hash == "h-cell" && it.localPath != null })
+
+        // Verify overlays & overview
+        assertEquals("Launcher", suite.getValue("overlay_launcher").overlay)
+        assertTrue(suite.getValue("overview_open").overviewOpen)
+    }
+
+    @Test
+    fun minimalScrollTargetNeverJumpsDownwardStepToTop() {
+        // Already fully visible -> no scroll
+        assertNull(
+            computeMinimalScrollTarget(
+                cursorIndex = 5,
+                firstVisibleIndex = 2,
+                lastVisibleIndex = 10,
+                fullyVisibleIndices = (3..9).toSet(),
+                viewportItemCount = 7,
+            ),
+        )
+        // Stepped 1 row below last visible (11) with 7 fully visible rows -> scroll minimally to 5
+        assertEquals(
+            5,
+            computeMinimalScrollTarget(
+                cursorIndex = 11,
+                firstVisibleIndex = 2,
+                lastVisibleIndex = 10,
+                fullyVisibleIndices = (3..9).toSet(),
+                viewportItemCount = 7,
+            ),
+        )
+        // Stepped above first visible (1) -> bring cursor directly to top (1)
+        assertEquals(
+            1,
+            computeMinimalScrollTarget(
+                cursorIndex = 1,
+                firstVisibleIndex = 2,
+                lastVisibleIndex = 10,
+                fullyVisibleIndices = (3..9).toSet(),
+                viewportItemCount = 7,
+            ),
+        )
+        // Negative / empty guards
+        assertNull(computeMinimalScrollTarget(-1, 0, 5, (0..5).toSet(), 6))
+        assertNull(computeMinimalScrollTarget(3, 0, 0, emptySet(), 0))
+    }
+
+    @Test
+    fun imageDisplaySizePreservesAspectAndNeverUpscalesSmallIcons() {
+        // Small 48x48 logo stays 48x48 (NOT stretched to 400dp wide!)
+        val small = computeImageDisplaySize(
+            intrinsicWidthPx = 48,
+            intrinsicHeightPx = 48,
+            attrWidth = 48,
+            attrHeight = 48,
+            maxWidthDp = 400f,
+            maxHeightDp = 320f,
+        )
+        assertEquals(48f, small.widthDp, 0.01f)
+        assertEquals(48f, small.heightDp, 0.01f)
+
+        // Wide 1600x400 banner scales down cleanly to 400x100 (preserving 4:1 ratio)
+        val wide = computeImageDisplaySize(
+            intrinsicWidthPx = 1600,
+            intrinsicHeightPx = 400,
+            attrWidth = null,
+            attrHeight = null,
+            maxWidthDp = 400f,
+            maxHeightDp = 320f,
+        )
+        assertEquals(400f, wide.widthDp, 0.01f)
+        assertEquals(100f, wide.heightDp, 0.01f)
+
+        // Tall 800x3200 image clamps to 320dp height -> 80x320
+        val tall = computeImageDisplaySize(
+            intrinsicWidthPx = 800,
+            intrinsicHeightPx = 3200,
+            attrWidth = null,
+            attrHeight = null,
+            maxWidthDp = 400f,
+            maxHeightDp = 320f,
+        )
+        assertEquals(80f, tall.widthDp, 0.01f)
+        assertEquals(320f, tall.heightDp, 0.01f)
+
+        // Single-axis width attribute on 800x400 image preserves 2:1 aspect ratio (no letterboxing!)
+        val widthOnly = computeImageDisplaySize(
+            intrinsicWidthPx = 800,
+            intrinsicHeightPx = 400,
+            attrWidth = 200,
+            attrHeight = null,
+            maxWidthDp = 400f,
+            maxHeightDp = 320f,
+        )
+        assertEquals(200f, widthOnly.widthDp, 0.01f)
+        assertEquals(100f, widthOnly.heightDp, 0.01f)
+
+        // Single-axis height attribute on 800x400 image preserves 2:1 aspect ratio
+        val heightOnly = computeImageDisplaySize(
+            intrinsicWidthPx = 800,
+            intrinsicHeightPx = 400,
+            attrWidth = null,
+            attrHeight = 120,
+            maxWidthDp = 400f,
+            maxHeightDp = 320f,
+        )
+        assertEquals(240f, heightOnly.widthDp, 0.01f)
+        assertEquals(120f, heightOnly.heightDp, 0.01f)
+    }
+
+    @Test
+    fun coreCommandsSerializeToExpectedWireJson() {
+        val tickProd = SnapshotCodec.encodeCommand(CoreCommand.Tick(nowMs = null, windowActive = true))
+        assertTrue(tickProd.contains("\"type\":\"tick\""))
+        assertTrue(tickProd.contains("\"windowActive\":true"))
+
+        val tickTest = SnapshotCodec.encodeCommand(CoreCommand.Tick(nowMs = 1700L, windowActive = false))
+        assertTrue(tickTest.contains("\"type\":\"tick\""))
+        assertTrue(tickTest.contains("\"nowMs\":1700"))
+        assertTrue(tickTest.contains("\"windowActive\":false"))
+
+        val focus = SnapshotCodec.encodeCommand(CoreCommand.SetWindowActive(active = false))
+        assertEquals("""{"type":"setWindowActive","active":false}""", focus)
+
+        val tap = SnapshotCodec.encodeCommand(CoreCommand.TapListRow(panelId = 42L, rowKey = "t1", openFocused = true))
+        assertEquals("""{"type":"tapListRow","panelId":42,"rowKey":"t1","openFocused":true}""", tap)
+    }
+}

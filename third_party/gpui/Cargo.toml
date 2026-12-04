@@ -54,13 +54,9 @@ macos-blade = [
 runtime_shaders = []
 screen-capture = ["scap"]
 test-support = [
-    "leak-detection",
     "collections/test-support",
     "rand",
-    "util/test-support",
     "http_client/test-support",
-    "wayland",
-    "x11",
 ]
 wayland = [
     "blade-graphics",

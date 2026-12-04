@@ -664,6 +664,23 @@ pub(crate) struct DeferredDraw {
     paint_range: Range<PaintIndex>,
 }
 
+/// Metadata recorded for each `RenderImage` painted into a window's scene via `Window::paint_image`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentedImageInfo {
+    /// Unique `ImageId` of the decoded `RenderImage`.
+    pub image_id: crate::ImageId,
+    /// Painted bounds in logical pixels.
+    pub bounds: Bounds<Pixels>,
+    /// Active content clip mask in logical pixels.
+    pub clip_bounds: Bounds<Pixels>,
+    /// Uploaded sprite atlas tile dimensions in device pixels.
+    pub tile_size: Size<DevicePixels>,
+    /// Element opacity at paint time.
+    pub opacity: f32,
+    /// Decoded center pixel in BGRA8 order uploaded to the GPU/test sprite atlas.
+    pub center_pixel_bgra: [u8; 4],
+}
+
 pub(crate) struct Frame {
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
@@ -672,6 +689,7 @@ pub(crate) struct Frame {
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    pub(crate) painted_images: Vec<PresentedImageInfo>,
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
@@ -718,6 +736,7 @@ impl Frame {
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
+            painted_images: Vec::new(),
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
@@ -743,6 +762,7 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.painted_images.clear();
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
@@ -2003,6 +2023,27 @@ impl Window {
         self.invalidator.replace_views(views);
     }
 
+    /// Returns metadata (bounds, clip, tile dimensions, opacity, and decoded center pixel BGRA8)
+    /// for every `RenderImage` painted into the last presented frame on this window.
+    pub fn last_painted_images(&self) -> &[PresentedImageInfo] {
+        &self.rendered_frame.painted_images
+    }
+
+    /// Reads back the actual GPU-rasterized BGRA8 pixel at `logical_pt` from the last presented
+    /// scene using the native Metal renderer pipeline (`None` on headless/non-Metal platforms).
+    pub fn read_rendered_pixel_bgra(&self, logical_pt: Point<Pixels>) -> Option<[u8; 4]> {
+        let scale = self.scale_factor();
+        let x: f32 = logical_pt.x.into();
+        let y: f32 = logical_pt.y.into();
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        let dx = (x * scale).floor() as u32;
+        let dy = (y * scale).floor() as u32;
+        self.platform_window
+            .read_rendered_pixel_bgra(&self.rendered_frame.scene, dx, dy)
+    }
+
     #[profiling::function]
     fn present(&self) {
         self.platform_window.draw(&self.rendered_frame.scene);
@@ -3202,21 +3243,52 @@ impl Window {
             frame_index,
         };
 
+        let raw_bytes = data
+            .as_bytes(frame_index)
+            .expect("It's the caller's job to pass a valid frame index");
+        let img_size = data.size(frame_index);
+        let center_pixel_bgra = {
+            let w = img_size.width.0.max(0) as usize;
+            let h = img_size.height.0.max(0) as usize;
+            if w > 0 && h > 0 {
+                let off = ((h / 2) * w + (w / 2)) * 4;
+                if off + 4 <= raw_bytes.len() {
+                    [
+                        raw_bytes[off],
+                        raw_bytes[off + 1],
+                        raw_bytes[off + 2],
+                        raw_bytes[off + 3],
+                    ]
+                } else {
+                    [0, 0, 0, 0]
+                }
+            } else {
+                [0, 0, 0, 0]
+            }
+        };
+
         let tile = self
             .sprite_atlas
             .get_or_insert_with(&params.into(), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
+                Ok(Some((img_size, Cow::Borrowed(raw_bytes))))
             })?
             .expect("Callback above only returns Some");
+        let logical_clip = self.content_mask().bounds;
         let content_mask = self.content_mask().scale(scale_factor);
         let corner_radii = corner_radii.scale(scale_factor);
         let opacity = self.element_opacity();
+
+        self.next_frame.painted_images.push(PresentedImageInfo {
+            image_id: data.id,
+            bounds: Bounds {
+                origin: point(px(bounds.origin.x.0 / scale_factor), px(bounds.origin.y.0 / scale_factor)),
+                size: size(px(bounds.size.width.0 / scale_factor), px(bounds.size.height.0 / scale_factor)),
+            },
+            clip_bounds: logical_clip,
+            tile_size: tile.bounds.size,
+            opacity,
+            center_pixel_bgra,
+        });
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,

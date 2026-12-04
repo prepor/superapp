@@ -1,8 +1,14 @@
 //! Applies typed Android `CoreCommand` mutations onto `ShellState`.
 
-use superapp_core::{DropDestination, LocusId, NavTarget, OverlayMode, PanelId, PanelKey, ShellState};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use superapp_core::{
+    AttachmentChip, DropDestination, LocusId, NavTarget, OverlayMode, PanelId, PanelKey, ShellState,
+};
 
 use crate::command::{CoreCommand, LaunchDestination, OverlayTarget, RelocateDestination};
+
+static NEXT_ANDROID_ATT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
     match cmd {
@@ -56,11 +62,18 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             label,
             as_preview,
         } => {
+            let mail_tid = (kind == "mail.thread").then(|| arg.clone());
+            if let Some(ref tid) = mail_tid {
+                state.note_active_thread_changed(tid);
+            }
             state.open_child_from(
                 PanelId(panel_id),
                 NavTarget::new(kind, arg, label),
                 as_preview,
             );
+            if let Some(ref tid) = mail_tid {
+                state.mark_thread_read(tid);
+            }
         }
         CoreCommand::FocusPanel { panel_id } => {
             state.focus_panel(PanelId(panel_id));
@@ -280,6 +293,79 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
         CoreCommand::SimulateSyncError => {
             state.overlay = OverlayMode::None;
             state.simulate_sync_error();
+        }
+        CoreCommand::SetFormField {
+            panel_id,
+            field_id,
+            value,
+        } => {
+            state.set_panel_form_field(PanelId(panel_id), &field_id, value);
+        }
+        CoreCommand::SelectFormOption {
+            panel_id,
+            field_id,
+            value,
+        } => {
+            state.select_panel_form_option(PanelId(panel_id), &field_id, &value);
+        }
+        CoreCommand::RemoveDraftAttachment {
+            panel_id,
+            attachment_id,
+        } => {
+            state.remove_draft_attachment(PanelId(panel_id), &attachment_id);
+        }
+        CoreCommand::AddDraftAttachment {
+            panel_id,
+            draft_id,
+            filename,
+            mime_type,
+            size_bytes,
+            local_path,
+        } => {
+            let seq = NEXT_ANDROID_ATT_ID.fetch_add(1, Ordering::Relaxed);
+            let chip = AttachmentChip {
+                id: format!("android-att-{seq}"),
+                filename,
+                mime_type,
+                size_bytes,
+                downloaded: true,
+                local_path: Some(local_path),
+                removable: true,
+            };
+            state.add_draft_attachment(Some(PanelId(panel_id)), &draft_id, chip);
+        }
+        CoreCommand::ToggleFeedEntry {
+            panel_id,
+            message_id,
+        } => {
+            state.toggle_thread_message(PanelId(panel_id), &message_id);
+        }
+        CoreCommand::ToggleRichQuote {
+            panel_id,
+            quote_key,
+        } => {
+            state.toggle_thread_quote(PanelId(panel_id), &quote_key);
+        }
+        CoreCommand::OpenExternalUrl { url } => {
+            state.open_external_url(url);
+        }
+        CoreCommand::ClickAttachment {
+            panel_id,
+            message_id,
+            attachment_id,
+        } => {
+            state.request_attachment_download(PanelId(panel_id), &message_id, &attachment_id);
+        }
+        CoreCommand::OpenMailtoUri { uri } => {
+            if let Some(payload) = superapp_mail::parse_mailto_uri(&uri) {
+                state.open_mailto_draft(payload);
+            }
+        }
+        CoreCommand::CompleteGmailOAuth { .. }
+        | CoreCommand::PollMailEvents
+        | CoreCommand::SetWindowActive { .. }
+        | CoreCommand::Tick { .. } => {
+            // Handled directly by `BridgeRuntime` where `MailEngine` and monotonic clock live.
         }
     }
 }

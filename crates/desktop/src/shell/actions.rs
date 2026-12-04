@@ -1,7 +1,7 @@
 //! Action dispatchers, effect flushing, overlay commands, and switcher commit/cancel helpers.
 
 use gpui::{ClipboardItem, Context, Window};
-use superapp_core::{Effect, OverlayMode};
+use superapp_core::{Effect, OverlayMode, PanelId, PanelState};
 
 use crate::list_widget::ListWidgetEvent;
 use crate::overlays::OverlayAction;
@@ -10,13 +10,71 @@ use crate::render_ui::BlockEvent;
 use super::SuperappShell;
 
 impl SuperappShell {
+    pub(super) fn form_field_value(&self, panel_id: PanelId, field_id: &str) -> Option<String> {
+        match &self.state.panels.get(&panel_id)?.state {
+            PanelState::MailDraft { draft, .. } => match field_id {
+                "to" => Some(draft.to.clone()),
+                "cc" => Some(draft.cc.clone()),
+                "subject" => Some(draft.subject.clone()),
+                _ => None,
+            },
+            PanelState::MailAccountSetup {
+                token_or_client_id,
+                client_secret,
+                display_name,
+                ..
+            } => match field_id {
+                "token" | "client_id" => Some(token_or_client_id.clone()),
+                "client_secret" => Some(client_secret.clone()),
+                "display_name" => Some(display_name.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(super) fn flush_effects(&mut self, cx: &mut Context<Self>) {
-        for eff in self.state.effects.drain_pending() {
+        for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
                 Effect::CopyToClipboard { text, .. } => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
                 Effect::QuitApp => cx.quit(),
+                Effect::OpenUrl { url } => {
+                    if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) {
+                        if let Some(payload) = superapp_mail::parse_mailto_uri(&url) {
+                            self.state.open_mailto_draft(payload);
+                            self.animate_camera_to_focus();
+                        }
+                    } else {
+                        self.os_hooks.open_url(&url);
+                    }
+                }
+                Effect::PickAttachment { panel_id, draft_id } => {
+                    self.pick_attachment_async(PanelId(panel_id), draft_id, cx);
+                }
+                Effect::MailMoveFolder { .. }
+                | Effect::MailSetFlags { .. }
+                | Effect::MailPermanentDelete { .. }
+                | Effect::MailSaveDraft { .. }
+                | Effect::MailDiscardDraft { .. }
+                | Effect::MailQueueSend { .. }
+                | Effect::MailCancelSend { .. }
+                | Effect::MailSync { .. }
+                | Effect::MailUnsubscribe { .. }
+                | Effect::MailDownloadAttachment { .. }
+                | Effect::MailEnsureDraftAttachments { .. }
+                | Effect::MailPrepareDraft { .. }
+                | Effect::MailOpenOriginalHtml { .. }
+                | Effect::MailFetchImages { .. }
+                | Effect::MailLoadThread { .. }
+                | Effect::MailAddFastmailAccount { .. }
+                | Effect::MailStartGmailOAuth { .. }
+                | Effect::MailDisconnectAccount { .. } => {
+                    if let Some(ref engine) = self.mail_engine {
+                        engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
                 Effect::SendMail { .. }
                 | Effect::SaveNote { .. }
                 | Effect::ArchiveThreads { .. }
@@ -65,24 +123,79 @@ impl SuperappShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now_ms = self.now_ms(cx);
+        self.state.note_user_interaction(now_ms);
         window.focus(&self.focus_handle);
         match event {
             BlockEvent::List(lv) => match lv {
                 ListWidgetEvent::FocusFilter { panel_id } => {
                     self.editing_panel = None;
+                    self.selection.borrow_mut().clear();
                     self.state.focus_list_filter(panel_id);
+                    self.last_filter_focused_panel = Some(panel_id);
+                    if let Some(ft) = self
+                        .state
+                        .panels
+                        .get(&panel_id)
+                        .and_then(|p| p.list_state())
+                        .map(|l| l.filter_text.as_str())
+                    {
+                        self.filter_cursor.borrow_mut().move_to_end(ft);
+                    }
+                    self.animate_camera_to_focus();
+                }
+                ListWidgetEvent::FocusFilterAtCaret { panel_id } => {
+                    self.editing_panel = None;
+                    self.selection.borrow_mut().clear();
+                    self.state.focus_list_filter(panel_id);
+                    self.last_filter_focused_panel = Some(panel_id);
+                    if let Some(ft) = self
+                        .state
+                        .panels
+                        .get(&panel_id)
+                        .and_then(|p| p.list_state())
+                        .map(|l| l.filter_text.as_str())
+                    {
+                        self.filter_cursor.borrow_mut().clamp(ft);
+                    }
                     self.animate_camera_to_focus();
                 }
                 ListWidgetEvent::ClearFilter { panel_id } => {
                     self.state.list_filter_clear(panel_id);
+                    self.filter_cursor.borrow_mut().move_to_end("");
+                    self.reset_list_scroll(panel_id);
+                    self.refresh_mail_fts(panel_id);
                 }
                 ListWidgetEvent::InsertTag { panel_id, tag } => {
                     self.editing_panel = None;
+                    self.selection.borrow_mut().clear();
                     self.state.list_filter_insert_tag(panel_id, &tag);
+                    self.reset_list_scroll(panel_id);
+                    self.refresh_mail_fts(panel_id);
+                    self.last_filter_focused_panel = Some(panel_id);
+                    if let Some(ft) = self
+                        .state
+                        .panels
+                        .get(&panel_id)
+                        .and_then(|p| p.list_state())
+                        .map(|l| l.filter_text.as_str())
+                    {
+                        self.filter_cursor.borrow_mut().move_to_end(ft);
+                    }
                     self.animate_camera_to_focus();
                 }
                 ListWidgetEvent::AcceptAutocomplete { panel_id, index } => {
                     self.state.list_autocomplete_accept(panel_id, Some(index));
+                    self.reset_list_scroll(panel_id);
+                    if let Some(ft) = self
+                        .state
+                        .panels
+                        .get(&panel_id)
+                        .and_then(|p| p.list_state())
+                        .map(|l| l.filter_text.as_str())
+                    {
+                        self.filter_cursor.borrow_mut().move_to_end(ft);
+                    }
                 }
                 ListWidgetEvent::ClickRow {
                     panel_id,
@@ -118,8 +231,150 @@ impl SuperappShell {
                 self.animate_camera_to_focus();
             }
             BlockEvent::FocusEditor { panel_id } => {
+                self.active_form_field = None;
+                self.selection.borrow_mut().clear();
                 self.state.focus_panel(panel_id);
-                self.editing_panel = Some(panel_id);
+                if self
+                    .state
+                    .panels
+                    .get(&panel_id)
+                    .is_some_and(|p| p.is_editable())
+                {
+                    self.editing_panel = Some(panel_id);
+                    if let Some(text) = self
+                        .state
+                        .panels
+                        .get(&panel_id)
+                        .and_then(|p| p.editor_text())
+                    {
+                        self.editor_cursor.borrow_mut().move_to_end(text);
+                    }
+                }
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::FocusEditorAtCaret { panel_id } => {
+                self.active_form_field = None;
+                self.selection.borrow_mut().clear();
+                self.state.focus_panel(panel_id);
+                if self
+                    .state
+                    .panels
+                    .get(&panel_id)
+                    .is_some_and(|p| p.is_editable())
+                {
+                    self.editing_panel = Some(panel_id);
+                    if let Some(text) = self
+                        .state
+                        .panels
+                        .get(&panel_id)
+                        .and_then(|p| p.editor_text())
+                    {
+                        self.editor_cursor.borrow_mut().clamp(text);
+                    }
+                }
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::FocusFormField { panel_id, field_id } => {
+                self.editing_panel = None;
+                self.selection.borrow_mut().clear();
+                self.state.focus_panel(panel_id);
+                if let Some(val) = self.form_field_value(panel_id, &field_id) {
+                    self.active_form_field = Some((panel_id, field_id));
+                    self.form_cursor.borrow_mut().move_to_end(&val);
+                }
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::FocusFormFieldAtCaret { panel_id, field_id } => {
+                self.editing_panel = None;
+                self.selection.borrow_mut().clear();
+                self.state.focus_panel(panel_id);
+                if let Some(val) = self.form_field_value(panel_id, &field_id) {
+                    self.active_form_field = Some((panel_id, field_id));
+                    self.form_cursor.borrow_mut().clamp(&val);
+                }
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::SelectFormOption {
+                panel_id,
+                field_id,
+                value,
+            } => {
+                self.active_form_field = None;
+                self.editing_panel = None;
+                if self
+                    .state
+                    .select_panel_form_option(panel_id, &field_id, &value)
+                {
+                    let now_ms = self.now_ms(cx);
+                    self.state.note_draft_edited(now_ms);
+                }
+            }
+            BlockEvent::AcceptFormSuggestion {
+                panel_id,
+                field_id,
+                value,
+            } => {
+                let current = self.form_field_value(panel_id, &field_id).unwrap_or_default();
+                let next = if let Some((head, _)) = current.rsplit_once(',') {
+                    format!("{}, {}, ", head.trim_end(), value)
+                } else {
+                    format!("{value}, ")
+                };
+                if self
+                    .state
+                    .set_panel_form_field(panel_id, &field_id, next.clone())
+                {
+                    self.form_cursor.borrow_mut().move_to_end(&next);
+                    let now_ms = self.now_ms(cx);
+                    self.state.note_draft_edited(now_ms);
+                }
+            }
+            BlockEvent::RemoveDraftAttachment {
+                panel_id,
+                attachment_id,
+            } => {
+                if self
+                    .state
+                    .remove_draft_attachment(panel_id, &attachment_id)
+                {
+                    let now_ms = self.now_ms(cx);
+                    self.state.note_draft_edited(now_ms);
+                }
+            }
+            BlockEvent::ToggleFeedEntry {
+                panel_id,
+                message_id,
+            } => {
+                self.state.focus_panel(panel_id);
+                self.state.toggle_thread_message(panel_id, &message_id);
+            }
+            BlockEvent::ToggleRichQuote {
+                panel_id,
+                quote_key,
+            } => {
+                self.state.focus_panel(panel_id);
+                self.state.toggle_thread_quote(panel_id, &quote_key);
+            }
+            BlockEvent::OpenExternalUrl { url } => {
+                self.state.open_external_url(url);
+            }
+            BlockEvent::ClickAttachment {
+                panel_id,
+                message_id,
+                attachment_id,
+            } => {
+                self.state
+                    .request_attachment_download(panel_id, &message_id, &attachment_id);
+            }
+            BlockEvent::TriggerPanelAction {
+                panel_id,
+                action_id,
+            } => {
+                if action_id == "draft.discard" || action_id.starts_with("thread.discard_draft") {
+                    self.active_form_field = None;
+                    self.editing_panel = None;
+                }
+                self.state.run_panel_action(panel_id, &action_id);
                 self.animate_camera_to_focus();
             }
         }
@@ -139,6 +394,7 @@ impl SuperappShell {
             OverlayAction::Close => {
                 self.state.overlay = OverlayMode::None;
                 self.state.launcher_query.clear();
+                self.help_query.clear();
                 ui_only = true;
             }
             OverlayAction::LaunchMain(key) => {
@@ -182,10 +438,12 @@ impl SuperappShell {
             }
             OverlayAction::HistoryBack => {
                 self.state.nav_back();
+                self.sync_history_selection_to_cursor();
                 self.snap_camera_to_active_locus();
             }
             OverlayAction::HistoryForward => {
                 self.state.nav_forward();
+                self.sync_history_selection_to_cursor();
                 self.snap_camera_to_active_locus();
             }
             OverlayAction::OpenEffects { in_sidebar } => {
@@ -198,11 +456,13 @@ impl SuperappShell {
                 self.state.overview_open = false;
                 self.overview_spring.set_target(0.0);
                 self.state.overlay = OverlayMode::History;
+                self.sync_history_selection_to_cursor();
                 ui_only = !self.state.blur_all_list_filters(None);
             }
             OverlayAction::OpenContextInspector => {
                 self.state.overview_open = false;
                 self.overview_spring.set_target(0.0);
+                Self::scroll_handle_to_top(&self.context_scroll);
                 self.state.overlay = OverlayMode::ContextInspector;
                 ui_only = !self.state.blur_all_list_filters(None);
             }
@@ -255,15 +515,15 @@ impl SuperappShell {
                     self.state.switch_to_existing_panel(ex.panel_id);
                 }
             } else if cmd {
-                self.state.launch_into_new_locus(item.template.key.clone());
+                self.state
+                    .launch_into_sidebar(item.template.key.clone(), true);
             } else if alt {
                 self.state
                     .launch_into_sidebar(item.template.key.clone(), false);
-            } else if self.state.current_locus().main.is_empty() {
+            } else if shift && self.state.current_locus().main.is_empty() {
                 self.state.launch_into_main(item.template.key.clone());
             } else {
-                self.state
-                    .launch_into_sidebar(item.template.key.clone(), true);
+                self.state.launch_into_new_locus(item.template.key.clone());
             }
             self.snap_camera_to_active_locus();
         }

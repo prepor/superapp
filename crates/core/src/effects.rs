@@ -8,6 +8,8 @@
 //!   the dedicated **Effects** system panel (`system.effects`).
 //! - Tests and headless runs verify effects deterministically.
 
+use crate::mail_model::{MailDraftRecord, MailFolder};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Effect {
@@ -36,6 +38,88 @@ pub enum Effect {
         detail: String,
     },
     QuitApp,
+    // --- Real Mail Client Effects (executed by `superapp-mail` + host shells) ---
+    MailMoveFolder {
+        account_id: String,
+        thread_ids: Vec<String>,
+        folder: MailFolder,
+    },
+    MailSetFlags {
+        account_id: String,
+        thread_ids: Vec<String>,
+        unread: Option<bool>,
+        starred: Option<bool>,
+    },
+    MailPermanentDelete {
+        account_id: String,
+        thread_ids: Vec<String>,
+    },
+    MailSaveDraft {
+        draft: Box<MailDraftRecord>,
+    },
+    MailDiscardDraft {
+        account_id: String,
+        draft_id: String,
+        remote_draft_id: Option<String>,
+    },
+    MailQueueSend {
+        draft: Box<MailDraftRecord>,
+        delay_secs: u16,
+    },
+    MailCancelSend {
+        draft_id: String,
+    },
+    MailSync {
+        account_id: Option<String>,
+    },
+    MailUnsubscribe {
+        account_id: String,
+        thread_id: String,
+        message_id: String,
+        header_value: String,
+        post_header: Option<String>,
+    },
+    MailDownloadAttachment {
+        account_id: String,
+        message_id: String,
+        attachment_id: String,
+        filename: String,
+    },
+    MailPrepareDraft {
+        message_id: String,
+        mode: String,
+    },
+    MailOpenOriginalHtml {
+        message_id: String,
+    },
+    MailFetchImages {
+        message_id: String,
+        urls: Vec<String>,
+    },
+    MailLoadThread {
+        thread_id: String,
+    },
+    MailEnsureDraftAttachments {
+        draft_id: String,
+    },
+    MailAddFastmailAccount {
+        token: String,
+        display_name: String,
+    },
+    MailStartGmailOAuth {
+        client_id: Option<String>,
+        client_secret: Option<String>,
+    },
+    MailDisconnectAccount {
+        account_id: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    PickAttachment {
+        panel_id: u64,
+        draft_id: String,
+    },
 }
 
 impl Effect {
@@ -48,16 +132,56 @@ impl Effect {
             Effect::DeleteFiles { .. } => "files.delete",
             Effect::SyncWorkspace { .. } => "system.sync",
             Effect::QuitApp => "system.quit",
+            Effect::MailMoveFolder { .. } => "mail.move",
+            Effect::MailSetFlags { .. } => "mail.flags",
+            Effect::MailPermanentDelete { .. } => "mail.delete",
+            Effect::MailSaveDraft { .. } => "mail.draft.save",
+            Effect::MailDiscardDraft { .. } => "mail.draft.discard",
+            Effect::MailQueueSend { .. } => "mail.send.queue",
+            Effect::MailCancelSend { .. } => "mail.send.cancel",
+            Effect::MailSync { .. } => "mail.sync",
+            Effect::MailUnsubscribe { .. } => "mail.unsubscribe",
+            Effect::MailDownloadAttachment { .. } => "mail.attachment.download",
+            Effect::MailPrepareDraft { .. } => "mail.draft.prepare",
+            Effect::MailOpenOriginalHtml { .. } => "mail.open_html",
+            Effect::MailFetchImages { .. } => "mail.images.fetch",
+            Effect::MailLoadThread { .. } => "mail.thread.load",
+            Effect::MailEnsureDraftAttachments { .. } => "mail.draft.attachments",
+            Effect::MailAddFastmailAccount { .. } => "mail.account.add_fastmail",
+            Effect::MailStartGmailOAuth { .. } => "mail.account.add_gmail",
+            Effect::MailDisconnectAccount { .. } => "mail.account.disconnect",
+            Effect::OpenUrl { .. } => "system.open_url",
+            Effect::PickAttachment { .. } => "mail.attachment.pick",
         }
     }
 
     pub fn category(&self) -> &'static str {
         match self {
             Effect::CopyToClipboard { .. } => "clipboard",
-            Effect::SendMail { .. } | Effect::ArchiveThreads { .. } => "mail",
+            Effect::SendMail { .. }
+            | Effect::ArchiveThreads { .. }
+            | Effect::MailMoveFolder { .. }
+            | Effect::MailSetFlags { .. }
+            | Effect::MailPermanentDelete { .. }
+            | Effect::MailSaveDraft { .. }
+            | Effect::MailDiscardDraft { .. }
+            | Effect::MailQueueSend { .. }
+            | Effect::MailCancelSend { .. }
+            | Effect::MailSync { .. }
+            | Effect::MailUnsubscribe { .. }
+            | Effect::MailDownloadAttachment { .. }
+            | Effect::MailPrepareDraft { .. }
+            | Effect::MailOpenOriginalHtml { .. }
+            | Effect::MailFetchImages { .. }
+            | Effect::MailLoadThread { .. }
+            | Effect::MailEnsureDraftAttachments { .. }
+            | Effect::MailAddFastmailAccount { .. }
+            | Effect::MailStartGmailOAuth { .. }
+            | Effect::MailDisconnectAccount { .. }
+            | Effect::PickAttachment { .. } => "mail",
             Effect::SaveNote { .. } => "note",
             Effect::DeleteFiles { .. } => "files",
-            Effect::SyncWorkspace { .. } | Effect::QuitApp => "system",
+            Effect::SyncWorkspace { .. } | Effect::QuitApp | Effect::OpenUrl { .. } => "system",
         }
     }
 
@@ -72,6 +196,45 @@ impl Effect {
             Effect::DeleteFiles { paths } => format!("Delete {} file(s)", paths.len()),
             Effect::SyncWorkspace { service, .. } => format!("Sync · {}", service),
             Effect::QuitApp => "Quit application".into(),
+            Effect::MailMoveFolder {
+                thread_ids, folder, ..
+            } => format!("Move {} thread(s) → {}", thread_ids.len(), folder.title()),
+            Effect::MailSetFlags { thread_ids, .. } => {
+                format!("Update flags · {} thread(s)", thread_ids.len())
+            }
+            Effect::MailPermanentDelete { thread_ids, .. } => {
+                format!("Delete permanently · {} thread(s)", thread_ids.len())
+            }
+            Effect::MailSaveDraft { draft } => format!("Sync draft · {}", draft.subject),
+            Effect::MailDiscardDraft { draft_id, .. } => format!("Discard draft · {}", draft_id),
+            Effect::MailQueueSend {
+                draft, delay_secs, ..
+            } => format!("Queue send ({delay_secs}s) → {}", draft.to),
+            Effect::MailCancelSend { draft_id } => format!("Cancel send · {}", draft_id),
+            Effect::MailSync { account_id } => match account_id {
+                Some(id) => format!("Sync mail · {}", id),
+                None => "Sync all mail accounts".into(),
+            },
+            Effect::MailUnsubscribe { thread_id, .. } => format!("Unsubscribe · {}", thread_id),
+            Effect::MailDownloadAttachment { filename, .. } => format!("Download · {}", filename),
+            Effect::MailPrepareDraft { mode, .. } => format!("Prepare {} draft", mode),
+            Effect::MailOpenOriginalHtml { message_id } => {
+                format!("Open original HTML · {}", message_id)
+            }
+            Effect::MailFetchImages { urls, .. } => format!("Fetch {} remote image(s)", urls.len()),
+            Effect::MailLoadThread { thread_id } => format!("Load thread · {}", thread_id),
+            Effect::MailEnsureDraftAttachments { draft_id } => {
+                format!("Restore draft attachments · {}", draft_id)
+            }
+            Effect::MailAddFastmailAccount { display_name, .. } => {
+                format!("Connect Fastmail · {}", display_name)
+            }
+            Effect::MailStartGmailOAuth { .. } => "Connect Gmail (OAuth2 PKCE)".into(),
+            Effect::MailDisconnectAccount { account_id } => {
+                format!("Disconnect account · {}", account_id)
+            }
+            Effect::OpenUrl { url } => format!("Open URL · {}", url),
+            Effect::PickAttachment { draft_id, .. } => format!("Pick attachment · {}", draft_id),
         }
     }
 
@@ -89,17 +252,50 @@ impl Effect {
             Effect::SaveNote { note_id, bytes, .. } => {
                 format!("note_id={} · {} bytes persisted", note_id, bytes)
             }
-            Effect::ArchiveThreads { thread_ids } => thread_ids.join(", "),
+            Effect::ArchiveThreads { thread_ids }
+            | Effect::MailMoveFolder { thread_ids, .. }
+            | Effect::MailSetFlags { thread_ids, .. }
+            | Effect::MailPermanentDelete { thread_ids, .. } => thread_ids.join(", "),
             Effect::DeleteFiles { paths } => paths.join(", "),
             Effect::SyncWorkspace { detail, .. } => detail.clone(),
             Effect::QuitApp => "Terminate desktop process".into(),
+            Effect::MailSaveDraft { draft } => format!("to={} · {}", draft.to, draft.subject),
+            Effect::MailDiscardDraft { account_id, .. } => format!("account={}", account_id),
+            Effect::MailQueueSend { draft, .. } => format!("{} · {}", draft.subject, draft.from_address),
+            Effect::MailCancelSend { draft_id } => format!("Reopened draft {}", draft_id),
+            Effect::MailSync { .. } => "Incremental Gmail / JMAP sync".into(),
+            Effect::MailUnsubscribe { header_value, .. } => {
+                header_value.chars().take(80).collect()
+            }
+            Effect::MailDownloadAttachment { message_id, .. } => {
+                format!("message={}", message_id)
+            }
+            Effect::MailPrepareDraft { message_id, mode } => {
+                format!("mode={} · message={}", mode, message_id)
+            }
+            Effect::MailOpenOriginalHtml { message_id } => {
+                format!("Sanitized HTML + inline cid for {}", message_id)
+            }
+            Effect::MailFetchImages { message_id, .. } => format!("message={}", message_id),
+            Effect::MailLoadThread { thread_id } => format!("thread={}", thread_id),
+            Effect::MailEnsureDraftAttachments { draft_id } => format!("draft={}", draft_id),
+            Effect::MailAddFastmailAccount { .. } => "Fastmail JMAP API token".into(),
+            Effect::MailStartGmailOAuth { .. } => "Google OAuth 2.0 PKCE browser flow".into(),
+            Effect::MailDisconnectAccount { account_id } => account_id.clone(),
+            Effect::OpenUrl { url } => url.chars().take(80).collect(),
+            Effect::PickAttachment { draft_id, .. } => format!("Attach file to {}", draft_id),
         }
     }
 
     pub fn payload_text(&self) -> String {
         match self {
             Effect::CopyToClipboard { label, text } => {
-                format!("kind: clipboard.copy\nlabel: {}\nbytes: {}\n\n{}", label, text.len(), text)
+                format!(
+                    "kind: clipboard.copy\nlabel: {}\nbytes: {}\n\n{}",
+                    label,
+                    text.len(),
+                    text
+                )
             }
             Effect::SendMail { to, subject, body } => {
                 format!("kind: mail.send\nto: {}\nsubject: {}\n\n{}", to, subject, body)
@@ -122,6 +318,123 @@ impl Effect {
                 format!("kind: system.sync\nservice: {}\ndetail: {}", service, detail)
             }
             Effect::QuitApp => "kind: system.quit".into(),
+            Effect::MailMoveFolder {
+                account_id,
+                thread_ids,
+                folder,
+            } => format!(
+                "kind: mail.move\naccount: {}\nfolder: {}\nthreads:\n- {}",
+                account_id,
+                folder.as_str(),
+                thread_ids.join("\n- ")
+            ),
+            Effect::MailSetFlags {
+                account_id,
+                thread_ids,
+                unread,
+                starred,
+            } => format!(
+                "kind: mail.flags\naccount: {}\nunread: {:?}\nstarred: {:?}\nthreads:\n- {}",
+                account_id,
+                unread,
+                starred,
+                thread_ids.join("\n- ")
+            ),
+            Effect::MailPermanentDelete {
+                account_id,
+                thread_ids,
+            } => format!(
+                "kind: mail.delete\naccount: {}\nthreads:\n- {}",
+                account_id,
+                thread_ids.join("\n- ")
+            ),
+            Effect::MailSaveDraft { draft } => format!(
+                "kind: mail.draft.save\ndraft_id: {}\nfrom: {}\nto: {}\ncc: {}\nsubject: {}",
+                draft.id, draft.from_address, draft.to, draft.cc, draft.subject
+            ),
+            Effect::MailDiscardDraft {
+                account_id,
+                draft_id,
+                remote_draft_id,
+            } => format!(
+                "kind: mail.draft.discard\naccount: {}\ndraft_id: {}\nremote_draft_id: {:?}",
+                account_id, draft_id, remote_draft_id
+            ),
+            Effect::MailQueueSend { draft, delay_secs } => format!(
+                "kind: mail.send.queue\ndelay_secs: {}\nfrom: {}\nto: {}\ncc: {}\nsubject: {}\nrich_quote: {}",
+                delay_secs,
+                draft.from_address,
+                draft.to,
+                draft.cc,
+                draft.subject,
+                draft.has_rich_quote()
+            ),
+            Effect::MailCancelSend { draft_id } => {
+                format!("kind: mail.send.cancel\ndraft_id: {}", draft_id)
+            }
+            Effect::MailSync { account_id } => {
+                format!("kind: mail.sync\naccount: {:?}", account_id)
+            }
+            Effect::MailUnsubscribe {
+                account_id,
+                thread_id,
+                message_id,
+                header_value,
+                post_header,
+            } => format!(
+                "kind: mail.unsubscribe\naccount: {}\nthread: {}\nmessage: {}\nheader: {}\npost: {:?}",
+                account_id, thread_id, message_id, header_value, post_header
+            ),
+            Effect::MailDownloadAttachment {
+                account_id,
+                message_id,
+                attachment_id,
+                filename,
+            } => format!(
+                "kind: mail.attachment.download\naccount: {}\nmessage: {}\nattachment: {}\nfilename: {}",
+                account_id, message_id, attachment_id, filename
+            ),
+            Effect::MailPrepareDraft { message_id, mode } => format!(
+                "kind: mail.draft.prepare\nmode: {}\nmessage: {}",
+                mode, message_id
+            ),
+            Effect::MailOpenOriginalHtml { message_id } => {
+                format!("kind: mail.open_html\nmessage: {}", message_id)
+            }
+            Effect::MailFetchImages { message_id, urls } => format!(
+                "kind: mail.images.fetch\nmessage: {}\ncount: {}",
+                message_id,
+                urls.len()
+            ),
+            Effect::MailLoadThread { thread_id } => {
+                format!("kind: mail.thread.load\nthread: {}", thread_id)
+            }
+            Effect::MailEnsureDraftAttachments { draft_id } => {
+                format!("kind: mail.draft.attachments\ndraft: {}", draft_id)
+            }
+            Effect::MailAddFastmailAccount { display_name, .. } => {
+                format!("kind: mail.account.add_fastmail\nname: {}\ntoken: [redacted]", display_name)
+            }
+            Effect::MailStartGmailOAuth {
+                client_id,
+                client_secret,
+            } => {
+                let mut out = String::from("kind: mail.account.add_gmail");
+                if let Some(cid) = client_id {
+                    out.push_str(&format!("\nclient_id: {}", cid));
+                }
+                if client_secret.is_some() {
+                    out.push_str("\nclient_secret: [redacted]");
+                }
+                out
+            }
+            Effect::MailDisconnectAccount { account_id } => {
+                format!("kind: mail.account.disconnect\naccount: {}", account_id)
+            }
+            Effect::OpenUrl { url } => format!("kind: system.open_url\nurl: {}", url),
+            Effect::PickAttachment { panel_id, draft_id } => {
+                format!("kind: mail.attachment.pick\npanel: {}\ndraft: {}", panel_id, draft_id)
+            }
         }
     }
 }
@@ -164,6 +477,7 @@ const MAX_EFFECT_RECORDS: usize = 256;
 #[derive(Clone, Debug, Default)]
 pub struct EffectLog {
     pending: Vec<Effect>,
+    pending_ids: Vec<u64>,
     records: Vec<EffectRecord>,
     next_id: u64,
 }
@@ -192,6 +506,7 @@ impl EffectLog {
         }
         if !status.is_failed() {
             self.pending.push(effect);
+            self.pending_ids.push(id);
         }
         id
     }
@@ -204,11 +519,20 @@ impl EffectLog {
         true
     }
 
+    pub fn mark_applied(&mut self, id: u64) -> bool {
+        let Some(rec) = self.records.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        rec.status = EffectStatus::Applied;
+        true
+    }
+
     pub fn retry(&mut self, id: u64) -> Option<Effect> {
         let rec = self.records.iter_mut().find(|r| r.id == id)?;
         rec.status = EffectStatus::Applied;
         let eff = rec.effect.clone();
         self.pending.push(eff.clone());
+        self.pending_ids.push(id);
         Some(eff)
     }
 
@@ -218,6 +542,7 @@ impl EffectLog {
             if rec.status.is_failed() {
                 rec.status = EffectStatus::Applied;
                 self.pending.push(rec.effect.clone());
+                self.pending_ids.push(rec.id);
                 count += 1;
             }
         }
@@ -233,11 +558,21 @@ impl EffectLog {
     /// Clears the pending effect queue after the host has safely accepted it.
     pub fn clear_pending(&mut self) {
         self.pending.clear();
+        self.pending_ids.clear();
     }
 
     /// Drains newly emitted effects for the host shell (macOS/Android/test runner) to execute.
     pub fn drain_pending(&mut self) -> Vec<Effect> {
+        self.pending_ids.clear();
         std::mem::take(&mut self.pending)
+    }
+
+    /// Drains newly emitted effects paired with their `EffectRecord` IDs so async runtimes
+    /// can report completion or failure back to the exact `system.effects` entry.
+    pub fn drain_pending_with_ids(&mut self) -> Vec<(u64, Effect)> {
+        let ids = std::mem::take(&mut self.pending_ids);
+        let effs = std::mem::take(&mut self.pending);
+        ids.into_iter().zip(effs).collect()
     }
 
     /// Bounded history of raw effects emitted during this session (for assertions & inspection).

@@ -22,6 +22,9 @@ impl ShellState {
             return;
         };
         let key = inst.key.clone();
+        if key.kind == "system.history" {
+            return;
+        }
         let title = inst.title(&self.store, &self.effects);
         self.history
             .record(kind, locus_id, locus_idx, hid, pid, key, title);

@@ -36,6 +36,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -355,20 +360,54 @@ internal fun InnerLocusStage(
             )
         }
 
-        // 3. Live Right 4u Sidebar — slides smoothly right-to-left with ZERO internal reflow!
+        // 3. Live Right 4u Sidebar — elevated floating plane sliding right-to-left over Main!
         val sbInfo = locus.sidebarInfo
         if (sbInfo != null && sidebarProgress > 0.005f) {
             val openX = pad + slotW + hingeGap
+            val drawerPadLeft = hingeGap / 2
+            val drawerOpenX = openX - drawerPadLeft
             val hasMultiSidebar = sbInfo.tabs.size > 1
+            val drawerWidth = (totalW - drawerOpenX).coerceAtLeast(slotW)
 
             Box(
                 modifier = Modifier
                     .offset {
-                        val slideOffsetDp = (totalW - openX) * (1f - sidebarProgressState.value)
-                        IntOffset((openX + slideOffsetDp).roundToPx(), pad.roundToPx())
+                        val slideOffsetDp = (totalW - drawerOpenX) * (1f - sidebarProgressState.value)
+                        IntOffset((drawerOpenX + slideOffsetDp).roundToPx(), 0)
                     }
-                    .width(slotW + if (hasMultiSidebar) pad else 0.dp)
-                    .height((totalH - pad * 2).coerceAtLeast(100.dp)),
+                    .width(drawerWidth)
+                    .fillMaxHeight()
+                    .drawBehind {
+                        val p = sidebarProgressState.value.coerceIn(0f, 1f)
+                        if (p > 0.01f) {
+                            val shadowW = 24.dp.toPx()
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        Color.Black.copy(alpha = 0.045f * p),
+                                        Color.Black.copy(alpha = 0.14f * p),
+                                    ),
+                                    startX = -shadowW,
+                                    endX = 0f,
+                                ),
+                                topLeft = Offset(-shadowW, 0f),
+                                size = Size(shadowW, size.height),
+                            )
+                        }
+                        drawRect(SuperappColors.SidebarBg)
+                        drawRect(
+                            color = SuperappColors.BorderPreview,
+                            topLeft = Offset.Zero,
+                            size = Size(1.dp.toPx(), size.height),
+                        )
+                    }
+                    .padding(
+                        start = drawerPadLeft,
+                        top = pad,
+                        bottom = pad,
+                        end = if (hasMultiSidebar) 0.dp else pad,
+                    ),
             ) {
                 LiveSidebarContent(
                     locusId = locus.id,

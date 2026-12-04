@@ -370,8 +370,12 @@ impl MetalRenderer {
         loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
 
-            let command_buffer =
-                self.draw_primitives(scene, &mut instance_buffer, drawable, viewport_size);
+            let command_buffer = self.draw_primitives(
+                scene,
+                &mut instance_buffer,
+                drawable.texture(),
+                viewport_size,
+            );
 
             match command_buffer {
                 Ok(command_buffer) => {
@@ -416,11 +420,76 @@ impl MetalRenderer {
         }
     }
 
+    /// Renders `scene` through the EXACT same Metal `draw_primitives` pipeline into a readable
+    /// offscreen `BGRA8Unorm` texture, waits for GPU completion, and reads back the rasterized
+    /// pixel at `(device_x, device_y)`. Used by `--smoke-window` to prove real Metal presentation.
+    pub fn read_rendered_pixel_bgra(
+        &mut self,
+        scene: &Scene,
+        device_x: u32,
+        device_y: u32,
+    ) -> Option<[u8; 4]> {
+        let viewport_raw = self.layer.drawable_size();
+        let w = viewport_raw.width.ceil() as u32;
+        let h = viewport_raw.height.ceil() as u32;
+        if w == 0 || h == 0 || device_x >= w || device_y >= h {
+            return None;
+        }
+        let viewport_size: Size<DevicePixels> =
+            size(DevicePixels(w as i32), DevicePixels(h as i32));
+
+        let desc = metal::TextureDescriptor::new();
+        desc.set_width(w as u64);
+        desc.set_height(h as u64);
+        desc.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+        desc.set_usage(metal::MTLTextureUsage::RenderTarget);
+        let unified = self.device.has_unified_memory();
+        desc.set_storage_mode(if unified {
+            metal::MTLStorageMode::Shared
+        } else {
+            metal::MTLStorageMode::Managed
+        });
+        let target_texture = self.device.new_texture(&desc);
+
+        loop {
+            let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
+            let res = self.draw_primitives(scene, &mut instance_buffer, &target_texture, viewport_size);
+            match res {
+                Ok(command_buffer) => {
+                    if !unified {
+                        let blit = command_buffer.new_blit_command_encoder();
+                        blit.synchronize_resource(&target_texture);
+                        blit.end_encoding();
+                    }
+                    command_buffer.commit();
+                    command_buffer.wait_until_completed();
+                    self.instance_buffer_pool.lock().release(instance_buffer);
+                    let mut pixel = [0u8; 4];
+                    target_texture.get_bytes(
+                        pixel.as_mut_ptr() as *mut c_void,
+                        4,
+                        metal::MTLRegion::new_2d(device_x as u64, device_y as u64, 1, 1),
+                        0,
+                    );
+                    return Some(pixel);
+                }
+                Err(_) => {
+                    let mut pool = self.instance_buffer_pool.lock();
+                    let next_size = pool.buffer_size * 2;
+                    if next_size > 256 * 1024 * 1024 {
+                        return None;
+                    }
+                    pool.reset(next_size);
+                }
+            }
+        }
+    }
+
     fn draw_primitives(
         &mut self,
         scene: &Scene,
         instance_buffer: &mut InstanceBuffer,
-        drawable: &metal::MetalDrawableRef,
+        target_texture: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
         let command_queue = self.command_queue.clone();
@@ -430,7 +499,7 @@ impl MetalRenderer {
 
         let mut command_encoder = new_command_encoder(
             command_buffer,
-            drawable,
+            target_texture,
             viewport_size,
             |color_attachment| {
                 color_attachment.set_load_action(metal::MTLLoadAction::Clear);
@@ -467,7 +536,7 @@ impl MetalRenderer {
 
                     command_encoder = new_command_encoder(
                         command_buffer,
-                        drawable,
+                        target_texture,
                         viewport_size,
                         |color_attachment| {
                             color_attachment.set_load_action(metal::MTLLoadAction::Load);
@@ -1158,7 +1227,7 @@ impl MetalRenderer {
 
 fn new_command_encoder<'a>(
     command_buffer: &'a metal::CommandBufferRef,
-    drawable: &'a metal::MetalDrawableRef,
+    target_texture: &'a metal::TextureRef,
     viewport_size: Size<DevicePixels>,
     configure_color_attachment: impl Fn(&RenderPassColorAttachmentDescriptorRef),
 ) -> &'a metal::RenderCommandEncoderRef {
@@ -1167,7 +1236,7 @@ fn new_command_encoder<'a>(
         .color_attachments()
         .object_at(0)
         .unwrap();
-    color_attachment.set_texture(Some(drawable.texture()));
+    color_attachment.set_texture(Some(target_texture));
     color_attachment.set_store_action(metal::MTLStoreAction::Store);
     configure_color_attachment(color_attachment);
 

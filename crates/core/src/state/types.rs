@@ -22,6 +22,7 @@ pub enum OverlayMode {
 pub enum GlobalAlertAction {
     OpenEffects { focus_effect_id: Option<u64> },
     OpenPanel(NavTarget),
+    CancelPendingSend { draft_id: String },
 }
 
 /// Global error or actionable global notification shown on the right of the single footer bar.

@@ -193,6 +193,7 @@ impl PanelContext {
         } else {
             for act in &self.available_actions {
                 let key = match (act.shortcut.as_deref(), act.preview_shortcut.as_deref()) {
+                    (Some(s), Some(p)) if s == p => format!(" [`{}`]", s),
                     (Some(s), Some(p)) => format!(" [`{}` / preview `{}`]", s, p),
                     (Some(s), None) => format!(" [`{}`]", s),
                     (None, Some(p)) => format!(" [preview `{}`]", p),

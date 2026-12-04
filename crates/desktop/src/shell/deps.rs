@@ -1,0 +1,175 @@
+//! Dependency-injection seams for `SuperappShell`.
+//!
+//! In production, `ShellDeps::production(...)` uses live macOS Keychain + `MailEngine` +
+//! native OS hooks + smooth 120Hz springs. Under tests (`ShellDeps::for_test(...)` /
+//! `MailRuntimeMode::Injected` / `Disabled`), tests run in complete isolation from real
+//! user mailboxes, Keychain, dialogs, browser opens, and live hardware modifier state.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use superapp_core::ShellState;
+use superapp_mail::MailEngine;
+
+use crate::macos;
+
+/// Controls whether shell springs animate smoothly across frames or snap immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimMode {
+    Smooth,
+    Instant,
+}
+
+/// How `SuperappShell` acquires its `MailEngine` runtime.
+pub enum MailRuntimeMode {
+    /// Start the real user `MailEngine` against `MailEngineConfig::macos_default()` & Keychain.
+    Production,
+    /// Use a caller-constructed `MailEngine` (e.g. temp dir + `MemoryCredentialStore` + mocks).
+    Injected {
+        engine: Arc<MailEngine>,
+        wake_rx: Option<smol::channel::Receiver<()>>,
+        poll_interval: Option<Duration>,
+    },
+    /// Do not start or attach any `MailEngine` (pure UI / scroll tests).
+    Disabled,
+}
+
+/// Platform OS side-effect boundary (every `crate::macos::*` call used by `SuperappShell`).
+pub trait OsHooks: Send + Sync + 'static {
+    fn open_url(&self, url: &str);
+    fn open_file(&self, path: &Path);
+    fn open_attachment_safely(&self, path: &Path);
+    fn pick_attachment_dialog(&self) -> Option<PathBuf>;
+    fn drain_pending_mailto_urls(&self) -> Vec<String>;
+    fn is_control_key_currently_pressed(&self) -> Option<bool>;
+}
+
+/// Default live macOS platform implementation.
+pub struct ProductionOsHooks;
+
+impl OsHooks for ProductionOsHooks {
+    fn open_url(&self, url: &str) {
+        macos::open_url_in_os(url);
+    }
+
+    fn open_file(&self, path: &Path) {
+        macos::open_file_in_os(path);
+    }
+
+    fn open_attachment_safely(&self, path: &Path) {
+        macos::open_attachment_safely(path);
+    }
+
+    fn pick_attachment_dialog(&self) -> Option<PathBuf> {
+        macos::pick_attachment_dialog()
+    }
+
+    fn drain_pending_mailto_urls(&self) -> Vec<String> {
+        macos::drain_pending_mailto_urls()
+    }
+
+    fn is_control_key_currently_pressed(&self) -> Option<bool> {
+        macos::is_control_key_currently_pressed()
+    }
+}
+
+/// Recording mock OS hooks for deterministic desktop tests (zero dialogs, zero browser launches).
+#[cfg(feature = "test-harness")]
+#[derive(Default)]
+pub struct RecordingOsHooks {
+    pub opened_urls: std::sync::Mutex<Vec<String>>,
+    pub opened_files: std::sync::Mutex<Vec<String>>,
+    pub opened_attachments: std::sync::Mutex<Vec<String>>,
+    pub pending_mailto: std::sync::Mutex<Vec<String>>,
+    pub picked_attachment: std::sync::Mutex<Option<PathBuf>>,
+    pub control_pressed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "test-harness")]
+impl RecordingOsHooks {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+#[cfg(feature = "test-harness")]
+impl OsHooks for RecordingOsHooks {
+    fn open_url(&self, url: &str) {
+        if let Ok(mut g) = self.opened_urls.lock() {
+            g.push(url.to_string());
+        }
+    }
+
+    fn open_file(&self, path: &Path) {
+        if let Ok(mut g) = self.opened_files.lock() {
+            g.push(path.to_string_lossy().into_owned());
+        }
+    }
+
+    fn open_attachment_safely(&self, path: &Path) {
+        if let Ok(mut g) = self.opened_attachments.lock() {
+            g.push(path.to_string_lossy().into_owned());
+        }
+    }
+
+    fn pick_attachment_dialog(&self) -> Option<PathBuf> {
+        self.picked_attachment
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
+    fn drain_pending_mailto_urls(&self) -> Vec<String> {
+        self.pending_mailto
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    fn is_control_key_currently_pressed(&self) -> Option<bool> {
+        Some(self.control_pressed.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Complete dependency bundle injected into `SuperappShell::new_with_deps`.
+pub struct ShellDeps {
+    pub initial_state: ShellState,
+    pub mail_mode: MailRuntimeMode,
+    pub os_hooks: Arc<dyn OsHooks>,
+    pub anim_mode: AnimMode,
+    pub bench_overview: bool,
+    pub bench_sidebar: bool,
+    pub perf_log: bool,
+}
+
+impl ShellDeps {
+    pub fn production(bench_overview: bool, bench_sidebar: bool, perf_log: bool) -> Self {
+        Self {
+            initial_state: ShellState::demo(),
+            mail_mode: if bench_overview || bench_sidebar {
+                MailRuntimeMode::Disabled
+            } else {
+                MailRuntimeMode::Production
+            },
+            os_hooks: Arc::new(ProductionOsHooks),
+            anim_mode: AnimMode::Smooth,
+            bench_overview,
+            bench_sidebar,
+            perf_log,
+        }
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn for_test(initial_state: ShellState, mail_mode: MailRuntimeMode) -> Self {
+        Self {
+            initial_state,
+            mail_mode,
+            os_hooks: RecordingOsHooks::new(),
+            anim_mode: AnimMode::Instant,
+            bench_overview: false,
+            bench_sidebar: false,
+            perf_log: false,
+        }
+    }
+}

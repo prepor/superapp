@@ -2,7 +2,7 @@
 //! and vertical (sidebar hierarchy) transitions, plus Overview scaling and DnD targets.
 
 use gpui::{AnyElement, Context, Hsla, Point, SharedString, div, prelude::*, px, size};
-use superapp_core::{DropDestination, LocusId, PanelId};
+use superapp_core::{Brick, DropDestination, LocusId, PanelId};
 
 use crate::overview::DragPanelSubtree;
 use crate::render_ui::render_document;
@@ -24,20 +24,36 @@ impl SuperappShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entity = cx.entity().clone();
-        let doc_elements = self
-            .cached_panel_view(pid)
+        let sb_w = (self.last_viewport_width / 3.0).max(320.0);
+        let view_opt = self.cached_panel_view(pid);
+        let has_list_view = view_opt.as_ref().is_some_and(|view| {
+            view.document
+                .bricks
+                .iter()
+                .any(|b| matches!(b, Brick::ListView(_)))
+        });
+        let panel_scroll = self.panel_scroll_handle(pid);
+        let list_scroll = (interactive && has_list_view).then(|| self.list_scroll_handle(pid));
+        let doc_elements = view_opt
             .as_ref()
             .map(|view| {
                 render_document(
                     pid,
-                    &view.document,
+                    view,
+                    sb_w,
                     is_focused,
                     false,
+                    view.is_editable,
                     self.editing_panel,
+                    self.active_form_field.as_ref(),
                     interactive,
                     interactive && self.pointer_hover_enabled,
                     theme,
                     &self.selection,
+                    &self.editor_cursor,
+                    &self.filter_cursor,
+                    &self.form_cursor,
+                    list_scroll.as_ref(),
                     move |ev, window, cx| {
                         entity.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);
@@ -46,6 +62,112 @@ impl SuperappShell {
                 )
             })
             .unwrap_or_default();
+
+        let starts_with_header = view_opt.as_ref().is_some_and(|v| {
+            matches!(
+                v.document.bricks.first(),
+                Some(superapp_core::Brick::Header { .. })
+            )
+        });
+        let mut doc_iter = doc_elements.into_iter();
+        let pinned_header = if starts_with_header {
+            doc_iter.next()
+        } else {
+            None
+        };
+        let rest_elements: Vec<AnyElement> = doc_iter.collect();
+
+        let body_el: AnyElement = if let Some(hdr) = pinned_header {
+            let content_area: AnyElement = if interactive && !has_list_view {
+                let mut sc = div()
+                    .id(SharedString::from(format!(
+                        "sb-body-{}-{}",
+                        locus_id.0, pid.0
+                    )))
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&panel_scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(20.0))
+                            .pt(px(2.0))
+                            .pb(px(18.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .children(rest_elements),
+                    );
+                sc.style().restrict_scroll_to_axis = Some(true);
+                sc.into_any_element()
+            } else {
+                div()
+                    .id(SharedString::from(format!(
+                        "sb-body-{}-{}",
+                        locus_id.0, pid.0
+                    )))
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .px(px(20.0))
+                    .pt(px(2.0))
+                    .pb(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .children(rest_elements)
+                    .into_any_element()
+            };
+            div()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(20.0))
+                        .pt(px(18.0))
+                        .pb(px(10.0))
+                        .child(hdr),
+                )
+                .child(content_area)
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!(
+                    "sb-body-{}-{}",
+                    locus_id.0, pid.0
+                )))
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .when(interactive && !has_list_view, |d| {
+                    let mut d = d.overflow_y_scroll().track_scroll(&panel_scroll);
+                    d.style().restrict_scroll_to_axis = Some(true);
+                    d
+                })
+                .when(!interactive || has_list_view, |d| d.overflow_hidden())
+                .px(px(20.0))
+                .py(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .children(rest_elements)
+                .into_any_element()
+        };
 
         div()
             .id(SharedString::from(format!(
@@ -76,29 +198,7 @@ impl SuperappShell {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "sb-body-{}-{}",
-                        locus_id.0, pid.0
-                    )))
-                    .flex_1()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .when(interactive, |d| {
-                        let mut d = d.overflow_y_scroll();
-                        d.style().restrict_scroll_to_axis = Some(true);
-                        d
-                    })
-                    .when(!interactive, |d| d.overflow_hidden())
-                    .px(px(22.0))
-                    .py(px(18.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .children(doc_elements),
-            )
+            .child(body_el)
             .into_any_element()
     }
 
@@ -369,7 +469,7 @@ impl SuperappShell {
                 .overflow_hidden()
                 .bg(theme.sidebar_bg)
                 .border_l_1()
-                .border_color(theme.border)
+                .border_color(theme.border_preview)
                 .when(overview_mode, |d| {
                     d.drag_over::<DragPanelSubtree>(move |s, _, _, _| s.bg(drop_hover))
                         .on_drop(cx.listener(move |this, drag: &DragPanelSubtree, window, cx| {
@@ -546,6 +646,8 @@ impl SuperappShell {
                                     d.cursor_pointer().on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             window.focus(&this.focus_handle);
+                                            let now_ms = this.now_ms(cx);
+                                            this.state.note_user_interaction(now_ms);
                                             this.editing_panel = None;
                                             this.state.activate_sidebar_hierarchy_id(hid);
                                             this.notify_state_changed(cx);
@@ -580,7 +682,7 @@ impl SuperappShell {
                 .flex_none()
                 .bg(theme.sidebar_bg)
                 .border_l_1()
-                .border_color(theme.border)
+                .border_color(theme.border_preview)
                 .overflow_hidden()
                 .flex()
                 .items_start()
@@ -610,6 +712,8 @@ impl SuperappShell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         window.focus(&this.focus_handle);
+                        let now_ms = this.now_ms(cx);
+                        this.state.note_user_interaction(now_ms);
                         this.editing_panel = None;
                         this.state.focus_panel(active_pid);
                         this.trigger_overview_toggle(false);
@@ -635,12 +739,14 @@ impl SuperappShell {
                         .left_0()
                         .top_0()
                         .border_l_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border_preview)
                         .on_scroll_wheel(cx.listener(Self::on_sidebar_scroll_wheel))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 window.focus(&this.focus_handle);
+                                let now_ms = this.now_ms(cx);
+                                this.state.note_user_interaction(now_ms);
                                 if !this.state.is_focus_in_sidebar() {
                                     this.editing_panel = None;
                                     this.state.focus_sidebar();

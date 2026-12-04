@@ -20,7 +20,49 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
             key: PanelKey::new("mail.inbox", "primary"),
             title: "Inbox".into(),
             kind_label: "Mail".into(),
-            subtitle: "Mail stream · @unread @starred @from: @tag:".into(),
+            subtitle: "Unified inbox · @in: @account: @unread @has:attachment @from:".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("mail.inbox", "archive"),
+            title: "Mail · Archive".into(),
+            kind_label: "Mail".into(),
+            subtitle: "Archived threads across Gmail & Fastmail".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("mail.inbox", "sent"),
+            title: "Mail · Sent".into(),
+            kind_label: "Mail".into(),
+            subtitle: "Sent mail across all connected accounts".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("mail.inbox", "drafts"),
+            title: "Mail · Drafts".into(),
+            kind_label: "Mail".into(),
+            subtitle: "Server-synced unsent drafts".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("mail.inbox", "spam"),
+            title: "Mail · Spam".into(),
+            kind_label: "Mail".into(),
+            subtitle: "Spam folder across Gmail & Fastmail".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("mail.inbox", "trash"),
+            title: "Mail · Trash".into(),
+            kind_label: "Mail".into(),
+            subtitle: "Deleted threads · permanent delete available".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("mail.accounts", "all"),
+            title: "Mail Accounts".into(),
+            kind_label: "Mail".into(),
+            subtitle: "Connect Gmail (OAuth2 PKCE) & Fastmail (JMAP API token)".into(),
             default_width: PanelWidth::new(5),
         },
         LaunchTemplate {
@@ -79,17 +121,36 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
             subtitle: "Isolated side-effect log · @mail @note @files @clipboard @failed".into(),
             default_width: PanelWidth::new(5),
         },
+        LaunchTemplate {
+            key: PanelKey::new("system.history", "all"),
+            title: "Navigation History".into(),
+            kind_label: "System".into(),
+            subtitle: "Timeline of opened, closed, and focused panels · @current @past @locus:".into(),
+            default_width: PanelWidth::new(5),
+        },
     ];
 
-    for t in &store.threads {
-        if !t.archived {
+    if store.mail_live_mode {
+        for t in store.mail.threads.iter().take(40) {
             items.push(LaunchTemplate {
                 key: PanelKey::new("mail.thread", &t.id),
                 title: t.subject.clone(),
                 kind_label: "Thread".into(),
-                subtitle: format!("{} · {}", t.from_name, t.time),
+                subtitle: format!("{} · {} · {}", t.from_name, t.folder.title(), t.time_label),
                 default_width: PanelWidth::new(6),
             });
+        }
+    } else {
+        for t in &store.threads {
+            if !t.archived {
+                items.push(LaunchTemplate {
+                    key: PanelKey::new("mail.thread", &t.id),
+                    title: t.subject.clone(),
+                    kind_label: "Thread".into(),
+                    subtitle: format!("{} · {}", t.from_name, t.time),
+                    default_width: PanelWidth::new(6),
+                });
+            }
         }
     }
     for n in &store.notes {

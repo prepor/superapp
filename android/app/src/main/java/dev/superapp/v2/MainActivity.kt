@@ -8,13 +8,21 @@
  */
 package dev.superapp.v2
 
+import android.content.Intent
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -81,6 +89,24 @@ fun resolveBackAction(
 
 class MainActivity : ComponentActivity() {
     private lateinit var store: CoreStore
+    private var pendingAttachmentTarget: Pair<Long, String>? = null
+
+    private val openDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val target = pendingAttachmentTarget
+        pendingAttachmentTarget = null
+        if (uri == null || target == null) return@registerForActivityResult
+        val (panelId, draftId) = target
+        lifecycleScope.launch {
+            val picked = withContext(Dispatchers.IO) {
+                MailPlatformBridge.copyUriToAttachmentCache(applicationContext, uri)
+            }
+            if (picked != null) {
+                store.addDraftAttachment(panelId, draftId, picked)
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -94,12 +120,116 @@ class MainActivity : ComponentActivity() {
                 AndroidColor.TRANSPARENT,
             ),
         )
-        store = CoreStore(applicationContext)
+        store = CoreStore(
+            appContext = applicationContext,
+            onPickAttachmentRequest = { panelId, draftId ->
+                pendingAttachmentTarget = panelId to draftId
+                openDocumentLauncher.launch(arrayOf("*/*"))
+            },
+        )
+        lifecycleScope.launch {
+            store.initMailEngineAsync()
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val fold = rememberFoldGeometry(this)
             SuperappFoldShell(store = store, fold = fold)
         }
+    }
+
+    private var activityResumed: Boolean = false
+    private var activityHasFocus: Boolean = false
+
+    private fun syncWindowActive() {
+        if (::store.isInitialized) {
+            store.setWindowActive(activityResumed && activityHasFocus)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+        syncWindowActive()
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        syncWindowActive()
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        activityHasFocus = hasFocus
+        syncWindowActive()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val data = intent.data
+        when (data?.scheme?.lowercase()) {
+            "mailto" -> {
+                val merged = mergeSendToExtras(data.toString(), intent)
+                store.openMailtoUri(merged)
+                consumeIntent(intent)
+            }
+            "dev.superapp.v2" -> if (data.path == "/oauth2redirect") {
+                val code = data.getQueryParameter("code")
+                val state = data.getQueryParameter("state")
+                if (!code.isNullOrBlank() && !state.isNullOrBlank()) {
+                    store.completeGmailOAuth(code, state)
+                }
+                consumeIntent(intent)
+            }
+            else -> if (intent.action == Intent.ACTION_SENDTO) {
+                val extraTo = intent.getStringArrayExtra(Intent.EXTRA_EMAIL)?.joinToString(",")
+                if (!extraTo.isNullOrBlank()) {
+                    val merged = mergeSendToExtras("mailto:${Uri.encode(extraTo)}", intent)
+                    store.openMailtoUri(merged)
+                    consumeIntent(intent)
+                }
+            }
+        }
+    }
+
+    private fun mergeSendToExtras(baseUri: String, intent: Intent): String {
+        val params = mutableListOf<String>()
+        val lower = baseUri.lowercase()
+        val extraTo = intent.getStringArrayExtra(Intent.EXTRA_EMAIL)?.joinToString(",")
+        if (!extraTo.isNullOrBlank() && baseUri.equals("mailto:", ignoreCase = true)) {
+            params.add("to=${Uri.encode(extraTo)}")
+        }
+        val extraCc = intent.getStringArrayExtra(Intent.EXTRA_CC)?.joinToString(",")
+        if (!extraCc.isNullOrBlank() && !lower.contains("cc=")) {
+            params.add("cc=${Uri.encode(extraCc)}")
+        }
+        val extraSubj = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+        if (!extraSubj.isNullOrBlank() && !lower.contains("subject=")) {
+            params.add("subject=${Uri.encode(extraSubj)}")
+        }
+        val extraBody = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (!extraBody.isNullOrBlank() && !lower.contains("body=")) {
+            params.add("body=${Uri.encode(extraBody)}")
+        }
+        if (params.isEmpty()) return baseUri
+        val sep = if (baseUri.contains('?')) "&" else "?"
+        return baseUri + sep + params.joinToString("&")
+    }
+
+    private fun consumeIntent(intent: Intent) {
+        intent.data = null
+        intent.removeExtra(Intent.EXTRA_EMAIL)
+        intent.removeExtra(Intent.EXTRA_CC)
+        intent.removeExtra(Intent.EXTRA_SUBJECT)
+        intent.removeExtra(Intent.EXTRA_TEXT)
     }
 }
 
@@ -121,6 +251,14 @@ private fun SuperappFoldShell(
     }
     LaunchedEffect(snapshot.activeLocus) {
         showMruSwitcher = false
+    }
+    // Keep zero-spin wake/autosave polling active even when unfocused (e.g. Fold split-screen)
+    // so coalesced mail updates & draft saves still apply while auto-read dwell stays strictly paused!
+    LaunchedEffect(store) {
+        while (true) {
+            store.pollMailIfNeeded()
+            delay(store.recommendedPollIntervalMs())
+        }
     }
 
     val activeLocus = snapshot.currentLocus()

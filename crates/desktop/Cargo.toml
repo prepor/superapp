@@ -3,10 +3,33 @@ name = "superapp-desktop"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "superapp_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "superapp-desktop"
+path = "src/main.rs"
+
+[features]
+default = []
+test-harness = ["superapp-mail/test-harness", "gpui/test-support"]
+
 [dependencies]
+futures = "0.3"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+smol = "2"
 superapp-core = { path = "../core" }
+superapp-mail = { path = "../mail" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26.0"
 objc = "0.2.7"
+
+[dev-dependencies]
+gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
+image = "0.25"
+mail-test-support = { path = "../mail-test-support" }
+superapp-desktop = { path = ".", features = ["test-harness"] }
+superapp-mail = { path = "../mail", features = ["test-harness"] }
+tempfile = "3"

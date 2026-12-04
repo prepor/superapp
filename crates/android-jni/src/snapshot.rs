@@ -3,20 +3,22 @@
 //! Renders each live `PanelView` at most once per snapshot and peeks (rather than
 //! destructively draining) pending effects so failed JSON serialization never drops effects.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use superapp_core::{
-    AutocompleteItem, Brick, Effect, ExistingMatch, FeedEntry, GlobalAlert, InlineStat,
-    LauncherItem, ListViewModel, MetaEntry, NavEntry, NavTarget, OverlayMode, PanelAction,
-    PanelContext, PanelId, PanelView, ProjectedRow, ShellState, SidebarHierarchyTab,
-    SidebarViewInfo, SqlQuery, TextKind, TextRunBlock, Tone,
+    Align, AttachmentChip, AutocompleteItem, Brick, DocBlock, DocMode, Effect, ExistingMatch,
+    FeedEntry, FormField, GlobalAlert, InlineSpan, InlineStat, LauncherItem, ListViewModel,
+    MetaEntry, NavEntry, NavTarget, OverlayMode, PanelAction, PanelContext, PanelId, PanelView,
+    ProjectedRow, RichDoc, SelectOption, ShellState, SidebarHierarchyTab, SidebarViewInfo,
+    SqlQuery, TextKind, TextRunBlock, Tone,
 };
 
 use crate::dto::{
-    AppSnapshot, AutocompleteDto, BrickDto, EffectDto, ExistingMatchDto, FeedEntryDto,
-    FooterSnapshotDto, GlobalAlertDto, InlineStatDto, LauncherItemDto, ListViewModelDto, LocusDto,
-    MetaEntryDto, NavEntryDto, NavTargetDto, PanelActionDto, PanelContextDto, PanelViewDto,
-    ProjectedRowDto, SidebarTabDto, SidebarViewInfoDto, SqlQueryDto, TextBlockDto,
+    AppSnapshot, AttachmentChipDto, AutocompleteDto, BrickDto, DocBlockDto, EffectDto,
+    ExistingMatchDto, FeedEntryDto, FooterSnapshotDto, FormFieldDto, GlobalAlertDto, InlineSpanDto,
+    InlineStatDto, LauncherItemDto, ListViewModelDto, LocusDto, MetaEntryDto, NavEntryDto,
+    NavTargetDto, PanelActionDto, PanelContextDto, PanelViewDto, ProjectedRowDto, RichDocDto,
+    SelectOptionDto, SidebarTabDto, SidebarViewInfoDto, SqlQueryDto, TextBlockDto,
 };
 
 fn tone_str(t: Tone) -> String {
@@ -85,8 +87,250 @@ fn convert_listview(lv: ListViewModel) -> ListViewModelDto {
         matched_count: lv.matched_count,
         marked_count: lv.marked_count,
         rows: lv.rows.into_iter().map(convert_row).collect(),
-        hidden_marked: lv.hidden_marked.into_iter().map(convert_row).collect(),
+        hidden_marked: lv.hidden_marked.into_iter().take(50).map(convert_row).collect(),
         available_tags: lv.available_tags,
+    }
+}
+
+fn align_str(a: Align) -> String {
+    match a {
+        Align::Left => "left",
+        Align::Center => "center",
+        Align::Right => "right",
+    }
+    .into()
+}
+
+fn convert_attachment(a: AttachmentChip) -> AttachmentChipDto {
+    AttachmentChipDto {
+        id: a.id,
+        filename: a.filename,
+        mime_type: a.mime_type,
+        size_bytes: a.size_bytes,
+        downloaded: a.downloaded,
+        local_path: a.local_path,
+        removable: a.removable,
+    }
+}
+
+fn convert_inline_span(s: InlineSpan) -> InlineSpanDto {
+    match s {
+        InlineSpan::Text {
+            text,
+            bold,
+            italic,
+            underline,
+            strike,
+            code,
+            color,
+            link,
+        } => InlineSpanDto::Text {
+            text,
+            bold,
+            italic,
+            underline,
+            strike,
+            code,
+            color,
+            link,
+        },
+        InlineSpan::InlineImage {
+            hash,
+            source_url,
+            local_path,
+            alt,
+            width,
+            height,
+            link,
+            failed,
+        } => InlineSpanDto::InlineImage {
+            hash,
+            source_url,
+            local_path,
+            alt,
+            width,
+            height,
+            link,
+            failed,
+        },
+        InlineSpan::LineBreak => InlineSpanDto::LineBreak,
+    }
+}
+
+fn convert_doc_block(b: DocBlock) -> DocBlockDto {
+    match b {
+        DocBlock::Paragraph { align, spans } => DocBlockDto::Paragraph {
+            align: align_str(align),
+            spans: spans.into_iter().map(convert_inline_span).collect(),
+        },
+        DocBlock::Heading {
+            level,
+            align,
+            spans,
+        } => DocBlockDto::Heading {
+            level,
+            align: align_str(align),
+            spans: spans.into_iter().map(convert_inline_span).collect(),
+        },
+        DocBlock::Quote {
+            toggle_id,
+            collapsed_label,
+            expanded,
+            blocks,
+        } => DocBlockDto::Quote {
+            toggle_id,
+            collapsed_label,
+            expanded,
+            blocks: blocks.into_iter().map(convert_doc_block).collect(),
+        },
+        DocBlock::List { ordered, items } => DocBlockDto::List {
+            ordered,
+            items: items
+                .into_iter()
+                .map(|i| i.into_iter().map(convert_doc_block).collect())
+                .collect(),
+        },
+        DocBlock::CodeBlock { text } => DocBlockDto::CodeBlock { text },
+        DocBlock::Rule => DocBlockDto::Rule,
+        DocBlock::Image {
+            hash,
+            source_url,
+            local_path,
+            alt,
+            width,
+            height,
+            link,
+            align,
+            is_avatar,
+            failed,
+        } => DocBlockDto::Image {
+            hash,
+            source_url,
+            local_path,
+            alt,
+            width,
+            height,
+            link,
+            align: align_str(align),
+            is_avatar,
+            failed,
+        },
+        DocBlock::Table { headers, rows } => DocBlockDto::Table {
+            headers: headers
+                .into_iter()
+                .map(|c| c.into_iter().map(convert_inline_span).collect())
+                .collect(),
+            rows: rows
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .map(|c| c.into_iter().map(convert_inline_span).collect())
+                        .collect()
+                })
+                .collect(),
+        },
+        DocBlock::Card {
+            bg,
+            fg,
+            border,
+            padding_px,
+            radius_px,
+            max_width_px,
+            align,
+            blocks,
+        } => DocBlockDto::Card {
+            bg,
+            fg,
+            border,
+            padding_px,
+            radius_px,
+            max_width_px,
+            align: align_str(align),
+            blocks: blocks.into_iter().map(convert_doc_block).collect(),
+        },
+        DocBlock::Columns { cols } => DocBlockDto::Columns {
+            cols: cols
+                .into_iter()
+                .map(|c| c.into_iter().map(convert_doc_block).collect())
+                .collect(),
+        },
+        DocBlock::ButtonLink {
+            label,
+            href,
+            bg,
+            fg,
+            align,
+            full_width,
+        } => DocBlockDto::ButtonLink {
+            label,
+            href,
+            bg,
+            fg,
+            align: align_str(align),
+            full_width,
+        },
+    }
+}
+
+fn convert_rich_doc(d: RichDoc) -> RichDocDto {
+    RichDocDto {
+        mode: match d.mode {
+            DocMode::Reader => "reader".into(),
+            DocMode::Original => "original".into(),
+        },
+        fallback_note: d.fallback_note,
+        blocks: d.blocks.into_iter().map(convert_doc_block).collect(),
+    }
+}
+
+fn convert_form_field(f: FormField) -> FormFieldDto {
+    match f {
+        FormField::Select {
+            id,
+            label,
+            selected_value,
+            options,
+        } => FormFieldDto::Select {
+            id,
+            label,
+            selected_value,
+            options: options
+                .into_iter()
+                .map(|o: SelectOption| SelectOptionDto {
+                    value: o.value,
+                    label: o.label,
+                    detail: o.detail,
+                })
+                .collect(),
+        },
+        FormField::TextLine {
+            id,
+            label,
+            value,
+            placeholder,
+            secret,
+            read_only,
+            suggestions,
+        } => FormFieldDto::TextLine {
+            id,
+            label,
+            value,
+            placeholder,
+            secret,
+            read_only,
+            suggestions,
+        },
+        FormField::AttachmentList {
+            id,
+            label,
+            items,
+            can_add,
+        } => FormFieldDto::AttachmentList {
+            id,
+            label,
+            items: items.into_iter().map(convert_attachment).collect(),
+            can_add,
+        },
     }
 }
 
@@ -177,6 +421,18 @@ fn convert_brick(b: Brick) -> BrickDto {
                     timestamp: e.timestamp,
                     body: e.body,
                     emphasized: e.emphasized,
+                    rich_body: e.rich_body.map(convert_rich_doc),
+                    collapsed: e.collapsed,
+                    preview_snippet: e.preview_snippet,
+                    recipients_summary: e.recipients_summary,
+                    attachments: e.attachments.into_iter().map(convert_attachment).collect(),
+                    is_draft: e.is_draft,
+                    draft_status: e.draft_status,
+                    draft_target: e.draft_target.map(|t: NavTarget| NavTargetDto {
+                        kind: t.kind,
+                        arg: t.arg,
+                        label: t.label,
+                    }),
                 })
                 .collect(),
         },
@@ -194,6 +450,12 @@ fn convert_brick(b: Brick) -> BrickDto {
             status,
             can_undo,
             can_redo,
+        },
+        Brick::RichDocument(doc) => BrickDto::RichDocument {
+            doc: convert_rich_doc(doc),
+        },
+        Brick::Form(fields) => BrickDto::Form {
+            fields: fields.into_iter().map(convert_form_field).collect(),
         },
     }
 }
@@ -329,11 +591,25 @@ fn convert_effect(e: &Effect) -> EffectDto {
             kind: "copyToClipboard".into(),
             label: label.clone(),
             text: Some(text.clone()),
+            extra: None,
+        },
+        Effect::OpenUrl { url } => EffectDto {
+            kind: "openUrl".into(),
+            label: "Open URL".into(),
+            text: Some(url.clone()),
+            extra: None,
+        },
+        Effect::PickAttachment { panel_id, draft_id } => EffectDto {
+            kind: "pickAttachment".into(),
+            label: panel_id.to_string(),
+            text: Some(draft_id.clone()),
+            extra: None,
         },
         other => EffectDto {
             kind: other.kind_code().into(),
             label: other.summary(),
             text: None,
+            extra: None,
         },
     }
 }
@@ -341,6 +617,16 @@ fn convert_effect(e: &Effect) -> EffectDto {
 /// Builds an immutable `AppSnapshot` while rendering each referenced `PanelView` at most once.
 /// Peeks pending effects without clearing them; callers clear them only after serialization succeeds.
 pub fn build_snapshot(state: &ShellState, revision: u64, last_error: Option<String>) -> AppSnapshot {
+    build_snapshot_with_timer(state, revision, 0, None, last_error)
+}
+
+pub fn build_snapshot_with_timer(
+    state: &ShellState,
+    revision: u64,
+    mail_wake_seq: u64,
+    next_timer_delay_ms: Option<u64>,
+    last_error: Option<String>,
+) -> AppSnapshot {
     let pending_effects: Vec<EffectDto> = state
         .effects
         .peek_pending()
@@ -353,7 +639,7 @@ pub fn build_snapshot(state: &ShellState, revision: u64, last_error: Option<Stri
 
     let mut focused_actions: Vec<PanelActionDto> = Vec::new();
     let mut preview_actions: Vec<PanelActionDto> = Vec::new();
-    let mut panels: HashMap<String, PanelViewDto> = HashMap::new();
+    let mut panels: BTreeMap<String, PanelViewDto> = BTreeMap::new();
     let mut rendered_ids: HashMap<PanelId, ()> = HashMap::new();
     let mut loci: Vec<LocusDto> = Vec::with_capacity(state.loci.len());
 
@@ -489,6 +775,8 @@ pub fn build_snapshot(state: &ShellState, revision: u64, last_error: Option<Stri
         effects_total: state.effects.records().len(),
         effects_failed: state.effects.failed_count(),
         pending_effects,
+        mail_wake_seq,
+        next_timer_delay_ms,
         last_error,
     }
 }

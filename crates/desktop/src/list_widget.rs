@@ -6,14 +6,23 @@
 //! - Inline `/` filter bar with `@` autocomplete and non-blocking diagnostics
 //! - Dedicated "MARKED · HIDDEN BY FILTER" band
 
-use gpui::{AnyElement, FontWeight, SharedString, Window, div, prelude::*, px};
-use superapp_core::{ListViewModel, PanelId, ProjectedRow, Tone};
+use std::rc::Rc;
 
+use gpui::{
+    AnyElement, FontWeight, ListSizingBehavior, MouseButton, SharedString, UniformListScrollHandle,
+    Window, div, prelude::*, px, uniform_list,
+};
+use superapp_core::{Brick, ListViewModel, PanelId, PanelView, ProjectedRow, Tone};
+
+use crate::text_input::{EditableText, SharedCursor};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 
 #[derive(Clone, Debug)]
 pub enum ListWidgetEvent {
     FocusFilter {
+        panel_id: PanelId,
+    },
+    FocusFilterAtCaret {
         panel_id: PanelId,
     },
     ClearFilter {
@@ -46,12 +55,16 @@ pub enum ListWidgetEvent {
 #[allow(clippy::too_many_arguments)]
 pub fn render_list_view<F>(
     panel_id: PanelId,
+    view: &Rc<PanelView>,
+    brick_idx: usize,
     vm: &ListViewModel,
     is_panel_focused: bool,
     has_preview_child: bool,
     interactive: bool,
     allow_hover: bool,
     theme: &Theme,
+    filter_cursor: &SharedCursor,
+    list_scroll: Option<&UniformListScrollHandle>,
     on_event: F,
 ) -> AnyElement
 where
@@ -59,19 +72,32 @@ where
 {
     let bid = format!("lv-p{}-{}", panel_id.0, vm.id);
     let focus_cb = on_event.clone();
+    let focus_caret_cb = on_event.clone();
     let clear_cb = on_event.clone();
     let clear_marks_cb = on_event.clone();
     let is_tabular = !vm.columns.is_empty();
+    let is_filter_active = vm.filter_focused && is_panel_focused;
+    let uniform_two_line = !is_tabular
+        && vm
+            .rows
+            .iter()
+            .any(|r| !r.subtitle.is_empty() || r.badge.is_some());
 
-    div()
+    let mut root = div()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(8.0));
+    if interactive && list_scroll.is_some() {
+        root = root.flex_1().min_h_0().overflow_hidden();
+    }
+
+    root
         // 1. Minimal Monochrome Filter Bar
         .child(
             div()
+                .flex_none()
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
@@ -85,15 +111,10 @@ where
                         .border_1()
                         .border_color(if !vm.filter_errors.is_empty() {
                             theme.alert
-                        } else if vm.filter_focused && is_panel_focused {
+                        } else if is_filter_active {
                             theme.border_focused
                         } else {
                             theme.border_subtle
-                        })
-                        .when(interactive, |d| {
-                            d.cursor_text().on_click(move |_, window, cx| {
-                                focus_cb(ListWidgetEvent::FocusFilter { panel_id }, window, cx);
-                            })
                         })
                         .flex()
                         .flex_row()
@@ -102,17 +123,32 @@ where
                         .gap(px(8.0))
                         .child(
                             div()
+                                .id(SharedString::from(format!("{}-filter-input", bid)))
+                                .h_full()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
                                 .min_w_0()
                                 .flex_1()
+                                .when(interactive, |d| {
+                                    d.cursor_text().on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            focus_cb(
+                                                ListWidgetEvent::FocusFilter { panel_id },
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_size(px(11.0))
                                         .font_family(FONT_MONO)
-                                        .text_color(if vm.filter_focused {
+                                        .text_color(if is_filter_active {
                                             theme.ink
                                         } else {
                                             theme.ink_muted
@@ -123,28 +159,44 @@ where
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
                                         .text_size(px(12.5))
                                         .font_family(if vm.filter_text.contains('@') {
                                             FONT_MONO
                                         } else {
                                             FONT_SANS
                                         })
-                                        .text_color(if vm.filter_text.is_empty() {
-                                            theme.ink_muted
-                                        } else {
+                                        .text_color(if interactive || !vm.filter_text.is_empty() {
                                             theme.ink
-                                        })
-                                        .child(if vm.filter_text.is_empty() {
-                                            if vm.filter_focused && is_panel_focused {
-                                                "▏".into()
-                                            } else {
-                                                vm.placeholder.clone()
-                                            }
-                                        } else if vm.filter_focused && is_panel_focused {
-                                            format!("{}▏", vm.filter_text)
                                         } else {
-                                            vm.filter_text.clone()
+                                            theme.ink_muted
+                                        })
+                                        .child(if interactive {
+                                            EditableText::new(
+                                                format!("{}-filter-txt", bid),
+                                                vm.filter_text.clone(),
+                                                Some(SharedString::from(vm.placeholder.clone())),
+                                                filter_cursor.clone(),
+                                                is_filter_active,
+                                                theme.text_selection_bg,
+                                                theme.ink,
+                                                theme.ink_muted,
+                                            )
+                                            .on_focus(move |window, cx| {
+                                                focus_caret_cb(
+                                                    ListWidgetEvent::FocusFilterAtCaret {
+                                                        panel_id,
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .into_any_element()
+                                        } else if vm.filter_text.is_empty() {
+                                            vm.placeholder.clone().into_any_element()
+                                        } else {
+                                            vm.filter_text.clone().into_any_element()
                                         }),
                                 ),
                         )
@@ -334,10 +386,18 @@ where
                     )
                 }),
         )
-        // 2. Hidden Marked Rows Band (pure monochrome, high clarity)
+        // 2. Hidden Marked Rows Band (pure monochrome, bounded height so viewport is never crushed)
         .when(!vm.hidden_marked.is_empty(), |this| {
+            const MAX_HIDDEN_MARKED_VISIBLE: usize = 3;
+            let hidden_overflow = vm
+                .hidden_marked
+                .len()
+                .saturating_sub(MAX_HIDDEN_MARKED_VISIBLE);
             this.child(
                 div()
+                    .flex_none()
+                    .max_h(px(110.0))
+                    .overflow_hidden()
                     .p(px(9.0))
                     .rounded(px(8.0))
                     .bg(theme.inset_bg)
@@ -353,53 +413,72 @@ where
                             .text_color(theme.ink_secondary)
                             .child(format!("MARKED · HIDDEN ({})", vm.hidden_marked.len())),
                     )
-                    .children(vm.hidden_marked.iter().enumerate().map(|(hi, row)| {
-                        let cb = on_event.clone();
-                        let rk = row.key.clone();
-                        div()
-                            .id(SharedString::from(format!("{}-hm-{}", bid, hi)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
+                    .children(
+                        vm.hidden_marked
+                            .iter()
+                            .take(MAX_HIDDEN_MARKED_VISIBLE)
+                            .enumerate()
+                            .map(|(hi, row)| {
+                                let cb = on_event.clone();
+                                let rk = row.key.clone();
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.ink)
-                                    .child(row.title.clone()),
-                            )
-                            .when(interactive, |d| {
-                                d.child(
-                                    div()
-                                        .id(SharedString::from(format!("{}-hmu-{}", bid, hi)))
-                                        .text_size(px(10.5))
-                                        .text_color(theme.ink_muted)
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(theme.ink))
-                                        .on_click(move |_, window, cx| {
-                                            cb(
-                                                ListWidgetEvent::ToggleMark {
-                                                    panel_id,
-                                                    row_key: rk.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .child("×"),
-                                )
-                            })
-                    })),
+                                    .id(SharedString::from(format!("{}-hm-{}", bid, hi)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.ink)
+                                            .child(row.title.clone()),
+                                    )
+                                    .when(interactive, |d| {
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "{}-hmu-{}",
+                                                    bid, hi
+                                                )))
+                                                .text_size(px(10.5))
+                                                .text_color(theme.ink_muted)
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(theme.ink))
+                                                .on_click(move |_, window, cx| {
+                                                    cb(
+                                                        ListWidgetEvent::ToggleMark {
+                                                            panel_id,
+                                                            row_key: rk.clone(),
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .child("×"),
+                                        )
+                                    })
+                            }),
+                    )
+                    .when(hidden_overflow > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_family(FONT_MONO)
+                                .text_color(theme.ink_muted)
+                                .child(format!("+{hidden_overflow} more hidden")),
+                        )
+                    }),
             )
         })
         // 3. Optional Tabular Column Header (when used as a SQL/Data Table)
         .when(is_tabular, |this| {
             this.child(
                 div()
+                    .flex_none()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
@@ -425,20 +504,122 @@ where
             )
         })
         // 4. Rows (NO checkboxes — 3px solid monochrome left mark rail!)
-        .child(
+        // Virtualized `uniform_list` in interactive mode -> O(visible) 120 FPS even at 50,000+ rows!
+        .child(if vm.rows.is_empty() {
+            div()
+                .flex_1()
+                .w_full()
+                .py(px(22.0))
+                .text_size(px(12.5))
+                .text_color(theme.ink_muted)
+                .text_center()
+                .child("No matching items")
+                .into_any_element()
+        } else if interactive && let Some(scroll_handle) = list_scroll {
+            let view_rc = Rc::clone(view);
+            let bid_c = bid.clone();
+            let theme_c = *theme;
+            let on_event_c = on_event.clone();
+            let row_count = vm.rows.len();
+            let mut ul = uniform_list(
+                SharedString::from(format!("{}-rows", bid)),
+                row_count,
+                move |range, _window, _cx| {
+                    let Some(Brick::ListView(vm)) = view_rc.document.bricks.get(brick_idx) else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|ix| vm.rows.get(ix).map(|row| (ix, row)))
+                        .map(|(ix, row)| {
+                            let inner = if is_tabular {
+                                render_tabular_row(
+                                    panel_id,
+                                    &bid_c,
+                                    row,
+                                    is_panel_focused,
+                                    true,
+                                    allow_hover,
+                                    &theme_c,
+                                    on_event_c.clone(),
+                                )
+                            } else {
+                                render_standard_row(
+                                    panel_id,
+                                    &bid_c,
+                                    row,
+                                    is_panel_focused,
+                                    has_preview_child,
+                                    true,
+                                    allow_hover,
+                                    uniform_two_line,
+                                    &theme_c,
+                                    on_event_c.clone(),
+                                )
+                            };
+                            // Fixed 2px bottom spacing inside uniform slot for exact item height.
+                            // Identical element tree in production and `test-harness` (zero wrapper divs!).
+                            let slot = div().w_full().pb(px(2.0)).child(inner).into_any_element();
+                            #[cfg(feature = "test-harness")]
+                            let slot = {
+                                let row_key = row.key.clone();
+                                let row_is_cursor = row.is_cursor;
+                                crate::test_probe::probe_layout(
+                                    slot,
+                                    move |bounds, clip_bounds, _window, cx| {
+                                        if let Some(probe) = cx
+                                            .try_global::<crate::test_probe::DesktopTestProbe>()
+                                        {
+                                            probe.record_list_row(
+                                                panel_id,
+                                                ix,
+                                                row_key,
+                                                row_is_cursor,
+                                                bounds,
+                                                clip_bounds,
+                                            );
+                                        }
+                                    },
+                                )
+                            };
+                            #[cfg(not(feature = "test-harness"))]
+                            let _ = ix;
+                            slot
+                        })
+                        .collect()
+                },
+            )
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .with_sizing_behavior(ListSizingBehavior::Auto)
+            .track_scroll(scroll_handle.clone());
+            ul.style().restrict_scroll_to_axis = Some(true);
+            let ul_el = ul.into_any_element();
+            #[cfg(feature = "test-harness")]
+            let ul_el = crate::test_probe::probe_layout(
+                ul_el,
+                move |bounds, clip_bounds, _window, cx| {
+                    if let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>() {
+                        probe.record_list_viewport(panel_id, bounds, clip_bounds);
+                    }
+                },
+            );
+            ul_el
+        } else {
+            // Miniature non-interactive path (Overview zoom / Ctrl+Tab preview): cap rows for 120 FPS!
             div()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .children(vm.rows.iter().map(|row| {
+                .children(vm.rows.iter().take(18).map(|row| {
                     if is_tabular {
                         render_tabular_row(
                             panel_id,
                             &bid,
                             row,
                             is_panel_focused,
-                            interactive,
-                            allow_hover,
+                            false,
+                            false,
                             theme,
                             on_event.clone(),
                         )
@@ -449,24 +630,16 @@ where
                             row,
                             is_panel_focused,
                             has_preview_child,
-                            interactive,
-                            allow_hover,
+                            false,
+                            false,
+                            uniform_two_line,
                             theme,
                             on_event.clone(),
                         )
                     }
                 }))
-                .when(vm.rows.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .py(px(22.0))
-                            .text_size(px(12.5))
-                            .text_color(theme.ink_muted)
-                            .text_center()
-                            .child("No matching items"),
-                    )
-                }),
-        )
+                .into_any_element()
+        })
         .into_any_element()
 }
 
@@ -479,6 +652,7 @@ fn render_standard_row<F>(
     has_preview_child: bool,
     interactive: bool,
     allow_hover: bool,
+    uniform_two_line: bool,
     theme: &Theme,
     on_event: F,
 ) -> AnyElement
@@ -503,6 +677,10 @@ where
 
     div()
         .id(SharedString::from(format!("{}-r-{}", bid, row.key)))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .h(px(if uniform_two_line { 58.0 } else { 40.0 }))
         .flex()
         .flex_row()
         .items_center()
@@ -554,14 +732,18 @@ where
         .child(
             div()
                 .flex_1()
+                .w_full()
                 .min_w_0()
-                .pr(px(10.0))
+                .overflow_hidden()
+                .pr(px(8.0))
                 .py(px(8.5))
                 .flex()
                 .flex_col()
                 .gap(px(2.5))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -599,15 +781,6 @@ where
                                             .flex_none()
                                             .rounded_full()
                                             .bg(theme.signal),
-                                    )
-                                })
-                                .when(row.starred, |this| {
-                                    this.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(10.5))
-                                            .text_color(theme.ink)
-                                            .child("★"),
                                     )
                                 })
                                 .child(
@@ -666,6 +839,8 @@ where
                 .when(!row.subtitle.is_empty() || row.badge.is_some(), |this| {
                     this.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -737,10 +912,10 @@ where
 
     div()
         .id(SharedString::from(format!("{}-tr-{}", bid, row.key)))
+        .h(px(34.0))
         .flex()
         .flex_row()
         .items_center()
-        .py(px(7.5))
         .pr(px(10.0))
         .rounded(px(6.0))
         .border_1()

@@ -170,9 +170,23 @@ impl ShellState {
             .and_then(|pid| self.build_panel_context(pid))
     }
 
+    /// True when the focused panel is a ListView with one or more multiselected (`marked`) rows.
+    /// During multiselection, single-item Preview actions are hidden & disabled.
+    pub fn focused_has_marks(&self) -> bool {
+        self.focused_panel_id()
+            .and_then(|id| self.panels.get(&id))
+            .and_then(|p| p.list_state())
+            .is_some_and(|ls| ls.marked_count() > 0)
+    }
+
     pub fn footer_snapshot(&self) -> FooterSnapshot {
         let focused_view = self.focused_panel_id().and_then(|id| self.panel_view(id));
-        let preview_view = self.preview_panel_id().and_then(|id| self.panel_view(id));
+        let suppress_preview = self.focused_has_marks();
+        let preview_view = if suppress_preview {
+            None
+        } else {
+            self.preview_panel_id().and_then(|id| self.panel_view(id))
+        };
 
         FooterSnapshot {
             focused_actions: focused_view.map(|v| v.actions).unwrap_or_default(),

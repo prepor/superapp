@@ -194,6 +194,67 @@ pub fn configure_borderless_fullscreen() {
     }
 }
 
+/// Dispatches a real AppKit `NSEvent` (`NSEventTypeKeyDown`) directly to our primary
+/// `GPUIView`'s `keyDown:` selector on the main thread.
+///
+/// Used by `--smoke-window` (Layer 4) to exercise the exact native macOS
+/// `NSEvent -> PlatformInput::from_native -> SuperappShell::handle_key_down` pipeline
+/// without requiring Accessibility permissions or disturbing other applications.
+/// Caller MUST invoke this on the main thread when no GPUI `App` borrow is active.
+#[cfg(target_os = "macos")]
+pub fn dispatch_native_key_down(chars: &str, key_code: u16) -> bool {
+    use cocoa::appkit::NSApp;
+    use cocoa::base::{BOOL, NO, YES, id, nil};
+    use cocoa::foundation::{NSPoint, NSString, NSUInteger};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    unsafe {
+        let is_main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if is_main != YES {
+            return false;
+        }
+        let app: id = NSApp();
+        if app == nil {
+            return false;
+        }
+        let win = find_primary_gpui_window(app);
+        if win == nil {
+            return false;
+        }
+        let view = find_gpui_view(win);
+        if view == nil {
+            return false;
+        }
+        let win_num: isize = msg_send![win, windowNumber];
+        let ns_chars = NSString::alloc(nil).init_str(chars);
+        let ns_chars_unmod = NSString::alloc(nil).init_str(chars);
+        const NS_EVENT_TYPE_KEY_DOWN: NSUInteger = 10;
+        let location = NSPoint::new(0.0, 0.0);
+        let flags: NSUInteger = 0;
+        let timestamp: f64 = 0.0;
+        let event: id = msg_send![
+            class!(NSEvent),
+            keyEventWithType: NS_EVENT_TYPE_KEY_DOWN
+            location: location
+            modifierFlags: flags
+            timestamp: timestamp
+            windowNumber: win_num
+            context: nil
+            characters: ns_chars
+            charactersIgnoringModifiers: ns_chars_unmod
+            isARepeat: NO
+            keyCode: key_code
+        ];
+        let _: () = msg_send![ns_chars, release];
+        let _: () = msg_send![ns_chars_unmod, release];
+        if event == nil {
+            return false;
+        }
+        let _: () = msg_send![view, keyDown: event];
+        true
+    }
+}
+
 /// Queries live macOS modifier flags (`+[NSEvent modifierFlags]`) to check whether
 /// the Control key is physically held down right now.
 #[cfg(target_os = "macos")]
@@ -211,11 +272,219 @@ pub fn is_control_key_currently_pressed() -> Option<bool> {
     }
 }
 
+static PENDING_MAILTO: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn push_mailto_url(url: String) {
+    if let Ok(mut guard) = PENDING_MAILTO.lock() {
+        guard.push(url);
+    }
+}
+
+pub fn drain_pending_mailto_urls() -> Vec<String> {
+    PENDING_MAILTO
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+/// Registers an `NSAppleEventManager` handler for `kInternetEventClass` / `kAEGetURL`
+/// so `mailto:` links opened via macOS launch straight into Superapp's composer.
+#[cfg(target_os = "macos")]
+pub fn install_mailto_url_handler() {
+    use std::ffi::CStr;
+    use std::os::raw::c_char;
+    use std::sync::Once;
+
+    use cocoa::base::{id, nil};
+    use objc::declare::ClassDecl;
+    use objc::runtime::{Class, Object, Sel};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| unsafe {
+        extern "C" fn handle_get_url(
+            _this: &Object,
+            _cmd: Sel,
+            event: id,
+            _reply: id,
+        ) {
+            unsafe {
+                if event == nil {
+                    return;
+                }
+                const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+                let desc: id = msg_send![event, paramDescriptorForKeyword: KEY_DIRECT_OBJECT];
+                if desc == nil {
+                    return;
+                }
+                let ns_str: id = msg_send![desc, stringValue];
+                if ns_str == nil {
+                    return;
+                }
+                let cstr_ptr: *const c_char = msg_send![ns_str, UTF8String];
+                if !cstr_ptr.is_null() {
+                    let s = CStr::from_ptr(cstr_ptr).to_string_lossy().into_owned();
+                    if s.to_ascii_lowercase().starts_with("mailto:") {
+                        push_mailto_url(s);
+                    }
+                }
+            }
+        }
+
+        let superclass = class!(NSObject);
+        let cls: *const Class = if let Some(existing) = Class::get("SuperappMailtoHandler") {
+            existing
+        } else if let Some(mut decl) = ClassDecl::new("SuperappMailtoHandler", superclass) {
+            decl.add_method(
+                sel!(handleGetURLEvent:withReplyEvent:),
+                handle_get_url as extern "C" fn(&Object, Sel, id, id),
+            );
+            decl.register()
+        } else {
+            return;
+        };
+
+        let handler: id = msg_send![cls, new];
+        if handler == nil {
+            return;
+        }
+        let mgr: id = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+        if mgr != nil {
+            const K_INTERNET_EVENT_CLASS: u32 = u32::from_be_bytes(*b"GURL");
+            const K_AE_GET_URL: u32 = u32::from_be_bytes(*b"GURL");
+            let _: () = msg_send![
+                mgr,
+                setEventHandler: handler
+                andSelector: sel!(handleGetURLEvent:withReplyEvent:)
+                forEventClass: K_INTERNET_EVENT_CLASS
+                andEventID: K_AE_GET_URL
+            ];
+        }
+    });
+}
+
+/// Opens an external `http://` or `https://` URL in the user's default browser.
+pub fn open_url_in_os(url: &str) {
+    let ok = url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    if !ok {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    }
+}
+
+/// Opens a local file (e.g. sanitized browser HTML) in macOS.
+pub fn open_file_in_os(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").arg(path).spawn();
+    }
+}
+
+/// Opens a downloaded mail attachment safely on macOS:
+/// executable/script/installer/shortcut types (or extensionless binaries) are revealed in Finder (`open -R`)
+/// instead of being executed automatically.
+pub fn open_attachment_safely(path: &std::path::Path) {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let risky = ext.is_empty()
+        || matches!(
+            ext.as_str(),
+            "app"
+                | "terminal"
+                | "command"
+                | "sh"
+                | "zsh"
+                | "bash"
+                | "csh"
+                | "scpt"
+                | "applescript"
+                | "jar"
+                | "dmg"
+                | "pkg"
+                | "mpkg"
+                | "exe"
+                | "msi"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "vbs"
+                | "js"
+                | "jse"
+                | "hta"
+                | "inetloc"
+                | "webloc"
+                | "fileloc"
+                | "action"
+                | "workflow"
+                | "prefpane"
+                | "dylib"
+                | "so"
+                | "bin"
+        );
+    #[cfg(target_os = "macos")]
+    {
+        if risky {
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(path)
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("/usr/bin/open").arg(path).spawn();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, risky);
+    }
+}
+
+/// Presents a native macOS file chooser on a background thread and returns the selected path.
+pub fn pick_attachment_dialog() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"Attach file to email\")",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path_str.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(path_str))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn install_app_icon() {}
 
 #[cfg(not(target_os = "macos"))]
+pub fn install_mailto_url_handler() {}
+
+#[cfg(not(target_os = "macos"))]
 pub fn configure_borderless_fullscreen() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_native_key_down(_chars: &str, _key_code: u16) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn is_control_key_currently_pressed() -> Option<bool> {

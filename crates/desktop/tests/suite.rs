@@ -1,0 +1,13 @@
+//! Unified Layer 3 GPUI desktop integration test suite (`VisualTestContext`).
+//!
+//! Single integration binary for fast linking, covering:
+//! - `scroll_matrix`: compile-time exhaustive scroll coverage across all `PanelState` & `OverlayMode`
+//!   variants with real macOS CoreText layout geometry and `DesktopTestProbe` row bounds.
+//! - `mail_e2e_desktop`: full-stack `SuperappShell` + `MailEngine` + `MockJmapServer` + `MockMediaServer`
+//!   verifying sync UI, 650ms virtual-clock dwell auto-read, non-collapse, real GPUI painted image
+//!   sprites (`painted_image_sprites()`), semantic `ImageViewState`, and deep lazy thread loading.
+
+#[path = "suite/mail_e2e_desktop.rs"]
+mod mail_e2e_desktop;
+#[path = "suite/scroll_matrix.rs"]
+mod scroll_matrix;

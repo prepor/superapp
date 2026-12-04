@@ -1,6 +1,6 @@
 //! `⇧⌘I` Panel Context inspector overlay with selectable SQL queries and Markdown copy.
 
-use gpui::{AnyElement, FontWeight, Window, div, prelude::*, px, relative};
+use gpui::{AnyElement, FontWeight, ScrollHandle, Window, div, prelude::*, px, relative};
 use superapp_core::{ShellState, Tone};
 
 use crate::selectable::{SelectableText, SharedSelection};
@@ -12,6 +12,7 @@ pub fn render_context_inspector<F>(
     state: &ShellState,
     theme: &Theme,
     selection: &SharedSelection,
+    scroll_handle: &ScrollHandle,
     on_action: F,
 ) -> AnyElement
 where
@@ -23,6 +24,7 @@ where
 
     div()
         .id("ctx-scrim")
+        .occlude()
         .absolute()
         .inset_0()
         .bg(theme.overlay_scrim)
@@ -30,6 +32,7 @@ where
         .items_center()
         .justify_center()
         .p(px(32.0))
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| close_cb(OverlayAction::Close, window, cx))
         .child(
             div()
@@ -110,16 +113,19 @@ where
                         ),
                 )
                 .when_some(ctx, |this, c| {
-                    this.child(
-                        div()
+                    this.child({
+                        let mut scroll_div = div()
                             .id("ctx-scroll")
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .track_scroll(scroll_handle)
                             .p(px(22.0))
                             .flex()
                             .flex_col()
-                            .gap(px(14.0))
+                            .gap(px(14.0));
+                        scroll_div.style().restrict_scroll_to_axis = Some(true);
+                        scroll_div
                             .child(
                                 div()
                                     .w_full()
@@ -245,8 +251,8 @@ where
                                                 )
                                             })
                                     })),
-                            ),
-                    )
+                            )
+                    })
                 }),
         )
         .into_any_element()

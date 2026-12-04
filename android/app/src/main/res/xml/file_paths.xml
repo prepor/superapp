@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="mail_attachments" path="mail/attachments/" />
+    <cache-path name="mail_html_tmp" path="mail/html_tmp/" />
+    <files-path name="picked_attachments" path="mail_attachments/" />
+</paths>

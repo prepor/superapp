@@ -117,7 +117,7 @@ impl ShellState {
         let tags = self
             .panels
             .get(&pid)
-            .and_then(|p| p.list_source(&self.store, &self.effects))
+            .and_then(|p| p.list_source(&self.store, &self.effects, &self.history))
             .map(|(_, tags)| tags)
             .unwrap_or_default();
         self.panels
@@ -130,7 +130,7 @@ impl ShellState {
         let tags = self
             .panels
             .get(&panel_id)
-            .and_then(|p| p.list_source(&self.store, &self.effects))
+            .and_then(|p| p.list_source(&self.store, &self.effects, &self.history))
             .map(|(_, tags)| tags)
             .unwrap_or_default();
         self.panels
@@ -147,17 +147,28 @@ impl ShellState {
         let target = {
             let store = &self.store;
             let effects = &self.effects;
+            let history = &self.history;
             self.panels
                 .get_mut(&pid)
-                .and_then(|p| p.move_selection(delta, extend_marks, store, effects))
+                .and_then(|p| p.move_selection(delta, extend_marks, store, effects, history))
         };
-        // In Main stage, walking a list automatically previews the selected item.
+        // In Main stage, walking a list automatically previews the selected item and
+        // immediately marks focused mail threads Read optimistically (except Shift-extend multi-select).
         // In Sidebar (1 panel at a time), walking moves cursor without replacing the list;
         // pressing Enter or clicking opens the child in-place inside the sidebar.
         if !in_sidebar
             && let Some(target) = target
         {
+            let mail_tid = (target.kind == "mail.thread").then(|| target.arg.clone());
+            if let Some(ref tid) = mail_tid {
+                self.note_active_thread_changed(tid);
+            }
             self.open_child_from(pid, target, true);
+            if !extend_marks
+                && let Some(ref tid) = mail_tid
+            {
+                self.mark_thread_read(tid);
+            }
         }
     }
 
@@ -175,21 +186,37 @@ impl ShellState {
         let target = {
             let store = &self.store;
             let effects = &self.effects;
-            self.panels
-                .get_mut(&panel_id)
-                .and_then(|p| p.select_list_key(row_key, shift_range, cmd_toggle, store, effects))
+            let history = &self.history;
+            self.panels.get_mut(&panel_id).and_then(|p| {
+                p.select_list_key(row_key, shift_range, cmd_toggle, store, effects, history)
+            })
         };
         if cmd_toggle || shift_range {
             return;
         }
         if let Some(target) = target {
+            let mail_tid = (target.kind == "mail.thread").then(|| target.arg.clone());
+            if let Some(ref tid) = mail_tid {
+                self.note_active_thread_changed(tid);
+            }
             if in_sidebar {
                 self.open_child_from(panel_id, target, false);
             } else {
                 self.open_child_from(panel_id, target, !open_focused);
             }
+            if let Some(ref tid) = mail_tid {
+                self.mark_thread_read(tid);
+            }
         } else if open_focused {
-            self.run_panel_action(panel_id, "milestone.toggle_task");
+            let is_history = matches!(
+                self.panels.get(&panel_id).map(|p| &p.state),
+                Some(PanelState::NavHistoryLog { .. })
+            );
+            if is_history {
+                self.run_panel_action(panel_id, "history.jump");
+            } else {
+                self.run_panel_action(panel_id, "milestone.toggle_task");
+            }
         }
     }
 
@@ -211,7 +238,7 @@ impl ShellState {
         if let Some((rows, tags)) = self
             .panels
             .get(&pid)
-            .and_then(|p| p.list_source(&self.store, &self.effects))
+            .and_then(|p| p.list_source(&self.store, &self.effects, &self.history))
             && let Some(ls) = self.panels.get_mut(&pid).and_then(|p| p.list_state_mut())
         {
             ls.toggle_mark_cursor(&rows, &tags);
@@ -226,7 +253,7 @@ impl ShellState {
         if let Some((rows, tags)) = self
             .panels
             .get(&pid)
-            .and_then(|p| p.list_source(&self.store, &self.effects))
+            .and_then(|p| p.list_source(&self.store, &self.effects, &self.history))
             && let Some(ls) = self.panels.get_mut(&pid).and_then(|p| p.list_state_mut())
         {
             ls.toggle_mark_all_matching(&rows, &tags);
@@ -266,7 +293,7 @@ impl ShellState {
         let target = self
             .panels
             .get(&pid)
-            .and_then(|p| p.current_selection_target(&self.store, &self.effects));
+            .and_then(|p| p.current_selection_target(&self.store, &self.effects, &self.history));
 
         // Only promote an existing Preview if it matches the list's current cursor target
         // (or if this panel is NOT a list panel, e.g. a Meta panel that spawned a preview).
@@ -284,6 +311,11 @@ impl ShellState {
 
         if let Some(target) = target {
             self.open_child_from(pid, target, false);
+        } else if matches!(
+            self.panels.get(&pid).map(|p| &p.state),
+            Some(PanelState::NavHistoryLog { .. })
+        ) {
+            self.run_panel_action(pid, "history.jump");
         } else {
             // Checkable task list: Enter toggles completion.
             self.run_panel_action(pid, "milestone.toggle_task");
@@ -302,18 +334,152 @@ impl ShellState {
         let parent_list_before = parent_id.and_then(|pid| {
             self.panels
                 .get(&pid)
-                .and_then(|p| p.list_source(&self.store, &self.effects))
+                .and_then(|p| p.list_source(&self.store, &self.effects, &self.history))
         });
         let was_focused = self.focused_panel_id() == Some(panel_id);
 
+        // Preserve non-last expanded messages before manual Mark Read (`m`) clears `m.unread`.
+        if self.store.mail_live_mode {
+            if action_id == "thread.toggle_read" {
+                if let Some(PanelState::MailThread { thread_id, .. }) =
+                    self.panels.get(&panel_id).map(|p| &p.state)
+                {
+                    let tid = thread_id.clone();
+                    if self.is_thread_unread(&tid) {
+                        self.preserve_unread_expanded_from_store(&tid);
+                    }
+                }
+            } else if action_id == "inbox.batch_read"
+                && let Some((rows, tags)) = self
+                    .panels
+                    .get(&panel_id)
+                    .and_then(|p| p.list_source(&self.store, &self.effects, &self.history))
+                && let Some(ls) = self.panels.get(&panel_id).and_then(|p| p.list_state())
+            {
+                let targets = ls.action_target_keys(&rows, &tags);
+                let any_unread = self
+                    .store
+                    .mail
+                    .threads
+                    .iter()
+                    .any(|t| targets.contains(&t.id) && t.unread);
+                if any_unread {
+                    for tid in targets {
+                        self.preserve_unread_expanded_from_store(&tid);
+                    }
+                }
+            }
+        }
+
         let outcome = if let Some(panel) = self.panels.get_mut(&panel_id) {
-            panel.execute_action(action_id, &mut self.store, &self.effects)
+            panel.execute_action(action_id, &mut self.store, &self.effects, &self.history)
         } else {
             return;
         };
 
+        let mut discarded_draft_ids: Vec<String> = Vec::new();
         for eff in outcome.emitted {
-            self.effects.push(eff);
+            let opt_unread = match &eff {
+                Effect::MailSetFlags {
+                    thread_ids,
+                    unread: Some(u),
+                    ..
+                } => Some((thread_ids.clone(), *u)),
+                _ => None,
+            };
+            let opt_folder = match &eff {
+                Effect::MailMoveFolder {
+                    thread_ids, folder, ..
+                } => Some((thread_ids.clone(), *folder)),
+                _ => None,
+            };
+            let opt_deleted = match &eff {
+                Effect::MailPermanentDelete { thread_ids, .. } => Some(thread_ids.clone()),
+                _ => None,
+            };
+            let opt_discard_draft = match &eff {
+                Effect::MailDiscardDraft {
+                    draft_id,
+                    remote_draft_id,
+                    ..
+                } => Some((draft_id.clone(), remote_draft_id.clone())),
+                _ => None,
+            };
+            let eid = self.effects.push(eff);
+            if let Some((tids, u)) = opt_unread {
+                for tid in tids {
+                    self.optimistic_unread.insert(tid, (u, eid));
+                }
+            }
+            if let Some((tids, f)) = opt_folder {
+                for tid in tids {
+                    self.optimistic_folder.insert(tid, (f, eid));
+                }
+            }
+            if let Some(tids) = opt_deleted {
+                for tid in tids {
+                    self.optimistic_deleted.insert(tid, eid);
+                }
+            }
+            if let Some((did, rdid)) = opt_discard_draft {
+                discarded_draft_ids.push(did.clone());
+                self.optimistic_discarded_drafts.insert(did, (rdid, eid));
+            }
+        }
+        // Close any *other* open `MailDraft` panels editing a draft that was just discarded
+        // (e.g. discarded from its parent Thread or from the Drafts folder), clearing `dirty`
+        // first so `close_panel` never fires a trailing `MailSaveDraft`.
+        if !discarded_draft_ids.is_empty() {
+            let stale_draft_pids: Vec<PanelId> = self
+                .panels
+                .iter()
+                .filter_map(|(&pid, p)| {
+                    if pid != panel_id
+                        && let PanelState::MailDraft { draft, .. } = &p.state
+                        && discarded_draft_ids.contains(&draft.id)
+                    {
+                        Some(pid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for stale_pid in stale_draft_pids {
+                if let Some(p) = self.panels.get_mut(&stale_pid)
+                    && let PanelState::MailDraft { dirty, sent, .. } = &mut p.state
+                {
+                    *dirty = false;
+                    *sent = true;
+                }
+                self.close_panel(stale_pid);
+            }
+        }
+
+        // Track explicit Mark Unread so dwell/focus auto-read never immediately flips it back to Read.
+        if action_id == "thread.toggle_read" {
+            if let Some(PanelState::MailThread { thread_id, .. }) =
+                self.panels.get(&panel_id).map(|p| &p.state)
+            {
+                let tid = thread_id.clone();
+                if self.is_thread_unread(&tid) {
+                    self.manual_unread_thread = Some(tid);
+                } else if self.manual_unread_thread.as_deref() == Some(tid.as_str()) {
+                    self.manual_unread_thread = None;
+                }
+            }
+        } else if action_id == "inbox.batch_read" {
+            let cur_tid = self
+                .panels
+                .get(&panel_id)
+                .and_then(|p| p.list_state())
+                .and_then(|ls| ls.cursor_key.clone());
+            if let Some(tid) = cur_tid {
+                if self.is_thread_unread(&tid) {
+                    self.manual_unread_thread = Some(tid);
+                } else if self.manual_unread_thread.as_deref() == Some(tid.as_str()) {
+                    self.manual_unread_thread = None;
+                }
+            }
         }
 
         match outcome.effect_action {
@@ -326,15 +492,24 @@ impl ShellState {
                     .locate_panel(panel_id)
                     .is_some_and(|(_, side, _)| side.is_none());
                 if let Some((child_id, _)) = self.child_panel_of(panel_id) {
-                    // Never clobber an active draft composer when archiving threads from Inbox.
-                    let is_draft = matches!(
+                    // Never clobber an active draft composer when archiving threads from Inbox,
+                    // but DO advance the preview when batch-discarding drafts inside the Drafts folder.
+                    let preserve_draft_composer = matches!(
                         self.panels.get(&child_id).map(|p| &p.state),
                         Some(PanelState::MailDraft { .. })
-                    );
-                    if !is_draft {
+                    ) && action_id != "inbox.batch_discard_drafts";
+                    if !preserve_draft_composer {
                         if let Some(target) = next_target {
                             if in_main {
+                                let mail_tid =
+                                    (target.kind == "mail.thread").then(|| target.arg.clone());
+                                if let Some(ref tid) = mail_tid {
+                                    self.note_active_thread_changed(tid);
+                                }
                                 self.open_child_from(panel_id, target, true);
+                                if let Some(ref tid) = mail_tid {
+                                    self.mark_thread_read(tid);
+                                }
                             } else {
                                 // In Sidebar, close stale archived/deleted child rather than leaving it attached.
                                 self.close_panel(child_id);
@@ -346,14 +521,24 @@ impl ShellState {
                 }
             }
             ActionEffect::ItemRemoved { key } => {
-                if let (Some(pid), Some((rows_before, tags))) = (parent_id, parent_list_before) {
+                if let (Some(pid), Some((rows_before, tags))) = (parent_id, parent_list_before)
+                    && rows_before.iter().any(|r| r.key == key)
+                {
                     let next_target = self
                         .panels
                         .get_mut(&pid)
                         .and_then(|p| p.list_state_mut())
                         .and_then(|ls| ls.advance_past_removed(&[key], &rows_before, &tags));
                     if let Some(target) = next_target {
+                        let mail_tid =
+                            (target.kind == "mail.thread").then(|| target.arg.clone());
+                        if let Some(ref tid) = mail_tid {
+                            self.note_active_thread_changed(tid);
+                        }
                         self.open_child_from(pid, target, !was_focused);
+                        if let Some(ref tid) = mail_tid {
+                            self.mark_thread_read(tid);
+                        }
                     } else {
                         self.close_panel(panel_id);
                     }
@@ -371,6 +556,9 @@ impl ShellState {
                     ls.retain_key(&key);
                 }
             }
+            ActionEffect::CloseSelf => {
+                self.close_panel(panel_id);
+            }
             ActionEffect::RetryEffect(eid) => {
                 if self.effects.retry(eid).is_some() {
                     self.global_alerts
@@ -386,38 +574,116 @@ impl ShellState {
             ActionEffect::SimulateSyncError => {
                 self.simulate_sync_error();
             }
+            ActionEffect::JumpHistory(idx) => {
+                self.nav_jump_to(idx);
+            }
+            ActionEffect::NavBack => {
+                self.nav_back();
+            }
+            ActionEffect::NavForward => {
+                self.nav_forward();
+            }
         }
     }
 
     pub fn run_focused_shortcut(&mut self, key: &str, shift: bool) -> bool {
+        let normalized = match key {
+            "backspace" | "delete" => "⌫",
+            other => other,
+        };
+        let has_marks = self.focused_has_marks();
         if shift {
-            if let Some(prev_id) = self.preview_panel_id()
-                && let Some(view) = self.panel_view(prev_id)
-            {
-                let wanted = format!("⇧{}", key.to_uppercase());
-                if let Some(act) = view
+            let wanted_shift = if normalized == "⌫" {
+                "⇧⌫".to_string()
+            } else if normalized == "!" {
+                "!".to_string()
+            } else {
+                format!("⇧{}", normalized.to_uppercase())
+            };
+            // 1. Explicit shifted shortcuts on the focused panel (e.g. `⇧R` Sync, `⇧A` Accounts, `!` Spam).
+            if let Some(fid) = self.focused_panel_id()
+                && let Some(view) = self.panel_view(fid)
+                && let Some(act) = view
                     .actions
                     .iter()
-                    .find(|a| a.enabled && a.preview_shortcut.as_deref() == Some(wanted.as_str()))
-                {
-                    let aid = act.id.clone();
-                    self.run_panel_action(prev_id, &aid);
-                    return true;
-                }
+                    .find(|a| a.enabled && a.shortcut.as_deref() == Some(wanted_shift.as_str()))
+            {
+                let aid = act.id.clone();
+                self.run_panel_action(fid, &aid);
+                return true;
+            }
+            // 2. Preview actions are unavailable during multiselection.
+            if has_marks {
+                return false;
+            }
+            if let Some(prev_id) = self.preview_panel_id()
+                && let Some(view) = self.panel_view(prev_id)
+                && let Some(act) = view.actions.iter().find(|a| {
+                    a.enabled
+                        && (a.preview_shortcut.as_deref() == Some(wanted_shift.as_str())
+                            || a.preview_shortcut.as_deref() == Some(normalized))
+                })
+            {
+                let aid = act.id.clone();
+                self.run_panel_action(prev_id, &aid);
+                return true;
             }
             return false;
         }
 
+        // Unshifted key: check focused panel first (`⏎`, `/`, `c`, `g`, or batch `e`/`m`/`!`/`⌫` when marks > 0).
         if let Some(fid) = self.focused_panel_id()
             && let Some(view) = self.panel_view(fid)
             && let Some(act) = view
                 .actions
                 .iter()
-                .find(|a| a.enabled && a.shortcut.as_deref() == Some(key))
+                .find(|a| a.enabled && a.shortcut.as_deref() == Some(normalized))
         {
             let aid = act.id.clone();
             self.run_panel_action(fid, &aid);
             return true;
+        }
+
+        // When NOT multiselecting, dispatch non-conflicting unshifted preview shortcuts directly
+        // (`r` Reply, `a` Reply All, `f` Forward, `e` Archive, `⌫` Trash, `m` Unread, `!` Spam, `o` Open HTML, `x` Unsubscribe).
+        if !has_marks {
+            if let Some(prev_id) = self.preview_panel_id()
+                && let Some(view) = self.panel_view(prev_id)
+                && let Some(act) = view
+                    .actions
+                    .iter()
+                    .find(|a| a.enabled && a.preview_shortcut.as_deref() == Some(normalized))
+            {
+                let aid = act.id.clone();
+                self.run_panel_action(prev_id, &aid);
+                return true;
+            }
+            // Single-panel fallback (e.g. Cover screen / no preview open): still allow triage keys on Inbox/Drafts.
+            if matches!(normalized, "e" | "m" | "!" | "⌫")
+                && let Some(fid) = self.focused_panel_id()
+                && let Some(crate::apps::PanelState::MailInbox { folder, .. }) =
+                    self.panels.get(&fid).map(|p| &p.state)
+            {
+                let fallback_id = if *folder == crate::mail_model::MailFolder::Drafts {
+                    if normalized == "⌫" {
+                        "inbox.batch_discard_drafts"
+                    } else {
+                        ""
+                    }
+                } else {
+                    match normalized {
+                        "e" => "inbox.batch_archive",
+                        "m" => "inbox.batch_read",
+                        "!" => "inbox.batch_spam",
+                        "⌫" => "inbox.batch_trash",
+                        _ => "",
+                    }
+                };
+                if !fallback_id.is_empty() {
+                    self.run_panel_action(fid, fallback_id);
+                    return true;
+                }
+            }
         }
         false
     }

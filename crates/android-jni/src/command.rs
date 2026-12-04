@@ -205,6 +205,74 @@ pub enum CoreCommand {
         in_sidebar: bool,
     },
     SimulateSyncError,
+    // --- Mail, Form & RichDocument commands ---
+    #[serde(rename_all = "camelCase")]
+    SetFormField {
+        panel_id: u64,
+        field_id: String,
+        value: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SelectFormOption {
+        panel_id: u64,
+        field_id: String,
+        value: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoveDraftAttachment {
+        panel_id: u64,
+        attachment_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    AddDraftAttachment {
+        panel_id: u64,
+        draft_id: String,
+        filename: String,
+        mime_type: String,
+        size_bytes: u64,
+        local_path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToggleFeedEntry {
+        panel_id: u64,
+        message_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToggleRichQuote {
+        panel_id: u64,
+        quote_key: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OpenExternalUrl {
+        url: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ClickAttachment {
+        panel_id: u64,
+        message_id: String,
+        attachment_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OpenMailtoUri {
+        uri: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CompleteGmailOAuth {
+        code: String,
+        state: String,
+    },
+    PollMailEvents,
+    #[serde(rename_all = "camelCase")]
+    SetWindowActive {
+        active: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Tick {
+        #[serde(default)]
+        now_ms: Option<u64>,
+        #[serde(default = "default_true")]
+        window_active: bool,
+    },
 }
 
 fn default_true() -> bool {

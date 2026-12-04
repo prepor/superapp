@@ -1,6 +1,6 @@
 //! Serialized JSON snapshot DTOs consumed by Android Kotlin (`kotlinx.serialization`).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 
@@ -16,7 +16,7 @@ pub struct AppSnapshot {
     pub launcher_selected: usize,
     pub launcher_items: Vec<LauncherItemDto>,
     pub loci: Vec<LocusDto>,
-    pub panels: HashMap<String, PanelViewDto>,
+    pub panels: BTreeMap<String, PanelViewDto>,
     pub focused_panel_id: Option<u64>,
     pub preview_panel_id: Option<u64>,
     pub footer: FooterSnapshotDto,
@@ -29,6 +29,9 @@ pub struct AppSnapshot {
     pub effects_total: usize,
     pub effects_failed: usize,
     pub pending_effects: Vec<EffectDto>,
+    pub mail_wake_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_timer_delay_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -123,6 +126,12 @@ pub enum BrickDto {
         #[serde(rename = "canRedo")]
         can_redo: bool,
     },
+    RichDocument {
+        doc: RichDocDto,
+    },
+    Form {
+        fields: Vec<FormFieldDto>,
+    },
 }
 
 #[derive(Serialize)]
@@ -161,6 +170,166 @@ pub struct TextBlockDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AttachmentChipDto {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub downloaded: bool,
+    pub local_path: Option<String>,
+    pub removable: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectOptionDto {
+    pub value: String,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum FormFieldDto {
+    #[serde(rename_all = "camelCase")]
+    Select {
+        id: String,
+        label: String,
+        selected_value: String,
+        options: Vec<SelectOptionDto>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TextLine {
+        id: String,
+        label: String,
+        value: String,
+        placeholder: String,
+        secret: bool,
+        read_only: bool,
+        suggestions: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    AttachmentList {
+        id: String,
+        label: String,
+        items: Vec<AttachmentChipDto>,
+        can_add: bool,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum InlineSpanDto {
+    #[serde(rename_all = "camelCase")]
+    Text {
+        text: String,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strike: bool,
+        code: bool,
+        color: Option<u32>,
+        link: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    InlineImage {
+        hash: String,
+        source_url: Option<String>,
+        local_path: Option<String>,
+        alt: String,
+        width: u16,
+        height: u16,
+        link: Option<String>,
+        failed: bool,
+    },
+    LineBreak,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum DocBlockDto {
+    #[serde(rename_all = "camelCase")]
+    Paragraph {
+        align: String,
+        spans: Vec<InlineSpanDto>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Heading {
+        level: u8,
+        align: String,
+        spans: Vec<InlineSpanDto>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Quote {
+        toggle_id: String,
+        collapsed_label: Option<String>,
+        expanded: bool,
+        blocks: Vec<DocBlockDto>,
+    },
+    #[serde(rename_all = "camelCase")]
+    List {
+        ordered: bool,
+        items: Vec<Vec<DocBlockDto>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CodeBlock {
+        text: String,
+    },
+    Rule,
+    #[serde(rename_all = "camelCase")]
+    Image {
+        hash: String,
+        source_url: Option<String>,
+        local_path: Option<String>,
+        alt: String,
+        width: Option<u16>,
+        height: Option<u16>,
+        link: Option<String>,
+        align: String,
+        is_avatar: bool,
+        failed: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Table {
+        headers: Vec<Vec<InlineSpanDto>>,
+        rows: Vec<Vec<Vec<InlineSpanDto>>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Card {
+        bg: Option<u32>,
+        fg: Option<u32>,
+        border: Option<u32>,
+        padding_px: u8,
+        radius_px: u8,
+        max_width_px: Option<u16>,
+        align: String,
+        blocks: Vec<DocBlockDto>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Columns {
+        cols: Vec<Vec<DocBlockDto>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ButtonLink {
+        label: String,
+        href: String,
+        bg: Option<u32>,
+        fg: Option<u32>,
+        align: String,
+        full_width: bool,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RichDocDto {
+    pub mode: String,
+    pub fallback_note: Option<String>,
+    pub blocks: Vec<DocBlockDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FeedEntryDto {
     pub id: String,
     pub author: String,
@@ -168,6 +337,14 @@ pub struct FeedEntryDto {
     pub timestamp: String,
     pub body: String,
     pub emphasized: bool,
+    pub rich_body: Option<RichDocDto>,
+    pub collapsed: bool,
+    pub preview_snippet: String,
+    pub recipients_summary: Option<String>,
+    pub attachments: Vec<AttachmentChipDto>,
+    pub is_draft: bool,
+    pub draft_status: Option<String>,
+    pub draft_target: Option<NavTargetDto>,
 }
 
 #[derive(Serialize)]
@@ -298,10 +475,12 @@ pub struct NavEntryDto {
     pub title: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectDto {
     pub kind: String,
     pub label: String,
     pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<String>,
 }

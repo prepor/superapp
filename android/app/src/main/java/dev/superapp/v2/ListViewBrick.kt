@@ -20,6 +20,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,6 +63,31 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+private const val MAX_HIDDEN_MARKED_VISIBLE = 3
+
+/**
+ * Computes the minimal first-visible-item target index to bring [cursorIndex] fully into view
+ * without jumping a downward cursor step all the way to the top of the viewport.
+ * Returns `null` when [cursorIndex] is already fully visible or the viewport has no measured items.
+ */
+internal fun computeMinimalScrollTarget(
+    cursorIndex: Int,
+    firstVisibleIndex: Int,
+    lastVisibleIndex: Int,
+    fullyVisibleIndices: Set<Int>,
+    viewportItemCount: Int,
+): Int? {
+    if (cursorIndex < 0 || viewportItemCount <= 0) return null
+    if (cursorIndex in fullyVisibleIndices) return null
+    val span = (viewportItemCount - 1).coerceAtLeast(0)
+    return when {
+        cursorIndex < firstVisibleIndex -> cursorIndex
+        cursorIndex > lastVisibleIndex -> (cursorIndex - span).coerceAtLeast(0)
+        cursorIndex == firstVisibleIndex -> cursorIndex
+        else -> (cursorIndex - span).coerceAtLeast(0)
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ListViewBrick(
@@ -69,7 +98,9 @@ internal fun ListViewBrick(
     inSidebar: Boolean,
     interactive: Boolean,
     panelScrollState: ScrollState?,
+    lazyListState: LazyListState? = null,
     store: CoreStore,
+    modifier: Modifier = Modifier,
 ) {
     val filterShape = RoundedCornerShape(10.dp)
     val filterActive = interactive && isPanelFocused && model.filterFocused
@@ -151,10 +182,40 @@ internal fun ListViewBrick(
         }
     }
 
+    val effectiveListState = lazyListState ?: rememberLazyListState()
+    val cursorIndex = remember(model.rows) { model.rows.indexOfFirst { it.isCursor } }
+
+    // Keep keyboard/cursor-selected row scrolled into view minimally (no top-jump on downward step).
+    LaunchedEffect(panelId, cursorIndex) {
+        if (cursorIndex >= 0) {
+            val layoutInfo = effectiveListState.layoutInfo
+            val visible = layoutInfo.visibleItemsInfo
+            if (visible.isNotEmpty()) {
+                val vpStart = layoutInfo.viewportStartOffset
+                val vpEnd = layoutInfo.viewportEndOffset
+                val fullyVisible = visible
+                    .filter { it.offset >= vpStart && (it.offset + it.size) <= vpEnd }
+                    .map { it.index }
+                    .toSet()
+                val target = computeMinimalScrollTarget(
+                    cursorIndex = cursorIndex,
+                    firstVisibleIndex = visible.first().index,
+                    lastVisibleIndex = visible.last().index,
+                    fullyVisibleIndices = fullyVisible,
+                    viewportItemCount = fullyVisible.size.coerceAtLeast(1),
+                )
+                if (target != null) {
+                    effectiveListState.scrollToItem(target)
+                }
+            }
+        }
+    }
+
     // Bridge Rust `filterFocused` -> Compose FocusRequester + Android soft keyboard.
     LaunchedEffect(panelId, filterActive) {
         if (filterActive) {
             panelScrollState?.scrollTo(0)
+            effectiveListState.scrollToItem(0)
             runCatching { focusRequester.requestFocus() }
             keyboardController?.show()
         } else if (hasLocalFocus) {
@@ -170,7 +231,7 @@ internal fun ListViewBrick(
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         // Inline Filter bar (native Android IME BasicTextField)
@@ -429,7 +490,7 @@ internal fun ListViewBrick(
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
-                for (hm in model.hiddenMarked) {
+                for (hm in model.hiddenMarked.take(MAX_HIDDEN_MARKED_VISIBLE)) {
                     key(hm.key) {
                         Row(
                             modifier = Modifier
@@ -456,6 +517,16 @@ internal fun ListViewBrick(
                             )
                         }
                     }
+                }
+                val overflowHidden = (model.hiddenMarked.size - MAX_HIDDEN_MARKED_VISIBLE).coerceAtLeast(0)
+                if (overflowHidden > 0) {
+                    Text(
+                        text = "+$overflowHidden more hidden",
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 10.5.sp,
+                        color = SuperappColors.InkMuted,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
                 }
             }
         }
@@ -498,41 +569,42 @@ internal fun ListViewBrick(
                 )
             }
         } else {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
+            LazyColumn(
+                state = effectiveListState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                for (row in model.rows) {
-                    key(row.key) {
-                        ListRowItem(
-                            row = row,
-                            hasColumns = model.columns.isNotEmpty(),
-                            interactive = true,
-                            onTap = {
-                                if (filterActive || hasLocalFocus) {
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-                                }
-                                if (model.markedCount > 0) {
-                                    store.toggleListMark(panelId, row.key)
-                                } else {
-                                    // On Cover screen (1x4u) or inside Sidebar: tap navigates straight to child.
-                                    // On Inner screen (2x4u): first tap updates right 4u Preview; tapping cursor row promotes!
-                                    val openFocused = isCoverMode || inSidebar || row.isCursor
-                                    store.tapListRow(panelId, row.key, openFocused)
-                                }
-                            },
-                            onLongPress = {
-                                if (filterActive || hasLocalFocus) {
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-                                    store.focusListFilter(panelId, false)
-                                }
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                items(items = model.rows, key = { it.key }) { row ->
+                    ListRowItem(
+                        row = row,
+                        hasColumns = model.columns.isNotEmpty(),
+                        interactive = true,
+                        onTap = {
+                            if (filterActive || hasLocalFocus) {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                            }
+                            if (model.markedCount > 0) {
                                 store.toggleListMark(panelId, row.key)
-                            },
-                        )
-                    }
+                            } else {
+                                // On Cover screen (1x4u) or inside Sidebar: tap navigates straight to child.
+                                // On Inner screen (2x4u): first tap updates right 4u Preview; tapping cursor row promotes!
+                                val openFocused = isCoverMode || inSidebar || row.isCursor
+                                store.tapListRow(panelId, row.key, openFocused)
+                            }
+                        },
+                        onLongPress = {
+                            if (filterActive || hasLocalFocus) {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                store.focusListFilter(panelId, false)
+                            }
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            store.toggleListMark(panelId, row.key)
+                        },
+                    )
                 }
             }
         }
@@ -641,13 +713,6 @@ private fun ListRowItem(
                             fontFamily = SuperappColors.Mono,
                             fontSize = 13.sp,
                             color = if (row.checked) SuperappColors.InkMuted else SuperappColors.Ink,
-                        )
-                    }
-                    if (row.starred) {
-                        Text(
-                            text = "★",
-                            fontSize = 11.sp,
-                            color = SuperappColors.Ink,
                         )
                     }
                     Text(

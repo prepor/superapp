@@ -39,6 +39,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -262,7 +266,31 @@ internal fun CoverLocusStage(
                     .graphicsLayer {
                         translationX = (1f - sidebarProgressState.value) * fullWidthPx
                     }
-                    .background(SuperappColors.Canvas),
+                    .drawBehind {
+                        val p = sidebarProgressState.value.coerceIn(0f, 1f)
+                        if (p > 0.01f) {
+                            val shadowW = 24.dp.toPx()
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        Color.Black.copy(alpha = 0.05f * p),
+                                        Color.Black.copy(alpha = 0.16f * p),
+                                    ),
+                                    startX = -shadowW,
+                                    endX = 0f,
+                                ),
+                                topLeft = Offset(-shadowW, 0f),
+                                size = Size(shadowW, size.height),
+                            )
+                        }
+                        drawRect(SuperappColors.SidebarBg)
+                        drawRect(
+                            color = SuperappColors.BorderPreview,
+                            topLeft = Offset.Zero,
+                            size = Size(1.dp.toPx(), size.height),
+                        )
+                    },
             ) {
                 Box(
                     modifier = Modifier

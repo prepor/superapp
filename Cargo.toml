@@ -2,8 +2,10 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/mail",
     "crates/desktop",
     "crates/android-jni",
+    "crates/mail-test-support",
 ]
 
 [workspace.package]

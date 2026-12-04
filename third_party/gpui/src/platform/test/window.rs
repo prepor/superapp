@@ -1,8 +1,9 @@
 use crate::{
-    AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTile, Bounds, DispatchEventResult, GpuSpecs,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, RequestFrameOptions, Size, TestPlatform, TileId, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
+    AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTile, Bounds, DevicePixels,
+    DispatchEventResult, GpuSpecs, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, RequestFrameOptions, Size,
+    TestPlatform, TileId, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowParams, point, px, size,
 };
 use collections::HashMap;
 use parking_lot::Mutex;
@@ -12,6 +13,25 @@ use std::{
     sync::{self, Arc},
 };
 
+/// Summary of a polychrome image sprite painted into a test window's last presented scene.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedImageSprite {
+    /// True iff this sprite originated from a decoded `RenderImage` (not a color emoji glyph).
+    pub is_render_image: bool,
+    /// `ImageId` of the decoded `RenderImage`, when `is_render_image == true`.
+    pub image_id: Option<crate::ImageId>,
+    /// Painted bounds in logical pixels.
+    pub bounds: Bounds<Pixels>,
+    /// Active content clip mask in logical pixels.
+    pub clip_bounds: Bounds<Pixels>,
+    /// Decoded tile pixel dimensions uploaded to the test atlas.
+    pub tile_size: Size<DevicePixels>,
+    /// Opacity of the painted sprite.
+    pub opacity: f32,
+    /// Decoded center pixel in BGRA8 order uploaded to the test atlas (when available).
+    pub center_pixel_bgra: Option<[u8; 4]>,
+}
+
 pub(crate) struct TestWindowState {
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
@@ -19,9 +39,10 @@ pub(crate) struct TestWindowState {
     pub(crate) title: Option<String>,
     pub(crate) edited: bool,
     platform: Weak<TestPlatform>,
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    sprite_atlas: Arc<TestAtlas>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
@@ -29,6 +50,7 @@ pub(crate) struct TestWindowState {
     moved_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
+    last_scene_images: Vec<PaintedImageSprite>,
 }
 
 #[derive(Clone)]
@@ -67,6 +89,7 @@ impl TestWindow {
             edited: false,
             should_close_handler: None,
             hit_test_window_control_callback: None,
+            request_frame_callback: None,
             input_callback: None,
             active_status_change_callback: None,
             hover_status_change_callback: None,
@@ -74,6 +97,7 @@ impl TestWindow {
             moved_callback: None,
             input_handler: None,
             is_fullscreen: false,
+            last_scene_images: Vec::new(),
         })))
     }
 
@@ -108,6 +132,23 @@ impl TestWindow {
         let result = callback(event);
         self.0.lock().input_callback = Some(callback);
         !result.propagate
+    }
+
+    pub(crate) fn simulate_frame(&self) {
+        let mut lock = self.0.lock();
+        let Some(mut callback) = lock.request_frame_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback(RequestFrameOptions {
+            require_presentation: true,
+            force_render: true,
+        });
+        self.0.lock().request_frame_callback = Some(callback);
+    }
+
+    pub(crate) fn last_scene_images(&self) -> Vec<PaintedImageSprite> {
+        self.0.lock().last_scene_images.clone()
     }
 }
 
@@ -232,7 +273,9 @@ impl PlatformWindow for TestWindow {
         self.0.lock().is_fullscreen
     }
 
-    fn on_request_frame(&self, _callback: Box<dyn FnMut(RequestFrameOptions)>) {}
+    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+        self.0.lock().request_frame_callback = Some(callback);
+    }
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
         self.0.lock().input_callback = Some(callback)
@@ -266,7 +309,31 @@ impl PlatformWindow for TestWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn draw(&self, _scene: &crate::Scene) {}
+    fn draw(&self, scene: &crate::Scene) {
+        let inv_scale = 1.0 / self.scale_factor();
+        let unscale = |b: Bounds<crate::ScaledPixels>| Bounds {
+            origin: point(px(b.origin.x.0 * inv_scale), px(b.origin.y.0 * inv_scale)),
+            size: size(px(b.size.width.0 * inv_scale), px(b.size.height.0 * inv_scale)),
+        };
+        let atlas = self.0.lock().sprite_atlas.clone();
+        let sprites = scene
+            .polychrome_sprites
+            .iter()
+            .map(|s| {
+                let meta = atlas.tile_meta(s.tile.tile_id);
+                PaintedImageSprite {
+                    is_render_image: meta.is_some_and(|(id, _)| id.is_some()),
+                    image_id: meta.and_then(|(id, _)| id),
+                    bounds: unscale(s.bounds),
+                    clip_bounds: unscale(s.content_mask.bounds),
+                    tile_size: s.tile.bounds.size,
+                    opacity: s.opacity,
+                    center_pixel_bgra: meta.and_then(|(_, px)| px),
+                }
+            })
+            .collect();
+        self.0.lock().last_scene_images = sprites;
+    }
 
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
@@ -299,6 +366,7 @@ impl PlatformWindow for TestWindow {
 pub(crate) struct TestAtlasState {
     next_id: u32,
     tiles: HashMap<AtlasKey, AtlasTile>,
+    tile_meta: HashMap<u32, (Option<crate::ImageId>, Option<[u8; 4]>)>,
 }
 
 pub(crate) struct TestAtlas(Mutex<TestAtlasState>);
@@ -308,7 +376,12 @@ impl TestAtlas {
         TestAtlas(Mutex::new(TestAtlasState {
             next_id: 0,
             tiles: HashMap::default(),
+            tile_meta: HashMap::default(),
         }))
+    }
+
+    pub fn tile_meta(&self, id: TileId) -> Option<(Option<crate::ImageId>, Option<[u8; 4]>)> {
+        self.0.lock().tile_meta.get(&id.0).copied()
     }
 }
 
@@ -326,8 +399,26 @@ impl PlatformAtlas for TestAtlas {
         }
         drop(state);
 
-        let Some((size, _)) = build()? else {
+        let Some((size, bytes)) = build()? else {
             return Ok(None);
+        };
+        let image_id = match key {
+            AtlasKey::Image(params) => Some(params.image_id),
+            _ => None,
+        };
+        let center_pixel = {
+            let w = size.width.0.max(0) as usize;
+            let h = size.height.0.max(0) as usize;
+            if w > 0 && h > 0 {
+                let off = ((h / 2) * w + (w / 2)) * 4;
+                if off + 4 <= bytes.len() {
+                    Some([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         };
 
         let mut state = self.0.lock();
@@ -335,6 +426,8 @@ impl PlatformAtlas for TestAtlas {
         let texture_id = state.next_id;
         state.next_id += 1;
         let tile_id = state.next_id;
+        let tid = TileId(tile_id);
+        state.tile_meta.insert(tile_id, (image_id, center_pixel));
 
         state.tiles.insert(
             key.clone(),
@@ -343,7 +436,7 @@ impl PlatformAtlas for TestAtlas {
                     index: texture_id,
                     kind: crate::AtlasTextureKind::Monochrome,
                 },
-                tile_id: TileId(tile_id),
+                tile_id: tid,
                 padding: 0,
                 bounds: crate::Bounds {
                     origin: Point::default(),
@@ -357,6 +450,8 @@ impl PlatformAtlas for TestAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         let mut state = self.0.lock();
-        state.tiles.remove(key);
+        if let Some(tile) = state.tiles.remove(key) {
+            state.tile_meta.remove(&tile.tile_id.0);
+        }
     }
 }

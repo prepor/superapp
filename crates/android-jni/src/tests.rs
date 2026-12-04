@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use superapp_core::ShellState;
 
 use crate::{
-    AppSnapshot, BrickDto, BridgeRuntime, CoreCommand, LaunchDestination, OverlayTarget,
-    RelocateDestination, apply_command, build_snapshot, lock_runtime_with,
-    serialize_and_clear_pending,
+    AppSnapshot, BrickDto, BridgeRuntime, CoreCommand, DocBlockDto, FormFieldDto, InlineSpanDto,
+    LaunchDestination, OverlayTarget, RelocateDestination, apply_command, build_snapshot,
+    lock_runtime_with, serialize_and_clear_pending,
 };
 
 fn assert_snapshot_invariants(snap: &AppSnapshot) {
@@ -193,11 +193,11 @@ fn all_wire_commands_deserialize_and_negative_inputs_never_panic() {
         r#"{"type":"toggleListMark","panelId":1,"rowKey":"thr-101"}"#,
         r#"{"type":"setListFilter","panelId":1,"text":"@unread"}"#,
         r#"{"type":"focusListFilter","panelId":1,"focused":true}"#,
-        r#"{"type":"insertListTag","panelId":1,"tag":"@starred"}"#,
+        r#"{"type":"insertListTag","panelId":1,"tag":"@unread"}"#,
         r#"{"type":"applyAutocomplete","panelId":1,"index":0}"#,
         r#"{"type":"clearListFilter","panelId":1}"#,
         r#"{"type":"clearListMarks","panelId":1}"#,
-        r#"{"type":"runPanelAction","panelId":1,"actionId":"inbox.batch_star"}"#,
+        r#"{"type":"runPanelAction","panelId":1,"actionId":"inbox.batch_read"}"#,
         r#"{"type":"openNavTarget","panelId":1,"kind":"mail.thread","arg":"thr-102","label":"T","asPreview":true}"#,
         r#"{"type":"focusPanel","panelId":1}"#,
         r#"{"type":"focusMainIndex","index":99}"#,
@@ -369,4 +369,655 @@ fn atomic_editor_and_relocation_commands_work_end_to_end() {
         },
     );
     assert_eq!(state.loci.len(), loci_before + 1);
+}
+
+#[cfg(feature = "test-harness")]
+#[test]
+fn tick_command_drives_logical_auto_read_and_draft_autosave() {
+    let mut rt = BridgeRuntime::fresh(1);
+    let inbox_id = rt.state.loci[0].main.panels[0].0;
+    // Focus an unread thread in preview without clicking it open
+    crate::dispatch_on_runtime(
+        &mut rt,
+        r#"{"type":"tick","nowMs":1000,"windowActive":true}"#,
+        None,
+    )
+    .unwrap();
+    // Mark first demo thread unread explicitly so dwell has an active unread target.
+    let first_tid = rt.state.store.threads[0].id.clone();
+    rt.state.store.threads[0].unread = true;
+    crate::dispatch_on_runtime(
+        &mut rt,
+        &format!(r#"{{"type":"focusPanel","panelId":{inbox_id}}}"#),
+        None,
+    )
+    .unwrap();
+
+    // At +600ms (< 650ms) still unread
+    crate::dispatch_on_runtime(
+        &mut rt,
+        r#"{"type":"tick","nowMs":1600,"windowActive":true}"#,
+        None,
+    )
+    .unwrap();
+    assert!(rt.state.is_thread_unread(&first_tid));
+
+    // At +700ms with window_active=false pauses dwell -> still unread
+    crate::dispatch_on_runtime(
+        &mut rt,
+        r#"{"type":"tick","nowMs":1700,"windowActive":false}"#,
+        None,
+    )
+    .unwrap();
+    assert!(rt.state.is_thread_unread(&first_tid));
+
+    // Regaining focus at 1700 re-arms a fresh 650ms dwell (still unread at 1700 & 2300)
+    crate::dispatch_on_runtime(
+        &mut rt,
+        r#"{"type":"tick","nowMs":1700,"windowActive":true}"#,
+        None,
+    )
+    .unwrap();
+    assert!(rt.state.is_thread_unread(&first_tid));
+
+    crate::dispatch_on_runtime(
+        &mut rt,
+        r#"{"type":"tick","nowMs":2300,"windowActive":true}"#,
+        None,
+    )
+    .unwrap();
+    assert!(rt.state.is_thread_unread(&first_tid));
+
+    // At 2350 (>= 1700 + 650) marks read!
+    crate::dispatch_on_runtime(
+        &mut rt,
+        r#"{"type":"tick","nowMs":2350,"windowActive":true}"#,
+        None,
+    )
+    .unwrap();
+    assert!(!rt.state.is_thread_unread(&first_tid));
+}
+
+#[cfg(not(feature = "test-harness"))]
+#[test]
+fn prod_tick_never_freezes_monotonic_clock() {
+    let mut rt = BridgeRuntime::fresh(1);
+    crate::dispatch_on_runtime(
+        &mut rt,
+        r#"{"type":"tick","nowMs":999999,"windowActive":true}"#,
+        None,
+    )
+    .unwrap();
+    // In production builds without `test-harness`, Tick's optional nowMs MUST NOT override the monotonic clock!
+    assert!(
+        rt.current_now_ms() < 60_000,
+        "production Tick must ignore virtual nowMs and read Rust monotonic Instant"
+    );
+}
+
+#[test]
+fn golden_snapshots_match_or_update() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use superapp_core::{
+        Align, AttachmentChip, DocBlock, DocMode, DraftLifecycle, InlineSpan, MailDraftRecord,
+        MailFolder, MailHydration, MailMessageRecord, MailThreadRecord, QuotedRichContent, RichDoc,
+    };
+
+    let mut goldens: BTreeMap<&str, AppSnapshot> = BTreeMap::new();
+
+    // 1. Initial demo workspace
+    let rt0 = BridgeRuntime::fresh(1);
+    goldens.insert("initial", build_snapshot(&rt0.state, 1, None));
+
+    // 2. Filtered mail inbox with marks + hidden marks
+    let mut rt1 = BridgeRuntime::fresh(1);
+    let inbox_id = rt1.state.loci[0].main.panels[0].0;
+    apply_command(
+        &mut rt1.state,
+        CoreCommand::ToggleListMark {
+            panel_id: inbox_id,
+            row_key: "thr-101".into(),
+        },
+    );
+    apply_command(
+        &mut rt1.state,
+        CoreCommand::SetListFilter {
+            panel_id: inbox_id,
+            text: "@unread".into(),
+        },
+    );
+    goldens.insert("mail_filtered", build_snapshot(&rt1.state, 2, None));
+
+    // 3. Live-mode mail thread covering ALL 11 DocBlockDto & ALL 3 InlineSpanDto variants
+    let mut rt2 = BridgeRuntime::fresh(1);
+    let mut hydration = MailHydration::default();
+    hydration.accounts.push(superapp_core::mail_model::MailAccount {
+        id: "acc-1".into(),
+        provider: superapp_core::mail_model::MailProviderKind::Fastmail,
+        email: "me@example.com".into(),
+        display_name: "Fastmail".into(),
+        last_synced_label: "Just now".into(),
+        syncing: false,
+        last_error: None,
+        aliases: vec![
+            superapp_core::mail_model::MailAlias {
+                id: "alias-1".into(),
+                account_id: "acc-1".into(),
+                remote_id: "r1".into(),
+                email: "me@example.com".into(),
+                display_name: "Me Primary".into(),
+                is_default: true,
+            },
+            superapp_core::mail_model::MailAlias {
+                id: "alias-2".into(),
+                account_id: "acc-1".into(),
+                remote_id: "r2".into(),
+                email: "work@example.com".into(),
+                display_name: "Me Work".into(),
+                is_default: false,
+            },
+        ],
+        sync_phase: superapp_core::mail_model::MailSyncPhase::Idle,
+        synced_messages: 1,
+        synced_threads: 1,
+        remote_total: Some(1),
+        backfill_done: true,
+        pending_ops: 0,
+    });
+    hydration.threads.push(MailThreadRecord {
+        id: "t-golden-1".into(),
+        account_id: "acc-1".into(),
+        account_label: "Fastmail".into(),
+        remote_thread_id: "rt-golden-1".into(),
+        folder: MailFolder::Inbox,
+        subject: "Golden Rich Media Thread".into(),
+        from_name: "Alice".into(),
+        from_email: "alice@example.com".into(),
+        snippet: "Hero + table + failed".into(),
+        last_message_at: 1_700_000_000_000,
+        time_label: "10:00".into(),
+        unread: true,
+        starred: true,
+        has_attachments: true,
+        has_draft: false,
+        message_count: 1,
+        messages_loaded: true,
+        messages: vec![MailMessageRecord {
+            id: "m-golden-1".into(),
+            thread_id: "t-golden-1".into(),
+            account_id: "acc-1".into(),
+            remote_message_id: "rm-golden-1".into(),
+            rfc_message_id: Some("<golden-1@example.com>".into()),
+            in_reply_to: None,
+            references: None,
+            from_name: "Alice".into(),
+            from_email: "alice@example.com".into(),
+            reply_to: None,
+            to: vec!["me@example.com".into()],
+            cc: vec![],
+            date_ms: 1_700_000_000_000,
+            date_label: "10:00".into(),
+            unread: true,
+            starred: true,
+            is_draft: false,
+            body_plain: "Plain fallback".into(),
+            has_html: true,
+            reader_doc: Some(RichDoc {
+                mode: DocMode::Reader,
+                fallback_note: Some("Reader view".into()),
+                blocks: vec![
+                    DocBlock::Heading {
+                        level: 1,
+                        align: Align::Left,
+                        spans: vec![InlineSpan::Text {
+                            text: "Quarterly Update".into(),
+                            bold: true,
+                            italic: false,
+                            underline: false,
+                            strike: false,
+                            code: false,
+                            color: None,
+                            link: None,
+                        }],
+                    },
+                    DocBlock::Image {
+                        hash: "h-ready".into(),
+                        source_url: Some("http://cdn.fixture-mail.example.com/hero.png".into()),
+                        local_path: Some("/tmp/golden-hero.png".into()),
+                        alt: "Hero banner".into(),
+                        width: Some(640),
+                        height: Some(320),
+                        link: Some("https://example.com".into()),
+                        align: Align::Center,
+                        is_avatar: false,
+                        failed: false,
+                    },
+                    DocBlock::Image {
+                        hash: "h-loading".into(),
+                        source_url: Some("http://cdn.fixture-mail.example.com/loading.png".into()),
+                        local_path: None,
+                        alt: "Loading chart".into(),
+                        width: None,
+                        height: None,
+                        link: None,
+                        align: Align::Left,
+                        is_avatar: false,
+                        failed: false,
+                    },
+                    DocBlock::Image {
+                        hash: "h-failed".into(),
+                        source_url: Some("http://cdn.fixture-mail.example.com/missing.png".into()),
+                        local_path: None,
+                        alt: "Broken image".into(),
+                        width: None,
+                        height: None,
+                        link: None,
+                        align: Align::Left,
+                        is_avatar: false,
+                        failed: true,
+                    },
+                    DocBlock::Table {
+                        headers: vec![vec![InlineSpan::Text {
+                            text: "Item".into(),
+                            bold: true,
+                            italic: false,
+                            underline: false,
+                            strike: false,
+                            code: false,
+                            color: None,
+                            link: None,
+                        }]],
+                        rows: vec![vec![vec![InlineSpan::InlineImage {
+                            hash: "h-cell".into(),
+                            source_url: Some("http://cdn.fixture-mail.example.com/cell.png".into()),
+                            local_path: Some("/tmp/golden-cell.png".into()),
+                            alt: "Cell icon".into(),
+                            width: 32,
+                            height: 32,
+                            link: None,
+                            failed: false,
+                        }]]],
+                    },
+                    DocBlock::Paragraph {
+                        align: Align::Left,
+                        spans: vec![
+                            InlineSpan::Text {
+                                text: "First line".into(),
+                                bold: false,
+                                italic: true,
+                                underline: false,
+                                strike: false,
+                                code: false,
+                                color: Some(0x1A56DB),
+                                link: Some("https://example.com/docs".into()),
+                            },
+                            InlineSpan::LineBreak,
+                            InlineSpan::Text {
+                                text: "Second line".into(),
+                                bold: false,
+                                italic: false,
+                                underline: false,
+                                strike: false,
+                                code: true,
+                                color: None,
+                                link: None,
+                            },
+                        ],
+                    },
+                    DocBlock::List {
+                        ordered: false,
+                        items: vec![vec![DocBlock::Paragraph {
+                            align: Align::Left,
+                            spans: vec![InlineSpan::Text {
+                                text: "Bullet item".into(),
+                                bold: false,
+                                italic: false,
+                                underline: false,
+                                strike: false,
+                                code: false,
+                                color: None,
+                                link: None,
+                            }],
+                        }]],
+                    },
+                    DocBlock::CodeBlock {
+                        text: "fn main() { println!(\"hello\"); }".into(),
+                    },
+                    DocBlock::Rule,
+                    DocBlock::Card {
+                        bg: Some(0xF7F7F7),
+                        fg: Some(0x111111),
+                        border: Some(0xE0E0E0),
+                        padding_px: 12,
+                        radius_px: 8,
+                        max_width_px: None,
+                        align: Align::Left,
+                        blocks: vec![DocBlock::ButtonLink {
+                            label: "Review Build".into(),
+                            href: "https://example.com/build".into(),
+                            bg: Some(0x111111),
+                            fg: Some(0xFFFFFF),
+                            align: Align::Center,
+                            full_width: false,
+                        }],
+                    },
+                    DocBlock::Columns {
+                        cols: vec![
+                            vec![DocBlock::Rule],
+                            vec![DocBlock::CodeBlock {
+                                text: "col2".into(),
+                            }],
+                        ],
+                    },
+                    DocBlock::Quote {
+                        toggle_id: "q1".into(),
+                        collapsed_label: Some("Show quoted".into()),
+                        expanded: false,
+                        blocks: vec![],
+                    },
+                ],
+            }),
+            original_doc: None,
+            attachments: vec![AttachmentChip {
+                id: "att-1".into(),
+                filename: "report.pdf".into(),
+                mime_type: "application/pdf".into(),
+                size_bytes: 2048,
+                downloaded: false,
+                local_path: None,
+                removable: false,
+            }],
+            inline_parts: vec![],
+            list_unsubscribe: Some("<https://example.com/unsub>".into()),
+            list_unsubscribe_post: Some("List-Unsubscribe=One-Click".into()),
+        }],
+    });
+    hydration.drafts.push(MailDraftRecord {
+        id: "d-golden-1".into(),
+        account_id: "acc-1".into(),
+        alias_id: "alias-1".into(),
+        from_address: "me@example.com".into(),
+        from_name: "Me".into(),
+        remote_draft_id: None,
+        remote_thread_id: Some("rt-golden-1".into()),
+        thread_id: Some("t-golden-1".into()),
+        in_reply_to: None,
+        references: None,
+        to: "alice@example.com".into(),
+        cc: String::new(),
+        subject: "Re: Golden".into(),
+        body_plain: "Draft reply body".into(),
+        quoted: QuotedRichContent::default(),
+        include_quoted: false,
+        attachments: vec![],
+        forwarding_attachments_pending: false,
+        lifecycle: DraftLifecycle::Editing,
+        send_after_ms: None,
+        last_error: None,
+    });
+    rt2.state.apply_mail_hydration(hydration);
+    let live_inbox_id = rt2.state.loci[0].main.panels[0].0;
+    apply_command(
+        &mut rt2.state,
+        CoreCommand::TapListRow {
+            panel_id: live_inbox_id,
+            row_key: "t-golden-1".into(),
+            open_focused: true,
+        },
+    );
+    goldens.insert("mail_thread_rich_images", build_snapshot(&rt2.state, 3, None));
+
+    // 4. Draft Form (Select + TextLine + AttachmentList) + Editor + RichDocument (expanded quote preview)
+    rt2.state.open_prepared_draft(MailDraftRecord {
+        id: "d-golden-2".into(),
+        account_id: "acc-1".into(),
+        alias_id: "alias-1".into(),
+        from_address: "me@example.com".into(),
+        from_name: "Me".into(),
+        remote_draft_id: None,
+        remote_thread_id: None,
+        thread_id: None,
+        in_reply_to: None,
+        references: None,
+        to: "bob@example.com".into(),
+        cc: "carol@example.com".into(),
+        subject: "Compose Test".into(),
+        body_plain: "Hello Bob".into(),
+        quoted: QuotedRichContent {
+            kind: superapp_core::mail_model::QuotedKind::Reply,
+            header: "On Mon, Alice wrote:".into(),
+            plain: "> Previous message".into(),
+            html: Some("<p>Previous message</p>".into()),
+            source_message_id: None,
+            inline_parts: vec![],
+            preview_doc: Some(RichDoc {
+                mode: DocMode::Reader,
+                fallback_note: None,
+                blocks: vec![DocBlock::Paragraph {
+                    align: Align::Left,
+                    spans: vec![InlineSpan::Text {
+                        text: "Quoted rich preview".into(),
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        strike: false,
+                        code: false,
+                        color: None,
+                        link: None,
+                    }],
+                }],
+            }),
+        },
+        include_quoted: true,
+        attachments: vec![],
+        forwarding_attachments_pending: false,
+        lifecycle: DraftLifecycle::Editing,
+        send_after_ms: None,
+        last_error: None,
+    });
+    if let Some(draft_pid) = rt2.state.focused_panel_id() {
+        apply_command(
+            &mut rt2.state,
+            CoreCommand::RunPanelAction {
+                panel_id: draft_pid.0,
+                action_id: "draft.toggle_quote".into(),
+            },
+        );
+    }
+    goldens.insert("mail_draft_form", build_snapshot(&rt2.state, 4, None));
+
+    // 5. Launcher overlay + Overview
+    let mut rt3 = BridgeRuntime::fresh(1);
+    apply_command(
+        &mut rt3.state,
+        CoreCommand::SetOverlay {
+            mode: OverlayTarget::Launcher,
+        },
+    );
+    goldens.insert("overlay_launcher", build_snapshot(&rt3.state, 5, None));
+
+    let mut rt4 = BridgeRuntime::fresh(1);
+    apply_command(&mut rt4.state, CoreCommand::SetOverviewOpen { open: true });
+    goldens.insert("overview_open", build_snapshot(&rt4.state, 6, None));
+
+    // Compile-time exhaustive variant coverage check across all 25 polymorphic DTO variants
+    // (8 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto).
+    let mut seen_bricks = std::collections::BTreeSet::<&'static str>::new();
+    let mut seen_forms = std::collections::BTreeSet::<&'static str>::new();
+    let mut seen_spans = std::collections::BTreeSet::<&'static str>::new();
+    let mut seen_blocks = std::collections::BTreeSet::<&'static str>::new();
+
+    fn record_span(span: &InlineSpanDto, out: &mut std::collections::BTreeSet<&'static str>) {
+        match span {
+            InlineSpanDto::Text { .. } => {
+                out.insert("Text");
+            }
+            InlineSpanDto::InlineImage { .. } => {
+                out.insert("InlineImage");
+            }
+            InlineSpanDto::LineBreak => {
+                out.insert("LineBreak");
+            }
+        }
+    }
+
+    fn record_block(
+        block: &DocBlockDto,
+        blocks_out: &mut std::collections::BTreeSet<&'static str>,
+        spans_out: &mut std::collections::BTreeSet<&'static str>,
+    ) {
+        match block {
+            DocBlockDto::Paragraph { spans, .. } => {
+                blocks_out.insert("Paragraph");
+                for s in spans {
+                    record_span(s, spans_out);
+                }
+            }
+            DocBlockDto::Heading { spans, .. } => {
+                blocks_out.insert("Heading");
+                for s in spans {
+                    record_span(s, spans_out);
+                }
+            }
+            DocBlockDto::Quote { blocks, .. } => {
+                blocks_out.insert("Quote");
+                for b in blocks {
+                    record_block(b, blocks_out, spans_out);
+                }
+            }
+            DocBlockDto::List { items, .. } => {
+                blocks_out.insert("List");
+                for item in items {
+                    for b in item {
+                        record_block(b, blocks_out, spans_out);
+                    }
+                }
+            }
+            DocBlockDto::CodeBlock { .. } => {
+                blocks_out.insert("CodeBlock");
+            }
+            DocBlockDto::Rule => {
+                blocks_out.insert("Rule");
+            }
+            DocBlockDto::Image { .. } => {
+                blocks_out.insert("Image");
+            }
+            DocBlockDto::Table { headers, rows } => {
+                blocks_out.insert("Table");
+                for cell in headers {
+                    for s in cell {
+                        record_span(s, spans_out);
+                    }
+                }
+                for row in rows {
+                    for cell in row {
+                        for s in cell {
+                            record_span(s, spans_out);
+                        }
+                    }
+                }
+            }
+            DocBlockDto::Card { blocks, .. } => {
+                blocks_out.insert("Card");
+                for b in blocks {
+                    record_block(b, blocks_out, spans_out);
+                }
+            }
+            DocBlockDto::Columns { cols } => {
+                blocks_out.insert("Columns");
+                for col in cols {
+                    for b in col {
+                        record_block(b, blocks_out, spans_out);
+                    }
+                }
+            }
+            DocBlockDto::ButtonLink { .. } => {
+                blocks_out.insert("ButtonLink");
+            }
+        }
+    }
+
+    for snap in goldens.values() {
+        for panel in snap.panels.values() {
+            for brick in &panel.bricks {
+                match brick {
+                    BrickDto::Header { .. } => {
+                        seen_bricks.insert("Header");
+                    }
+                    BrickDto::ListView { .. } => {
+                        seen_bricks.insert("ListView");
+                    }
+                    BrickDto::Meta { .. } => {
+                        seen_bricks.insert("Meta");
+                    }
+                    BrickDto::Text { .. } => {
+                        seen_bricks.insert("Text");
+                    }
+                    BrickDto::Feed { entries } => {
+                        seen_bricks.insert("Feed");
+                        for e in entries {
+                            if let Some(doc) = &e.rich_body {
+                                for b in &doc.blocks {
+                                    record_block(b, &mut seen_blocks, &mut seen_spans);
+                                }
+                            }
+                        }
+                    }
+                    BrickDto::Editor { .. } => {
+                        seen_bricks.insert("Editor");
+                    }
+                    BrickDto::RichDocument { doc } => {
+                        seen_bricks.insert("RichDocument");
+                        for b in &doc.blocks {
+                            record_block(b, &mut seen_blocks, &mut seen_spans);
+                        }
+                    }
+                    BrickDto::Form { fields } => {
+                        seen_bricks.insert("Form");
+                        for f in fields {
+                            match f {
+                                FormFieldDto::Select { .. } => {
+                                    seen_forms.insert("Select");
+                                }
+                                FormFieldDto::TextLine { .. } => {
+                                    seen_forms.insert("TextLine");
+                                }
+                                FormFieldDto::AttachmentList { .. } => {
+                                    seen_forms.insert("AttachmentList");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(seen_bricks.len(), 8, "missing BrickDto variants: {seen_bricks:?}");
+    assert_eq!(seen_forms.len(), 3, "missing FormFieldDto variants: {seen_forms:?}");
+    assert_eq!(seen_spans.len(), 3, "missing InlineSpanDto variants: {seen_spans:?}");
+    assert_eq!(seen_blocks.len(), 11, "missing DocBlockDto variants: {seen_blocks:?}");
+
+    let rendered = serde_json::to_string_pretty(&goldens).expect("serialize golden snapshots");
+    let golden_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../android/app/src/test/resources/golden_snapshots.json");
+
+    if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+        if let Some(parent) = golden_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&golden_path, format!("{rendered}\n")).unwrap();
+    } else {
+        let existing = std::fs::read_to_string(&golden_path).unwrap_or_else(|e| {
+            panic!(
+                "Missing golden fixture {} ({e}). Re-run with UPDATE_GOLDEN=1 cargo test -p superapp-android-jni",
+                golden_path.display()
+            )
+        });
+        assert_eq!(
+            existing.trim_end(),
+            rendered.trim_end(),
+            "Android AppSnapshot golden JSON drifted! Update Kotlin DTOs and re-run with UPDATE_GOLDEN=1 if intentional."
+        );
+    }
 }

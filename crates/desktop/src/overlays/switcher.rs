@@ -132,6 +132,7 @@ where
     Some(
         div()
             .id("locus-switcher-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(theme.switcher_border_subtle)
@@ -139,6 +140,7 @@ where
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
                 cancel_cb(OverlayAction::CancelLocusSwitcher, window, cx);
             })

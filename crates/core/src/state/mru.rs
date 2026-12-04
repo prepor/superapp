@@ -64,6 +64,7 @@ impl ShellState {
         if index < self.loci.len() && index != self.active_locus {
             self.active_locus = index;
             self.touch_active_locus_mru();
+            self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedLocus);
         } else {
             self.touch_active_locus_mru();

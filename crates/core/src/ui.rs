@@ -2,12 +2,14 @@
 //!
 //! Applications compose a small, semantic set of reusable bricks (extensible
 //! whenever a genuine general-purpose need arises). Current core bricks:
-//! 1. `Header`   — Windows Phone light display heading + optional inline stats
-//! 2. `ListView` — The universal collection brick (lists, tables, checklists, search, marks, preview)
-//! 3. `Meta`     — Structured key/value attributes with optional navigable child links
-//! 4. `Text`     — Unified selectable text brick (prose, subheadings, quotes, code/SQL, callouts)
-//! 5. `Feed`     — Chronological attributed entries (messages, transcripts, activity)
-//! 6. `Editor`   — Live editable surface backed by panel-local Cmd+Z / Cmd+Shift+Z undo
+//! 1. `Header`       — Windows Phone light display heading + optional inline stats
+//! 2. `ListView`     — The universal collection brick (lists, tables, checklists, search, marks, preview)
+//! 3. `Meta`         — Structured key/value attributes with optional navigable child links
+//! 4. `Text`         — Unified selectable text brick (prose, subheadings, quotes, code/SQL, callouts)
+//! 5. `Feed`         — Chronological attributed entries (messages, transcripts, activity)
+//! 6. `Editor`       — Live editable surface backed by panel-local Cmd+Z / Cmd+Shift+Z undo
+//! 7. `RichDocument` — Native structured document (Reader / Original rich HTML, Markdown, RSS)
+//! 8. `Form`         — Structured editable fields (select pickers, text lines, attachments)
 
 use crate::listview::ListViewModel;
 
@@ -80,6 +82,274 @@ pub struct TextRunBlock {
     pub content: String,
 }
 
+/// Native document presentation mode (always renders rich native styling).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DocMode {
+    Reader,
+    #[default]
+    Original,
+}
+
+/// Horizontal text/block alignment for rich documents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Inline run inside a `RichDoc` paragraph, heading, list item, or table cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum InlineSpan {
+    Text {
+        text: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        bold: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        italic: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        underline: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        strike: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        code: bool,
+        /// Optional `0xRRGGBB` ink color (`None` in Reader mode; WCAG >= 3.0:1 clamped in Original mode).
+        #[cfg_attr(feature = "serde", serde(default))]
+        color: Option<u32>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        link: Option<String>,
+    },
+    InlineImage {
+        hash: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        source_url: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        local_path: Option<String>,
+        alt: String,
+        width: u16,
+        height: u16,
+        #[cfg_attr(feature = "serde", serde(default))]
+        link: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        failed: bool,
+    },
+    LineBreak,
+}
+
+impl InlineSpan {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            code: false,
+            color: None,
+            link: None,
+        }
+    }
+}
+
+/// Semantic native block inside a `RichDoc` (rendered directly by GPUI Metal & Compose, zero WebView).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DocBlock {
+    Paragraph {
+        #[cfg_attr(feature = "serde", serde(default))]
+        align: Align,
+        spans: Vec<InlineSpan>,
+    },
+    Heading {
+        level: u8,
+        #[cfg_attr(feature = "serde", serde(default))]
+        align: Align,
+        spans: Vec<InlineSpan>,
+    },
+    Quote {
+        toggle_id: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        collapsed_label: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        expanded: bool,
+        blocks: Vec<DocBlock>,
+    },
+    List {
+        ordered: bool,
+        items: Vec<Vec<DocBlock>>,
+    },
+    CodeBlock {
+        text: String,
+    },
+    Rule,
+    Image {
+        hash: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        source_url: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        local_path: Option<String>,
+        alt: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        width: Option<u16>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        height: Option<u16>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        link: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        align: Align,
+        #[cfg_attr(feature = "serde", serde(default))]
+        is_avatar: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        failed: bool,
+    },
+    Table {
+        headers: Vec<Vec<InlineSpan>>,
+        rows: Vec<Vec<Vec<InlineSpan>>>,
+    },
+    /// Styled container box (Omamail `<omamail-box>` equivalent, zero WebView).
+    Card {
+        #[cfg_attr(feature = "serde", serde(default))]
+        bg: Option<u32>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        fg: Option<u32>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        border: Option<u32>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        padding_px: u8,
+        #[cfg_attr(feature = "serde", serde(default))]
+        radius_px: u8,
+        #[cfg_attr(feature = "serde", serde(default))]
+        max_width_px: Option<u16>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        align: Align,
+        blocks: Vec<DocBlock>,
+    },
+    /// Multi-column horizontal layout row (stacks cleanly on narrow `4u` panels).
+    Columns {
+        cols: Vec<Vec<DocBlock>>,
+    },
+    /// CTA link button with contrast-safe sender fill or clean monochrome outline pill.
+    ButtonLink {
+        label: String,
+        href: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        bg: Option<u32>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        fg: Option<u32>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        align: Align,
+        #[cfg_attr(feature = "serde", serde(default))]
+        full_width: bool,
+    },
+}
+
+/// Complete native rich document rendered by GPUI and Jetpack Compose.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RichDoc {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mode: DocMode,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fallback_note: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub blocks: Vec<DocBlock>,
+}
+
+impl RichDoc {
+    pub fn plain_text(text: &str) -> Self {
+        let blocks = text
+            .split("\n\n")
+            .filter_map(|para| {
+                let trimmed = para.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let mut spans = Vec::new();
+                for (i, line) in trimmed.lines().enumerate() {
+                    if i > 0 {
+                        spans.push(InlineSpan::LineBreak);
+                    }
+                    spans.push(InlineSpan::plain(line));
+                }
+                Some(DocBlock::Paragraph {
+                    align: Align::Left,
+                    spans,
+                })
+            })
+            .collect();
+        Self {
+            mode: DocMode::Original,
+            fallback_note: None,
+            blocks,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+/// Selectable option inside `FormField::Select`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SelectOption {
+    pub value: String,
+    pub label: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub detail: Option<String>,
+}
+
+/// Compact attachment chip used both in thread messages (`FeedEntry`) and draft forms (`FormField`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AttachmentChip {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub downloaded: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub local_path: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub removable: bool,
+}
+
+/// Structured editable field inside `Brick::Form`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FormField {
+    Select {
+        id: String,
+        label: String,
+        selected_value: String,
+        options: Vec<SelectOption>,
+    },
+    TextLine {
+        id: String,
+        label: String,
+        value: String,
+        placeholder: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        secret: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        read_only: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        suggestions: Vec<String>,
+    },
+    AttachmentList {
+        id: String,
+        label: String,
+        items: Vec<AttachmentChip>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        can_add: bool,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FeedEntry {
@@ -89,6 +359,53 @@ pub struct FeedEntry {
     pub timestamp: String,
     pub body: String,
     pub emphasized: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rich_body: Option<RichDoc>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub collapsed: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub preview_snippet: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub recipients_summary: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub attachments: Vec<AttachmentChip>,
+    /// True when this feed card represents an unsent draft (NOT a sent/received message).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_draft: bool,
+    /// Human-readable unsent draft status label (e.g. `"Unsent draft · saved"`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub draft_status: Option<String>,
+    /// Direct navigation target to open/continue editing this draft in `mail.draft`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub draft_target: Option<NavTarget>,
+}
+
+impl FeedEntry {
+    pub fn plain(
+        id: impl Into<String>,
+        author: impl Into<String>,
+        role: Option<String>,
+        timestamp: impl Into<String>,
+        body: impl Into<String>,
+        emphasized: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            author: author.into(),
+            role,
+            timestamp: timestamp.into(),
+            body: body.into(),
+            emphasized,
+            rich_body: None,
+            collapsed: false,
+            preview_snippet: String::new(),
+            recipients_summary: None,
+            attachments: Vec::new(),
+            is_draft: false,
+            draft_status: None,
+            draft_target: None,
+        }
+    }
 }
 
 /// Semantic, composable bricks of the Superapp v2 Universal UI Language.
@@ -118,6 +435,10 @@ pub enum Brick {
         can_undo: bool,
         can_redo: bool,
     },
+    /// 7. Native structured rich document (Reader / Original mail, Markdown, RSS).
+    RichDocument(RichDoc),
+    /// 8. Structured editable form fields (pickers, text lines, attachment chips).
+    Form(Vec<FormField>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

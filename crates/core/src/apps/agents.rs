@@ -1,6 +1,5 @@
 //! Agents application panels: Session directory and live conversation transcript.
 
-use crate::effects::EffectLog;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::panel::{PanelAction, PanelKey, PanelView, PanelWidth, SqlQuery};
 use crate::ui::{Brick, FeedEntry, InlineStat, MetaEntry, NavTarget, Tone, UiDocument};
@@ -58,26 +57,22 @@ pub(super) fn execute_action(
         && let Some(s) = store.agent_sessions.iter_mut().find(|s| s.id == *session_id)
     {
         let n = s.turns.len() + 1;
-        s.turns.push(FeedEntry {
-            id: format!("at-{}", n),
-            author: "Shell Auditor".into(),
-            role: Some("Live check".into()),
-            timestamp: "Just now".into(),
-            body: "All invariants verified: semantic bricks, true monochrome, live sidebar navigation, isolated effects.".into(),
-            emphasized: true,
-        });
+        s.turns.push(FeedEntry::plain(
+            format!("at-{}", n),
+            "Shell Auditor",
+            Some("Live check".into()),
+            "Just now",
+            "All invariants verified: semantic bricks, true monochrome, live sidebar navigation, isolated effects.",
+            true,
+        ));
     }
     ActionOutcome::none()
 }
 
-pub(super) fn render_view(
-    panel: &PanelInstance,
-    store: &DemoStore,
-    effects: &EffectLog,
-) -> PanelView {
+pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
     match &panel.state {
         PanelState::AgentSessions { list } => {
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = sessions_list_source(store);
             let vm = list.project(&rows, &tags);
             PanelView {
                 id: panel.id,
@@ -144,7 +139,7 @@ pub(super) fn render_view(
                 actions: vec![
                     PanelAction::new("agent.ask_followup", "Run Audit")
                         .shortcut("r")
-                        .preview_shortcut("⇧R")
+                        .preview_shortcut("r")
                         .tone(Tone::Strong),
                 ],
                 sql_queries: vec![SqlQuery {

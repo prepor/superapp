@@ -1,6 +1,5 @@
 //! People application panels: Contacts directory and Contact card.
 
-use crate::effects::EffectLog;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::panel::{PanelAction, PanelKey, PanelView, PanelWidth, SqlQuery};
 use crate::ui::{Brick, InlineStat, MetaEntry, NavTarget, TextKind, TextRunBlock, Tone, UiDocument};
@@ -62,11 +61,10 @@ pub(super) fn execute_action(
     panel: &mut PanelInstance,
     action_id: &str,
     store: &mut DemoStore,
-    effects: &EffectLog,
 ) -> ActionOutcome {
     match &panel.state {
         PanelState::ContactsList { .. } => {
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = contacts_list_source(store);
             let targets = panel
                 .list_state()
                 .map(|ls| ls.action_target_keys(&rows, &tags))
@@ -135,14 +133,10 @@ pub(super) fn execute_action(
     }
 }
 
-pub(super) fn render_view(
-    panel: &PanelInstance,
-    store: &DemoStore,
-    effects: &EffectLog,
-) -> PanelView {
+pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
     match &panel.state {
         PanelState::ContactsList { list } => {
-            let (rows, tags) = panel.list_source(store, effects).unwrap_or_default();
+            let (rows, tags) = contacts_list_source(store);
             let vm = list.project(&rows, &tags);
             let marks = vm.marked_count;
             let has_visible = !vm.rows.is_empty();
@@ -209,7 +203,7 @@ pub(super) fn render_view(
                 actions.push(
                     PanelAction::new("contact.open_thread", "Thread")
                         .shortcut("t")
-                        .preview_shortcut("⇧T"),
+                        .preview_shortcut("t"),
                 );
             }
             PanelView {

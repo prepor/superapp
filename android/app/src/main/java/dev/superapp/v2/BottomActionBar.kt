@@ -70,17 +70,26 @@ fun BottomActionBar(
     val previewId = snapshot.previewPanelId
     val modalOpen = snapshot.overlay != "None"
 
-    // Omit desktop-only actions on touch mobile:
+    // Omit desktop-only and undo/redo actions on touch mobile:
     // - `list.open` ("Open" / "Query" / "Inspect") is redundant with tapping any list row.
     // - `width.narrow` / `width.widen` are superseded by the Galaxy Fold 8 4u / 2×4u grid.
+    // - `*.undo` / `*.redo` pills clutter touch editing surfaces.
     val focusedActions = remember(footer.focusedActions) {
         footer.focusedActions.filter {
-            it.id != "list.open" && it.id != "width.narrow" && it.id != "width.widen"
+            it.id != "list.open" &&
+                it.id != "width.narrow" &&
+                it.id != "width.widen" &&
+                !it.id.endsWith(".undo") &&
+                !it.id.endsWith(".redo")
         }
     }
     val previewActions = remember(footer.previewActions) {
         footer.previewActions.filter {
-            it.id != "list.open" && it.id != "width.narrow" && it.id != "width.widen"
+            it.id != "list.open" &&
+                it.id != "width.narrow" &&
+                it.id != "width.widen" &&
+                !it.id.endsWith(".undo") &&
+                !it.id.endsWith(".redo")
         }
     }
     val showPreviewActions = fold.isInner && footer.hasPreview && previewActions.isNotEmpty() && locus?.sidebarOpen != true
