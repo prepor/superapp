@@ -97,6 +97,7 @@ internal fun ListViewBrick(
     isPanelFocused: Boolean,
     isCoverMode: Boolean,
     inSidebar: Boolean,
+    isFullscreen: Boolean = false,
     interactive: Boolean,
     panelScrollState: ScrollState?,
     lazyListState: LazyListState? = null,
@@ -170,9 +171,10 @@ internal fun ListViewBrick(
     val haptics = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val scrollStore = LocalPanelScrollStore.current
     val focusRequester = remember(panelId) { FocusRequester() }
     var textFieldValue by remember(panelId) {
-        mutableStateOf(TextFieldValue(model.filterText, TextRange(model.filterText.length)))
+        mutableStateOf(scrollStore.textFieldValueFor(panelId, "filter", model.filterText))
     }
     var hasLocalFocus by remember(panelId) { mutableStateOf(false) }
 
@@ -180,11 +182,12 @@ internal fun ListViewBrick(
     // outside composition to preserve Compose snapshot purity and IME state.
     LaunchedEffect(panelId, model.filterText) {
         if (textFieldValue.text != model.filterText) {
-            textFieldValue = TextFieldValue(model.filterText, TextRange(model.filterText.length))
+            val next = TextFieldValue(model.filterText, TextRange(model.filterText.length))
+            textFieldValue = next
+            scrollStore.updateTextFieldValue(panelId, "filter", next)
         }
     }
 
-    val scrollStore = LocalPanelScrollStore.current
     val effectiveListState = lazyListState ?: rememberLazyListState()
     val cursorIndex = remember(model.rows) { model.rows.indexOfFirst { it.isCursor } }
 
@@ -279,6 +282,7 @@ internal fun ListViewBrick(
                     value = textFieldValue,
                     onValueChange = { next ->
                         textFieldValue = next
+                        scrollStore.updateTextFieldValue(panelId, "filter", next)
                         if (next.text != model.filterText) {
                             store.setListFilter(panelId, next.text)
                         }
@@ -306,7 +310,17 @@ internal fun ListViewBrick(
                             hasLocalFocus = fs.isFocused
                             if (fs.isFocused && !model.filterFocused) {
                                 store.focusListFilter(panelId, true)
-                            } else if (!fs.isFocused && prev && model.filterFocused) {
+                            } else if (
+                                !fs.isFocused &&
+                                prev &&
+                                model.filterFocused &&
+                                !scrollStore.isPanelRemounting(
+                                    store.snapshot.value,
+                                    panelId,
+                                    inSidebar,
+                                    isFullscreen,
+                                )
+                            ) {
                                 store.focusListFilter(panelId, false)
                             }
                         },

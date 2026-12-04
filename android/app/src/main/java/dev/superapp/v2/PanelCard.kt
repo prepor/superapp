@@ -115,6 +115,7 @@ fun PanelCard(
                             isPanelFocused = isFocused,
                             isCoverMode = isCoverMode,
                             inSidebar = inSidebar,
+                            isFullscreen = isFullscreen,
                             interactive = interactive,
                             panelScrollState = scrollState,
                             lazyListState = listState,
@@ -140,6 +141,9 @@ fun PanelCard(
                         is BrickDto.Editor -> EditorBrick(
                             panelId = panel.id,
                             editor = brick,
+                            isPanelFocused = isFocused,
+                            inSidebar = inSidebar,
+                            isFullscreen = isFullscreen,
                             isEditable = panel.isEditable,
                             interactive = interactive,
                             store = store,
@@ -154,6 +158,9 @@ fun PanelCard(
                         is BrickDto.Form -> FormBrick(
                             panelId = panel.id,
                             fields = brick.fields,
+                            isPanelFocused = isFocused,
+                            inSidebar = inSidebar,
+                            isFullscreen = isFullscreen,
                             interactive = interactive,
                             store = store,
                         )
@@ -167,6 +174,9 @@ fun PanelCard(
                         is BrickDto.Composer -> ComposerBrick(
                             panelId = panel.id,
                             comp = brick.composer,
+                            isPanelFocused = isFocused,
+                            inSidebar = inSidebar,
+                            isFullscreen = isFullscreen,
                             interactive = interactive,
                             autoFocus = interactive && isFocused && panel.kind == "agent.session" && panel.arg == "new",
                             store = store,
@@ -187,6 +197,9 @@ fun PanelCard(
                     ComposerBrick(
                         panelId = panel.id,
                         comp = pinnedComposer.composer,
+                        isPanelFocused = isFocused,
+                        inSidebar = inSidebar,
+                        isFullscreen = isFullscreen,
                         interactive = interactive,
                         autoFocus = interactive && isFocused && panel.kind == "agent.session" && panel.arg == "new",
                         store = store,

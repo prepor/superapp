@@ -254,6 +254,13 @@ private fun SuperappFoldShell(
             liveLocusIds = snapshot.loci.map { it.id }.toSet(),
         )
     }
+    LaunchedEffect(snapshot.focusedPanelId, snapshot.overlay, snapshot.overviewOpen) {
+        scrollStore.syncFocusedPanel(
+            focusedPanelId = snapshot.focusedPanelId,
+            overlay = snapshot.overlay,
+            overviewOpen = snapshot.overviewOpen,
+        )
+    }
 
     // Auto-dismiss local MRU Quick-Switcher whenever an overlay/Overview opens or Locus changes.
     LaunchedEffect(snapshot.overlay, snapshot.overviewOpen) {

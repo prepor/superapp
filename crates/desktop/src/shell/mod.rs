@@ -889,6 +889,29 @@ impl SuperappShell {
     pub fn history_selected(&self) -> usize {
         self.history_selected
     }
+
+    #[cfg(feature = "test-harness")]
+    pub fn editing_panel(&self) -> Option<PanelId> {
+        self.editing_panel
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn active_form_field(&self) -> Option<(PanelId, &str)> {
+        self.active_form_field
+            .as_ref()
+            .map(|(pid, field)| (*pid, field.as_str()))
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn focus_form_field_for_test(&mut self, panel_id: PanelId, field_id: &str) {
+        self.editing_panel = None;
+        self.selection.borrow_mut().clear();
+        self.state.focus_panel(panel_id);
+        if let Some(val) = self.form_field_value(panel_id, field_id) {
+            self.active_form_field = Some((panel_id, field_id.to_string()));
+            self.form_cursor.borrow_mut().move_to_end(&val);
+        }
+    }
 }
 
 impl Focusable for SuperappShell {

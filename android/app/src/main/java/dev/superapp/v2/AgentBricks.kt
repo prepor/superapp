@@ -32,9 +32,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -491,20 +495,55 @@ private fun ToolCallCardCompose(
 internal fun ComposerBrick(
     panelId: Long,
     comp: ComposerViewDto,
+    isPanelFocused: Boolean,
+    inSidebar: Boolean,
+    isFullscreen: Boolean,
     interactive: Boolean,
     autoFocus: Boolean,
     store: CoreStore,
 ) {
-    var localText by remember(panelId) { mutableStateOf(comp.text) }
+    val scrollStore = LocalPanelScrollStore.current
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
+    var composerValue by remember(panelId) {
+        mutableStateOf(scrollStore.textFieldValueFor(panelId, "composer", comp.text))
+    }
+    var pickerValue by remember(panelId) {
+        mutableStateOf(scrollStore.textFieldValueFor(panelId, "picker", comp.pickerQuery))
+    }
+    var composerFocused by remember(panelId) { mutableStateOf(false) }
+    var pickerFocused by remember(panelId) { mutableStateOf(false) }
     val focusRequester = remember(panelId) { FocusRequester() }
+    val pickerFocusRequester = remember(panelId) { FocusRequester() }
+
     LaunchedEffect(comp.text) {
-        if (comp.text != localText) {
-            localText = comp.text
+        if (comp.text != composerValue.text) {
+            val clamped = composerValue.selection.end.coerceIn(0, comp.text.length)
+            val next = TextFieldValue(comp.text, TextRange(clamped))
+            composerValue = next
+            scrollStore.updateTextFieldValue(panelId, "composer", next)
         }
     }
-    LaunchedEffect(panelId, autoFocus) {
-        if (autoFocus) {
+    LaunchedEffect(comp.pickerQuery) {
+        if (comp.pickerQuery != pickerValue.text) {
+            val clamped = pickerValue.selection.end.coerceIn(0, comp.pickerQuery.length)
+            val next = TextFieldValue(comp.pickerQuery, TextRange(clamped))
+            pickerValue = next
+            scrollStore.updateTextFieldValue(panelId, "picker", next)
+        }
+    }
+    LaunchedEffect(panelId, interactive, isPanelFocused, autoFocus, comp.pickerOpen) {
+        if (!interactive || !isPanelFocused) return@LaunchedEffect
+        if (comp.pickerOpen && scrollStore.isInputFocused(panelId, "picker")) {
+            runCatching { pickerFocusRequester.requestFocus() }
+            keyboardController?.show()
+        } else if (
+            scrollStore.isInputFocused(panelId, "composer") ||
+            (autoFocus && !comp.pickerOpen)
+        ) {
             runCatching { focusRequester.requestFocus() }
+            if (scrollStore.isInputFocused(panelId, "composer")) {
+                keyboardController?.show()
+            }
         }
     }
 
@@ -546,8 +585,15 @@ internal fun ComposerBrick(
                             )
                         }
                         BasicTextField(
-                            value = comp.pickerQuery,
-                            onValueChange = { store.setComposerPickerQuery(panelId, it) },
+                            value = pickerValue,
+                            onValueChange = { next ->
+                                val textChanged = next.text != pickerValue.text
+                                pickerValue = next
+                                scrollStore.updateTextFieldValue(panelId, "picker", next)
+                                if (textChanged) {
+                                    store.setComposerPickerQuery(panelId, next.text)
+                                }
+                            },
                             singleLine = true,
                             textStyle = TextStyle(
                                 color = SuperappColors.Ink,
@@ -555,7 +601,26 @@ internal fun ComposerBrick(
                                 fontFamily = SuperappColors.Mono,
                             ),
                             cursorBrush = SolidColor(SuperappColors.Ink),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(pickerFocusRequester)
+                                .onFocusChanged { fs ->
+                                    val prev = pickerFocused
+                                    pickerFocused = fs.isFocused
+                                    if (fs.isFocused) {
+                                        scrollStore.setInputFocused(panelId, "picker")
+                                    } else if (
+                                        prev &&
+                                        !scrollStore.isPanelRemounting(
+                                            store.snapshot.value,
+                                            panelId,
+                                            inSidebar,
+                                            isFullscreen,
+                                        )
+                                    ) {
+                                        scrollStore.clearInputFocusIfMatches(panelId, "picker")
+                                    }
+                                },
                         )
                     }
                     AgentPillAction(
@@ -686,7 +751,7 @@ internal fun ComposerBrick(
                 .border(1.dp, SuperappColors.Border, RoundedCornerShape(10.dp))
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            if (localText.isEmpty()) {
+            if (composerValue.text.isEmpty()) {
                 Text(
                     text = comp.placeholder,
                     fontSize = 13.sp,
@@ -695,9 +760,9 @@ internal fun ComposerBrick(
             }
             if (interactive) {
                 BasicTextField(
-                    value = localText,
+                    value = composerValue,
                     onValueChange = { next ->
-                        val inserted = extractInsertedSubstring(localText, next)
+                        val inserted = extractInsertedSubstring(composerValue.text, next.text)
                         val insertedTrimmed = inserted.trimStart()
                         if (isValidPanelContextHeader(insertedTrimmed)) {
                             // Valid `superapp-panel: <kind> "<arg>"` header -> convert to pill while
@@ -710,8 +775,12 @@ internal fun ComposerBrick(
                         } else {
                             // Ordinary text edit (including non-header prose starting with
                             // `superapp-panel:`): commit verbatim so zero text is ever lost.
-                            localText = next
-                            store.editPanelText(panelId, next)
+                            val textChanged = next.text != composerValue.text
+                            composerValue = next
+                            scrollStore.updateTextFieldValue(panelId, "composer", next)
+                            if (textChanged) {
+                                store.editPanelText(panelId, next.text)
+                            }
                         }
                     },
                     textStyle = TextStyle(
@@ -723,11 +792,28 @@ internal fun ComposerBrick(
                     cursorBrush = SolidColor(SuperappColors.Ink),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .focusRequester(focusRequester),
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { fs ->
+                            val prev = composerFocused
+                            composerFocused = fs.isFocused
+                            if (fs.isFocused) {
+                                scrollStore.setInputFocused(panelId, "composer")
+                            } else if (
+                                prev &&
+                                !scrollStore.isPanelRemounting(
+                                    store.snapshot.value,
+                                    panelId,
+                                    inSidebar,
+                                    isFullscreen,
+                                )
+                            ) {
+                                scrollStore.clearInputFocusIfMatches(panelId, "composer")
+                            }
+                        },
                 )
-            } else if (localText.isNotEmpty()) {
+            } else if (composerValue.text.isNotEmpty()) {
                 Text(
-                    text = localText,
+                    text = composerValue.text,
                     fontSize = 13.5.sp,
                     color = SuperappColors.Ink,
                 )
@@ -787,7 +873,7 @@ internal fun ComposerBrick(
                         onClick = { store.runPanelAction(panelId, "agent.stop") },
                     )
                 } else {
-                    val canSend = localText.isNotBlank()
+                    val canSend = composerValue.text.isNotBlank()
                     AgentPillAction(
                         label = "Send",
                         strong = canSend,

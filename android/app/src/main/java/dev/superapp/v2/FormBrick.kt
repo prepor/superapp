@@ -29,12 +29,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -44,9 +49,14 @@ import androidx.compose.ui.unit.sp
 internal fun FormBrick(
     panelId: Long,
     fields: List<FormFieldDto>,
+    isPanelFocused: Boolean,
+    inSidebar: Boolean,
+    isFullscreen: Boolean,
     interactive: Boolean,
     store: CoreStore,
 ) {
+    val scrollStore = LocalPanelScrollStore.current
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -110,20 +120,34 @@ internal fun FormBrick(
                     }
                 }
                 is FormFieldDto.TextLine -> {
-                    var localText by remember(panelId, field.id) { mutableStateOf(field.value) }
+                    val fieldKey = "form:${field.id}"
+                    val focusRequester = remember(panelId, field.id) { FocusRequester() }
+                    var fieldValue by remember(panelId, field.id) {
+                        mutableStateOf(scrollStore.textFieldValueFor(panelId, fieldKey, field.value))
+                    }
                     var focused by remember(panelId, field.id) { mutableStateOf(false) }
 
                     LaunchedEffect(field.value) {
-                        if (field.value != localText) {
-                            localText = field.value
+                        if (field.value != fieldValue.text) {
+                            val clamped = fieldValue.selection.end.coerceIn(0, field.value.length)
+                            val next = TextFieldValue(field.value, TextRange(clamped))
+                            fieldValue = next
+                            scrollStore.updateTextFieldValue(panelId, fieldKey, next)
                         }
                     }
 
-                    val matchingSuggestions = remember(localText, focused, field.suggestions) {
+                    LaunchedEffect(panelId, field.id, interactive, isPanelFocused, field.readOnly) {
+                        if (interactive && isPanelFocused && !field.readOnly && scrollStore.isInputFocused(panelId, fieldKey)) {
+                            runCatching { focusRequester.requestFocus() }
+                            keyboardController?.show()
+                        }
+                    }
+
+                    val matchingSuggestions = remember(fieldValue.text, focused, field.suggestions) {
                         if (!focused || field.suggestions.isEmpty()) {
                             emptyList()
                         } else {
-                            val tail = localText.substringAfterLast(',').trim().lowercase()
+                            val tail = fieldValue.text.substringAfterLast(',').trim().lowercase()
                             if (tail.isEmpty()) {
                                 emptyList()
                             } else {
@@ -165,10 +189,14 @@ internal fun FormBrick(
                         ) {
                             if (interactive && !field.readOnly) {
                                 BasicTextField(
-                                    value = localText,
+                                    value = fieldValue,
                                     onValueChange = { next ->
-                                        localText = next
-                                        store.setFormField(panelId, field.id, next)
+                                        val textChanged = next.text != fieldValue.text
+                                        fieldValue = next
+                                        scrollStore.updateTextFieldValue(panelId, fieldKey, next)
+                                        if (textChanged) {
+                                            store.setFormField(panelId, field.id, next.text)
+                                        }
                                     },
                                     singleLine = true,
                                     keyboardOptions = if (field.secret) {
@@ -192,9 +220,26 @@ internal fun FormBrick(
                                     cursorBrush = SolidColor(SuperappColors.Ink),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .onFocusChanged { st -> focused = st.isFocused },
+                                        .focusRequester(focusRequester)
+                                        .onFocusChanged { st ->
+                                            val prev = focused
+                                            focused = st.isFocused
+                                            if (st.isFocused) {
+                                                scrollStore.setInputFocused(panelId, fieldKey)
+                                            } else if (
+                                                prev &&
+                                                !scrollStore.isPanelRemounting(
+                                                    store.snapshot.value,
+                                                    panelId,
+                                                    inSidebar,
+                                                    isFullscreen,
+                                                )
+                                            ) {
+                                                scrollStore.clearInputFocusIfMatches(panelId, fieldKey)
+                                            }
+                                        },
                                     decorationBox = { inner ->
-                                        if (localText.isEmpty()) {
+                                        if (fieldValue.text.isEmpty()) {
                                             Text(
                                                 text = field.placeholder,
                                                 fontSize = 13.5.sp,
@@ -235,13 +280,15 @@ internal fun FormBrick(
                                             .background(SuperappColors.Surface)
                                             .border(1.dp, SuperappColors.Border, chipShape)
                                             .clickable {
-                                                val head = if (localText.contains(',')) {
-                                                    localText.substringBeforeLast(',').trimEnd() + ", "
+                                                val head = if (fieldValue.text.contains(',')) {
+                                                    fieldValue.text.substringBeforeLast(',').trimEnd() + ", "
                                                 } else {
                                                     ""
                                                 }
                                                 val updated = "$head$sug, "
-                                                localText = updated
+                                                val nextVal = TextFieldValue(updated, TextRange(updated.length))
+                                                fieldValue = nextVal
+                                                scrollStore.updateTextFieldValue(panelId, fieldKey, nextVal)
                                                 store.setFormField(panelId, field.id, updated)
                                             }
                                             .padding(horizontal = 8.dp, vertical = 4.dp),
