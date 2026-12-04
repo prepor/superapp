@@ -4,16 +4,24 @@
 # (no repeated password prompts after clicking "Always Allow" once!).
 #
 # Usage:
-#   ./scripts/sign-macos.sh target/release/superapp-desktop
+#   ./scripts/sign-macos.sh [--if-needed] target/release/superapp-desktop
 #
+# Pass `--if-needed` to skip re-signing (~16ms check) when the binary already carries a
+# non-ad-hoc signature with matching identifier and TeamIdentifier.
 # Override identity explicitly with SUPERAPP_CODESIGN_ID="<SHA1 or Common Name>".
 # Silently no-ops (exit 0) on non-macOS or if no valid Apple Development / Developer ID cert exists.
 
 set -euo pipefail
 
+IF_NEEDED=0
+if [ "${1:-}" = "--if-needed" ]; then
+  IF_NEEDED=1
+  shift
+fi
+
 BIN_PATH="${1:-}"
 if [ -z "$BIN_PATH" ] || [ ! -f "$BIN_PATH" ]; then
-  echo "Usage: $0 <path-to-macos-binary>" >&2
+  echo "Usage: $0 [--if-needed] <path-to-macos-binary>" >&2
   exit 2
 fi
 
@@ -23,6 +31,16 @@ fi
 
 IDENTIFIER="${SUPERAPP_BUNDLE_ID:-dev.superapp.v2}"
 IDENTITY="${SUPERAPP_CODESIGN_ID:-}"
+
+if [ "$IF_NEEDED" -eq 1 ] && [ -z "$IDENTITY" ]; then
+  CS_INFO="$(codesign -dv "$BIN_PATH" 2>&1 || true)"
+  if printf '%s\n' "$CS_INFO" | grep -Fxq "Identifier=$IDENTIFIER" \
+    && ! printf '%s\n' "$CS_INFO" | grep -Fxq "Signature=adhoc" \
+    && printf '%s\n' "$CS_INFO" | grep -Eq '^TeamIdentifier=[^ ]' \
+    && ! printf '%s\n' "$CS_INFO" | grep -Fxq "TeamIdentifier=not set"; then
+    exit 0
+  fi
+fi
 
 if [ -z "$IDENTITY" ]; then
   # Pick a deterministic stable code-signing certificate:

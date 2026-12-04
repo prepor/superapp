@@ -27,6 +27,6 @@ else
   BIN="./target/debug/superapp-desktop"
 fi
 
-./scripts/sign-macos.sh "$BIN"
+./scripts/sign-macos.sh --if-needed "$BIN"
 pkill -x superapp-desktop 2>/dev/null || true
 exec "$BIN" "$@"

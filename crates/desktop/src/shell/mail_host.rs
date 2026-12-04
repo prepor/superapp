@@ -46,15 +46,18 @@ impl SuperappShell {
             } => (engine, wake_rx, poll_interval),
             MailRuntimeMode::Production => {
                 let (wake_tx, wake_rx) = smol::channel::bounded::<()>(1);
+                let config = MailEngineConfig::macos_default();
 
                 #[cfg(target_os = "macos")]
-                let creds: Arc<dyn superapp_mail::CredentialStore> =
-                    Arc::new(superapp_mail::MacKeychainStore::default());
+                let creds: Arc<dyn superapp_mail::CredentialStore> = Arc::new(
+                    superapp_mail::MacKeychainStore::with_vault(
+                        self.shared_secret_vault(&config.data_dir),
+                    ),
+                );
                 #[cfg(not(target_os = "macos"))]
                 let creds: Arc<dyn superapp_mail::CredentialStore> =
                     Arc::new(superapp_mail::MemoryCredentialStore::default());
 
-                let config = MailEngineConfig::macos_default();
                 let engine = match MailEngine::start(config, creds, move || {
                     let _ = wake_tx.try_send(());
                 }) {

@@ -15,7 +15,10 @@ pub mod jmap;
 pub mod mime;
 pub mod unsubscribe;
 
-pub use credentials::{CallbackCredentialStore, CredentialStore, MemoryCredentialStore, StoredSecret};
+pub use credentials::{
+    CallbackCredentialStore, CredentialStore, MemoryCredentialStore, StoredSecret,
+    VaultCredentialStore,
+};
 #[cfg(target_os = "macos")]
 pub use credentials::MacKeychainStore;
 pub use db::{MailDb, StoredAccountRow};

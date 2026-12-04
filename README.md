@@ -7,8 +7,11 @@ Read the full specification in [docs/DESIGN.md](docs/DESIGN.md).
 ## Running & Verifying
 
 ```sh
-# Launch borderless macOS desktop prototype
+# Launch borderless macOS desktop app (auto-signed via .cargo/config.toml so Keychain never re-prompts)
 cargo run -p superapp-desktop
+
+# Or build & launch release desktop app directly
+./scripts/run-desktop.sh
 
 # Run full headless E2E verification suite (no window required)
 cargo run -p superapp-desktop -- --headless

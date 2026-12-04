@@ -24,8 +24,14 @@ impl SuperappShell {
                 let config = AgentEngineConfig::macos_default();
 
                 #[cfg(target_os = "macos")]
+                let vault = self.shared_secret_vault(&config.data_dir);
+
+                #[cfg(target_os = "macos")]
                 let creds: Arc<dyn AgentCredentialStore> = Arc::new(
-                    superapp_agents::MacAgentKeychainStore::new(config.data_dir.clone()),
+                    superapp_agents::MacAgentKeychainStore::with_vault(
+                        config.data_dir.clone(),
+                        Arc::clone(&vault),
+                    ),
                 );
                 #[cfg(not(target_os = "macos"))]
                 let creds: Arc<dyn AgentCredentialStore> =
@@ -33,7 +39,7 @@ impl SuperappShell {
 
                 #[cfg(target_os = "macos")]
                 let mail_creds: Option<Arc<dyn superapp_mail::CredentialStore>> =
-                    Some(Arc::new(superapp_mail::MacKeychainStore::default()));
+                    Some(Arc::new(superapp_mail::MacKeychainStore::with_vault(vault)));
                 #[cfg(not(target_os = "macos"))]
                 let mail_creds: Option<Arc<dyn superapp_mail::CredentialStore>> = None;
 
