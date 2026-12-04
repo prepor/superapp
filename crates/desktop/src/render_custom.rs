@@ -61,6 +61,7 @@ where
         0,
         ParentLayout::Column,
         RowSlot::Default,
+        false,
         active_form_field,
         interactive,
         allow_hover,
@@ -269,6 +270,7 @@ fn render_children<F>(
     depth: usize,
     parent_layout: ParentLayout,
     space_between_pair: bool,
+    inside_clickable: bool,
     active_form_field: Option<&(PanelId, String)>,
     interactive: bool,
     allow_hover: bool,
@@ -312,6 +314,7 @@ where
                 depth + 1,
                 parent_layout,
                 slot,
+                inside_clickable,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -333,6 +336,7 @@ fn render_node_inner<F>(
     depth: usize,
     parent_layout: ParentLayout,
     row_slot: RowSlot,
+    inside_clickable: bool,
     active_form_field: Option<&(PanelId, String)>,
     interactive: bool,
     allow_hover: bool,
@@ -365,6 +369,7 @@ where
                 depth,
                 ParentLayout::Column,
                 false,
+                inside_clickable,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -394,6 +399,7 @@ where
                 depth,
                 ParentLayout::Row,
                 style.justify == CustomJustify::SpaceBetween,
+                inside_clickable,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -423,6 +429,7 @@ where
                 depth,
                 ParentLayout::Wrap,
                 false,
+                inside_clickable,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -444,6 +451,7 @@ where
                 .into_any_element()
         }
         CustomNodeKind::Card { on_click } => {
+            let is_clickable = interactive && on_click.is_some();
             let kids = render_children(
                 panel_id,
                 generation,
@@ -452,6 +460,7 @@ where
                 depth,
                 ParentLayout::Column,
                 false,
+                inside_clickable || is_clickable,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -474,6 +483,8 @@ where
                     .border_1()
                     .border_color(if style.tone == Tone::Alert {
                         theme.alert
+                    } else if style.surface == CustomSurface::Cursor {
+                        theme.border_focused
                     } else {
                         theme.border_subtle
                     })
@@ -503,6 +514,18 @@ where
                 true,
                 style,
             );
+            card = match style.align {
+                CustomAlign::Start => card.items_start(),
+                CustomAlign::Center => card.items_center(),
+                CustomAlign::End => card.items_end(),
+                CustomAlign::Stretch => card,
+            };
+            card = match style.justify {
+                CustomJustify::Start => card.justify_start(),
+                CustomJustify::Center => card.justify_center(),
+                CustomJustify::End => card.justify_end(),
+                CustomJustify::SpaceBetween => card.justify_between(),
+            };
             if let Some(cb_id) = *on_click
                 && interactive
             {
@@ -510,7 +533,9 @@ where
                 let hover_bg = theme.hover_bg;
                 card = card
                     .cursor_pointer()
-                    .when(allow_hover, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .when(allow_hover && style.surface != CustomSurface::Cursor, |d| {
+                        d.hover(move |s| s.bg(hover_bg))
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
                         cb(
@@ -536,6 +561,7 @@ where
                 depth,
                 ParentLayout::Column,
                 false,
+                inside_clickable,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -607,7 +633,7 @@ where
             el.child(render_text_content(
                 format!("{node_path}-t"),
                 text.clone(),
-                *selectable && !style.truncate && !keep_single_line,
+                *selectable && !inside_clickable && !style.truncate && !keep_single_line,
                 interactive,
                 selection,
                 theme,
@@ -702,7 +728,7 @@ where
                         .child(render_text_content(
                             format!("{node_path}-mv"),
                             value.clone(),
-                            true,
+                            !inside_clickable,
                             interactive,
                             selection,
                             theme,
@@ -721,7 +747,7 @@ where
                         .child(render_text_content(
                             format!("{node_path}-md"),
                             det.clone(),
-                            true,
+                            !inside_clickable,
                             interactive,
                             selection,
                             theme,
@@ -731,11 +757,11 @@ where
             box_el.into_any_element()
         }
         CustomNodeKind::Badge { label, tone } => {
-            let (bg, fg, border_c) = match tone {
-                Tone::Alert => (theme.alert_soft, theme.alert, theme.alert),
-                Tone::Strong => (theme.ink, theme.ink_inverse, theme.ink),
-                Tone::Signal => (theme.inset_bg, theme.ink, theme.border),
-                Tone::Neutral => (theme.inset_bg, theme.ink_secondary, theme.border),
+            let (bg, fg, border_c, dot_color) = match tone {
+                Tone::Alert => (theme.alert_soft, theme.alert, theme.alert_soft, Some(theme.alert)),
+                Tone::Strong => (theme.ink, theme.ink_inverse, theme.ink, None),
+                Tone::Signal => (theme.inset_bg, theme.ink, theme.border_subtle, Some(theme.signal)),
+                Tone::Neutral => (theme.inset_bg, theme.ink_secondary, theme.border_subtle, None),
             };
             div()
                 .flex_none()
@@ -747,26 +773,26 @@ where
                 .items_center()
                 .gap(px(5.0))
                 .px(px(7.0))
-                .py(px(2.5))
-                .rounded(px(3.0))
+                .py(px(1.5))
+                .rounded_full()
                 .bg(bg)
                 .border_1()
                 .border_color(border_c)
-                .when(*tone == Tone::Signal, |d| {
+                .when_some(dot_color, |d, dot_bg| {
                     d.child(
                         div()
                             .flex_none()
                             .w(px(5.0))
                             .h(px(5.0))
                             .rounded_full()
-                            .bg(theme.signal),
+                            .bg(dot_bg),
                     )
                 })
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .child(label.clone()),

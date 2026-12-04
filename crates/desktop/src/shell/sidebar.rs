@@ -32,7 +32,17 @@ impl SuperappShell {
                 .iter()
                 .any(|b| matches!(b, Brick::ListView(_)))
         });
+        let body_scrolls = !has_list_view
+            || view_opt
+                .as_ref()
+                .is_some_and(|v| crate::list_widget::panel_has_composite_list(v));
         let panel_scroll = self.panel_scroll_handle(pid);
+        if interactive
+            && !has_list_view
+            && let Some(ref view) = view_opt
+        {
+            self.sync_agent_autoscroll(pid, view, &panel_scroll, sb_w);
+        }
         let list_scrolls = (interactive && has_list_view)
             .then(|| {
                 view_opt
@@ -94,7 +104,7 @@ impl SuperappShell {
         };
 
         let body_el: AnyElement = if pinned_header.is_some() || pinned_composer.is_some() {
-            let content_area: AnyElement = if interactive && !has_list_view {
+            let content_area: AnyElement = if interactive && body_scrolls {
                 let mut sc = div()
                     .id(SharedString::from(format!(
                         "sb-body-{}-{}",
@@ -183,12 +193,12 @@ impl SuperappShell {
                 .w_full()
                 .min_w_0()
                 .min_h_0()
-                .when(interactive && !has_list_view, |d| {
+                .when(interactive && body_scrolls, |d| {
                     let mut d = d.overflow_y_scroll().track_scroll(&panel_scroll);
                     d.style().restrict_scroll_to_axis = Some(true);
                     d
                 })
-                .when(!interactive || has_list_view, |d| d.overflow_hidden())
+                .when(!interactive || !body_scrolls, |d| d.overflow_hidden())
                 .px(px(20.0))
                 .py(px(18.0))
                 .flex()

@@ -834,3 +834,245 @@ fn desktop_spam_masked_non_empty_cid_only_and_over_100_images_painted(cx: &mut T
 
     h.shutdown();
 }
+
+#[gpui::test]
+fn email_inline_links_register_pointer_cursor_hitboxes_and_open_on_click(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    use superapp_core::{
+        Align, DocBlock, DocMode, InlineSpan, MailMessageRecord, MailThreadRecord, PanelKey,
+        RichDoc,
+    };
+
+    let mut state = ShellState::demo();
+    state.store.mail_live_mode = true;
+    let thread_id = "th-link-cursor-test".to_string();
+    let rich_doc = RichDoc {
+        mode: DocMode::Original,
+        fallback_note: None,
+        blocks: vec![
+            DocBlock::Paragraph {
+                align: Align::Left,
+                spans: vec![
+                    InlineSpan::plain("Read the "),
+                    InlineSpan::Text {
+                        text: "release notes".into(),
+                        bold: false,
+                        italic: false,
+                        underline: true,
+                        strike: false,
+                        code: false,
+                        color: None,
+                        link: Some("https://example.com/inline-link".into()),
+                    },
+                    InlineSpan::plain(" before deploying."),
+                ],
+            },
+            DocBlock::Paragraph {
+                align: Align::Left,
+                spans: vec![
+                    InlineSpan::plain("Wrapped link: "),
+                    InlineSpan::Text {
+                        text: "this is a deliberately long inline link label that wraps cleanly across multiple rendered lines inside the mail thread panel viewport".into(),
+                        bold: false,
+                        italic: false,
+                        underline: true,
+                        strike: false,
+                        code: false,
+                        color: None,
+                        link: Some("https://example.com/wrapped-link".into()),
+                    },
+                ],
+            },
+            DocBlock::Paragraph {
+                align: Align::Center,
+                spans: vec![
+                    InlineSpan::plain("Manage preferences · "),
+                    InlineSpan::Text {
+                        text: "Unsubscribe".into(),
+                        bold: false,
+                        italic: false,
+                        underline: true,
+                        strike: false,
+                        code: false,
+                        color: None,
+                        link: Some("https://example.com/centered-link".into()),
+                    },
+                ],
+            },
+        ],
+    };
+    state.store.mail.threads.push(MailThreadRecord {
+        id: thread_id.clone(),
+        account_id: "acc-1".into(),
+        account_label: "Fastmail".into(),
+        remote_thread_id: "rth-links".into(),
+        folder: superapp_core::MailFolder::Inbox,
+        subject: "Inline Link Cursor Verification".into(),
+        snippet: "Check inline, wrapped, and centered links".into(),
+        from_name: "Alice".into(),
+        from_email: "alice@example.com".into(),
+        last_message_at: 1_700_000_000_000,
+        time_label: "12:00".into(),
+        unread: false,
+        starred: false,
+        has_attachments: false,
+        has_draft: false,
+        message_count: 1,
+        messages_loaded: true,
+        messages: vec![MailMessageRecord {
+            id: "msg-links-1".into(),
+            thread_id: thread_id.clone(),
+            account_id: "acc-1".into(),
+            remote_message_id: "rm-1".into(),
+            rfc_message_id: Some("<links-1@example.com>".into()),
+            in_reply_to: None,
+            references: None,
+            from_name: "Alice".into(),
+            from_email: "alice@example.com".into(),
+            reply_to: None,
+            to: vec!["me@example.com".into()],
+            cc: Vec::new(),
+            date_ms: 1_700_000_000_000,
+            date_label: "12:00".into(),
+            unread: false,
+            starred: false,
+            is_draft: false,
+            body_plain: "Read the release notes before deploying.".into(),
+            has_html: true,
+            reader_doc: Some(rich_doc.clone()),
+            original_doc: Some(rich_doc),
+            attachments: Vec::new(),
+            inline_parts: Vec::new(),
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+        }],
+    });
+    state.launch_into_new_locus(PanelKey::new("mail.thread", thread_id));
+
+    let probe = DesktopTestProbe::new();
+    cx.set_global(probe.clone());
+    let os_hooks = RecordingOsHooks::new();
+    let mut deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled);
+    deps.os_hooks = Arc::clone(&os_hooks) as Arc<dyn superapp_desktop::OsHooks>;
+
+    let (_shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.simulate_frame();
+
+    let snap = probe.snapshot();
+    let inline_segs: Vec<_> = snap
+        .selectable_links
+        .iter()
+        .filter(|l| l.href == "https://example.com/inline-link")
+        .collect();
+    let wrapped_segs: Vec<_> = snap
+        .selectable_links
+        .iter()
+        .filter(|l| l.href == "https://example.com/wrapped-link")
+        .collect();
+    let centered_segs: Vec<_> = snap
+        .selectable_links
+        .iter()
+        .filter(|l| l.href == "https://example.com/centered-link")
+        .collect();
+
+    assert_eq!(inline_segs.len(), 1, "expected 1 segment for inline link");
+    assert!(inline_segs[0].pointer_cursor, "inline link must register PointingHand cursor");
+    assert!(
+        f32::from(inline_segs[0].bounds.size.width) > 20.0
+            && f32::from(inline_segs[0].bounds.size.height) > 10.0,
+        "inline link hitbox must have non-zero visual size: {:?}",
+        inline_segs[0].bounds
+    );
+    assert!(
+        wrapped_segs.len() >= 2,
+        "wrapped inline link must register one PointingHand hitbox per wrapped line; got {}",
+        wrapped_segs.len()
+    );
+    assert!(
+        wrapped_segs.iter().all(|s| s.pointer_cursor),
+        "every wrapped segment must register PointingHand cursor"
+    );
+    assert_eq!(centered_segs.len(), 1, "expected 1 segment for centered link");
+    assert!(centered_segs[0].pointer_cursor);
+    assert!(
+        f32::from(centered_segs[0].bounds.origin.x) > f32::from(inline_segs[0].bounds.origin.x) + 40.0,
+        "centered link hitbox must be shifted right to match TextAlign::Center (centered={:?}, inline={:?})",
+        centered_segs[0].bounds,
+        inline_segs[0].bounds
+    );
+
+    // 1. Clicking inside plain text BEFORE the inline link must NOT open any link.
+    let plain_pt = point(
+        inline_segs[0].bounds.origin.x - px(12.0),
+        inline_segs[0].bounds.center().y,
+    );
+    vcx.simulate_click(plain_pt, Modifiers::none());
+    vcx.simulate_frame();
+    assert!(
+        os_hooks.opened_urls.lock().unwrap().is_empty(),
+        "clicking plain text beside link must not open a URL"
+    );
+
+    // 2. Clicking inside the inline link hitbox opens the exact URL.
+    vcx.simulate_click(inline_segs[0].bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        *os_hooks.opened_urls.lock().unwrap(),
+        vec!["https://example.com/inline-link".to_string()]
+    );
+
+    // 3. Clicking the centered link at its centered visual bounds opens the centered URL,
+    //    whereas clicking empty left margin on that centered line does NOT.
+    let centered_margin_pt = point(
+        inline_segs[0].bounds.origin.x,
+        centered_segs[0].bounds.center().y,
+    );
+    vcx.simulate_click(centered_margin_pt, Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        os_hooks.opened_urls.lock().unwrap().len(),
+        1,
+        "clicking empty margin to the left of a centered link must not activate it"
+    );
+    vcx.simulate_click(centered_segs[0].bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        *os_hooks.opened_urls.lock().unwrap(),
+        vec![
+            "https://example.com/inline-link".to_string(),
+            "https://example.com/centered-link".to_string(),
+        ]
+    );
+
+    // 4. Drag-selecting across a link suppresses PointingHand during the drag, does NOT open
+    //    the link on release, and immediately restores PointingHand on MouseUp!
+    let drag_start = point(
+        inline_segs[0].bounds.origin.x + px(4.0),
+        inline_segs[0].bounds.center().y,
+    );
+    let drag_end = point(
+        inline_segs[0].bounds.right() - px(4.0),
+        inline_segs[0].bounds.center().y,
+    );
+    vcx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(drag_end, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame();
+    let during_drag = probe.snapshot();
+    assert!(
+        during_drag.selectable_links.iter().all(|l| !l.pointer_cursor),
+        "PointingHand must pause while actively drag-selecting text across links"
+    );
+    vcx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame();
+    let after_drag = probe.snapshot();
+    assert!(
+        after_drag.selectable_links.iter().all(|l| l.pointer_cursor),
+        "PointingHand must immediately restore after drag selection ends"
+    );
+    assert_eq!(
+        os_hooks.opened_urls.lock().unwrap().len(),
+        2,
+        "drag-selecting across a link must NOT trigger link navigation"
+    );
+}

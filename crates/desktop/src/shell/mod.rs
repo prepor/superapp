@@ -23,6 +23,7 @@ mod workspace;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +54,17 @@ pub(super) const FOOTER_HEIGHT: f32 = 42.0;
 /// Hold delay before revealing the `Ctrl+Tab` selector HUD (matches macOS `Cmd+Tab`:
 /// a quick single `Ctrl+Tab` + release switches instantly with ZERO HUD flash!).
 pub(super) const SWITCHER_HUD_DELAY_MS: u64 = 180;
+
+/// Per-panel scroll anchor state for `Brick::Conversation` (Agents chat) bottom autoscroll.
+#[derive(Clone, Debug)]
+pub(super) struct AgentScrollState {
+    last_content_sig: u64,
+    last_layout_key: (i32, i32),
+    at_bottom: bool,
+    last_offset_y: f32,
+    measured: bool,
+    scrolled_to_bottom_last_frame: bool,
+}
 
 pub struct SuperappShell {
     pub(super) state: ShellState,
@@ -129,6 +141,7 @@ pub struct SuperappShell {
     pub(super) history_scroll: ScrollHandle,
     pub(super) panel_scrolls: RefCell<HashMap<PanelId, ScrollHandle>>,
     pub(super) list_scrolls: RefCell<HashMap<(PanelId, String), UniformListScrollHandle>>,
+    pub(super) agent_scroll_state: RefCell<HashMap<PanelId, AgentScrollState>>,
     pub(super) history_selected: usize,
     /// Delayed HUD reveal so a quick `Ctrl+Tab` tap switches instantly with zero popup flash.
     pub(super) switcher_hud_visible: bool,
@@ -314,6 +327,7 @@ impl SuperappShell {
             history_scroll: ScrollHandle::new(),
             panel_scrolls: RefCell::new(HashMap::new()),
             list_scrolls: RefCell::new(HashMap::new()),
+            agent_scroll_state: RefCell::new(HashMap::new()),
             history_selected: 0,
             switcher_hud_visible: false,
             switcher_generation: 0,
@@ -565,6 +579,9 @@ impl SuperappShell {
         self.list_scrolls
             .borrow_mut()
             .retain(|(pid, _), _| self.state.panels.contains_key(pid));
+        self.agent_scroll_state
+            .borrow_mut()
+            .retain(|pid, _| self.state.panels.contains_key(pid));
 
         // Track dwell auto-mark-read via core logical clock when the window is active.
         if self.window_active {
@@ -737,6 +754,84 @@ impl SuperappShell {
             .entry(id)
             .or_default()
             .clone()
+    }
+
+    /// Keeps an `AgentConversation` panel anchored to the bottom whenever new transcript content
+    /// arrives (or the viewport/composer resizes) while the user is already at the bottom.
+    /// Immediately disengages on any upward scroll and re-engages once scrolled back to the bottom.
+    pub(super) fn sync_agent_autoscroll(
+        &self,
+        panel_id: PanelId,
+        view: &PanelView,
+        handle: &ScrollHandle,
+        panel_width_px: f32,
+    ) {
+        let Some((content_sig, is_empty)) = agent_conversation_scroll_sig(view) else {
+            return;
+        };
+        let layout_key = (
+            panel_width_px.round() as i32,
+            self.last_viewport_height.round() as i32,
+        );
+        let cur_max_h: f32 = handle.max_offset().height.into();
+        let cur_offset_y: f32 = handle.offset().y.into();
+        let measured = f32::from(handle.bounds().size.height) > 0.0;
+        let dist = (cur_max_h + cur_offset_y).max(0.0);
+
+        const STAY_BOTTOM_EPS: f32 = 4.0;
+        const EXACT_BOTTOM_EPS: f32 = 1.5;
+
+        let mut map = self.agent_scroll_state.borrow_mut();
+        let Some(entry) = map.get_mut(&panel_id) else {
+            map.insert(
+                panel_id,
+                AgentScrollState {
+                    last_content_sig: content_sig,
+                    last_layout_key: layout_key,
+                    at_bottom: is_empty,
+                    last_offset_y: cur_offset_y,
+                    measured,
+                    scrolled_to_bottom_last_frame: false,
+                },
+            );
+            return;
+        };
+
+        if !entry.measured && measured {
+            entry.measured = true;
+            entry.at_bottom = cur_max_h <= 0.5 || dist <= EXACT_BOTTOM_EPS;
+        } else if entry.measured {
+            let effective_prev_y = if entry.scrolled_to_bottom_last_frame {
+                -cur_max_h
+            } else {
+                entry.last_offset_y
+            };
+            let moved_up = cur_offset_y > effective_prev_y + 0.5 && dist > 0.5;
+            let moved_down = cur_offset_y < effective_prev_y - 0.5;
+
+            if entry.at_bottom {
+                if moved_up || dist > STAY_BOTTOM_EPS {
+                    entry.at_bottom = false;
+                }
+            } else if cur_max_h <= 0.5
+                || (!moved_up
+                    && (dist <= EXACT_BOTTOM_EPS || (moved_down && dist <= STAY_BOTTOM_EPS)))
+            {
+                entry.at_bottom = true;
+            }
+        }
+
+        let content_changed = content_sig != entry.last_content_sig;
+        let layout_changed = layout_key != entry.last_layout_key;
+        let should_scroll = entry.at_bottom && (content_changed || layout_changed);
+        if should_scroll {
+            handle.scroll_to_bottom();
+        }
+
+        entry.last_content_sig = content_sig;
+        entry.last_layout_key = layout_key;
+        entry.last_offset_y = cur_offset_y;
+        entry.scrolled_to_bottom_last_frame = should_scroll;
     }
 
     pub(super) fn list_scroll_handle_for(
@@ -1211,4 +1306,61 @@ impl Render for SuperappShell {
 
         root
     }
+}
+
+/// Content fingerprint for an Agents chat panel (`Brick::Conversation` + composer geometry),
+/// returning `(signature, is_empty_transcript)`. Intentionally excludes disclosure toggle flags
+/// (`thinking_expanded`, `call.expanded`) so expanding a drawer never yanks the scroll viewport.
+fn agent_conversation_scroll_sig(view: &PanelView) -> Option<(u64, bool)> {
+    let mut has_conv = false;
+    let mut is_empty = true;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for brick in &view.document.bricks {
+        match brick {
+            Brick::Conversation(conv) => {
+                has_conv = true;
+                is_empty = conv.turns.is_empty() && conv.stream_tail.is_none();
+                conv.chat_id.hash(&mut h);
+                conv.api_key_missing.hash(&mut h);
+                conv.error_banner.hash(&mut h);
+                conv.turns.len().hash(&mut h);
+                for turn in &conv.turns {
+                    turn.id.hash(&mut h);
+                    turn.is_user.hash(&mut h);
+                    turn.text.hash(&mut h);
+                    turn.contexts.len().hash(&mut h);
+                    turn.thinking.as_ref().map(|s| s.len()).hash(&mut h);
+                    turn.server_searches.hash(&mut h);
+                    turn.calls.len().hash(&mut h);
+                    for c in &turn.calls {
+                        c.call_id.hash(&mut h);
+                        std::mem::discriminant(&c.status).hash(&mut h);
+                        c.summary_label.hash(&mut h);
+                        c.input_json.len().hash(&mut h);
+                        c.output_preview.as_ref().map(|s| s.len()).hash(&mut h);
+                    }
+                    turn.usage_label.hash(&mut h);
+                    turn.stop_reason_label.hash(&mut h);
+                }
+                if let Some(ref tail) = conv.stream_tail {
+                    1u8.hash(&mut h);
+                    tail.run_id.hash(&mut h);
+                    tail.text.hash(&mut h);
+                    tail.thinking.hash(&mut h);
+                    tail.server_searches.hash(&mut h);
+                } else {
+                    0u8.hash(&mut h);
+                }
+            }
+            Brick::Composer(comp) => {
+                comp.text.len().hash(&mut h);
+                comp.text.bytes().filter(|&b| b == b'\n').count().hash(&mut h);
+                comp.pills.len().hash(&mut h);
+                comp.picker_open.hash(&mut h);
+                comp.picker_options.len().hash(&mut h);
+            }
+            _ => {}
+        }
+    }
+    has_conv.then_some((h.finish(), is_empty))
 }

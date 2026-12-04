@@ -25,15 +25,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -71,11 +75,29 @@ fun PanelCard(
         else -> 1.dp
     }
     val shape = RoundedCornerShape(if (isFullscreen) 8.dp else SuperappDimens.CardCorner)
-    val hasListView = interactive && panel.bricks.any { it is BrickDto.ListView }
+    val listViewCount = panel.bricks.count { it is BrickDto.ListView }
+    val hasListView = interactive && listViewCount > 0
+    val hasCompositeList = interactive &&
+        (listViewCount > 1 || (listViewCount == 1 && panel.bricks.any { it is BrickDto.Custom }))
     val pinnedComposer = panel.bricks.lastOrNull() as? BrickDto.Composer
     val bodyBricks = if (pinnedComposer != null) panel.bricks.dropLast(1) else panel.bricks
+    val convBrick = bodyBricks.firstOrNull { it is BrickDto.Conversation } as? BrickDto.Conversation
     val scrollStore = LocalPanelScrollStore.current
-    val scrollState: ScrollState? = if (interactive && !hasListView) scrollStore.bodyScrollFor(panel.id) else null
+    val scrollState: ScrollState? =
+        if (interactive && (!hasListView || hasCompositeList)) scrollStore.bodyScrollFor(panel.id) else null
+
+    if (interactive && scrollState != null && convBrick != null) {
+        val scrollKeys = remember(convBrick.conversation, pinnedComposer?.composer) {
+            computeAgentScrollKeys(convBrick.conversation, pinnedComposer?.composer)
+        }
+        AgentChatAutoScrollEffect(
+            panelId = panel.id,
+            scrollState = scrollState,
+            contentKey = scrollKeys.contentKey,
+            disclosureKey = scrollKeys.disclosureKey,
+            isInitiallyEmpty = scrollKeys.isEmpty,
+        )
+    }
     val listViewIds = remember(panel.bricks) {
         panel.bricks.mapNotNull { (it as? BrickDto.ListView)?.model?.id }.distinct()
     }
@@ -118,6 +140,16 @@ fun PanelCard(
                     when (brick) {
                         is BrickDto.Header -> HeaderBrick(brick, interactive = interactive)
                         is BrickDto.ListView -> key(brick.model.id) {
+                            val listModifier = when {
+                                hasCompositeList && brick.model.rows.isNotEmpty() -> {
+                                    val estHeight = (brick.model.rows.size.coerceAtMost(8) * 64 + 68)
+                                        .coerceIn(220, 440)
+                                    Modifier.height(estHeight.dp)
+                                }
+                                hasCompositeList -> Modifier
+                                hasListView -> Modifier.weight(1f)
+                                else -> Modifier
+                            }
                             ListViewBrick(
                                 panelId = panel.id,
                                 generation = panel.customPanelGeneration,
@@ -127,10 +159,10 @@ fun PanelCard(
                                 inSidebar = inSidebar,
                                 isFullscreen = isFullscreen,
                                 interactive = interactive,
-                                panelScrollState = scrollState,
+                                panelScrollState = if (hasCompositeList) null else scrollState,
                                 lazyListState = listStates[brick.model.id],
                                 store = store,
-                                modifier = if (hasListView) Modifier.weight(1f) else Modifier,
+                                modifier = listModifier,
                             )
                         }
                         is BrickDto.Meta -> MetaBrick(
@@ -201,7 +233,7 @@ fun PanelCard(
                         )
                     }
                 }
-                if (!hasListView) {
+                if (!hasListView || hasCompositeList) {
                     Spacer(modifier = Modifier.height(8.dp))
                 }
             }
@@ -353,6 +385,246 @@ internal fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+internal data class AgentScrollKeys(
+    val contentKey: Int,
+    val disclosureKey: Int,
+    val isEmpty: Boolean,
+)
+
+internal fun computeAgentScrollKeys(
+    conv: ConversationViewDto,
+    composer: ComposerViewDto?,
+): AgentScrollKeys {
+    var contentHash = 17
+    var disclosureHash = 17
+    fun mixContent(v: Int) {
+        contentHash = contentHash * 31 + v
+    }
+    fun mixDisclosure(v: Int) {
+        disclosureHash = disclosureHash * 31 + v
+    }
+
+    mixContent(conv.chatId.hashCode())
+    mixContent(conv.apiKeyMissing.hashCode())
+    mixContent(conv.errorBanner.hashCode())
+    mixContent(conv.turns.size)
+    for (turn in conv.turns) {
+        mixContent(turn.id.hashCode())
+        mixContent(turn.isUser.hashCode())
+        mixContent(turn.text.hashCode())
+        mixContent(turn.contexts.size)
+        mixContent(turn.thinking?.length ?: -1)
+        mixContent(turn.serverSearches.hashCode())
+        mixContent(turn.calls.size)
+        mixDisclosure(turn.id.hashCode())
+        mixDisclosure(turn.thinkingExpanded.hashCode())
+        for (call in turn.calls) {
+            mixContent(call.callId.hashCode())
+            mixContent(call.status.hashCode())
+            mixContent(call.summaryLabel.hashCode())
+            mixContent(call.inputJson.length)
+            mixContent(call.outputPreview?.length ?: -1)
+            mixDisclosure(call.callId.hashCode())
+            mixDisclosure(call.expanded.hashCode())
+        }
+        mixContent(turn.usageLabel.hashCode())
+        mixContent(turn.stopReasonLabel.hashCode())
+    }
+    val tail = conv.streamTail
+    if (tail != null) {
+        mixContent(1)
+        mixContent(tail.runId.hashCode())
+        mixContent(tail.text.hashCode())
+        mixContent(tail.thinking.hashCode())
+        mixContent(tail.serverSearches.hashCode())
+    } else {
+        mixContent(0)
+    }
+    if (composer != null) {
+        mixContent(composer.text.length)
+        mixContent(composer.text.count { it == '\n' })
+        mixContent(composer.pills.size)
+        mixContent(composer.pickerOpen.hashCode())
+        mixContent(composer.pickerOptions.size)
+    }
+    return AgentScrollKeys(
+        contentKey = contentHash,
+        disclosureKey = disclosureHash,
+        isEmpty = conv.turns.isEmpty() && conv.streamTail == null,
+    )
+}
+
+internal class AgentAutoScrollTracker(
+    initialContentKey: Int,
+    initialDisclosureKey: Int,
+    isInitiallyEmpty: Boolean,
+    private val bottomTolerancePx: Int,
+    private val exactBottomPx: Int,
+) {
+    private var lastMeasuredMax: Int = -1
+    private var lastScrollValue: Int = 0
+    private var lastContentKey: Int = initialContentKey
+    private var lastDisclosureKey: Int = initialDisclosureKey
+    private var atBottom: Boolean = isInitiallyEmpty
+    private var pendingAutoscroll: Boolean = false
+    private var suppressDisclosureGrowth: Boolean = false
+
+    val isAtBottom: Boolean
+        get() = atBottom
+
+    /**
+     * Advances the bottom-anchor tracker for one scroll/layout sample and returns `true` when the
+     * caller should scroll straight to `maxValue`.
+     */
+    fun onSample(
+        value: Int,
+        maxValue: Int,
+        contentKey: Int,
+        disclosureKey: Int,
+        isScrollInProgress: Boolean,
+    ): Boolean {
+        if (maxValue == Int.MAX_VALUE) {
+            if (contentKey != lastContentKey) {
+                if (atBottom) pendingAutoscroll = true
+                lastContentKey = contentKey
+            }
+            if (disclosureKey != lastDisclosureKey) {
+                lastDisclosureKey = disclosureKey
+            }
+            return false
+        }
+
+        if (lastMeasuredMax < 0) {
+            val contentChangedBeforeMeasure = contentKey != lastContentKey
+            val shouldScroll = (pendingAutoscroll || (contentChangedBeforeMeasure && atBottom)) &&
+                maxValue > 0 && !isScrollInProgress
+            atBottom = if (shouldScroll) {
+                true
+            } else {
+                maxValue <= 2 || (maxValue - value) <= exactBottomPx
+            }
+            lastMeasuredMax = maxValue
+            lastScrollValue = if (shouldScroll) maxValue else value
+            lastContentKey = contentKey
+            lastDisclosureKey = disclosureKey
+            pendingAutoscroll = false
+            suppressDisclosureGrowth = false
+            return shouldScroll
+        }
+
+        val dist = (maxValue - value).coerceAtLeast(0)
+        val maxGrew = maxValue > lastMeasuredMax
+        val contentChanged = contentKey != lastContentKey
+        val disclosureChanged = disclosureKey != lastDisclosureKey
+        val movedUp = value < lastScrollValue - 2 && dist > 2
+        val movedDown = value > lastScrollValue + 2
+        var shouldScroll = false
+
+        if (atBottom) {
+            if (movedUp) {
+                atBottom = false
+                pendingAutoscroll = false
+                suppressDisclosureGrowth = false
+            } else if (disclosureChanged) {
+                pendingAutoscroll = false
+                suppressDisclosureGrowth = true
+                if (!maxGrew && dist > bottomTolerancePx) {
+                    atBottom = false
+                }
+            } else if (contentChanged) {
+                suppressDisclosureGrowth = false
+                if (maxGrew && !isScrollInProgress) {
+                    shouldScroll = true
+                    pendingAutoscroll = false
+                } else {
+                    pendingAutoscroll = true
+                }
+            } else if (maxGrew) {
+                if (suppressDisclosureGrowth) {
+                    suppressDisclosureGrowth = false
+                    if (dist > bottomTolerancePx) {
+                        atBottom = false
+                    }
+                } else if (!isScrollInProgress) {
+                    shouldScroll = true
+                    pendingAutoscroll = false
+                }
+            } else if (pendingAutoscroll && !isScrollInProgress) {
+                if (dist > 0) {
+                    shouldScroll = true
+                }
+                pendingAutoscroll = false
+            } else if (dist > bottomTolerancePx) {
+                atBottom = false
+            }
+        } else {
+            pendingAutoscroll = false
+            suppressDisclosureGrowth = false
+            if (maxValue <= 2 || (!movedUp && (dist <= exactBottomPx || (movedDown && dist <= bottomTolerancePx)))) {
+                atBottom = true
+            }
+        }
+
+        lastMeasuredMax = maxValue
+        lastScrollValue = if (shouldScroll) maxValue else value
+        lastContentKey = contentKey
+        lastDisclosureKey = disclosureKey
+        return shouldScroll
+    }
+}
+
+private data class AgentScrollSample(
+    val value: Int,
+    val maxValue: Int,
+    val contentKey: Int,
+    val disclosureKey: Int,
+    val isScrollInProgress: Boolean,
+)
+
+@Composable
+private fun AgentChatAutoScrollEffect(
+    panelId: Long,
+    scrollState: ScrollState,
+    contentKey: Int,
+    disclosureKey: Int,
+    isInitiallyEmpty: Boolean,
+) {
+    val latestContentKey by rememberUpdatedState(contentKey)
+    val latestDisclosureKey by rememberUpdatedState(disclosureKey)
+    val bottomTolerancePx = with(LocalDensity.current) { 4.dp.roundToPx().coerceAtLeast(4) }
+    val exactBottomPx = with(LocalDensity.current) { 2.dp.roundToPx().coerceAtLeast(2) }
+
+    LaunchedEffect(panelId, scrollState) {
+        val tracker = AgentAutoScrollTracker(
+            initialContentKey = latestContentKey,
+            initialDisclosureKey = latestDisclosureKey,
+            isInitiallyEmpty = isInitiallyEmpty,
+            bottomTolerancePx = bottomTolerancePx,
+            exactBottomPx = exactBottomPx,
+        )
+        snapshotFlow {
+            AgentScrollSample(
+                value = scrollState.value,
+                maxValue = scrollState.maxValue,
+                contentKey = latestContentKey,
+                disclosureKey = latestDisclosureKey,
+                isScrollInProgress = scrollState.isScrollInProgress,
+            )
+        }.collect { sample ->
+            if (tracker.onSample(
+                    value = sample.value,
+                    maxValue = sample.maxValue,
+                    contentKey = sample.contentKey,
+                    disclosureKey = sample.disclosureKey,
+                    isScrollInProgress = sample.isScrollInProgress,
+                )
+            ) {
+                scrollState.scrollTo(sample.maxValue)
             }
         }
     }

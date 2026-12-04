@@ -823,6 +823,7 @@ impl BridgeRuntime {
             return;
         }
         let mut remaining_host = Vec::new();
+        let mut dispatched_mail_local_write = false;
         for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
                 Effect::MailMoveFolder { .. }
@@ -843,8 +844,29 @@ impl BridgeRuntime {
                 | Effect::MailAddFastmailAccount { .. }
                 | Effect::MailStartGmailOAuth { .. }
                 | Effect::MailDisconnectAccount { .. } => {
+                    if matches!(
+                        eff,
+                        Effect::MailMoveFolder { .. }
+                            | Effect::MailSetFlags { .. }
+                            | Effect::MailDiscardDraft { .. }
+                    ) {
+                        dispatched_mail_local_write = true;
+                    }
                     if let Some(ref engine) = mail_engine {
                         engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
+                Effect::AgentCoreActionResult { .. } => {
+                    if let Some(engine) = agent_engine.clone() {
+                        if dispatched_mail_local_write
+                            && let Some(mail_eng) = mail_engine.clone()
+                        {
+                            mail_eng.after_local_writes(move || {
+                                engine.dispatch_effect(Some(eid), eff);
+                            });
+                        } else {
+                            engine.dispatch_effect(Some(eid), eff);
+                        }
                     }
                 }
                 Effect::AgentSendMessage { .. }
@@ -857,10 +879,31 @@ impl BridgeRuntime {
                 | Effect::AgentDeleteChats { .. }
                 | Effect::AgentLoadChat { .. }
                 | Effect::AgentSaveSettings { .. }
-                | Effect::AgentClearApiKey
-                | Effect::AgentCoreActionResult { .. } => {
+                | Effect::AgentClearApiKey => {
                     if let Some(ref engine) = agent_engine {
                         engine.dispatch_effect(Some(eid), eff);
+                    } else if matches!(
+                        eff,
+                        Effect::AgentSaveSettings { .. } | Effect::AgentClearApiKey
+                    ) {
+                        self.state.apply_agent_effect_outcome(
+                            Some(eid),
+                            false,
+                            "Agent engine is not running".into(),
+                        );
+                    }
+                }
+                Effect::CustomPanelCoreActionResult { .. } => {
+                    if let Some(engine) = custom_panel_engine.clone() {
+                        if dispatched_mail_local_write
+                            && let Some(mail_eng) = mail_engine.clone()
+                        {
+                            mail_eng.after_local_writes(move || {
+                                engine.dispatch_effect(Some(eid), eff);
+                            });
+                        } else {
+                            engine.dispatch_effect(Some(eid), eff);
+                        }
                     }
                 }
                 Effect::CustomPanelEvent { .. }
@@ -868,8 +911,7 @@ impl BridgeRuntime {
                 | Effect::CustomPanelReload { .. }
                 | Effect::CustomPanelSetEnabled { .. }
                 | Effect::CustomPanelRollback { .. }
-                | Effect::CustomPanelDelete { .. }
-                | Effect::CustomPanelCoreActionResult { .. } => {
+                | Effect::CustomPanelDelete { .. } => {
                     if let Some(ref engine) = custom_panel_engine {
                         engine.dispatch_effect(Some(eid), eff);
                     }

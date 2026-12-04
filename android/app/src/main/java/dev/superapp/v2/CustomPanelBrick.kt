@@ -97,6 +97,7 @@ fun CustomPanelBrick(
         node = node,
         depth = 0,
         parentLayout = ParentLayout.Column,
+        insideClickable = false,
         interactive = interactive,
         store = store,
         modifier = modifier,
@@ -193,6 +194,7 @@ private fun CustomNodeView(
     node: CustomUiNodeDto,
     depth: Int,
     parentLayout: ParentLayout,
+    insideClickable: Boolean,
     interactive: Boolean,
     store: CoreStore,
     modifier: Modifier = Modifier,
@@ -228,6 +230,7 @@ private fun CustomNodeView(
                         node = child,
                         depth = depth + 1,
                         parentLayout = ParentLayout.Column,
+                        insideClickable = insideClickable,
                         interactive = interactive,
                         store = store,
                     )
@@ -271,6 +274,7 @@ private fun CustomNodeView(
                         node = child,
                         depth = depth + 1,
                         parentLayout = ParentLayout.Row,
+                        insideClickable = insideClickable,
                         interactive = interactive,
                         store = store,
                         modifier = childMod,
@@ -293,6 +297,7 @@ private fun CustomNodeView(
                         node = child,
                         depth = depth + 1,
                         parentLayout = ParentLayout.Wrap,
+                        insideClickable = insideClickable,
                         interactive = interactive,
                         store = store,
                     )
@@ -304,11 +309,21 @@ private fun CustomNodeView(
             val radius = (if (style.radiusPx > 0) style.radiusPx else 8).dp
             val shape = RoundedCornerShape(radius)
             val bg = if (style.surface == "transparent") SuperappColors.InsetBg else resolveSurface(style.surface)
-            val borderColor = if (style.tone == "alert") SuperappColors.Alert else SuperappColors.BorderSubtle
+            val borderColor = when {
+                style.tone == "alert" -> SuperappColors.Alert
+                style.surface == "cursor" -> SuperappColors.BorderFocused
+                else -> SuperappColors.BorderSubtle
+            }
             val padX = (if (style.padXPx > 0) style.padXPx else 12).dp
             val padY = (if (style.padYPx > 0) style.padYPx else 10).dp
             val gap = (if (style.gapPx > 0) style.gapPx else 6).dp
+            val hAlign = when (style.align) {
+                "center" -> Alignment.CenterHorizontally
+                "end" -> Alignment.End
+                else -> Alignment.Start
+            }
             val clickCb = kind.onClick
+            val isClickable = interactive && clickCb != null
             val cardMod = modifier
                 .then(fillInCol)
                 .clip(shape)
@@ -327,6 +342,7 @@ private fun CustomNodeView(
             Column(
                 modifier = cardMod,
                 verticalArrangement = Arrangement.spacedBy(gap),
+                horizontalAlignment = hAlign,
             ) {
                 for (child in node.children) {
                     CustomNodeView(
@@ -335,6 +351,7 @@ private fun CustomNodeView(
                         node = child,
                         depth = depth + 1,
                         parentLayout = ParentLayout.Column,
+                        insideClickable = insideClickable || isClickable,
                         interactive = interactive,
                         store = store,
                     )
@@ -365,6 +382,7 @@ private fun CustomNodeView(
                         node = child,
                         depth = depth + 1,
                         parentLayout = ParentLayout.Column,
+                        insideClickable = insideClickable,
                         interactive = interactive,
                         store = store,
                     )
@@ -405,7 +423,7 @@ private fun CustomNodeView(
                     maxLines = if (style.truncate) 1 else Int.MAX_VALUE,
                 )
             }
-            if (interactive && kind.selectable && !style.truncate) {
+            if (interactive && kind.selectable && !insideClickable && !style.truncate) {
                 SelectionContainer { content() }
             } else {
                 content()
@@ -469,32 +487,38 @@ private fun CustomNodeView(
 
         is CustomNodeKindDto.Badge -> {
             val (bg, fg, borderC) = when (kind.tone) {
-                "alert" -> Triple(SuperappColors.AlertSoft, SuperappColors.Alert, SuperappColors.Alert)
+                "alert" -> Triple(SuperappColors.AlertSoft, SuperappColors.Alert, SuperappColors.AlertSoft)
                 "strong" -> Triple(SuperappColors.Ink, SuperappColors.InkInverse, SuperappColors.Ink)
-                else -> Triple(SuperappColors.InsetBg, SuperappColors.InkSecondary, SuperappColors.Border)
+                "signal" -> Triple(SuperappColors.InsetBg, SuperappColors.Ink, SuperappColors.BorderSubtle)
+                else -> Triple(SuperappColors.InsetBg, SuperappColors.InkSecondary, SuperappColors.BorderSubtle)
             }
-            val shape = RoundedCornerShape(4.dp)
+            val dotColor = when (kind.tone) {
+                "alert" -> SuperappColors.Alert
+                "signal" -> SuperappColors.Signal
+                else -> null
+            }
+            val shape = CircleShape
             Row(
                 modifier = modifier
                     .clip(shape)
                     .background(bg, shape)
                     .border(1.dp, borderC, shape)
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                if (kind.tone == "signal") {
+                if (dotColor != null) {
                     Box(
                         modifier = Modifier
                             .size(5.dp)
                             .clip(CircleShape)
-                            .background(SuperappColors.Signal),
+                            .background(dotColor),
                     )
                 }
                 Text(
                     text = kind.label,
                     color = fg,
-                    fontSize = 11.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

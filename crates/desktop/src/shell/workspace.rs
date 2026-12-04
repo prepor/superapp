@@ -189,7 +189,11 @@ impl SuperappShell {
             .bricks
             .iter()
             .any(|b| matches!(b, Brick::ListView(_)));
+        let body_scrolls = !has_list_view || crate::list_widget::panel_has_composite_list(&view);
         let panel_scroll = self.panel_scroll_handle(panel_id);
+        if !has_list_view {
+            self.sync_agent_autoscroll(panel_id, &view, &panel_scroll, card_w);
+        }
         let list_scrolls = has_list_view.then(|| self.list_scroll_handles_for_view(panel_id, &view));
         let entity = cx.entity().clone();
         let doc_elements = render_document(
@@ -237,7 +241,7 @@ impl SuperappShell {
         };
 
         let body: AnyElement = if pinned_header.is_some() || pinned_composer.is_some() {
-            let content_area = if !has_list_view {
+            let content_area = if body_scrolls {
                 let mut sc = div()
                     .id(SharedString::from(format!("fs-pb-{}", panel_id.0)))
                     .flex_1()
@@ -317,12 +321,12 @@ impl SuperappShell {
                 .w_full()
                 .min_w_0()
                 .min_h_0()
-                .when(!has_list_view, |d| {
+                .when(body_scrolls, |d| {
                     let mut d = d.overflow_y_scroll().track_scroll(&panel_scroll);
                     d.style().restrict_scroll_to_axis = Some(true);
                     d
                 })
-                .when(has_list_view, |d| d.overflow_hidden())
+                .when(!body_scrolls, |d| d.overflow_hidden())
                 .px(px(24.0))
                 .py(px(18.0))
                 .flex()
@@ -471,7 +475,12 @@ impl SuperappShell {
                     .bricks
                     .iter()
                     .any(|b| matches!(b, Brick::ListView(_)));
+                let body_scrolls =
+                    !has_list_view || crate::list_widget::panel_has_composite_list(&view);
                 let panel_scroll = self.panel_scroll_handle(panel_id);
+                if panel_interactive && !has_list_view {
+                    self.sync_agent_autoscroll(panel_id, &view, &panel_scroll, placement.width);
+                }
                 let list_scrolls = (panel_interactive && has_list_view)
                     .then(|| self.list_scroll_handles_for_view(panel_id, &view));
 
@@ -525,7 +534,7 @@ impl SuperappShell {
                 };
 
                 let body: AnyElement = if pinned_header.is_some() || pinned_composer.is_some() {
-                    let content_area = if panel_interactive && !has_list_view {
+                    let content_area = if panel_interactive && body_scrolls {
                         let mut sc = div()
                             .id(SharedString::from(format!("pb-{}-{}", locus_id.0, panel_id.0)))
                             .flex_1()
@@ -605,12 +614,12 @@ impl SuperappShell {
                         .w_full()
                         .min_w_0()
                         .min_h_0()
-                        .when(panel_interactive && !has_list_view, |d| {
+                        .when(panel_interactive && body_scrolls, |d| {
                             let mut d = d.overflow_y_scroll().track_scroll(&panel_scroll);
                             d.style().restrict_scroll_to_axis = Some(true);
                             d
                         })
-                        .when(!panel_interactive || has_list_view, |d| d.overflow_hidden())
+                        .when(!panel_interactive || !body_scrolls, |d| d.overflow_hidden())
                         .px(px(20.0))
                         .py(px(18.0))
                         .flex()

@@ -54,6 +54,7 @@ impl SuperappShell {
     }
 
     pub(super) fn flush_effects(&mut self, cx: &mut Context<Self>) {
+        let mut dispatched_mail_local_write = false;
         for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
                 Effect::CopyToClipboard { text, .. } => {
@@ -96,8 +97,29 @@ impl SuperappShell {
                 | Effect::MailAddFastmailAccount { .. }
                 | Effect::MailStartGmailOAuth { .. }
                 | Effect::MailDisconnectAccount { .. } => {
+                    if matches!(
+                        eff,
+                        Effect::MailMoveFolder { .. }
+                            | Effect::MailSetFlags { .. }
+                            | Effect::MailDiscardDraft { .. }
+                    ) {
+                        dispatched_mail_local_write = true;
+                    }
                     if let Some(ref engine) = self.mail_engine {
                         engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
+                Effect::AgentCoreActionResult { .. } => {
+                    if let Some(agent_engine) = self.agent_engine.clone() {
+                        if dispatched_mail_local_write
+                            && let Some(mail_engine) = self.mail_engine.clone()
+                        {
+                            mail_engine.after_local_writes(move || {
+                                agent_engine.dispatch_effect(Some(eid), eff);
+                            });
+                        } else {
+                            agent_engine.dispatch_effect(Some(eid), eff);
+                        }
                     }
                 }
                 Effect::AgentSendMessage { .. }
@@ -110,10 +132,18 @@ impl SuperappShell {
                 | Effect::AgentDeleteChats { .. }
                 | Effect::AgentLoadChat { .. }
                 | Effect::AgentSaveSettings { .. }
-                | Effect::AgentClearApiKey
-                | Effect::AgentCoreActionResult { .. } => {
+                | Effect::AgentClearApiKey => {
                     if let Some(ref engine) = self.agent_engine {
                         engine.dispatch_effect(Some(eid), eff);
+                    } else if matches!(
+                        eff,
+                        Effect::AgentSaveSettings { .. } | Effect::AgentClearApiKey
+                    ) {
+                        self.state.apply_agent_effect_outcome(
+                            Some(eid),
+                            false,
+                            "Agent engine is not running (check superapp.db schema version)".into(),
+                        );
                     }
                 }
                 Effect::SqlLoadTablePage {
@@ -157,13 +187,25 @@ impl SuperappShell {
                         cx,
                     );
                 }
+                Effect::CustomPanelCoreActionResult { .. } => {
+                    if let Some(cp_engine) = self.custom_panel_engine.clone() {
+                        if dispatched_mail_local_write
+                            && let Some(mail_engine) = self.mail_engine.clone()
+                        {
+                            mail_engine.after_local_writes(move || {
+                                cp_engine.dispatch_effect(Some(eid), eff);
+                            });
+                        } else {
+                            cp_engine.dispatch_effect(Some(eid), eff);
+                        }
+                    }
+                }
                 Effect::CustomPanelEvent { .. }
                 | Effect::CustomPanelAction { .. }
                 | Effect::CustomPanelReload { .. }
                 | Effect::CustomPanelSetEnabled { .. }
                 | Effect::CustomPanelRollback { .. }
-                | Effect::CustomPanelDelete { .. }
-                | Effect::CustomPanelCoreActionResult { .. } => {
+                | Effect::CustomPanelDelete { .. } => {
                     if let Some(ref engine) = self.custom_panel_engine {
                         engine.dispatch_effect(Some(eid), eff);
                     }
