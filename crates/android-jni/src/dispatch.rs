@@ -171,7 +171,16 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             state.overview_open = open;
             if open {
                 state.overlay = OverlayMode::None;
+                state.fullscreen_panel = None;
+            } else {
+                state.reconcile_visible_panels_hydration();
             }
+        }
+        CoreCommand::ToggleFullscreen => {
+            state.toggle_fullscreen();
+        }
+        CoreCommand::ExitFullscreen => {
+            state.exit_fullscreen();
         }
         CoreCommand::SwitchLocusIndex { index } => {
             state.overview_open = false;

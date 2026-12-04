@@ -12,7 +12,13 @@ mod store;
 mod system;
 
 pub use catalog::{LaunchTemplate, launch_catalog, launch_catalog_for_search};
-pub use store::{AgentSessionData, DemoStore, MailMessage, MailThreadData, SqlTableData};
+pub use sql::{SqlTableLayout, SqlTablesSort};
+pub use store::{
+    AgentSessionData, DemoStore, MailMessage, MailThreadData, SqlColumnInfo, SqlDesiredQuery,
+    SqlExplorerSnapshot, SqlForeignKeyInfo, SqlIndexInfo, SqlRowDetail, SqlRowFieldDetail,
+    SqlRowLocator, SqlScalar, SqlTableData, SqlTablePageData, SqlTriggerInfo, SqlValueType,
+    format_bytes, parse_sql_row_panel_arg,
+};
 
 use std::collections::{HashMap, HashSet};
 
@@ -53,9 +59,29 @@ pub enum PanelState {
         display_name: String,
         submitted: bool,
     },
-    SqlTables { list: ListState },
-    SqlQueryView { table_name: String, list: ListState },
-    SqlRowInspector { table_name: String, row_index: usize },
+    SqlTables {
+        list: ListState,
+        show_internal: bool,
+        sort: SqlTablesSort,
+    },
+    SqlQueryView {
+        table_name: String,
+        list: ListState,
+        show_schema: bool,
+        schema_user_toggled: bool,
+        layout: SqlTableLayout,
+        col_offset: usize,
+        page_offset: usize,
+        order_by: Option<String>,
+        order_desc: bool,
+    },
+    SqlRowInspector {
+        table_name: String,
+        locator: Option<SqlRowLocator>,
+        legacy_row_index: Option<usize>,
+        show_empty: bool,
+        show_docs: bool,
+    },
     AgentSessions { list: ListState },
     AgentConversation {
         session_id: String,
@@ -207,6 +233,13 @@ impl PanelInstance {
                 PanelState::SqlQueryView {
                     table_name: key.display(),
                     list: ListState::new("unknown", "Filter"),
+                    show_schema: false,
+                    schema_user_toggled: false,
+                    layout: SqlTableLayout::Auto,
+                    col_offset: 0,
+                    page_offset: 0,
+                    order_by: None,
+                    order_desc: false,
                 },
             ),
         };
@@ -237,20 +270,10 @@ impl PanelInstance {
             }
             PanelState::SqlRowInspector {
                 table_name,
-                row_index,
-            } => {
-                let exists = store
-                    .sql_tables
-                    .iter()
-                    .find(|t| t.name == *table_name)
-                    .and_then(|t| t.rows.get(*row_index))
-                    .is_some();
-                if exists {
-                    format!("{} #{}", table_name, row_index.saturating_add(1))
-                } else {
-                    "Row not found".into()
-                }
-            }
+                locator,
+                legacy_row_index,
+                ..
+            } => sql::row_panel_title(table_name, locator.as_ref(), *legacy_row_index, store),
             PanelState::AgentSessions { .. }
             | PanelState::AgentConversation { .. }
             | PanelState::AgentSettings { .. } => agents::panel_title(&self.state, store),
@@ -274,11 +297,13 @@ impl PanelInstance {
         match &self.state {
             PanelState::MailInbox { list, .. }
             | PanelState::MailAccounts { list }
-            | PanelState::SqlTables { list }
-            | PanelState::SqlQueryView { list, .. }
+            | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
             | PanelState::NavHistoryLog { list } => Some(list),
+            PanelState::SqlQueryView {
+                list, show_schema, ..
+            } if !*show_schema => Some(list),
             _ => None,
         }
     }
@@ -287,11 +312,13 @@ impl PanelInstance {
         match &mut self.state {
             PanelState::MailInbox { list, .. }
             | PanelState::MailAccounts { list }
-            | PanelState::SqlTables { list }
-            | PanelState::SqlQueryView { list, .. }
+            | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
             | PanelState::NavHistoryLog { list } => Some(list),
+            PanelState::SqlQueryView {
+                list, show_schema, ..
+            } if !*show_schema => Some(list),
             _ => None,
         }
     }
@@ -307,10 +334,27 @@ impl PanelInstance {
                 Some(mail::inbox_list_source(*folder, &list.filter_text, store))
             }
             PanelState::MailAccounts { .. } => Some(mail::accounts_list_source(store)),
-            PanelState::SqlTables { .. } => Some(sql::tables_list_source(store)),
-            PanelState::SqlQueryView { table_name, .. } => {
-                Some(sql::query_list_source(table_name, store))
-            }
+            PanelState::SqlTables {
+                show_internal,
+                sort,
+                ..
+            } => Some(sql::tables_list_source(*show_internal, *sort, store)),
+            PanelState::SqlQueryView {
+                table_name,
+                list,
+                show_schema,
+                layout,
+                col_offset,
+                ..
+            } if !*show_schema => Some(sql::query_list_source(
+                self.id.0,
+                table_name,
+                &list.filter_text,
+                *layout,
+                self.max_width.units(),
+                *col_offset,
+                store,
+            )),
             PanelState::AgentSessions { .. } => Some(agents::sessions_list_source(store)),
             PanelState::EffectsLog { .. } => Some(system::effects_list_source(effects)),
             PanelState::NavHistoryLog { .. } => Some(system::history_list_source(history)),
@@ -661,6 +705,18 @@ impl PanelInstance {
         effects: &EffectLog,
         history: &NavHistory,
     ) -> ActionOutcome {
+        let w = self.max_width.units();
+        self.execute_action_with_width(action_id, store, effects, history, w)
+    }
+
+    pub fn execute_action_with_width(
+        &mut self,
+        action_id: &str,
+        store: &mut DemoStore,
+        effects: &EffectLog,
+        history: &NavHistory,
+        effective_width_units: u8,
+    ) -> ActionOutcome {
         match action_id {
             "width.narrow" => {
                 self.max_width = PanelWidth::new(self.max_width.units().saturating_sub(2));
@@ -723,7 +779,9 @@ impl PanelInstance {
             }
             PanelState::SqlTables { .. }
             | PanelState::SqlQueryView { .. }
-            | PanelState::SqlRowInspector { .. } => ActionOutcome::none(),
+            | PanelState::SqlRowInspector { .. } => {
+                sql::execute_action(self, action_id, store, effective_width_units)
+            }
         }
     }
 
@@ -733,6 +791,16 @@ impl PanelInstance {
         effects: &EffectLog,
         history: &NavHistory,
     ) -> PanelView {
+        self.render_view_with_width(store, effects, history, self.max_width.units())
+    }
+
+    pub fn render_view_with_width(
+        &self,
+        store: &DemoStore,
+        effects: &EffectLog,
+        history: &NavHistory,
+        effective_width_units: u8,
+    ) -> PanelView {
         let mut view = match &self.state {
             PanelState::MailInbox { .. }
             | PanelState::MailThread { .. }
@@ -741,7 +809,9 @@ impl PanelInstance {
             | PanelState::MailAccountSetup { .. } => mail::render_view(self, store),
             PanelState::SqlTables { .. }
             | PanelState::SqlQueryView { .. }
-            | PanelState::SqlRowInspector { .. } => sql::render_view(self, store),
+            | PanelState::SqlRowInspector { .. } => {
+                sql::render_view(self, store, effective_width_units)
+            }
             PanelState::AgentSessions { .. }
             | PanelState::AgentConversation { .. }
             | PanelState::AgentSettings { .. } => agents::render_view(self, store),

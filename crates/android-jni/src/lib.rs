@@ -13,6 +13,7 @@ pub mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,6 +63,11 @@ fn refresh_mail_fts(
     }
 }
 
+type PendingSqlPagesMap = HashMap<u64, (u64, superapp_core::SqlTablePageData)>;
+type PendingSqlRowsMap = HashMap<(String, String), (u64, superapp_core::SqlRowDetail)>;
+type LatestSqlRowReqMap = HashMap<(String, String), u64>;
+type SqlPageCancelMap = HashMap<u64, Arc<AtomicBool>>;
+
 pub struct BridgeRuntime {
     pub state: ShellState,
     pub revision: u64,
@@ -73,8 +79,14 @@ pub struct BridgeRuntime {
     pub(crate) last_drained_wake_seq: u64,
     pub(crate) clock_base: Instant,
     pub(crate) window_active: bool,
-    pub(crate) pending_sql_tables: Arc<Mutex<Option<Vec<superapp_core::apps::SqlTableData>>>>,
+    pub(crate) pending_sql_tables: Arc<Mutex<Option<superapp_core::SqlExplorerSnapshot>>>,
     pub(crate) sql_refresh_in_flight: Arc<AtomicBool>,
+    pub(crate) pending_sql_pages: Arc<Mutex<PendingSqlPagesMap>>,
+    pub(crate) sql_page_cancels: Mutex<SqlPageCancelMap>,
+    pub(crate) pending_sql_rows: Arc<Mutex<PendingSqlRowsMap>>,
+    /// Persistent per-row latest dispatched `request_id` (survives `pending_sql_rows.drain()` so
+    /// slower older worker threads NEVER overwrite newer already-drained completions!).
+    pub(crate) latest_sql_row_reqs: Arc<Mutex<LatestSqlRowReqMap>>,
     pub(crate) pending_live_preview: Arc<Mutex<Option<(u64, superapp_core::PanelKey, String)>>>,
     pub(crate) inspect_preview_gen: u64,
     #[cfg(feature = "test-harness")]
@@ -87,8 +99,10 @@ impl BridgeRuntime {
     }
 
     pub(crate) fn fresh_with_wake(revision: u64, wake_seq: Arc<AtomicU64>) -> Self {
+        let mut state = ShellState::demo();
+        state.mobile_compact_slots = true;
         Self {
-            state: ShellState::demo(),
+            state,
             revision,
             host_effects: Vec::new(),
             engine: None,
@@ -100,11 +114,22 @@ impl BridgeRuntime {
             window_active: true,
             pending_sql_tables: Arc::new(Mutex::new(None)),
             sql_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_sql_pages: Arc::new(Mutex::new(HashMap::new())),
+            sql_page_cancels: Mutex::new(HashMap::new()),
+            pending_sql_rows: Arc::new(Mutex::new(HashMap::new())),
+            latest_sql_row_reqs: Arc::new(Mutex::new(HashMap::new())),
             pending_live_preview: Arc::new(Mutex::new(None)),
             inspect_preview_gen: 0,
             #[cfg(feature = "test-harness")]
             test_clock_ms: None,
         }
+    }
+
+    fn sql_db_path(&self) -> Option<PathBuf> {
+        self.agent_engine
+            .as_ref()
+            .map(|e| e.db_path().to_path_buf())
+            .or_else(|| self.engine.as_ref().map(|e| e.db_path().to_path_buf()))
     }
 
     fn spawn_sql_explorer_refresh_async(&self, db_path: PathBuf) {
@@ -128,6 +153,143 @@ impl BridgeRuntime {
                 wake.fetch_add(1, Ordering::Release);
             }
             in_flight.store(false, Ordering::Release);
+        });
+    }
+
+    fn spawn_sql_table_page_async(&self, db_path: PathBuf, mut req: superapp_storage::SqlPageRequest) {
+        let panel_key = req.panel_id.unwrap_or(0);
+        let req_id = req.request_id;
+        let debounce = req.offset == 0 && !req.filter_text.is_empty();
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut cancels = self
+                .sql_page_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = cancels.insert(panel_key, Arc::clone(&cancel)) {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+        req.cancel = Some(Arc::clone(&cancel));
+        let slots = Arc::clone(&self.pending_sql_pages);
+        let wake = Arc::clone(&self.wake_seq);
+        std::thread::spawn(move || {
+            if debounce {
+                // Cooperative 90ms debounce on rapid filter typing: bail within 15ms if superseded!
+                for _ in 0..6 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            let page = match superapp_storage::load_sql_table_page(&db_path, &req) {
+                Ok(Some(p)) => p,
+                Ok(None) => superapp_core::SqlTablePageData {
+                    panel_id: req.panel_id,
+                    request_id: req_id,
+                    table_name: req.table_name.clone(),
+                    row_offset: req.offset,
+                    page_size: req.limit,
+                    order_by: req.order_by.clone(),
+                    order_desc: req.order_desc,
+                    active_filter: req.filter_text.clone(),
+                    error: Some("Table is no longer available.".into()),
+                    ..Default::default()
+                },
+                Err(e) => superapp_core::SqlTablePageData {
+                    panel_id: req.panel_id,
+                    request_id: req_id,
+                    table_name: req.table_name.clone(),
+                    row_offset: req.offset,
+                    page_size: req.limit,
+                    order_by: req.order_by.clone(),
+                    order_desc: req.order_desc,
+                    active_filter: req.filter_text.clone(),
+                    error: Some(format!("SQLite error: {e}")),
+                    ..Default::default()
+                },
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            // Atomic latest-wins insertion under lock: slower older threads NEVER overwrite a newer result!
+            let mut map = slots.lock().unwrap_or_else(|e| e.into_inner());
+            let should_write = map
+                .get(&panel_key)
+                .is_none_or(|(existing_req, _)| req_id >= *existing_req);
+            if should_write {
+                map.insert(panel_key, (req_id, page));
+                drop(map);
+                wake.fetch_add(1, Ordering::Release);
+            }
+        });
+    }
+
+    fn spawn_sql_row_detail_async(
+        &self,
+        db_path: PathBuf,
+        req: superapp_storage::SqlRowDetailRequest,
+    ) {
+        let req_id = req.request_id;
+        let map_key = (req.table_name.clone(), req.row_key.clone());
+        {
+            let mut latest = self
+                .latest_sql_row_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = latest.entry(map_key.clone()).or_insert(0);
+            if req_id > *entry {
+                *entry = req_id;
+            }
+        }
+        let slots = Arc::clone(&self.pending_sql_rows);
+        let latest_reqs = Arc::clone(&self.latest_sql_row_reqs);
+        let wake = Arc::clone(&self.wake_seq);
+        std::thread::spawn(move || {
+            let detail = match superapp_storage::load_sql_row_detail(&db_path, &req) {
+                Ok(Some(d)) => d,
+                Ok(None) => superapp_core::SqlRowDetail {
+                    table_name: req.table_name.clone(),
+                    row_key: req.row_key.clone(),
+                    request_id: req_id,
+                    locator: Some(req.locator.clone()),
+                    fields: Vec::new(),
+                    provenance_sql: None,
+                    error: Some("Row no longer exists (deleted or primary key changed).".into()),
+                },
+                Err(e) => superapp_core::SqlRowDetail {
+                    table_name: req.table_name.clone(),
+                    row_key: req.row_key.clone(),
+                    request_id: req_id,
+                    locator: Some(req.locator.clone()),
+                    fields: Vec::new(),
+                    provenance_sql: None,
+                    error: Some(format!("SQLite error: {e}")),
+                },
+            };
+            // Check persistent latest dispatched request_id (immune to `pending_sql_rows.drain()`!).
+            let current_latest = latest_reqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&map_key)
+                .copied()
+                .unwrap_or(0);
+            if req_id < current_latest {
+                return;
+            }
+            let mut map = slots.lock().unwrap_or_else(|e| e.into_inner());
+            let should_write = map
+                .get(&map_key)
+                .is_none_or(|(existing_req, _)| req_id >= *existing_req);
+            if should_write {
+                map.insert(map_key, (req_id, detail));
+                drop(map);
+                wake.fetch_add(1, Ordering::Release);
+            }
         });
     }
 
@@ -355,15 +517,51 @@ impl BridgeRuntime {
             }
         }
 
-        // Drain any completed background SQL Explorer snapshot or live context pill preview!
-        if let Some(tables) = self
+        // Drain any completed background SQL Explorer snapshot, per-panel pages, row details, or pill preview!
+        if let Some(snapshot) = self
             .pending_sql_tables
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            self.state.apply_sql_explorer_snapshot(tables);
+            self.state.apply_sql_explorer_snapshot(snapshot);
             changed = true;
+        }
+        let completed_pages: Vec<superapp_core::SqlTablePageData> = {
+            let mut map = self
+                .pending_sql_pages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, (_, page))| page).collect()
+        };
+        for page in completed_pages {
+            self.state.apply_sql_table_page(page);
+            changed = true;
+        }
+        let completed_rows: Vec<superapp_core::SqlRowDetail> = {
+            let mut map = self
+                .pending_sql_rows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, (_, detail))| detail).collect()
+        };
+        for detail in completed_rows {
+            self.state.apply_sql_row_detail(detail);
+            changed = true;
+        }
+        // Prune host cancel/latest-request maps for closed panels and invalidated inspectors,
+        // signalling cooperative cancel on any in-flight scan for a closed panel.
+        if let Ok(mut cancels) = self.sql_page_cancels.lock() {
+            cancels.retain(|pid, flag| {
+                let alive = self.state.panels.contains_key(&PanelId(*pid));
+                if !alive {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                alive
+            });
+        }
+        if let Ok(mut latest) = self.latest_sql_row_reqs.lock() {
+            latest.retain(|k, _| self.state.store.sql_row_desired.contains_key(k));
         }
         if let Some((preview_gen, key, md)) = self
             .pending_live_preview
@@ -480,6 +678,51 @@ impl BridgeRuntime {
                         text: Some(draft_id),
                         extra: None,
                     });
+                }
+                Effect::SqlLoadTablePage {
+                    panel_id,
+                    request_id,
+                    table_name,
+                    offset,
+                    limit,
+                    order_by,
+                    order_desc,
+                    filter_text,
+                } => {
+                    if let Some(db_path) = self.sql_db_path() {
+                        self.spawn_sql_table_page_async(
+                            db_path,
+                            superapp_storage::SqlPageRequest {
+                                panel_id,
+                                request_id,
+                                table_name,
+                                offset,
+                                limit,
+                                order_by,
+                                order_desc,
+                                filter_text,
+                                cancel: None,
+                            },
+                        );
+                    }
+                }
+                Effect::SqlLoadRowDetail {
+                    table_name,
+                    row_key,
+                    request_id,
+                    locator,
+                } => {
+                    if let Some(db_path) = self.sql_db_path() {
+                        self.spawn_sql_row_detail_async(
+                            db_path,
+                            superapp_storage::SqlRowDetailRequest {
+                                table_name,
+                                row_key,
+                                request_id,
+                                locator,
+                            },
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -676,7 +919,8 @@ pub fn dispatch_on_runtime(
             if rt.state.focused_panel_id() != prev_focused
                 && let Some(pid) = rt.state.focused_panel_id()
                 && let Some(panel) = rt.state.panels.get(&pid)
-                && matches!(panel.key.kind.as_str(), "sql.tables" | "sql.query")
+                && (panel.key.kind == "sql.tables"
+                    || (!rt.state.store.sql_live_mode && panel.key.kind == "sql.query"))
                 && let Some(db_path) = rt
                     .agent_engine
                     .as_ref()

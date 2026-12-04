@@ -1,13 +1,13 @@
 //! Stateful `ListView` cursor, anchor range marking, post-mutation retention,
 //! directional removal advance, and row projection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::ui::NavTarget;
 
 use super::autocomplete::compute_autocomplete_items;
 use super::model::{AutocompleteItem, FilterTagDef, ListRow, ListViewModel, ProjectedRow, TagKind};
-use super::query::parse_filter;
+use super::query::{FilterTerm, parse_filter, plain_text_relevance};
 
 /// Reusable state owned by any list / table / checklist panel.
 #[derive(Clone, Debug)]
@@ -29,6 +29,9 @@ pub struct ListState {
     /// reversing direction shrinks and deselects cleanly.
     pub range_anchor_key: Option<String>,
     range_base_marks: Option<BTreeSet<String>>,
+    /// Cached row summaries for marked rows so server-paginated/filtered lists (`server_ordered`)
+    /// preserve the Hidden Marks Band, `marked_count`, and `Clear (N)` across page/filter changes.
+    marked_snapshots: HashMap<String, ListRow>,
 }
 
 impl ListState {
@@ -47,6 +50,7 @@ impl ListState {
             marks: BTreeSet::new(),
             range_anchor_key: None,
             range_base_marks: None,
+            marked_snapshots: HashMap::new(),
         }
     }
 
@@ -101,8 +105,29 @@ impl ListState {
         self.marks.len()
     }
 
+    fn sync_marked_snapshots(&mut self, rows: &[ListRow]) {
+        self.marked_snapshots.retain(|k, _| self.marks.contains(k));
+        for row in rows {
+            if self.marks.contains(&row.key) {
+                self.marked_snapshots.insert(row.key.clone(), row.clone());
+            }
+        }
+    }
+
     pub fn live_marked_count(&self, rows: &[ListRow]) -> usize {
-        rows.iter().filter(|r| self.marks.contains(&r.key)).count()
+        let on_page = rows.iter().filter(|r| self.marks.contains(&r.key)).count();
+        let off_page = self
+            .marks
+            .iter()
+            .filter(|k| {
+                !rows.iter().any(|r| r.key == **k)
+                    && self
+                        .marked_snapshots
+                        .get(*k)
+                        .is_some_and(|snap| snap.server_ordered)
+            })
+            .count();
+        on_page + off_page
     }
 
     pub fn has_marks(&self) -> bool {
@@ -112,6 +137,7 @@ impl ListState {
     pub fn clear_marks(&mut self) -> usize {
         let n = self.marks.len();
         self.marks.clear();
+        self.marked_snapshots.clear();
         self.range_anchor_key = None;
         self.range_base_marks = None;
         n
@@ -121,12 +147,19 @@ impl ListState {
         self.range_base_marks = None;
         if self.marks.contains(key) {
             self.marks.remove(key);
+            self.marked_snapshots.remove(key);
             false
         } else {
             self.marks.insert(key.to_string());
             self.range_anchor_key = Some(key.to_string());
             true
         }
+    }
+
+    pub fn toggle_mark_key_in_rows(&mut self, key: &str, rows: &[ListRow]) -> bool {
+        let added = self.toggle_mark_key(key);
+        self.sync_marked_snapshots(rows);
+        added
     }
 
     /// Resolves action target keys: live marked rows when any marked row still exists,
@@ -160,11 +193,13 @@ impl ListState {
             for r in &view.rows {
                 self.marks.remove(&r.key);
             }
+            self.sync_marked_snapshots(rows);
             (false, self.live_marked_count(rows))
         } else {
             for r in &view.rows {
                 self.marks.insert(r.key.clone());
             }
+            self.sync_marked_snapshots(rows);
             (true, self.live_marked_count(rows))
         }
     }
@@ -179,7 +214,7 @@ impl ListState {
         let cur = view.rows.iter().find(|r| r.is_cursor)?;
         let key = cur.key.clone();
         self.cursor_key = Some(key.clone());
-        let added = self.toggle_mark_key(&key);
+        let added = self.toggle_mark_key_in_rows(&key, rows);
         Some((key, added))
     }
 
@@ -224,6 +259,7 @@ impl ListState {
                 }
             }
             self.marks = next_marks;
+            self.sync_marked_snapshots(rows);
         } else {
             self.range_base_marks = None;
         }
@@ -257,7 +293,7 @@ impl ListState {
         }
 
         if cmd_toggle {
-            self.toggle_mark_key(key);
+            self.toggle_mark_key_in_rows(key, rows);
         } else if shift_range {
             if self.range_base_marks.is_none() {
                 if self.range_anchor_key.is_none() {
@@ -283,9 +319,11 @@ impl ListState {
                 next_marks.insert(r.key.clone());
             }
             self.marks = next_marks;
+            self.sync_marked_snapshots(rows);
         } else {
             // Plain click selects only the clicked row and clears prior multi-selection marks.
             self.marks.clear();
+            self.marked_snapshots.clear();
             self.range_anchor_key = Some(key.to_string());
             self.range_base_marks = None;
         }
@@ -312,6 +350,7 @@ impl ListState {
         let removed: BTreeSet<&str> = removed_keys.iter().map(String::as_str).collect();
         for k in removed_keys {
             self.marks.remove(k);
+            self.marked_snapshots.remove(k);
         }
         self.range_base_marks = None;
         self.retained_key = None;
@@ -468,7 +507,11 @@ impl ListState {
         let mut hidden_marked: Vec<&ListRow> = Vec::new();
 
         for row in rows {
-            let matches = parsed.terms.iter().all(|term| term.matches(row));
+            let matches = if row.server_matched {
+                true
+            } else {
+                parsed.terms.iter().all(|term| term.matches(row))
+            };
             if matches {
                 visible.push((row, false));
             } else if self.retained_key.as_deref() == Some(row.key.as_str()) {
@@ -476,6 +519,32 @@ impl ListState {
             } else if self.marks.contains(&row.key) {
                 hidden_marked.push(row);
             }
+        }
+
+        // Include off-page / server-filtered-out marked rows from `marked_snapshots` for
+        // server-paginated lists (`server_ordered`) so the Hidden Marks Band, `marked_count`,
+        // and `Clear (N)` stay consistent across SQL pagination and server filter changes.
+        for key in &self.marks {
+            if !rows.iter().any(|r| r.key == *key)
+                && let Some(snap) = self.marked_snapshots.get(key)
+                && snap.server_ordered
+            {
+                hidden_marked.push(snap);
+            }
+        }
+
+        let plain_terms: Vec<&str> = parsed
+            .terms
+            .iter()
+            .filter_map(|t| match t {
+                FilterTerm::Text(q) => Some(q.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !plain_terms.is_empty()
+            && !visible.iter().any(|(r, _)| r.server_matched || r.server_ordered)
+        {
+            visible.sort_by_cached_key(|(row, _)| plain_text_relevance(row, &plain_terms));
         }
 
         let resolved_cursor_idx = if visible.is_empty() {
@@ -502,6 +571,7 @@ impl ListState {
                 starred: r.starred,
                 checked: r.checked,
                 cells: r.cells.clone(),
+                cell_nulls: r.cell_nulls.clone(),
                 target: r.target.clone(),
                 is_cursor: resolved_cursor_idx == Some(idx),
                 is_marked: self.marks.contains(&r.key),
@@ -521,6 +591,7 @@ impl ListState {
                 starred: r.starred,
                 checked: r.checked,
                 cells: r.cells.clone(),
+                cell_nulls: r.cell_nulls.clone(),
                 target: r.target.clone(),
                 is_cursor: false,
                 is_marked: true,
@@ -538,6 +609,7 @@ impl ListState {
             id: self.id.clone(),
             placeholder: self.placeholder.clone(),
             columns: self.columns.clone(),
+            column_weights: Vec::new(),
             filter_text: self.filter_text.clone(),
             filter_focused: self.filter_focused,
             filter_errors: parsed.errors,
@@ -763,5 +835,95 @@ mod tests {
         ls.retain_cursor_for(&rows, &tags);
         assert_eq!(ls.cursor_key.as_deref(), Some("r1"));
         assert_eq!(ls.retained_key.as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn generic_plain_text_ranking_prioritizes_title_and_fields_over_blob_and_preserves_ties() {
+        let tags = sample_tags();
+        let rows = vec![
+            // Matches only in body/blob (listed first in source order)
+            ListRow::new("blob_first", "Weekly Notes")
+                .subtitle("Alice")
+                .search_blob("We should check messages in the archive later"),
+            // Matches in subtitle word boundary
+            ListRow::new("sub_match", "Inbox Cleanup")
+                .subtitle("Review messages from Q4"),
+            // Matches in structured field_tag exactly
+            ListRow::new("field_exact", "Thread Archive")
+                .subtitle("Background sync")
+                .with_field_tag("from", "messages")
+                .search_blob("messages"),
+            // Title word-boundary match (after underscore)
+            ListRow::new("word_boundary", "mail_messages"),
+            // Title prefix match
+            ListRow::new("prefix", "messages_fts"),
+            // Exact title match (listed last in source order!)
+            ListRow::new("exact", "messages"),
+            // Second blob match to verify stable source order within the same tier
+            ListRow::new("blob_second", "Release Checklist")
+                .subtitle("Bob")
+                .search_blob("Verify messages delivery"),
+        ];
+
+        let mut ls = ListState::new("generic-rank", "Filter...");
+        ls.set_filter("messages".into());
+        let vm = ls.project(&rows, &tags);
+        let keys: Vec<&str> = vm.rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "exact",
+                "prefix",
+                "word_boundary",
+                "field_exact",
+                "sub_match",
+                "blob_first",
+                "blob_second",
+            ]
+        );
+        // Cursor starts on the #1 ranked row ("exact")
+        assert!(vm.rows[0].is_cursor);
+
+        // Tag-only filters keep source order untouched (no plain-text re-ranking)
+        ls.set_filter("@from:messages".into());
+        let vm_tag = ls.project(&rows, &tags);
+        assert_eq!(vm_tag.rows.len(), 1);
+        assert_eq!(vm_tag.rows[0].key, "field_exact");
+
+        // Server-matched rows preserve authoritative server ORDER BY untouched
+        let server_rows: Vec<ListRow> = rows.into_iter().map(|r| r.server_matched(true)).collect();
+        ls.set_filter("messages".into());
+        let vm_srv = ls.project(&server_rows, &tags);
+        assert_eq!(vm_srv.rows[0].key, "blob_first");
+        assert_eq!(vm_srv.rows[5].key, "exact");
+    }
+
+    #[test]
+    fn server_paginated_off_page_marks_persist_in_hidden_marked_band() {
+        let tags = sample_tags();
+        let page1 = vec![
+            ListRow::new("pk:1", "Row One").server_ordered(true),
+            ListRow::new("pk:2", "Row Two").server_ordered(true),
+        ];
+        let page2 = vec![ListRow::new("pk:3", "Row Three").server_ordered(true)];
+
+        let mut ls = ListState::new("sql-page", "Filter...");
+        ls.toggle_mark_cursor(&page1, &tags);
+        assert_eq!(ls.live_marked_count(&page1), 1);
+
+        // Moving to page 2 (or filtering to 0 rows) keeps pk:1 visible in hidden_marked and marked_count == 1!
+        let vm_p2 = ls.project(&page2, &tags);
+        assert_eq!(vm_p2.marked_count, 1);
+        assert_eq!(vm_p2.hidden_marked.len(), 1);
+        assert_eq!(vm_p2.hidden_marked[0].key, "pk:1");
+
+        let vm_empty = ls.project(&[], &tags);
+        assert_eq!(vm_empty.marked_count, 1);
+        assert_eq!(vm_empty.hidden_marked.len(), 1);
+
+        ls.clear_marks();
+        let vm_cleared = ls.project(&page2, &tags);
+        assert_eq!(vm_cleared.marked_count, 0);
+        assert!(vm_cleared.hidden_marked.is_empty());
     }
 }

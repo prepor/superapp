@@ -66,6 +66,7 @@ impl SuperappShell {
     ) {
         if self.state.overlay != OverlayMode::None
             || self.state.overview_open
+            || self.state.is_fullscreen()
             || self.state.locus_switcher.is_some()
         {
             return;
@@ -139,6 +140,7 @@ impl SuperappShell {
     ) {
         if self.state.overlay != OverlayMode::None
             || self.state.overview_open
+            || self.state.is_fullscreen()
             || self.state.locus_switcher.is_some()
         {
             return;
@@ -1245,6 +1247,36 @@ impl SuperappShell {
                     }
                     return KeyOutcome::Handled;
                 }
+                "f" if shift && !ctrl && !alt => {
+                    if modal_open || self.state.overview_open {
+                        return KeyOutcome::HandledUiOnly;
+                    }
+                    let entered = self.state.toggle_fullscreen();
+                    if !entered {
+                        self.restore_camera_after_fullscreen_exit();
+                    }
+                    return KeyOutcome::Handled;
+                }
+                "-" | "_" if !ctrl && !alt => {
+                    if modal_open || self.state.overview_open {
+                        return KeyOutcome::HandledUiOnly;
+                    }
+                    if let Some(fid) = self.state.focused_panel_id() {
+                        self.state.run_panel_action(fid, "width.narrow");
+                        self.animate_camera_to_focus();
+                    }
+                    return KeyOutcome::Handled;
+                }
+                "=" | "+" if !ctrl && !alt => {
+                    if modal_open || self.state.overview_open {
+                        return KeyOutcome::HandledUiOnly;
+                    }
+                    if let Some(fid) = self.state.focused_panel_id() {
+                        self.state.run_panel_action(fid, "width.widen");
+                        self.animate_camera_to_focus();
+                    }
+                    return KeyOutcome::Handled;
+                }
                 "backspace" | "delete" if !modal_open && !self.state.overview_open => {
                     if self.try_run_cmd_backspace_action(true) {
                         return KeyOutcome::Handled;
@@ -1288,6 +1320,10 @@ impl SuperappShell {
                 return KeyOutcome::HandledUiOnly;
             }
             if self.state.clear_marks_in_focused_list() {
+                return KeyOutcome::Handled;
+            }
+            if self.state.exit_fullscreen() {
+                self.restore_camera_after_fullscreen_exit();
                 return KeyOutcome::Handled;
             }
             self.selection.borrow_mut().clear();
@@ -1806,20 +1842,6 @@ impl SuperappShell {
                     self.animate_camera_to_focus();
                     KeyOutcome::Handled
                 }
-            }
-            "-" | "_" => {
-                if let Some(fid) = self.state.focused_panel_id() {
-                    self.state.run_panel_action(fid, "width.narrow");
-                    self.animate_camera_to_focus();
-                }
-                KeyOutcome::Handled
-            }
-            "=" | "+" => {
-                if let Some(fid) = self.state.focused_panel_id() {
-                    self.state.run_panel_action(fid, "width.widen");
-                    self.animate_camera_to_focus();
-                }
-                KeyOutcome::Handled
             }
             "backspace" | "delete" if !ctrl && !alt => {
                 if self.state.run_focused_shortcut("backspace", shift) {

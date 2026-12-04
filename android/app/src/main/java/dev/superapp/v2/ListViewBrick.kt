@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private const val MAX_HIDDEN_MARKED_VISIBLE = 3
+private const val MAX_QUICK_TAGS = 8
 
 /**
  * Computes the minimal first-visible-item target index to bring [cursorIndex] fully into view
@@ -153,7 +154,8 @@ internal fun ListViewBrick(
                     key(row.key) {
                         ListRowItem(
                             row = row,
-                            hasColumns = model.columns.isNotEmpty(),
+                            columns = model.columns,
+                            columnWeights = model.columnWeights,
                             interactive = false,
                             onTap = {},
                             onLongPress = {},
@@ -182,12 +184,14 @@ internal fun ListViewBrick(
         }
     }
 
+    val scrollStore = LocalPanelScrollStore.current
     val effectiveListState = lazyListState ?: rememberLazyListState()
     val cursorIndex = remember(model.rows) { model.rows.indexOfFirst { it.isCursor } }
 
-    // Keep keyboard/cursor-selected row scrolled into view minimally (no top-jump on downward step).
+    // Keep keyboard/cursor-selected row scrolled into view minimally ONLY when cursor actually
+    // changes (preserving manual scroll position across Fullscreen enter/exit remounts!).
     LaunchedEffect(panelId, cursorIndex) {
-        if (cursorIndex >= 0) {
+        if (scrollStore.consumeListCursorChange(panelId, cursorIndex) && cursorIndex >= 0) {
             val layoutInfo = effectiveListState.layoutInfo
             val visible = layoutInfo.visibleItemsInfo
             if (visible.isNotEmpty()) {
@@ -213,9 +217,12 @@ internal fun ListViewBrick(
 
     // Bridge Rust `filterFocused` -> Compose FocusRequester + Android soft keyboard.
     LaunchedEffect(panelId, filterActive) {
+        val transitioned = scrollStore.consumeListFilterFocusChange(panelId, filterActive)
         if (filterActive) {
-            panelScrollState?.scrollTo(0)
-            effectiveListState.scrollToItem(0)
+            if (transitioned) {
+                panelScrollState?.scrollTo(0)
+                effectiveListState.scrollToItem(0)
+            }
             runCatching { focusRequester.requestFocus() }
             keyboardController?.show()
         } else if (hasLocalFocus) {
@@ -334,15 +341,17 @@ internal fun ListViewBrick(
             )
         }
 
-        // Quick-insert @tag chips ONLY while this panel's filter is actively focused!
+        // Quick-insert @tag chips ONLY while this panel's filter is actively focused (capped to 8 for parity with Desktop)!
         if (filterActive && model.availableTags.isNotEmpty() && model.autocomplete.isEmpty()) {
+            val overflow = (model.availableTags.size - MAX_QUICK_TAGS).coerceAtLeast(0)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                for (tag in model.availableTags) {
+                for (tag in model.availableTags.take(MAX_QUICK_TAGS)) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
@@ -358,6 +367,15 @@ internal fun ListViewBrick(
                             color = SuperappColors.InkSecondary,
                         )
                     }
+                }
+                if (overflow > 0) {
+                    Text(
+                        text = "+$overflow via @",
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 10.5.sp,
+                        color = SuperappColors.InkMuted,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
                 }
             }
         }
@@ -539,7 +557,8 @@ internal fun ListViewBrick(
                     .padding(horizontal = 12.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                for (col in model.columns) {
+                model.columns.forEachIndexed { idx, col ->
+                    val weight = (model.columnWeights.getOrNull(idx)?.coerceAtLeast(30) ?: 100) / 100f
                     Text(
                         text = col.uppercase(),
                         fontFamily = SuperappColors.Mono,
@@ -548,7 +567,7 @@ internal fun ListViewBrick(
                         color = SuperappColors.InkMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(weight),
                     )
                 }
             }
@@ -579,7 +598,8 @@ internal fun ListViewBrick(
                 items(items = model.rows, key = { it.key }) { row ->
                     ListRowItem(
                         row = row,
-                        hasColumns = model.columns.isNotEmpty(),
+                        columns = model.columns,
+                        columnWeights = model.columnWeights,
                         interactive = true,
                         onTap = {
                             if (filterActive || hasLocalFocus) {
@@ -615,7 +635,8 @@ internal fun ListViewBrick(
 @Composable
 private fun ListRowItem(
     row: ProjectedRowDto,
-    hasColumns: Boolean,
+    columns: List<String>,
+    columnWeights: List<Int>,
     interactive: Boolean,
     onTap: () -> Unit,
     onLongPress: () -> Unit,
@@ -667,7 +688,7 @@ private fun ListRowItem(
             .padding(start = 12.dp, end = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (hasColumns && row.cells.isNotEmpty()) {
+        if (columns.isNotEmpty() && row.cells.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -675,15 +696,21 @@ private fun ListRowItem(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                for (cell in row.cells) {
+                row.cells.forEachIndexed { idx, cell ->
+                    val weight = (columnWeights.getOrNull(idx)?.coerceAtLeast(30) ?: 100) / 100f
+                    val isNull = row.cellNulls.getOrNull(idx) ?: (cell == "NULL")
                     Text(
                         text = cell,
-                        fontFamily = SuperappColors.Mono,
-                        fontSize = 11.5.sp,
-                        color = SuperappColors.Ink,
+                        fontFamily = if (idx == 0 || isNull) SuperappColors.Mono else SuperappColors.Sans,
+                        fontSize = if (isNull) 11.sp else 12.sp,
+                        color = when {
+                            isNull -> SuperappColors.InkMuted
+                            idx == 0 -> SuperappColors.Ink
+                            else -> SuperappColors.InkSecondary
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(weight),
                     )
                 }
             }

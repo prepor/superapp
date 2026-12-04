@@ -24,7 +24,12 @@ pub use agent_model::{
     AgentTurnRecord, ContextPillRef, DEFAULT_AGENT_MODEL, FrozenContextPill, InspectedContext,
     PanelPickerOption, agent_model_label, agent_model_option, mail_draft_fingerprint,
 };
-pub use apps::{DemoStore, LaunchTemplate, PanelInstance, PanelState};
+pub use apps::{
+    DemoStore, LaunchTemplate, PanelInstance, PanelState, SqlColumnInfo, SqlDesiredQuery,
+    SqlExplorerSnapshot, SqlForeignKeyInfo, SqlIndexInfo, SqlRowDetail, SqlRowFieldDetail,
+    SqlRowLocator, SqlScalar, SqlTableData, SqlTableLayout, SqlTablePageData, SqlTablesSort,
+    SqlTriggerInfo, SqlValueType, format_bytes, parse_sql_row_panel_arg,
+};
 pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeClock};
 pub use headless::{HeadlessSession, run_builtin_headless_suite};
 pub use hierarchy::{Hierarchy, HierarchyId};

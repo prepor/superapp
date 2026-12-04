@@ -193,6 +193,7 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
             schema_sql: format!("CREATE TABLE tbl_{i:02} (id INTEGER PRIMARY KEY);"),
             columns: cols.clone(),
             rows: rows.clone(),
+            ..Default::default()
         });
     }
 
@@ -1433,4 +1434,233 @@ fn footer_global_error_pill_stays_single_line_24px_and_consolidates_multiple_err
             "footer alert pill [{pill_top}..{pill_bottom}] must remain strictly inside footer [{footer2_top}..{footer2_bottom}]"
         );
     }
+}
+
+#[gpui::test]
+fn cmd_plus_and_minus_resize_panel_globally_and_stay_out_of_actions_bar(cx: &mut TestAppContext) {
+    let state = ShellState::demo();
+    let (shell, cx, _probe) = mount_shell(cx, state);
+    cx.simulate_frame();
+
+    let focused_width = |shell: &Entity<SuperappShell>, cx: &mut gpui::VisualTestContext| {
+        shell.read_with(cx, |s, _| {
+            let fid = s.state().focused_panel_id().unwrap();
+            s.state().panels.get(&fid).unwrap().max_width.units()
+        })
+    };
+
+    let w0 = focused_width(&shell, cx);
+
+    // 1. Plain `-`, `=`, `+` must NOT resize the panel.
+    cx.simulate_keystrokes("- = +");
+    cx.simulate_frame();
+    assert_eq!(focused_width(&shell, cx), w0, "plain -/=|+ must not resize panels");
+
+    // 2. Global `cmd-+` / `cmd-=` widen and `cmd--` narrows on any focused panel.
+    cx.simulate_keystrokes("cmd-+");
+    cx.simulate_frame();
+    assert_eq!(focused_width(&shell, cx), (w0 + 2).min(12));
+
+    cx.simulate_keystrokes("cmd-=");
+    cx.simulate_frame();
+    assert_eq!(focused_width(&shell, cx), (w0 + 4).min(12));
+
+    cx.simulate_keystrokes("cmd--");
+    cx.simulate_frame();
+    assert_eq!(focused_width(&shell, cx), (w0 + 2).min(12));
+
+    // 3. Works even while typing in a ListView filter (does not insert `+`/`-` into filter text).
+    cx.simulate_keystrokes("/");
+    cx.simulate_frame();
+    let before_filter_resize = focused_width(&shell, cx);
+    cx.simulate_keystrokes("cmd--");
+    cx.simulate_frame();
+    assert_eq!(focused_width(&shell, cx), before_filter_resize.saturating_sub(2).max(4));
+    let filter_text = shell.read_with(cx, |s, _| {
+        let fid = s.state().focused_panel_id().unwrap();
+        s.state()
+            .panels
+            .get(&fid)
+            .and_then(|p| p.list_state())
+            .map(|l| l.filter_text.clone())
+            .unwrap_or_default()
+    });
+    assert!(filter_text.is_empty(), "cmd-- must not insert '-' into active filter");
+    cx.simulate_keystrokes("escape");
+    cx.simulate_frame();
+
+    // 4. SQL table data & schema views must NOT expose `width.narrow` / `width.widen` in actions bar,
+    //    while `cmd-+` / `cmd--` still resize them globally.
+    shell.update(cx, |s, cx| {
+        s.state_mut()
+            .launch_into_new_locus(PanelKey::new("sql.query", "mail_threads"));
+        s.notify_state_changed_now(cx);
+    });
+    cx.simulate_frame();
+
+    for (mode_label, expected_action_id) in [
+        ("sql.query data", "sql.toggle_schema"),
+        ("sql.query schema", "sql.copy_schema"),
+    ] {
+        let footer = shell.read_with(cx, |s, _| s.state().footer_snapshot());
+        assert!(
+            footer
+                .focused_actions
+                .iter()
+                .any(|a| a.id == expected_action_id),
+            "{mode_label} expected action '{expected_action_id}' to be present in actions bar"
+        );
+        for act in footer
+            .focused_actions
+            .iter()
+            .chain(footer.preview_actions.iter())
+        {
+            assert!(
+                act.id != "width.narrow" && act.id != "width.widen",
+                "{mode_label} must not include global width action '{}' in actions bar",
+                act.id
+            );
+        }
+        let sql_w0 = focused_width(&shell, cx);
+        cx.simulate_keystrokes("cmd-+");
+        cx.simulate_frame();
+        assert_eq!(focused_width(&shell, cx), (sql_w0 + 2).min(12));
+        cx.simulate_keystrokes("cmd--");
+        cx.simulate_frame();
+        assert_eq!(focused_width(&shell, cx), sql_w0);
+
+        if mode_label == "sql.query data" {
+            shell.update(cx, |s, cx| {
+                let fid = s.state().focused_panel_id().unwrap();
+                s.state_mut().run_panel_action(fid, "sql.toggle_schema");
+                s.notify_state_changed_now(cx);
+            });
+            cx.simulate_frame();
+        }
+    }
+}
+
+#[gpui::test]
+fn cmd_shift_f_toggles_fullscreen_restores_width_and_exits_on_child_open(cx: &mut TestAppContext) {
+    let state = ShellState::demo();
+    let (shell, cx, probe) = mount_shell(cx, state);
+    cx.simulate_frame();
+
+    let inbox_pid = shell.read_with(cx, |s, _| s.state().focused_panel_id().unwrap());
+    let orig_width = shell.read_with(cx, |s, _| {
+        s.state().panels.get(&inbox_pid).unwrap().max_width.units()
+    });
+    let snap_normal = probe.snapshot();
+    assert_eq!(
+        snap_normal.header_bounds.len(),
+        2,
+        "initial Mail Locus renders Inbox + Thread preview side by side"
+    );
+    let normal_w: f32 = snap_normal.header_bounds[&inbox_pid].size.width.into();
+
+    // 1. `⇧⌘F` enters Fullscreen: only the focused panel renders, spanning full stage width,
+    //    hiding preview actions while preserving saved `max_width`.
+    cx.simulate_keystrokes("cmd-shift-f");
+    cx.simulate_frame();
+
+    let (is_fs, eff_w, saved_w, has_preview) = shell.read_with(cx, |s, _| {
+        let st = s.state();
+        (
+            st.is_fullscreen(),
+            st.effective_panel_width_units(inbox_pid),
+            st.panels.get(&inbox_pid).unwrap().max_width.units(),
+            st.footer_snapshot().has_preview,
+        )
+    });
+    assert!(is_fs, "cmd-shift-f must enter Fullscreen mode");
+    assert_eq!(eff_w, 12);
+    assert_eq!(saved_w, orig_width);
+    assert!(!has_preview, "preview actions must be hidden while in Fullscreen");
+
+    let snap_fs = probe.snapshot();
+    assert_eq!(
+        snap_fs.header_bounds.len(),
+        1,
+        "Fullscreen must render ONLY the solo maximized panel"
+    );
+    let fs_w: f32 = snap_fs.header_bounds[&inbox_pid].size.width.into();
+    assert!(
+        fs_w > normal_w + 300.0,
+        "Fullscreen header width ({fs_w}px) should expand far beyond normal panel width ({normal_w}px)"
+    );
+
+    // 2. Moving cursor (`↓`) updates the hidden preview WITHOUT kicking the user out of Fullscreen.
+    cx.simulate_keystrokes("down");
+    cx.simulate_frame();
+    assert!(
+        shell.read_with(cx, |s, _| s.state().is_fullscreen()),
+        "moving cursor in a fullscreen list must stay in Fullscreen"
+    );
+
+    // 3. `Esc` exits Fullscreen and restores original panel width + side-by-side preview cleanly.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_frame();
+    assert!(!shell.read_with(cx, |s, _| s.state().is_fullscreen()));
+    assert_eq!(
+        shell.read_with(cx, |s, _| s.state().panels.get(&inbox_pid).unwrap().max_width.units()),
+        orig_width
+    );
+    let snap_restored = probe.snapshot();
+    assert_eq!(
+        snap_restored.header_bounds.len(),
+        2,
+        "exiting Fullscreen must restore Inbox + Preview side by side"
+    );
+
+    // 4. Option A: re-enter Fullscreen, then press `Enter` to open the selected child ->
+    //    exits Fullscreen cleanly and focuses the child beside its parent!
+    cx.simulate_keystrokes("cmd-shift-f");
+    cx.simulate_frame();
+    assert!(shell.read_with(cx, |s, _| s.state().is_fullscreen()));
+
+    cx.simulate_keystrokes("enter");
+    cx.simulate_frame();
+    let (still_fs, now_focused, restored_inbox_w) = shell.read_with(cx, |s, _| {
+        let st = s.state();
+        (
+            st.is_fullscreen(),
+            st.focused_panel_id(),
+            st.panels.get(&inbox_pid).unwrap().max_width.units(),
+        )
+    });
+    assert!(!still_fs, "Option A: opening a child panel must exit Fullscreen");
+    assert_ne!(now_focused, Some(inbox_pid));
+    assert_eq!(restored_inbox_w, orig_width);
+
+    // 5. Manual horizontal pan is preserved identically across Fullscreen enter -> cursor -> Esc exit.
+    shell.update(cx, |s, cx| {
+        s.state_mut().switch_locus_index(1); // Data Locus has 3 panels (4u + 7u + 5u = 16u > 12u)
+        s.notify_state_changed_now(cx);
+    });
+    cx.simulate_frame();
+    let initial_cam = shell.read_with(cx, |s, _| s.state().current_locus().camera_x);
+    let saved_pan = shell.update(cx, |s, cx| {
+        let delta = if initial_cam > 60.0 { -180.0 } else { 180.0 };
+        let next = s.state_mut().scroll_stage_by(delta, 1280.0);
+        cx.notify();
+        next
+    });
+    cx.simulate_frame();
+    assert!(
+        (saved_pan - initial_cam).abs() > 50.0,
+        "expected manual pan ({saved_pan}) to move away from focus-centered camera ({initial_cam})"
+    );
+
+    cx.simulate_keystrokes("cmd-shift-f");
+    cx.simulate_frame();
+    assert!(shell.read_with(cx, |s, _| s.state().is_fullscreen()));
+    cx.simulate_keystrokes("down");
+    cx.simulate_frame();
+    cx.simulate_keystrokes("escape");
+    cx.simulate_frame();
+    let restored_pan = shell.read_with(cx, |s, _| s.state().current_locus().camera_x);
+    assert!(
+        (restored_pan - saved_pan).abs() < 0.5,
+        "exiting Fullscreen must restore exact manual pan ({saved_pan}px), got {restored_pan}px"
+    );
 }

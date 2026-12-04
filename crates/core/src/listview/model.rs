@@ -56,10 +56,18 @@ pub struct ListRow {
     pub checked: Option<bool>,
     /// Optional multi-column cells (unifies SQL/Data Tables right into ListView).
     pub cells: Vec<String>,
+    /// Optional per-cell SQL `NULL` flags matching `cells` (avoids confusing `NULL` with literal `"NULL"`).
+    pub cell_nulls: Vec<bool>,
     pub target: Option<NavTarget>,
     pub search_blob: String,
     pub bool_tags: Vec<String>,
     pub field_tags: HashMap<String, Vec<String>>,
+    /// When `true`, an authoritative server query already evaluated the active filter for this row
+    /// (keeps syntax errors & autocomplete intact without dropping matches from clipped preview cells).
+    pub server_matched: bool,
+    /// When `true`, row ordering is authoritative (e.g., live SQL `ORDER BY`), so client-side
+    /// plain-text relevance re-sorting is skipped to prevent flicker during live filter debouncing.
+    pub server_ordered: bool,
 }
 
 impl ListRow {
@@ -74,10 +82,13 @@ impl ListRow {
             starred: false,
             checked: None,
             cells: Vec::new(),
+            cell_nulls: Vec::new(),
             target: None,
             search_blob: String::new(),
             bool_tags: Vec::new(),
             field_tags: HashMap::new(),
+            server_matched: false,
+            server_ordered: false,
         }
     }
 
@@ -113,6 +124,21 @@ impl ListRow {
 
     pub fn cells(mut self, cells: Vec<String>) -> Self {
         self.cells = cells;
+        self
+    }
+
+    pub fn cell_nulls(mut self, nulls: Vec<bool>) -> Self {
+        self.cell_nulls = nulls;
+        self
+    }
+
+    pub fn server_matched(mut self, matched: bool) -> Self {
+        self.server_matched = matched;
+        self
+    }
+
+    pub fn server_ordered(mut self, ordered: bool) -> Self {
+        self.server_ordered = ordered;
         self
     }
 
@@ -163,6 +189,8 @@ pub struct ProjectedRow {
     pub starred: bool,
     pub checked: Option<bool>,
     pub cells: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cell_nulls: Vec<bool>,
     pub target: Option<NavTarget>,
     pub is_cursor: bool,
     pub is_marked: bool,
@@ -175,6 +203,9 @@ pub struct ListViewModel {
     pub id: String,
     pub placeholder: String,
     pub columns: Vec<String>,
+    /// Optional proportional column weights in hundredths (`100` = `1.0x`), aligned with `columns`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub column_weights: Vec<u16>,
     pub filter_text: String,
     pub filter_focused: bool,
     pub filter_errors: Vec<String>,

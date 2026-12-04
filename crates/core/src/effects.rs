@@ -159,6 +159,23 @@ pub enum Effect {
         output_json: String,
         summary_label: String,
     },
+    // --- Live SQL Explorer Effects (executed asynchronously against read-only superapp.db) ---
+    SqlLoadTablePage {
+        panel_id: Option<u64>,
+        request_id: u64,
+        table_name: String,
+        offset: usize,
+        limit: usize,
+        order_by: Option<String>,
+        order_desc: bool,
+        filter_text: String,
+    },
+    SqlLoadRowDetail {
+        table_name: String,
+        row_key: String,
+        request_id: u64,
+        locator: crate::apps::SqlRowLocator,
+    },
 }
 
 impl Effect {
@@ -200,6 +217,8 @@ impl Effect {
             Effect::AgentSaveSettings { .. } => "agent.settings.save",
             Effect::AgentClearApiKey => "agent.settings.clear_key",
             Effect::AgentCoreActionResult { .. } => "agent.action.result",
+            Effect::SqlLoadTablePage { .. } => "sql.page.load",
+            Effect::SqlLoadRowDetail { .. } => "sql.row.load",
         }
     }
 
@@ -238,7 +257,11 @@ impl Effect {
             | Effect::AgentSaveSettings { .. }
             | Effect::AgentClearApiKey
             | Effect::AgentCoreActionResult { .. } => "agent",
-            Effect::SyncWorkspace { .. } | Effect::QuitApp | Effect::OpenUrl { .. } => "system",
+            Effect::SyncWorkspace { .. }
+            | Effect::QuitApp
+            | Effect::OpenUrl { .. }
+            | Effect::SqlLoadTablePage { .. }
+            | Effect::SqlLoadRowDetail { .. } => "system",
         }
     }
 
@@ -319,6 +342,12 @@ impl Effect {
             Effect::AgentCoreActionResult { summary_label, .. } => {
                 format!("Agent action · {}", summary_label)
             }
+            Effect::SqlLoadTablePage {
+                table_name, offset, ..
+            } => format!("Load SQL page · {} (offset {})", table_name, offset),
+            Effect::SqlLoadRowDetail {
+                table_name, row_key, ..
+            } => format!("Load SQL row · {} ({})", table_name, row_key),
         }
     }
 
@@ -388,6 +417,23 @@ impl Effect {
             Effect::AgentCoreActionResult { call_id, ok, .. } => {
                 format!("call={} · ok={}", call_id, ok)
             }
+            Effect::SqlLoadTablePage {
+                offset,
+                limit,
+                filter_text,
+                ..
+            } => {
+                if filter_text.is_empty() {
+                    format!("offset={} · limit={}", offset, limit)
+                } else {
+                    format!("filter={} · offset={}", filter_text, offset)
+                }
+            }
+            Effect::SqlLoadRowDetail {
+                table_name,
+                locator,
+                ..
+            } => format!("table={} · {}", table_name, locator.display_label()),
         }
     }
 
@@ -589,6 +635,28 @@ impl Effect {
                 "kind: agent.action.result\ncall_id: {}\nok: {}\nsummary: {}",
                 call_id, ok, summary_label
             ),
+            Effect::SqlLoadTablePage {
+                panel_id,
+                request_id,
+                table_name,
+                offset,
+                limit,
+                order_by,
+                order_desc,
+                filter_text,
+            } => format!(
+                "kind: sql.page.load\npanel_id: {:?}\nrequest_id: {}\ntable: {}\noffset: {}\nlimit: {}\norder_by: {:?}\norder_desc: {}\nfilter: {}",
+                panel_id, request_id, table_name, offset, limit, order_by, order_desc, filter_text
+            ),
+            Effect::SqlLoadRowDetail {
+                table_name,
+                row_key,
+                request_id,
+                locator,
+            } => format!(
+                "kind: sql.row.load\ntable: {}\nrow_key: {}\nrequest_id: {}\nlocator: {:?}",
+                table_name, row_key, request_id, locator
+            ),
         }
     }
 }
@@ -639,6 +707,13 @@ pub struct EffectLog {
 impl EffectLog {
     pub fn push(&mut self, effect: Effect) -> u64 {
         self.push_with_status(effect, EffectStatus::Applied)
+    }
+
+    /// Enqueues a high-frequency read-only effect (e.g., SQL Explorer page/row hydration) for the
+    /// host shell without appending to the bounded 256-entry user-facing Effects Log.
+    pub fn push_ephemeral(&mut self, effect: Effect) {
+        self.pending.push(effect);
+        self.pending_ids.push(0);
     }
 
     pub fn push_with_status(&mut self, effect: Effect, status: EffectStatus) -> u64 {

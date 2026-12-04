@@ -125,6 +125,8 @@ pub enum CoreCommand {
     SetOverviewOpen {
         open: bool,
     },
+    ToggleFullscreen,
+    ExitFullscreen,
     #[serde(rename_all = "camelCase")]
     SwitchLocusIndex {
         index: usize,

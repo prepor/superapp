@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -55,21 +54,28 @@ fun PanelCard(
     interactive: Boolean,
     store: CoreStore,
     onActivatePanel: (() -> Unit)? = null,
+    isFullscreen: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val bg = if (isPreview) SuperappColors.SurfacePreview else SuperappColors.Surface
     val borderColor = when {
+        isFullscreen -> SuperappColors.Ink
         isFocused -> SuperappColors.BorderFocused
         isPreview -> SuperappColors.BorderPreview
         else -> SuperappColors.Border
     }
-    val borderWidth = if (isFocused) 1.5.dp else 1.dp
-    val shape = RoundedCornerShape(SuperappDimens.CardCorner)
+    val borderWidth = when {
+        isFullscreen -> 2.dp
+        isFocused -> 1.5.dp
+        else -> 1.dp
+    }
+    val shape = RoundedCornerShape(if (isFullscreen) 8.dp else SuperappDimens.CardCorner)
     val hasListView = interactive && panel.bricks.any { it is BrickDto.ListView }
     val pinnedComposer = panel.bricks.lastOrNull() as? BrickDto.Composer
     val bodyBricks = if (pinnedComposer != null) panel.bricks.dropLast(1) else panel.bricks
-    val scrollState: ScrollState? = if (interactive && !hasListView) rememberScrollState() else null
-    val listState: LazyListState? = if (hasListView) rememberLazyListState() else null
+    val scrollStore = LocalPanelScrollStore.current
+    val scrollState: ScrollState? = if (interactive && !hasListView) scrollStore.bodyScrollFor(panel.id) else null
+    val listState: LazyListState? = if (hasListView) scrollStore.listScrollFor(panel.id) else null
     val focusManager = if (interactive) LocalFocusManager.current else null
     val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
     val haptics = if (interactive) LocalHapticFeedback.current else null

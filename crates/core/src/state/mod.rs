@@ -57,6 +57,10 @@ pub struct ShellState {
     pub history: NavHistory,
     /// Zoom-out Overview mode (rendered via smooth spring zoom, NOT a popup modal).
     pub overview_open: bool,
+    /// Non-destructive solo maximize mode: when `Some(pid)`, that panel occupies 100% of the
+    /// stage (hiding sibling/preview panels and sidebar) while preserving its original `max_width`,
+    /// sidebar state, preview, and camera offset for lossless restoration on exit.
+    pub fullscreen_panel: Option<PanelId>,
     pub overlay: OverlayMode,
     /// Custom Context Inspector override (e.g., clicking a live composer pill or a frozen sent pill).
     pub inspected_context: Option<crate::agent_model::InspectedContext>,
@@ -94,6 +98,8 @@ pub struct ShellState {
     /// and duplicate/conflicting approval resolutions (`call_id -> allow`) before hydration lands.
     pub(super) pending_agent_sends: HashMap<PanelId, u64>,
     pub(super) pending_approval_calls: HashMap<i64, bool>,
+    /// True on Galaxy Fold 8 mobile clients where panels render in fixed `4u` slots (Cover 4u / Inner 2×4u).
+    pub mobile_compact_slots: bool,
 }
 
 impl Default for ShellState {
@@ -113,6 +119,7 @@ impl ShellState {
             locus_switcher: None,
             history: NavHistory::new(),
             overview_open: false,
+            fullscreen_panel: None,
             overlay: OverlayMode::None,
             inspected_context: None,
             launcher_query: String::new(),
@@ -137,6 +144,7 @@ impl ShellState {
             optimistic_saved_drafts: HashMap::new(),
             pending_agent_sends: HashMap::new(),
             pending_approval_calls: HashMap::new(),
+            mobile_compact_slots: false,
         };
 
         // --- Locus 1: Mail ---
@@ -311,6 +319,7 @@ impl ShellState {
         self.overlay = OverlayMode::None;
         self.inspected_context = None;
         self.overview_open = false;
+        self.fullscreen_panel = None;
         self.blur_all_list_filters(None);
         let key = PanelKey::new("system.effects", "all");
 
@@ -394,9 +403,112 @@ impl ShellState {
         self.focused_hierarchy().focused_panel()
     }
 
-    /// Preview panel only exists in the Main Stage (sidebar displays 1 panel at a time).
+    /// Returns the active fullscreen panel ID if Fullscreen mode is active and that panel is
+    /// still the currently focused panel of the active Locus.
+    pub fn active_fullscreen_panel(&self) -> Option<PanelId> {
+        let pid = self.fullscreen_panel?;
+        if self.focused_panel_id() == Some(pid) && self.panels.contains_key(&pid) {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.active_fullscreen_panel().is_some()
+    }
+
+    /// Reconciles hydration/image requests for all visible panels in the active Locus
+    /// whenever visibility changes (e.g., exiting Fullscreen via any path, closing Overview, or
+    /// promoting/focusing a previously hidden Mail preview).
+    pub fn reconcile_visible_panels_hydration(&mut self) {
+        if self.overview_open {
+            return;
+        }
+        let visible: Vec<PanelId> = if let Some(fs_pid) = self.active_fullscreen_panel() {
+            vec![fs_pid]
+        } else {
+            let locus = self.current_locus();
+            let mut ids: Vec<PanelId> = locus.main.panels.clone();
+            if locus.sidebar_open
+                && let Some(sb_pid) = locus
+                    .active_sidebar_hierarchy()
+                    .and_then(|h| h.focused_panel())
+                && !ids.contains(&sb_pid)
+            {
+                ids.push(sb_pid);
+            }
+            ids
+        };
+        for pid in visible {
+            match self.panels.get(&pid).map(|p| &p.state) {
+                Some(crate::apps::PanelState::MailThread { thread_id, .. }) => {
+                    let tid = thread_id.clone();
+                    self.request_thread_load_if_needed(&tid);
+                    self.ensure_thread_images_requested(&tid);
+                }
+                Some(crate::apps::PanelState::SqlRowInspector { .. }) => {
+                    self.request_sql_row_detail_for_panel(pid);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Toggles non-destructive Fullscreen mode on the currently focused panel.
+    /// Returns `true` if Fullscreen is now active, `false` if exited.
+    pub fn toggle_fullscreen(&mut self) -> bool {
+        if self.active_fullscreen_panel().is_some() {
+            self.fullscreen_panel = None;
+            self.reconcile_visible_panels_hydration();
+            return false;
+        }
+        self.fullscreen_panel = None;
+        if let Some(pid) = self.focused_panel_id()
+            && self.panels.contains_key(&pid)
+        {
+            self.overview_open = false;
+            self.overlay = OverlayMode::None;
+            self.inspected_context = None;
+            self.fullscreen_panel = Some(pid);
+            return true;
+        }
+        false
+    }
+
+    /// Explicitly enters Fullscreen on `Some(pid)` (focusing it first) or exits on `None`.
+    pub fn set_fullscreen(&mut self, panel_id: Option<PanelId>) {
+        match panel_id {
+            None => {
+                self.exit_fullscreen();
+            }
+            Some(pid) => {
+                if self.locate_panel(pid).is_some() && self.panels.contains_key(&pid) {
+                    if self.focused_panel_id() != Some(pid) {
+                        self.focus_panel(pid);
+                    }
+                    self.overview_open = false;
+                    self.overlay = OverlayMode::None;
+                    self.inspected_context = None;
+                    self.fullscreen_panel = Some(pid);
+                }
+            }
+        }
+    }
+
+    /// Exits Fullscreen mode if active, restoring the original layout without mutating `max_width`,
+    /// sidebar state, preview, or camera position. Returns `true` if Fullscreen was active.
+    pub fn exit_fullscreen(&mut self) -> bool {
+        let was_active = self.fullscreen_panel.take().is_some();
+        if was_active {
+            self.reconcile_visible_panels_hydration();
+        }
+        was_active
+    }
+
+    /// Preview panel only exists in the Main Stage (hidden in Sidebar and Fullscreen mode).
     pub fn preview_panel_id(&self) -> Option<PanelId> {
-        if self.is_focus_in_sidebar() {
+        if self.is_focus_in_sidebar() || self.is_fullscreen() {
             None
         } else {
             self.main_hierarchy().preview_panel()
@@ -419,9 +531,65 @@ impl ShellState {
         }
     }
 
+    /// Effective render width (in 12-unit stage space) for `panel_id`, accounting for Fullscreen
+    /// mode (`12u` desktop / `8u` Fold Inner), Galaxy Fold fixed `4u` slots, the right `1/3` (`4u`)
+    /// Sidebar, and compressed focused+preview pairs.
+    pub fn effective_panel_width_units(&self, panel_id: PanelId) -> u8 {
+        if self.active_fullscreen_panel() == Some(panel_id) {
+            return if self.mobile_compact_slots { 8 } else { 12 };
+        }
+        if self.mobile_compact_slots {
+            return 4;
+        }
+        let declared = self
+            .panels
+            .get(&panel_id)
+            .map(|p| p.max_width.units())
+            .unwrap_or(6);
+        let Some((l_idx, side, p_idx)) = self.locate_panel(panel_id) else {
+            return declared;
+        };
+        if side.is_some() {
+            return declared.min(4);
+        }
+        let locus = &self.loci[l_idx];
+        let mut eff = if locus.sidebar_open {
+            // Right 1/3 sidebar leaves 2/3 stage width, scaling each panel by ~2/3.
+            ((declared as u16 * 2).div_ceil(3) as u8).max(4)
+        } else {
+            declared
+        };
+        // If this panel is part of an overflowing focused+preview pair (>12u total), reflect its share.
+        if let Some(prev_idx) = locus.main.preview_index()
+            && (p_idx == locus.main.focused_index || p_idx == prev_idx)
+        {
+            let focus_w = locus
+                .main
+                .panels
+                .get(locus.main.focused_index)
+                .and_then(|id| self.panels.get(id))
+                .map(|p| p.max_width.units())
+                .unwrap_or(6) as u16;
+            let prev_w = locus
+                .main
+                .panels
+                .get(prev_idx)
+                .and_then(|id| self.panels.get(id))
+                .map(|p| p.max_width.units())
+                .unwrap_or(6) as u16;
+            let pair_sum = focus_w + prev_w;
+            if pair_sum > 12 {
+                let scaled = ((eff as u16 * 12) / pair_sum) as u8;
+                eff = scaled.clamp(4, eff);
+            }
+        }
+        eff
+    }
+
     pub fn panel_view(&self, id: PanelId) -> Option<PanelView> {
+        let eff_w = self.effective_panel_width_units(id);
         self.panels.get(&id).map(|p| {
-            let mut view = p.render_view(&self.store, &self.effects, &self.history);
+            let mut view = p.render_view_with_width(&self.store, &self.effects, &self.history, eff_w);
             for brick in &mut view.document.bricks {
                 if let crate::ui::Brick::Composer(c) = brick
                     && c.picker_open
@@ -515,23 +683,95 @@ impl ShellState {
         self.hierarchy_at(l_idx, side)?.child_of(panel_id)
     }
 
-    /// Replaces `store.sql_tables` with live metadata & preview rows from unified `superapp.db`,
-    /// refreshing column headers on any open `SqlQueryView` panels cleanly.
-    pub fn apply_sql_explorer_snapshot(&mut self, tables: Vec<crate::apps::SqlTableData>) {
-        if tables.is_empty() {
+    /// Replaces `store.sql_tables` with live metadata, DB sizes, & default page 0 from unified
+    /// `superapp.db`, preserving every open SQL panel's active page/sort/filter query cleanly.
+    pub fn apply_sql_explorer_snapshot(&mut self, snapshot: crate::apps::SqlExplorerSnapshot) {
+        if snapshot.tables.is_empty() {
             return;
         }
-        self.store.sql_tables = tables;
+        self.store.sql_live_mode = true;
+        self.store.sql_db_total_bytes = snapshot.db_total_bytes;
+        self.store.sql_db_freelist_bytes = snapshot.db_freelist_bytes;
+        self.store.sql_dbstat_available = snapshot.dbstat_available;
+        self.store.sql_tables = snapshot.tables;
+
+        // Drop per-panel page caches for missing tables, and drop row details for CLOSED inspectors
+        // so reopening a row after DB changes always fetches fresh data while open inspectors stay
+        // rendered smoothly until their forced refresh lands!
+        let live_names: HashSet<String> = self
+            .store
+            .sql_tables
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        self.store
+            .sql_panel_pages
+            .retain(|_, p| live_names.contains(&p.table_name));
+        let open_row_keys: HashSet<(String, String)> = self
+            .panels
+            .values()
+            .filter_map(|p| match &p.state {
+                crate::apps::PanelState::SqlRowInspector {
+                    table_name,
+                    locator: Some(loc),
+                    ..
+                } if live_names.contains(table_name) => {
+                    Some((table_name.clone(), loc.encode_key()))
+                }
+                _ => None,
+            })
+            .collect();
+        self.store
+            .sql_row_details
+            .retain(|k, _| open_row_keys.contains(k));
+        self.store
+            .sql_row_desired
+            .retain(|k, _| open_row_keys.contains(k));
+
         let fallback_table = self
             .store
             .sql_tables
             .iter()
             .find(|t| t.name == "threads")
+            .or_else(|| self.store.sql_tables.iter().find(|t| !t.is_internal))
             .or_else(|| self.store.sql_tables.first())
-            .map(|t| (t.name.clone(), t.columns.clone()));
-        for panel in self.panels.values_mut() {
+            .map(|t| {
+                (
+                    t.name.clone(),
+                    t.columns.clone(),
+                    t.order_by.clone(),
+                    t.order_desc,
+                    t.row_locators.first().cloned(),
+                )
+            });
+
+        struct PendingPageRefresh {
+            pid: u64,
+            table_name: String,
+            offset: usize,
+            limit: usize,
+            order_by: Option<String>,
+            order_desc: bool,
+            filter_text: String,
+        }
+        let mut pages_to_refresh: Vec<PendingPageRefresh> = Vec::new();
+        let mut default_panels_to_reset: Vec<(u64, String, usize, Option<String>, bool)> =
+            Vec::new();
+        let mut rows_to_hydrate: Vec<(String, crate::apps::SqlRowLocator)> = Vec::new();
+
+        for (&pid, panel) in &mut self.panels {
             match &mut panel.state {
-                crate::apps::PanelState::SqlQueryView { table_name, list } => {
+                crate::apps::PanelState::SqlQueryView {
+                    table_name,
+                    list,
+                    show_schema,
+                    schema_user_toggled,
+                    col_offset,
+                    page_offset,
+                    order_by,
+                    order_desc,
+                    ..
+                } => {
                     if let Some(tbl) = self
                         .store
                         .sql_tables
@@ -539,30 +779,394 @@ impl ShellState {
                         .find(|t| t.name == *table_name)
                     {
                         list.columns = tbl.columns.clone();
+                        *col_offset = (*col_offset).min(tbl.columns.len().saturating_sub(1));
+                        // Auto-open Schema Docs ONLY when the table genuinely loaded with 0 rows
+                        // (never mask a default-page timeout/error as an empty table!).
+                        if !*schema_user_toggled
+                            && tbl.load_error.is_none()
+                            && tbl.row_count == 0
+                            && tbl.rows.is_empty()
+                        {
+                            *show_schema = true;
+                        }
+                        if order_by.is_none() {
+                            *order_by = tbl.order_by.clone();
+                            *order_desc = tbl.order_desc;
+                        }
+                        // Preserve active user filter/page/sort by re-issuing that exact query;
+                        // for panels currently at default page 0, drop any stale cached page so
+                        // they immediately render the fresh snapshot rows!
+                        let filter_trimmed = list.filter_text.trim().to_string();
+                        let non_default_query = !filter_trimmed.is_empty()
+                            || *page_offset > 0
+                            || *order_by != tbl.order_by
+                            || *order_desc != tbl.order_desc;
+                        if non_default_query {
+                            pages_to_refresh.push(PendingPageRefresh {
+                                pid: pid.0,
+                                table_name: table_name.clone(),
+                                offset: *page_offset,
+                                limit: tbl.page_size.max(100),
+                                order_by: order_by.clone(),
+                                order_desc: *order_desc,
+                                filter_text: filter_trimmed,
+                            });
+                        } else {
+                            default_panels_to_reset.push((
+                                pid.0,
+                                table_name.clone(),
+                                tbl.page_size.max(100),
+                                tbl.order_by.clone(),
+                                tbl.order_desc,
+                            ));
+                        }
                     } else if *table_name == "mail_threads"
-                        && let Some((ref name, ref cols)) = fallback_table
+                        && let Some((ref name, ref cols, ref ob, od, _)) = fallback_table
                     {
                         *table_name = name.clone();
                         list.columns = cols.clone();
+                        *col_offset = 0;
+                        *page_offset = 0;
+                        *order_by = ob.clone();
+                        *order_desc = od;
                         panel.key = PanelKey::new("sql.query", name.clone());
                     }
                 }
                 crate::apps::PanelState::SqlRowInspector {
                     table_name,
-                    row_index,
+                    locator,
+                    legacy_row_index,
+                    ..
                 } => {
                     if *table_name == "mail_threads"
                         && !self.store.sql_tables.iter().any(|t| t.name == *table_name)
-                        && let Some((ref name, _)) = fallback_table
+                        && let Some((ref name, _, _, _, ref first_loc)) = fallback_table
                     {
                         *table_name = name.clone();
-                        *row_index = 0;
-                        panel.key = PanelKey::new("sql.row", format!("{name}:0"));
+                        *locator = first_loc.clone();
+                        *legacy_row_index = if first_loc.is_none() { Some(0) } else { None };
+                        panel.key = if let Some(loc) = first_loc {
+                            PanelKey::new("sql.row", loc.panel_arg(name))
+                        } else {
+                            PanelKey::new("sql.row", format!("{name}:0"))
+                        };
+                    }
+                    if let Some(loc) = locator.clone() {
+                        rows_to_hydrate.push((table_name.clone(), loc));
+                    } else if let Some(idx) = *legacy_row_index
+                        && let Some(tbl) = self.store.sql_tables.iter().find(|t| t.name == *table_name)
+                        && idx < tbl.rows.len()
+                    {
+                        let loc = tbl.default_row_locator(idx);
+                        *locator = Some(loc.clone());
+                        *legacy_row_index = None;
+                        rows_to_hydrate.push((table_name.clone(), loc));
                     }
                 }
                 _ => {}
             }
         }
+
+        for (pid, tname, limit, ob, od) in default_panels_to_reset {
+            self.store.sql_panel_pages.remove(&pid);
+            let req_id = self.store.next_sql_request_id();
+            self.store.sql_panel_desired.insert(
+                pid,
+                crate::apps::SqlDesiredQuery {
+                    request_id: req_id,
+                    satisfied_locally: true,
+                    table_name: tname,
+                    offset: 0,
+                    limit,
+                    order_by: ob,
+                    order_desc: od,
+                    filter_text: String::new(),
+                },
+            );
+        }
+        for req in pages_to_refresh {
+            let req_id = self.store.next_sql_request_id();
+            self.store.sql_panel_desired.insert(
+                req.pid,
+                crate::apps::SqlDesiredQuery {
+                    request_id: req_id,
+                    satisfied_locally: false,
+                    table_name: req.table_name.clone(),
+                    offset: req.offset,
+                    limit: req.limit,
+                    order_by: req.order_by.clone(),
+                    order_desc: req.order_desc,
+                    filter_text: req.filter_text.clone(),
+                },
+            );
+            self.effects.push_ephemeral(Effect::SqlLoadTablePage {
+                panel_id: Some(req.pid),
+                request_id: req_id,
+                table_name: req.table_name,
+                offset: req.offset,
+                limit: req.limit,
+                order_by: req.order_by,
+                order_desc: req.order_desc,
+                filter_text: req.filter_text,
+            });
+        }
+        for (tbl, loc) in rows_to_hydrate {
+            self.request_sql_row_detail_force(&tbl, &loc);
+        }
+    }
+
+    /// Applies an asynchronously fetched page/sort/search result strictly to its owning panel,
+    /// rejecting stale/superseded responses and never clobbering sibling panels or open inspectors.
+    pub fn apply_sql_table_page(&mut self, page: crate::apps::SqlTablePageData) {
+        if !self.store.sql_tables.iter().any(|t| t.name == page.table_name) {
+            return;
+        }
+        let Some(pid_raw) = page.panel_id else {
+            return;
+        };
+        let pid = PanelId(pid_raw);
+        if !self.panels.contains_key(&pid) {
+            return;
+        }
+        // Reject stale responses whose request_id no longer matches the panel's desired query!
+        if let Some(desired) = self.store.sql_panel_desired.get(&pid_raw)
+            && (desired.request_id != page.request_id || desired.table_name != page.table_name)
+        {
+            return;
+        }
+
+        // Update total row count metadata on the table if the query succeeded cleanly.
+        if page.error.is_none()
+            && let Some(tbl) = self
+                .store
+                .sql_tables
+                .iter_mut()
+                .find(|t| t.name == page.table_name)
+        {
+            tbl.row_count = page.total_row_count;
+        }
+
+        if let Some(panel) = self.panels.get_mut(&pid)
+            && let crate::apps::PanelState::SqlQueryView {
+                table_name,
+                page_offset,
+                order_by,
+                order_desc,
+                ..
+            } = &mut panel.state
+            && *table_name == page.table_name
+        {
+            *page_offset = page.row_offset;
+            *order_by = page.order_by.clone();
+            *order_desc = page.order_desc;
+        }
+
+        self.store.sql_panel_pages.insert(pid_raw, page);
+    }
+
+    /// Caches a freshly hydrated unclipped single-row record for `sql.row` inspection, rejecting
+    /// stale out-of-order responses and late completions from inspectors invalidated by a snapshot.
+    pub fn apply_sql_row_detail(&mut self, detail: crate::apps::SqlRowDetail) {
+        let map_key = (detail.table_name.clone(), detail.row_key.clone());
+        if detail.request_id > 0
+            && self.store.sql_row_desired.get(&map_key).copied() != Some(detail.request_id)
+        {
+            return;
+        }
+        if self.store.sql_row_details.len() >= 64 {
+            // Preserve records actively referenced by open `SqlRowInspector` panels during eviction!
+            let active_keys: HashSet<(String, String)> = self
+                .panels
+                .values()
+                .filter_map(|p| match &p.state {
+                    crate::apps::PanelState::SqlRowInspector {
+                        table_name,
+                        locator: Some(loc),
+                        ..
+                    } => Some((table_name.clone(), loc.encode_key())),
+                    _ => None,
+                })
+                .collect();
+            self.store
+                .sql_row_details
+                .retain(|k, _| active_keys.contains(k));
+        }
+        self.store.sql_row_details.insert(map_key, detail);
+    }
+
+    /// Emits an ephemeral `Effect::SqlLoadRowDetail` when a live `sql.row` record isn't cached
+    /// cleanly (retries previously errored details on explicit re-focus/re-open).
+    pub fn request_sql_row_detail_if_needed(
+        &mut self,
+        table_name: &str,
+        locator: &crate::apps::SqlRowLocator,
+    ) {
+        if !self.store.sql_live_mode {
+            return;
+        }
+        let row_key = locator.encode_key();
+        if let Some(existing) = self
+            .store
+            .sql_row_details
+            .get(&(table_name.to_string(), row_key))
+            && existing.error.is_none()
+        {
+            return;
+        }
+        self.request_sql_row_detail_force(table_name, locator);
+    }
+
+    fn request_sql_row_detail_force(
+        &mut self,
+        table_name: &str,
+        locator: &crate::apps::SqlRowLocator,
+    ) {
+        if !self.store.sql_live_mode {
+            return;
+        }
+        if !self.store.sql_tables.iter().any(|t| t.name == table_name) {
+            return;
+        }
+        let row_key = locator.encode_key();
+        let req_id = self.store.next_sql_request_id();
+        self.store
+            .sql_row_desired
+            .insert((table_name.to_string(), row_key.clone()), req_id);
+        self.effects.push_ephemeral(Effect::SqlLoadRowDetail {
+            table_name: table_name.to_string(),
+            row_key,
+            request_id: req_id,
+            locator: locator.clone(),
+        });
+    }
+
+    /// Resolves the stable `SqlRowLocator` for an open `SqlRowInspector` panel and requests hydration.
+    pub(super) fn request_sql_row_detail_for_panel(&mut self, panel_id: PanelId) {
+        if !self.store.sql_live_mode {
+            return;
+        }
+        let resolved = match self.panels.get(&panel_id).map(|p| &p.state) {
+            Some(crate::apps::PanelState::SqlRowInspector {
+                table_name,
+                locator: Some(loc),
+                ..
+            }) => Some((table_name.clone(), loc.clone())),
+            Some(crate::apps::PanelState::SqlRowInspector {
+                table_name,
+                locator: None,
+                legacy_row_index: Some(idx),
+                ..
+            }) => self
+                .store
+                .sql_tables
+                .iter()
+                .find(|t| t.name == *table_name)
+                .filter(|t| *idx < t.rows.len())
+                .map(|t| (table_name.clone(), t.default_row_locator(*idx))),
+            _ => None,
+        };
+        if let Some((tname, loc)) = resolved {
+            self.request_sql_row_detail_if_needed(&tname, &loc);
+        }
+    }
+
+    /// Emits an ephemeral per-panel `Effect::SqlLoadTablePage` whenever the user changes or clears
+    /// the filter on ANY live SQL table (including small wide tables like `drafts` whose text cells
+    /// are preview-clipped at 200 chars), always bumping `request_id` to reject stale in-flight hits.
+    pub fn request_sql_live_filter_if_needed(&mut self, panel_id: PanelId) {
+        if !self.store.sql_live_mode {
+            return;
+        }
+        let (tname, filter_trimmed, ob, od) = match self.panels.get(&panel_id) {
+            Some(panel) => match &panel.state {
+                crate::apps::PanelState::SqlQueryView {
+                    table_name,
+                    list,
+                    order_by,
+                    order_desc,
+                    ..
+                } => (
+                    table_name.clone(),
+                    list.filter_text.trim().to_string(),
+                    order_by.clone(),
+                    *order_desc,
+                ),
+                _ => return,
+            },
+            None => return,
+        };
+
+        let Some(tbl) = self.store.sql_tables.iter().find(|t| t.name == tname) else {
+            return;
+        };
+        let page_size = tbl.page_size.max(100);
+        let effective_ob = ob.or_else(|| tbl.order_by.clone());
+        let matches_default_sort =
+            effective_ob == tbl.order_by && od == tbl.order_desc;
+
+        // Avoid redundant query if the desired state already matches this exact filter/sort/offset 0.
+        if let Some(prev_desired) = self.store.sql_panel_desired.get(&panel_id.0)
+            && prev_desired.table_name == tname
+            && prev_desired.filter_text == filter_trimmed
+            && prev_desired.offset == 0
+            && prev_desired.order_by == effective_ob
+            && prev_desired.order_desc == od
+        {
+            return;
+        }
+
+        if let Some(panel) = self.panels.get_mut(&panel_id)
+            && let crate::apps::PanelState::SqlQueryView { page_offset, .. } = &mut panel.state
+        {
+            *page_offset = 0;
+        }
+
+        // Always bump `request_id` so ANY older in-flight response (including one pending before
+        // clearing back to `""`!) is deterministically rejected on arrival!
+        let req_id = self.store.next_sql_request_id();
+        if filter_trimmed.is_empty() && matches_default_sort {
+            // Instant local restore to default unfiltered page 0 in `store.sql_tables`!
+            // `satisfied_locally: true` keeps `Loading…` off while `request_id` still blocks stale responses.
+            self.store.sql_panel_pages.remove(&panel_id.0);
+            self.store.sql_panel_desired.insert(
+                panel_id.0,
+                crate::apps::SqlDesiredQuery {
+                    request_id: req_id,
+                    satisfied_locally: true,
+                    table_name: tname,
+                    offset: 0,
+                    limit: page_size,
+                    order_by: effective_ob,
+                    order_desc: od,
+                    filter_text: String::new(),
+                },
+            );
+            return;
+        }
+
+        self.store.sql_panel_desired.insert(
+            panel_id.0,
+            crate::apps::SqlDesiredQuery {
+                request_id: req_id,
+                satisfied_locally: false,
+                table_name: tname.clone(),
+                offset: 0,
+                limit: page_size,
+                order_by: effective_ob.clone(),
+                order_desc: od,
+                filter_text: filter_trimmed.clone(),
+            },
+        );
+        self.effects.push_ephemeral(Effect::SqlLoadTablePage {
+            panel_id: Some(panel_id.0),
+            request_id: req_id,
+            table_name: tname,
+            offset: 0,
+            limit: page_size,
+            order_by: effective_ob,
+            order_desc: od,
+            filter_text: filter_trimmed,
+        });
     }
 }
 
@@ -924,6 +1528,282 @@ mod tests {
                     && item.existing.is_some()
             }),
             "open non-catalog panels should appear in fuzzy launcher search results"
+        );
+    }
+
+    #[test]
+    fn fullscreen_preserves_original_geometry_and_exits_on_child_open_option_a() {
+        let mut state = ShellState::demo();
+        let inbox = state.focused_panel_id().unwrap();
+        let orig_width = state.panels.get(&inbox).unwrap().max_width;
+        assert!(state.preview_panel_id().is_some());
+        state.set_sidebar_open(true);
+        assert!(state.current_locus().sidebar_open);
+
+        // Enter fullscreen: panel occupies 12u (desktop), preview hidden, original max_width untouched.
+        assert!(state.toggle_fullscreen());
+        assert_eq!(state.active_fullscreen_panel(), Some(inbox));
+        assert_eq!(state.effective_panel_width_units(inbox), 12);
+        assert_eq!(state.preview_panel_id(), None);
+        assert!(!state.footer_snapshot().has_preview);
+        assert_eq!(state.panels.get(&inbox).unwrap().max_width, orig_width);
+
+        // width.widen / width.narrow are ignored while fullscreen so original width is never mutated.
+        state.run_panel_action(inbox, "width.widen");
+        assert_eq!(state.panels.get(&inbox).unwrap().max_width, orig_width);
+
+        // Mobile Fold Inner expands to 8u while fullscreen, then returns to 4u on exit.
+        state.mobile_compact_slots = true;
+        assert_eq!(state.effective_panel_width_units(inbox), 8);
+        state.mobile_compact_slots = false;
+
+        // Moving cursor in ListView updates hidden preview (`as_preview = true`) WITHOUT exiting fullscreen!
+        state.move_focused_selection(1, false);
+        assert_eq!(state.active_fullscreen_panel(), Some(inbox));
+
+        // Exiting fullscreen restores exact max_width, sidebar state, and synced preview.
+        assert!(state.exit_fullscreen());
+        assert!(!state.is_fullscreen());
+        assert_eq!(state.panels.get(&inbox).unwrap().max_width, orig_width);
+        assert!(state.current_locus().sidebar_open);
+        assert!(state.preview_panel_id().is_some());
+
+        // Option A: opening a child panel (`Enter` / non-preview open_child_from) exits fullscreen!
+        assert!(state.toggle_fullscreen());
+        assert_eq!(state.active_fullscreen_panel(), Some(inbox));
+        state.trigger_primary_open();
+        assert!(!state.is_fullscreen());
+        assert_ne!(state.focused_panel_id(), Some(inbox));
+        assert_eq!(state.panels.get(&inbox).unwrap().max_width, orig_width);
+
+        // Switching locus, opening overview, toggling sidebar, or closing panel all exit fullscreen.
+        let child = state.focused_panel_id().unwrap();
+        assert!(state.toggle_fullscreen());
+        state.toggle_overview();
+        assert!(!state.is_fullscreen());
+        state.toggle_overview();
+
+        assert!(state.toggle_fullscreen());
+        state.switch_locus_index(1);
+        assert!(!state.is_fullscreen());
+
+        state.switch_locus_index(0);
+        assert_eq!(state.focused_panel_id(), Some(child));
+        assert!(state.toggle_fullscreen());
+        state.close_panel(child);
+        assert!(!state.is_fullscreen());
+    }
+
+    #[test]
+    fn fullscreen_mail_list_never_marks_hidden_preview_unread_threads_read() {
+        let mut state = ShellState::demo();
+        state.store.mail_live_mode = true;
+        state.store.mail.threads = vec![
+            crate::mail_model::MailThreadRecord {
+                id: "t-1".into(),
+                account_id: "a1".into(),
+                account_label: "Work".into(),
+                remote_thread_id: "rt-1".into(),
+                folder: crate::mail_model::MailFolder::Inbox,
+                subject: "First Unread".into(),
+                from_name: "Alice".into(),
+                from_email: "alice@example.com".into(),
+                snippet: "Snippet 1".into(),
+                time_label: "10:00".into(),
+                last_message_at: 200,
+                unread: true,
+                starred: false,
+                has_draft: false,
+                has_attachments: false,
+                message_count: 1,
+                messages_loaded: true,
+                messages: vec![],
+            },
+            crate::mail_model::MailThreadRecord {
+                id: "t-2".into(),
+                account_id: "a1".into(),
+                account_label: "Work".into(),
+                remote_thread_id: "rt-2".into(),
+                folder: crate::mail_model::MailFolder::Inbox,
+                subject: "Second Unread".into(),
+                from_name: "Bob".into(),
+                from_email: "bob@example.com".into(),
+                snippet: "Snippet 2".into(),
+                time_label: "09:00".into(),
+                last_message_at: 100,
+                unread: true,
+                starred: false,
+                has_draft: false,
+                has_attachments: false,
+                message_count: 1,
+                messages_loaded: true,
+                messages: vec![],
+            },
+        ];
+
+        let inbox = state.focused_panel_id().unwrap();
+        assert!(state.toggle_fullscreen());
+        state.effects.drain_pending();
+
+        // Moving cursor down while fullscreen must NOT mark hidden preview t-2 read or emit MailSetFlags.
+        state.move_focused_selection(1, false);
+        assert!(state.is_fullscreen());
+        assert!(
+            state.store.mail.threads.iter().find(|t| t.id == "t-2").unwrap().unread,
+            "hidden preview thread must remain unread when moving cursor in Fullscreen"
+        );
+        assert!(
+            !state
+                .effects
+                .drain_pending()
+                .iter()
+                .any(|e| matches!(e, Effect::MailSetFlags { .. })),
+            "must emit zero MailSetFlags effects while fullscreen"
+        );
+
+        // Plain preview click (`open_focused = false`) while fullscreen must also NOT mark t-1 read.
+        state.click_listview_row(inbox, "t-1", false, false, false);
+        assert!(state.is_fullscreen());
+        assert!(
+            state.store.mail.threads.iter().find(|t| t.id == "t-1").unwrap().unread,
+            "plain preview click in Fullscreen must not mark hidden thread read"
+        );
+        assert!(
+            !state
+                .effects
+                .drain_pending()
+                .iter()
+                .any(|e| matches!(e, Effect::MailSetFlags { .. }))
+        );
+
+        // Explicitly opening (`open_focused = true`) exits Fullscreen and marks the opened thread read!
+        state.click_listview_row(inbox, "t-1", false, false, true);
+        assert!(!state.is_fullscreen());
+        assert!(
+            !state.store.mail.threads.iter().find(|t| t.id == "t-1").unwrap().unread,
+            "explicitly opening thread must exit Fullscreen and mark it read"
+        );
+
+        // Deferred load for `messages_loaded == false`: suppressed during fullscreen + background
+        // hydration, then immediately requested as soon as Fullscreen exits!
+        state.focus_panel(inbox);
+        state.store.mail.threads.iter_mut().find(|t| t.id == "t-2").unwrap().messages_loaded = false;
+        assert!(state.toggle_fullscreen());
+        state.effects.drain_pending();
+        state.move_focused_selection(1, false);
+        assert!(
+            !state
+                .effects
+                .drain_pending()
+                .iter()
+                .any(|e| matches!(e, Effect::MailLoadThread { .. })),
+            "hidden preview in Fullscreen must defer MailLoadThread"
+        );
+        // Background hydration while fullscreen must also skip hidden preview threads.
+        state.ensure_visible_mail_threads_images_requested();
+        assert!(
+            !state
+                .effects
+                .drain_pending()
+                .iter()
+                .any(|e| matches!(e, Effect::MailLoadThread { .. })),
+            "hydration while fullscreen must not load hidden preview thread"
+        );
+        // Exiting Fullscreen reconciles the now-visible preview and emits MailLoadThread("t-2")!
+        assert!(state.exit_fullscreen());
+        assert!(
+            state
+                .effects
+                .drain_pending()
+                .iter()
+                .any(|e| matches!(e, Effect::MailLoadThread { thread_id } if thread_id == "t-2")),
+            "exiting Fullscreen must immediately load the restored visible preview thread"
+        );
+
+        // Right-arrow (`focus_right`) promotion out of Fullscreen also loads the promoted focused thread!
+        state.pending_thread_loads.clear();
+        state.focus_panel(inbox);
+        state.store.mail.threads.iter_mut().find(|t| t.id == "t-2").unwrap().messages_loaded = false;
+        assert!(state.toggle_fullscreen());
+        state.effects.drain_pending();
+        state.focus_right();
+        assert!(!state.is_fullscreen());
+        assert!(
+            state
+                .effects
+                .drain_pending()
+                .iter()
+                .any(|e| matches!(e, Effect::MailLoadThread { thread_id } if thread_id == "t-2")),
+            "focus_right promoting a deferred thread out of Fullscreen must request MailLoadThread"
+        );
+
+        // Overview round-trip (`toggle_overview` open -> close) also reconciles the restored preview!
+        state.pending_thread_loads.clear();
+        state.focus_panel(inbox);
+        state.store.mail.threads.iter_mut().find(|t| t.id == "t-2").unwrap().messages_loaded = false;
+        assert!(state.toggle_fullscreen());
+        state.effects.drain_pending();
+        state.toggle_overview(); // enters overview (clears fullscreen)
+        state.effects.drain_pending();
+        state.toggle_overview(); // exits overview (restores preview)
+        assert!(
+            state
+                .effects
+                .drain_pending()
+                .iter()
+                .any(|e| matches!(e, Effect::MailLoadThread { thread_id } if thread_id == "t-2")),
+            "Overview round-trip after Fullscreen must reconcile the restored visible preview thread"
+        );
+    }
+
+    #[test]
+    fn late_closed_inspector_row_detail_is_rejected_after_snapshot_invalidation() {
+        let mut state = ShellState::demo();
+        state.store.sql_live_mode = true;
+        let loc = crate::apps::SqlRowLocator::RowId(1);
+        let row_key = loc.encode_key();
+
+        // Open an inspector, capture its dispatched request_id, then close it and refresh snapshot.
+        let pid = state.launch_into_new_locus_id(PanelKey::new(
+            "sql.row",
+            loc.panel_arg("mail_threads"),
+        ));
+        let req_id = state
+            .store
+            .sql_row_desired
+            .get(&("mail_threads".to_string(), row_key.clone()))
+            .copied()
+            .expect("expected tracked sql_row_desired request_id");
+        state.close_panel(pid);
+        state.apply_sql_explorer_snapshot(crate::apps::SqlExplorerSnapshot {
+            tables: state.store.sql_tables.clone(),
+            db_total_bytes: None,
+            db_freelist_bytes: None,
+            dbstat_available: false,
+        });
+        assert!(
+            !state
+                .store
+                .sql_row_desired
+                .contains_key(&("mail_threads".to_string(), row_key.clone()))
+        );
+
+        // Late completion for the closed/invalidated request must be dropped, NOT repopulate cache.
+        state.apply_sql_row_detail(crate::apps::SqlRowDetail {
+            table_name: "mail_threads".into(),
+            row_key: row_key.clone(),
+            request_id: req_id,
+            locator: Some(loc),
+            fields: vec![],
+            provenance_sql: None,
+            error: None,
+        });
+        assert!(
+            !state
+                .store
+                .sql_row_details
+                .contains_key(&("mail_threads".to_string(), row_key)),
+            "late response for closed invalidated inspector must not repopulate cache"
         );
     }
 }

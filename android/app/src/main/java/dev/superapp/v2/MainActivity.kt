@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +54,7 @@ enum class BackAction {
     ExitOverview,
     BlurListFilter,
     ClearListMarks,
+    ExitFullscreen,
     CloseCoverSidebar,
     StepCoverMainBack,
     NavBack,
@@ -69,6 +71,7 @@ fun resolveBackAction(
     overviewOpen: Boolean,
     focusedFilterActive: Boolean,
     focusedHasMarks: Boolean,
+    isFullscreen: Boolean = false,
     isCover: Boolean,
     sidebarOpen: Boolean,
     mainHasPanels: Boolean,
@@ -80,6 +83,7 @@ fun resolveBackAction(
     overviewOpen -> BackAction.ExitOverview
     focusedFilterActive -> BackAction.BlurListFilter
     focusedHasMarks -> BackAction.ClearListMarks
+    isFullscreen -> BackAction.ExitFullscreen
     // Only dismiss Cover Sidebar when Main has panels; core keeps Sidebar open if Main is empty.
     isCover && sidebarOpen && mainHasPanels -> BackAction.CloseCoverSidebar
     isCover && mainFocusedIndex > 0 -> BackAction.StepCoverMainBack
@@ -239,9 +243,17 @@ private fun SuperappFoldShell(
     fold: FoldGeometry,
 ) {
     val snapshot by store.snapshot
+    val scrollStore = remember { PanelScrollStore() }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var showMruSwitcher by remember { mutableStateOf(false) }
+
+    LaunchedEffect(snapshot.panels.keys, snapshot.loci) {
+        scrollStore.prune(
+            livePanelIds = snapshot.panels.keys.mapNotNull { it.toLongOrNull() }.toSet(),
+            liveLocusIds = snapshot.loci.map { it.id }.toSet(),
+        )
+    }
 
     // Auto-dismiss local MRU Quick-Switcher whenever an overlay/Overview opens or Locus changes.
     LaunchedEffect(snapshot.overlay, snapshot.overviewOpen) {
@@ -276,6 +288,7 @@ private fun SuperappFoldShell(
         overviewOpen = snapshot.overviewOpen,
         focusedFilterActive = focusedFilterActive,
         focusedHasMarks = focusedHasMarks,
+        isFullscreen = snapshot.fullscreenPanelId != null,
         isCover = fold.isCover,
         sidebarOpen = activeLocus?.sidebarOpen == true,
         mainHasPanels = activeLocus?.mainPanelIds?.isNotEmpty() == true,
@@ -304,6 +317,7 @@ private fun SuperappFoldShell(
                     store.clearListMarks(focusedPanel.id)
                 }
             }
+            BackAction.ExitFullscreen -> store.exitFullscreen()
             BackAction.CloseCoverSidebar -> store.setSidebarOpen(false)
             BackAction.StepCoverMainBack -> {
                 if (activeLocus != null && activeLocus.mainFocusedIndex > 0) {
@@ -326,14 +340,15 @@ private fun SuperappFoldShell(
         label = "continuousOverviewZoom",
     )
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(SuperappColors.Canvas)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding(),
-    ) {
+    CompositionLocalProvider(LocalPanelScrollStore provides scrollStore) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(SuperappColors.Canvas)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Edge-to-edge Unified Continuous Spatial Workspace (ZERO top app bar!)
             BoxWithConstraints(
@@ -386,5 +401,6 @@ private fun SuperappFoldShell(
                 onOpenMruSwitcher = { showMruSwitcher = true },
             )
         }
+    }
     }
 }

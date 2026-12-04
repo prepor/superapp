@@ -22,7 +22,10 @@ use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
-pub use explorer::{load_sql_explorer_snapshot, verify_schema_parity};
+pub use explorer::{
+    EXPLORER_PAGE_SIZE, SqlPageRequest, SqlRowDetailRequest, format_ddl, load_sql_explorer_snapshot,
+    load_sql_row_detail, load_sql_table_page, verify_schema_parity,
+};
 pub use query::{
     ReadOnlyQueryOpts, SqlQueryOutput, execute_readonly_sql, format_query_markdown_table,
 };

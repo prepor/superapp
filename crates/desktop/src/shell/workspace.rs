@@ -16,6 +16,14 @@ impl SuperappShell {
         let stage_h = (self.last_viewport_height - self.effective_footer_height()).max(200.0);
         let t = self.overview_spring.value.clamp(0.0, 1.0);
         let is_zoomed = t > 0.001;
+
+        if !is_zoomed
+            && let Some(fs_pid) = self.state.active_fullscreen_panel()
+            && let Some(fs_el) = self.render_fullscreen_workspace(fs_pid, vw, theme, cx)
+        {
+            return fs_el;
+        }
+
         let overview_interactive = t > 0.25;
         let locus_count = self.state.loci.len().max(1);
 
@@ -163,6 +171,201 @@ impl SuperappShell {
         }
 
         canvas.into_any_element()
+    }
+
+    /// Renders a single maximized panel occupying 100% of the stage with an unmistakable
+    /// dark-ink `2px` frame and crisp `6px` outer inset (zero sibling/preview panels or sidebar).
+    fn render_fullscreen_workspace(
+        &self,
+        panel_id: superapp_core::PanelId,
+        vw: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let view = self.cached_panel_view(panel_id)?;
+        let card_w = (vw - 12.0).max(200.0);
+        let has_list_view = view
+            .document
+            .bricks
+            .iter()
+            .any(|b| matches!(b, Brick::ListView(_)));
+        let panel_scroll = self.panel_scroll_handle(panel_id);
+        let list_scroll = has_list_view.then(|| self.list_scroll_handle(panel_id));
+        let entity = cx.entity().clone();
+        let doc_elements = render_document(
+            panel_id,
+            &view,
+            card_w,
+            true,
+            false,
+            view.is_editable,
+            self.editing_panel,
+            self.active_form_field.as_ref(),
+            true,
+            self.pointer_hover_enabled,
+            theme,
+            &self.selection,
+            &self.editor_cursor,
+            &self.filter_cursor,
+            &self.form_cursor,
+            list_scroll.as_ref(),
+            move |ev, window, cx| {
+                entity.update(cx, |shell, cx| {
+                    shell.handle_block_event(ev, window, cx);
+                });
+            },
+        );
+
+        let starts_with_header = matches!(
+            view.document.bricks.first(),
+            Some(superapp_core::Brick::Header { .. })
+        );
+        let ends_with_composer = matches!(
+            view.document.bricks.last(),
+            Some(superapp_core::Brick::Composer(_))
+        );
+        let mut rest_elements = doc_elements;
+        let pinned_header = if starts_with_header && !rest_elements.is_empty() {
+            Some(rest_elements.remove(0))
+        } else {
+            None
+        };
+        let pinned_composer = if ends_with_composer && !rest_elements.is_empty() {
+            rest_elements.pop()
+        } else {
+            None
+        };
+
+        let body: AnyElement = if pinned_header.is_some() || pinned_composer.is_some() {
+            let content_area = if !has_list_view {
+                let mut sc = div()
+                    .id(SharedString::from(format!("fs-pb-{}", panel_id.0)))
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&panel_scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(24.0))
+                            .pt(px(2.0))
+                            .pb(px(22.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .children(rest_elements),
+                    );
+                sc.style().restrict_scroll_to_axis = Some(true);
+                sc.into_any_element()
+            } else {
+                div()
+                    .id(SharedString::from(format!("fs-pb-{}", panel_id.0)))
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .px(px(24.0))
+                    .pt(px(2.0))
+                    .pb(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .children(rest_elements)
+                    .into_any_element()
+            };
+            div()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .when_some(pinned_header, |d, hdr| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(24.0))
+                            .pt(px(18.0))
+                            .pb(px(10.0))
+                            .child(hdr),
+                    )
+                })
+                .child(content_area)
+                .when_some(pinned_composer, |d, comp| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(24.0))
+                            .pb(px(16.0))
+                            .child(comp),
+                    )
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!("fs-pb-{}", panel_id.0)))
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .when(!has_list_view, |d| {
+                    let mut d = d.overflow_y_scroll().track_scroll(&panel_scroll);
+                    d.style().restrict_scroll_to_axis = Some(true);
+                    d
+                })
+                .when(has_list_view, |d| d.overflow_hidden())
+                .px(px(24.0))
+                .py(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .children(rest_elements)
+                .into_any_element()
+        };
+
+        Some(
+            div()
+                .id("unified-workspace")
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(theme.canvas)
+                .p(px(6.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("fs-panel-{}", panel_id.0)))
+                        .size_full()
+                        .rounded(px(8.0))
+                        .bg(theme.panel_focused_bg)
+                        .border_2()
+                        .border_color(theme.ink)
+                        .shadow(theme.panel_shadow(true))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus_handle);
+                                let now_ms = this.now_ms(cx);
+                                this.state.note_user_interaction(now_ms);
+                            }),
+                        )
+                        .child(body),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Renders a single Locus using THE EXACT SAME 1:1 live panels, GPU-scaled smoothly

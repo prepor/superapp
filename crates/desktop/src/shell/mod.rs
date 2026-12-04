@@ -75,6 +75,9 @@ pub struct SuperappShell {
     pub(super) _agent_host_task: Option<Task<()>>,
     pub(super) _sql_refresh_task: Option<Task<()>>,
     pub(super) sql_refresh_in_flight: bool,
+    pub(super) sql_page_tasks: HashMap<u64, (u64, std::sync::Arc<std::sync::atomic::AtomicBool>, Task<()>)>,
+    pub(super) sql_row_tasks: HashMap<(String, String), (u64, Task<()>)>,
+    pub(super) sql_row_gen: u64,
     pub(super) _inspect_preview_task: Option<Task<()>>,
     pub(super) inspect_preview_gen: u64,
     pub(super) last_open_agent_chats: Vec<i64>,
@@ -230,6 +233,9 @@ impl SuperappShell {
             _agent_host_task: None,
             _sql_refresh_task: None,
             sql_refresh_in_flight: false,
+            sql_page_tasks: HashMap::new(),
+            sql_row_tasks: HashMap::new(),
+            sql_row_gen: 0,
             _inspect_preview_task: None,
             inspect_preview_gen: 0,
             last_open_agent_chats: Vec::new(),
@@ -551,7 +557,8 @@ impl SuperappShell {
         if self.last_focus_context.1 != prev_focused
             && let Some(pid) = self.last_focus_context.1
             && let Some(panel) = self.state.panels.get(&pid)
-            && matches!(panel.key.kind.as_str(), "sql.tables" | "sql.query")
+            && (panel.key.kind == "sql.tables"
+                || (!self.state.store.sql_live_mode && panel.key.kind == "sql.query"))
         {
             self.refresh_sql_explorer_snapshot_async(cx);
         }
@@ -600,6 +607,13 @@ impl SuperappShell {
             self.invalidate_view_caches();
         }
         self.state.overview_open = open;
+        if open {
+            if self.state.fullscreen_panel.take().is_some() {
+                self.invalidate_view_caches();
+            }
+        } else {
+            self.state.reconcile_visible_panels_hydration();
+        }
         self.state.overlay = OverlayMode::None;
         self.state.launcher_query.clear();
         if self.anim_mode == AnimMode::Instant {
@@ -622,12 +636,28 @@ impl SuperappShell {
     }
 
     pub(super) fn animate_camera_to_focus(&mut self) {
+        if self.state.is_fullscreen() {
+            return;
+        }
         let target = self.state.ensure_focus_visible(self.last_viewport_width);
         if self.anim_mode == AnimMode::Instant {
             self.camera_spring.snap(target);
         } else {
             self.camera_spring.set_target(target);
         }
+    }
+
+    /// Restores the exact pre-fullscreen horizontal camera offset (clamped only to live `max_scroll`
+    /// without recentering away from a user's manual pan).
+    pub(super) fn restore_camera_after_fullscreen_exit(&mut self) {
+        let layout = self.state.compute_layout(self.last_viewport_width, false);
+        let clamped = self
+            .state
+            .current_locus()
+            .camera_x
+            .clamp(0.0, layout.max_scroll);
+        self.state.current_locus_mut().camera_x = clamped;
+        self.camera_spring.snap(clamped);
     }
 
     pub(super) fn panel_scroll_handle(&self, id: PanelId) -> ScrollHandle {

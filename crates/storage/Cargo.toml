@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 superapp-core = { path = "../core", features = ["serde"] }
-rusqlite = { version = "0.40", default-features = false, features = ["bundled", "hooks", "limits"] }
+rusqlite = { version = "0.40", default-features = false, features = ["bundled", "hooks", "limits", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

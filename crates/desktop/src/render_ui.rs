@@ -321,89 +321,98 @@ where
             )
         }
 
-        // 3. Meta key-value strip
-        Brick::Meta(entries) => div()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .p(px(12.0))
-            .rounded(px(8.0))
-            .bg(theme.inset_bg)
-            .children(entries.iter().enumerate().map(|(i, entry)| {
-                let mut row = div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w(px(68.0))
-                            .flex_none()
-                            .pt(px(2.0))
-                            .truncate()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.ink_muted)
-                            .child(entry.key.clone()),
-                    );
+        // 3. Meta key-value strip (adaptive key column width so SQL column names never clip)
+        Brick::Meta(entries) => {
+            let max_key_chars = entries
+                .iter()
+                .map(|e| e.key.chars().count())
+                .max()
+                .unwrap_or(0);
+            let key_w = ((max_key_chars as f32) * 6.4 + 10.0).clamp(72.0, 152.0);
+            div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme.inset_bg)
+                .children(entries.iter().enumerate().map(|(i, entry)| {
+                    let mut row = div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w(px(key_w))
+                                .flex_none()
+                                .pt(px(2.0))
+                                .truncate()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink_muted)
+                                .child(entry.key.clone()),
+                        );
 
-                if let Some(target) = &entry.link {
-                    let target = target.clone();
-                    let on_event = on_event.clone();
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("{}-ml-{}", bid, i)))
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_size(px(13.0))
-                            .line_height(relative(1.4))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.ink)
-                            .underline()
-                            .when(interactive, |d| {
-                                d.cursor_pointer()
-                                    .when(allow_hover, |d| d.hover(|s| s.opacity(0.7)))
-                                    .on_click(move |_, window, cx| {
-                                        on_event(
-                                            BlockEvent::OpenLink {
-                                                panel_id,
-                                                target: target.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                            })
-                            .child(format!("{} ↗", entry.value)),
-                    );
-                } else {
-                    row = row.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_size(px(13.0))
-                            .line_height(relative(1.4))
-                            .text_color(theme.ink)
-                            .child(text_node(
-                                format!("{}-mv-{}", bid, i),
-                                entry.value.clone(),
-                                interactive,
-                                selection,
-                                theme,
-                            )),
-                    );
-                }
-                row
-            }))
-            .into_any_element(),
+                    if let Some(target) = &entry.link {
+                        let target = target.clone();
+                        let on_event = on_event.clone();
+                        row = row.child(
+                            div()
+                                .id(SharedString::from(format!("{}-ml-{}", bid, i)))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_size(px(13.0))
+                                .line_height(relative(1.4))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .underline()
+                                .when(interactive, |d| {
+                                    d.cursor_pointer()
+                                        .when(allow_hover, |d| d.hover(|s| s.opacity(0.7)))
+                                        .on_click(move |_, window, cx| {
+                                            on_event(
+                                                BlockEvent::OpenLink {
+                                                    panel_id,
+                                                    target: target.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                })
+                                .child(format!("{} ↗", entry.value)),
+                        );
+                    } else {
+                        row = row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_size(px(13.0))
+                                .line_height(relative(1.4))
+                                .text_color(theme.ink)
+                                .child(text_node(
+                                    format!("{}-mv-{}", bid, i),
+                                    entry.value.clone(),
+                                    interactive,
+                                    selection,
+                                    theme,
+                                )),
+                        );
+                    }
+                    row
+                }))
+                .into_any_element()
+        }
 
         // 4. Unified Selectable Text brick (Body, Subheading, Quote, Code, Callout)
         Brick::Text(runs) => div()

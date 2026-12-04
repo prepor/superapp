@@ -58,6 +58,7 @@ data class AppSnapshot(
     val panels: Map<String, PanelViewDto> = emptyMap(),
     val focusedPanelId: Long? = null,
     val previewPanelId: Long? = null,
+    val fullscreenPanelId: Long? = null,
     val footer: FooterSnapshotDto = FooterSnapshotDto(),
     val focusedContext: PanelContextDto? = null,
     val history: List<NavEntryDto> = emptyList(),
@@ -610,6 +611,7 @@ data class ProjectedRowDto(
     val starred: Boolean,
     val checked: Boolean? = null,
     val cells: List<String> = emptyList(),
+    val cellNulls: List<Boolean> = emptyList(),
     val hasTarget: Boolean,
     val isCursor: Boolean,
     val isMarked: Boolean,
@@ -622,6 +624,7 @@ data class ListViewModelDto(
     val id: String,
     val placeholder: String,
     val columns: List<String> = emptyList(),
+    val columnWeights: List<Int> = emptyList(),
     val filterText: String,
     val filterFocused: Boolean,
     val filterErrors: List<String> = emptyList(),
@@ -844,6 +847,14 @@ internal sealed interface CoreCommand {
     @Serializable
     @SerialName("setOverviewOpen")
     data class SetOverviewOpen(val open: Boolean) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleFullscreen")
+    data object ToggleFullscreen : CoreCommand
+
+    @Serializable
+    @SerialName("exitFullscreen")
+    data object ExitFullscreen : CoreCommand
 
     @Serializable
     @SerialName("switchLocusIndex")
@@ -1280,6 +1291,8 @@ class CoreStore(
 
     fun toggleOverview() = dispatch(CoreCommand.ToggleOverview)
     fun setOverviewOpen(open: Boolean) = dispatch(CoreCommand.SetOverviewOpen(open))
+    fun toggleFullscreen() = dispatch(CoreCommand.ToggleFullscreen)
+    fun exitFullscreen() = dispatch(CoreCommand.ExitFullscreen)
     fun switchLocusIndex(index: Int) = dispatch(CoreCommand.SwitchLocusIndex(index))
     fun switchLocusById(locusId: Long) = dispatch(CoreCommand.SwitchLocusById(locusId))
     fun switchToRecentLocus() = dispatch(CoreCommand.SwitchToRecentLocus)

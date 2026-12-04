@@ -68,6 +68,7 @@ pub fn execute_readonly_on_conn(
     opts: &ReadOnlyQueryOpts,
 ) -> Result<SqlQueryOutput, String> {
     let trimmed = validate_single_readonly_sql(sql)?;
+    let _ = crate::explorer::register_explorer_functions(conn);
 
     // Defense-in-depth: cap per-value allocation (4 MiB) + max result columns (64) so worst-case
     // single-row memory stays strictly bounded even against `40 x randomblob(16MB)` attacks, cap

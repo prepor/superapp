@@ -74,6 +74,9 @@ Every agent must understand these primitives and their exact structural invarian
   - **Fold 8**: Tap `1/N` = Overview at **`0ms`** (never attach `onDoubleClick` — Android's 300ms double-tap wait ruins latency!). Swipe up on the right thumb dock = `0ms` instant recent-Locus ping-pong. Swipe left/right on right dock = step sibling Loci. Long-press `1/N` = live-preview `MruQuickSwitcherSheet`.
 
 ### Panel Closing, Local Undo, Nav History & Isolated Effects
+- **Generic Panel Width & Fullscreen Mode**:
+  - Any focused panel resizes globally via `⌘-` / `⌘+` (`4..=12u`, kept strictly out of per-panel action lists).
+  - **Fullscreen (Solo Maximize)**: `⇧⌘F` (or the Bottom Action Bar `⤢` button on Desktop / Fold Inner) expands the focused panel non-destructively to 100% of the stage (`12u` Desktop / `8u` Fold Inner), hiding sibling/preview panels and the Sidebar without mutating the panel's saved `max_width`, Sidebar state, Preview, or camera offset. Fullscreen wears an unmistakable crisp `2px`/`2dp` solid `#111111` ink frame + `2px`/`2dp` dark footer rule + high-contrast inverted monochrome `FULLSCREEN` pill in the Bottom Action Bar (1-click/tap exit). Exiting (`⇧⌘F`, `Esc`, Android Predictive Back, or opening a child panel — Option A) restores exact pre-fullscreen geometry.
 - **Direct, Optimized Closing (Never Buried in Tools/Help)**:
   - `ShellState::close_panel(panel_id)` detaches `panel_id` and its downstream children; if Main empties while Sidebar is non-empty, auto-opens/focuses Sidebar; if the Locus empties and other Loci exist, removes it; if the last Locus empties, respawns root `mail.inbox`.
   - Desktop: `⌘W` works in both live workspace and Overview.
@@ -101,7 +104,7 @@ Superapp v2 uses a **minimal, semantic, composable UI language** — keeping the
 - **Extension Policy**: This list is **not frozen at 6**. Adding a new basic component is completely fine whenever there is a genuine, proven need — **provided** the component is **semantic, composable, and reusable** across apps rather than bespoke single-screen chrome.
 
 ### `ListView` Behavioral Rules
-- **Inline Search & `@tag` Query Grammar**: Plain substring search across columns + `@tag`, `@tag:value`, `@not:tag`, `@tag:"quoted value"`, live `@` autocomplete, and non-blocking inline error diagnostics.
+- **Inline Search, Relevance Ranking & `@tag` Query Grammar**: Plain substring search across columns + `@tag`, `@tag:value`, `@not:tag`, `@tag:"quoted value"`, live `@` autocomplete, and non-blocking inline error diagnostics. Whenever plain-text terms are present on client-filtered lists, matches are stably ranked by match quality (exact title → title prefix → title word boundary → title substring → exact/boundary visible field/tag/subtitle → visible substring → `search_blob` fallback), preserving natural source order within each tier (server-ordered SQL pages preserve SQL `ORDER BY`).
 - **No Checkboxes**: Multi-selection wears a crisp `3px`/`3dp` solid `#111111` left ink rail inside row padding (zero horizontal shift).
   - Desktop: `Space` toggles mark (mark & unmark), `⇧↑/⇧↓` (`⇧j/⇧k`) anchor-based range mark (reversing shrinks & deselects cleanly), `⌘A` toggle mark-all/unmark-all on matching rows, `Esc`/`⇧⌘A`/`⌘D` clear marks, `⌘Click`/`⇧Click` pointer mark & range. Plain click clears prior multi-select marks and moves cursor cleanly (never leaving stale selected backgrounds).
   - Fold 8: long-press enters mark mode & toggles mark; subsequent taps toggle marks while `markedCount > 0`; `Clear` clears.
@@ -131,14 +134,14 @@ Superapp v2 uses a **minimal, semantic, composable UI language** — keeping the
    - **macOS Menu Bar**: Displays the active hierarchy's root panel app name (`Mail`, `Data`, `Notes`, `Files`, `People`, `Tasks`, `Agents`, `System`, or `Overview`) and the focused panel name (lazily updated via `cx.set_menus` only when changed). On Android, nothing extra is shown there.
    - **Never duplicate panel titles** in the Bottom Action Bar or below panels.
 4. **Single Persistent Bottom Action Bar**:
-   - Left: panel actions (`Focused` on Cover; `Focused › Preview` on Desktop and Fold Inner when Sidebar is closed). On touch mobile, omit redundant desktop-only actions (`list.open`, `width.narrow`, `width.widen`).
+   - Left: panel actions (`Focused` on Cover; `Focused › Preview` on Desktop and Fold Inner when Sidebar is closed). Omit global generic actions like panel width (`⌘-` / `⌘+`) from the actions bar; on touch mobile, also omit redundant desktop-only actions (`list.open`).
    - Right: strictly **global errors and actionable global alerts** (never ephemeral text toasts!) + compact workspace/system triggers.
 5. **Default-Selectable Prose & Zero Wrapping Glitches**: All prose is selectable by default (`SelectableText` + `⌘C` on macOS; `SelectionContainer` on Android). Every flex/row child holding variable text MUST set `min_w_0()` + clean truncation/wrapping so nothing overflows or clips.
 6. **Non-Fighting Horizontal Scroll & Live Animated Chain Dots**:
    - Manual horizontal pan (trackpad/`Shift+Wheel` on Desktop; native `Modifier.horizontalScroll` on Fold Inner) pans 1:1 with inertia, **never steals focus**, and **never snaps back**. Camera glides programmatically only on focus/preview/sidebar/count changes.
    - Below Main panels on Fold 8, show **dots only (`MainChainDots`)** when Main overflows its viewport, continuously animated at 120Hz in exact sync with live scroll (`pagerState` fraction on Cover; `mainScrollState.value / stridePx` + `2f - sidebarProgress` overlap on Inner) and spring-animated focus changes.
 7. **Zero Sound Effects**: Never trigger macOS system beeps or audio cues on actions; every handled keystroke in GPUI MUST call `cx.stop_propagation()`.
-8. **Android Predictive Back Priority Chain**: Pops innermost state in strict order: `MruQuickSwitcherSheet` → `Overlay` → `Overview` → focused `ListView` filter (+ hide IME) → active list `marks` → Cover open Sidebar → Cover child panel (`mainFocusedIndex > 0` → step left) → `NavHistory` back.
+8. **Android Predictive Back Priority Chain**: Pops innermost state in strict order: `MruQuickSwitcherSheet` → `Overlay` → `Overview` → focused `ListView` filter (+ hide IME) → active list `marks` → **Fullscreen** → Cover open Sidebar → Cover child panel (`mainFocusedIndex > 0` → step left) → `NavHistory` back.
 
 ---
 

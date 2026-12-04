@@ -46,6 +46,8 @@ internal fun MetaBrick(
     interactive: Boolean,
     store: CoreStore,
 ) {
+    val maxKeyChars = entries.maxOfOrNull { it.key.length } ?: 0
+    val keyWidth = (maxKeyChars * 6.4f + 10f).coerceIn(72f, 152f).dp
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -86,7 +88,7 @@ internal fun MetaBrick(
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = SuperappColors.InkMuted,
-                    modifier = Modifier.width(76.dp),
+                    modifier = Modifier.width(keyWidth),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
