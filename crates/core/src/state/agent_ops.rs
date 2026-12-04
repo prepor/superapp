@@ -946,13 +946,18 @@ impl ShellState {
                     return Err(format!("Panel #{raw_id} is not open"));
                 }
                 let title = self.panel_title(pid);
-                let target_locus = self.active_locus;
+                let was_open = self.current_locus().sidebar_open;
                 if !self.move_panel_to_current_sidebar(pid) {
                     return Err(format!("Could not move panel #{raw_id} to sidebar"));
                 }
-                if open_sb {
-                    self.set_sidebar_open(true);
+                if !open_sb
+                    && !was_open
+                    && !self.is_focus_in_sidebar()
+                    && !self.current_locus().main.is_empty()
+                {
+                    self.current_locus_mut().sidebar_open = false;
                 }
+                let target_locus = self.active_locus;
                 Ok((
                     json!({ "moved": true, "panel_id": raw_id, "locus": target_locus + 1 }),
                     format!("Moved {title} → Sidebar"),

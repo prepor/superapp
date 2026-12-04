@@ -1806,4 +1806,154 @@ mod tests {
             "late response for closed invalidated inspector must not repopulate cache"
         );
     }
+
+    #[test]
+    fn move_focused_panel_to_sidebar_preserves_panel_and_filter_focus() {
+        // 1. Focused child panel in non-empty Main (`[SqlTables, SqlQuery, SqlRow]` with `SqlQuery` focused)
+        let mut state = ShellState::demo();
+        state.switch_locus_index(1);
+        let tables_pid = state.current_locus().main.panels[0];
+        let query_pid = state.focused_panel_id().unwrap();
+        assert_ne!(query_pid, tables_pid);
+        assert!(state.focus_list_filter(query_pid));
+        assert!(state.is_focused_filter_active());
+
+        assert!(state.move_panel_to_current_sidebar(query_pid));
+        assert_eq!(state.current_locus().main.panels, vec![tables_pid]);
+        assert!(state.current_locus().sidebar_open);
+        assert!(state.is_focus_in_sidebar());
+        assert_eq!(state.focused_panel_id(), Some(query_pid));
+        assert!(state.is_focused_filter_active());
+        assert!(state.panels[&query_pid].is_filter_focused());
+        assert_eq!(
+            state
+                .sidebar_view_info()
+                .map(|sb| (sb.active_panel, sb.is_focused)),
+            Some((query_pid, true))
+        );
+        assert_global_invariants(&state);
+
+        // 2. Re-sending the already-focused sidebar root (no-op) also preserves panel & filter focus
+        assert!(state.move_panel_to_current_sidebar(query_pid));
+        assert!(state.is_focus_in_sidebar());
+        assert_eq!(state.focused_panel_id(), Some(query_pid));
+        assert!(state.is_focused_filter_active());
+
+        // 3. Focused root panel alone in Main keeps panel & filter focus when moved to Sidebar
+        let mut state2 = ShellState::demo();
+        let inbox_pid = state2.focused_panel_id().unwrap();
+        assert!(state2.focus_list_filter(inbox_pid));
+        assert!(state2.move_panel_to_current_sidebar(inbox_pid));
+        assert!(state2.current_locus().main.is_empty());
+        assert!(state2.is_focus_in_sidebar());
+        assert_eq!(state2.focused_panel_id(), Some(inbox_pid));
+        assert!(state2.is_focused_filter_active());
+        assert_global_invariants(&state2);
+
+        // 4. Moving an unfocused panel from another Locus into current Sidebar does NOT steal focus
+        let mut state3 = ShellState::demo();
+        let l1_inbox = state3.focused_panel_id().unwrap();
+        let l2_query = state3.loci[1].main.panels[1];
+        state3.launcher_move_existing_to_sidebar(l2_query);
+        assert!(!state3.is_focus_in_sidebar());
+        assert_eq!(state3.focused_panel_id(), Some(l1_inbox));
+        assert!(state3.current_locus().sidebar_open);
+        assert_global_invariants(&state3);
+
+        // 5. Moving an unfocused panel into an ALREADY-FOCUSED Sidebar does NOT steal Sidebar focus
+        //    or blur the focused Sidebar panel's filter (Launcher / agent tool / Overview DnD).
+        let mut state4 = ShellState::demo();
+        state4.switch_locus_index(1);
+        let l2_tables = state4.current_locus().main.panels[0];
+        let l2_query_pid = state4.focused_panel_id().unwrap();
+        assert!(state4.focus_list_filter(l2_query_pid));
+        assert!(state4.move_panel_to_current_sidebar(l2_query_pid));
+        assert!(state4.is_focus_in_sidebar());
+        assert_eq!(state4.focused_panel_id(), Some(l2_query_pid));
+        assert!(state4.is_focused_filter_active());
+
+        // Move unfocused Main panel into the same Sidebar -> must park without stealing focus
+        assert!(state4.move_panel_to_current_sidebar(l2_tables));
+        assert!(state4.is_focus_in_sidebar());
+        assert_eq!(state4.focused_panel_id(), Some(l2_query_pid));
+        assert!(state4.is_focused_filter_active());
+
+        // Identity no-op on an inactive Sidebar root while another Sidebar panel is focused
+        assert!(state4.move_panel_to_current_sidebar(l2_tables));
+        assert_eq!(state4.focused_panel_id(), Some(l2_query_pid));
+        assert!(state4.is_focused_filter_active());
+
+        // Identity no-op on an existing Sidebar root while Main is focused must NOT steal Main focus
+        let mut state5 = ShellState::demo();
+        let main_inbox = state5.focused_panel_id().unwrap();
+        let existing_sb_root = state5.loci[0].sidebar[0].root().unwrap();
+        state5.launcher_move_existing_to_sidebar(existing_sb_root);
+        assert!(!state5.is_focus_in_sidebar());
+        assert_eq!(state5.focused_panel_id(), Some(main_inbox));
+        assert!(state5.current_locus().sidebar_open);
+        assert_global_invariants(&state5);
+
+        // 6. Cross-locus relocation of the focused panel into another Locus's Sidebar keeps focus on it
+        let mut state6 = ShellState::demo();
+        let l1_id = state6.loci[0].id;
+        state6.switch_locus_index(1);
+        let focused_q = state6.focused_panel_id().unwrap();
+        assert!(state6.focus_list_filter(focused_q));
+        assert!(state6.relocate_panel(focused_q, DropDestination::LocusSidebar(l1_id)));
+        assert_eq!(state6.current_locus().id, l1_id);
+        assert!(state6.is_focus_in_sidebar());
+        assert_eq!(state6.focused_panel_id(), Some(focused_q));
+        assert!(state6.is_focused_filter_active());
+        assert_global_invariants(&state6);
+
+        // 7. Fullscreen Inbox + unloaded hidden mail-thread preview -> moving preview to Sidebar
+        //    exits Fullscreen, keeps focus on Inbox, and reconciles hydration (emits MailLoadThread).
+        let mut state7 = ShellState::demo();
+        state7.store.mail_live_mode = true;
+        let mut t1 = crate::mail_model::MailThreadRecord {
+            id: "thr-live-1".into(),
+            account_id: "acc-1".into(),
+            account_label: "Fastmail".into(),
+            remote_thread_id: "rm-1".into(),
+            folder: crate::mail_model::MailFolder::Inbox,
+            subject: "Loaded Thread".into(),
+            from_name: "Alice".into(),
+            from_email: "alice@example.com".into(),
+            snippet: "first".into(),
+            last_message_at: 2_000,
+            time_label: "10:00".into(),
+            unread: false,
+            starred: false,
+            has_attachments: false,
+            has_draft: false,
+            message_count: 1,
+            messages_loaded: true,
+            messages: vec![],
+        };
+        let mut t2 = t1.clone();
+        t2.id = "thr-live-unloaded".into();
+        t2.remote_thread_id = "rm-2".into();
+        t2.subject = "Unloaded Hidden Preview".into();
+        t2.last_message_at = 1_000;
+        t2.messages_loaded = false;
+        t1.messages_loaded = true;
+        state7.store.mail.threads = vec![t1, t2];
+        let inbox7 = state7.loci[0].main.panels[0];
+        state7.focus_panel(inbox7);
+        assert!(state7.toggle_fullscreen());
+        state7.move_focused_selection(1, false);
+        let preview_pid = state7.loci[0].main.panels[1];
+        let _ = state7.effects.drain_pending();
+        assert!(state7.move_panel_to_current_sidebar(preview_pid));
+        assert!(!state7.is_fullscreen());
+        assert_eq!(state7.focused_panel_id(), Some(inbox7));
+        assert!(
+            state7.effects.peek_pending().iter().any(|e| matches!(
+                e,
+                Effect::MailLoadThread { thread_id } if thread_id == "thr-live-unloaded"
+            )),
+            "moving hidden unloaded preview from Fullscreen to Sidebar must hydrate it via MailLoadThread"
+        );
+        assert_global_invariants(&state7);
+    }
 }

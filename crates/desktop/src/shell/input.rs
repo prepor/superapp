@@ -1143,7 +1143,6 @@ impl SuperappShell {
                         return KeyOutcome::HandledUiOnly;
                     }
                     if let Some(pid) = self.state.focused_panel_id() {
-                        self.editing_panel = None;
                         self.state.move_panel_to_current_sidebar(pid);
                         self.animate_camera_to_focus();
                     }

@@ -69,6 +69,15 @@ impl ShellState {
         }
     }
 
+    fn blur_filters_after_sidebar_relocate(&mut self, prev_focused: Option<PanelId>) {
+        let next_focused = self.focused_panel_id();
+        if next_focused == prev_focused {
+            self.blur_all_list_filters(next_focused);
+        } else {
+            self.blur_all_list_filters(None);
+        }
+    }
+
     pub fn relocate_panel(&mut self, panel_id: PanelId, dest: DropDestination) -> bool {
         let Some((src_l_idx, src_side, src_p_idx)) = self.locate_panel(panel_id) else {
             return false;
@@ -86,7 +95,7 @@ impl ShellState {
             DropDestination::NewLocus => {}
         }
 
-        self.blur_all_list_filters(None);
+        let prev_focused = self.focused_panel_id();
         self.fullscreen_panel = None;
 
         // Guard no-op relocations so we never churn IDs or remove a locus on an identity drop.
@@ -94,18 +103,33 @@ impl ShellState {
             DropDestination::LocusMain(tid)
                 if tid == src_locus_id && src_side.is_none() && src_p_idx == 0 =>
             {
+                self.blur_all_list_filters(None);
                 self.loci[src_l_idx].focus_region = FocusRegion::Main;
                 self.active_locus = src_l_idx;
                 self.touch_active_locus_mru();
+                self.reconcile_visible_panels_hydration();
                 return true;
             }
             DropDestination::LocusSidebar(tid) if tid == src_locus_id && src_p_idx == 0 => {
                 if let Some(s_idx) = src_side {
-                    self.loci[src_l_idx].active_sidebar = s_idx;
+                    let focused_in_this_sidebar = prev_focused
+                        .is_some_and(|fp| self.loci[src_l_idx].sidebar[s_idx].contains(fp));
+                    let preserve_other_sidebar = !focused_in_this_sidebar
+                        && src_l_idx == self.active_locus
+                        && self.loci[src_l_idx].is_focus_in_sidebar();
+                    if !preserve_other_sidebar {
+                        self.loci[src_l_idx].active_sidebar = s_idx;
+                    }
                     self.loci[src_l_idx].sidebar_open = true;
-                    self.loci[src_l_idx].focus_region = FocusRegion::Sidebar;
-                    self.active_locus = src_l_idx;
+                    if focused_in_this_sidebar || self.loci[src_l_idx].main.is_empty() {
+                        self.loci[src_l_idx].focus_region = FocusRegion::Sidebar;
+                    }
+                    if focused_in_this_sidebar {
+                        self.active_locus = src_l_idx;
+                    }
+                    self.blur_filters_after_sidebar_relocate(prev_focused);
                     self.touch_active_locus_mru();
+                    self.reconcile_visible_panels_hydration();
                     return true;
                 }
             }
@@ -114,8 +138,10 @@ impl ShellState {
                     && src_p_idx == 0
                     && self.loci[src_l_idx].sidebar.is_empty() =>
             {
+                self.blur_all_list_filters(None);
                 self.active_locus = src_l_idx;
                 self.touch_active_locus_mru();
+                self.reconcile_visible_panels_hydration();
                 return true;
             }
             _ => {}
@@ -125,17 +151,27 @@ impl ShellState {
             return false;
         };
         let new_h_id = self.alloc_hierarchy_id();
-        let Some(new_hierarchy) = Hierarchy::from_chain(new_h_id, chain) else {
+        let Some(mut new_hierarchy) = Hierarchy::from_chain(new_h_id, chain) else {
             return false;
         };
+        let focused_pos_in_chain = prev_focused.and_then(|fp| new_hierarchy.index_of(fp));
 
         let nav_kind = match dest {
             DropDestination::LocusSidebar(target_locus_id) => {
                 if let Some(l_idx) = self.loci.iter().position(|l| l.id == target_locus_id) {
-                    self.loci[l_idx].push_sidebar_hierarchy(new_hierarchy, true);
+                    let preserve_sidebar_focus = focused_pos_in_chain.is_none()
+                        && l_idx == self.active_locus
+                        && self.loci[l_idx].is_focus_in_sidebar();
+                    if let Some(idx) = focused_pos_in_chain {
+                        new_hierarchy.focused_index = idx;
+                    }
+                    self.loci[l_idx].push_sidebar_hierarchy(new_hierarchy, !preserve_sidebar_focus);
                     self.loci[l_idx].sidebar_open = true;
-                    if self.loci[l_idx].main.is_empty() {
+                    if focused_pos_in_chain.is_some() || self.loci[l_idx].main.is_empty() {
                         self.loci[l_idx].focus_region = FocusRegion::Sidebar;
+                    }
+                    if focused_pos_in_chain.is_some() {
+                        self.active_locus = l_idx;
                     }
                     Some(NavEventKind::MovedToSidebar)
                 } else {
@@ -163,7 +199,13 @@ impl ShellState {
 
         if let Some(kind) = nav_kind {
             self.cleanup_locus_after_detach(src_locus_id);
+            if matches!(dest, DropDestination::LocusSidebar(_)) {
+                self.blur_filters_after_sidebar_relocate(prev_focused);
+            } else {
+                self.blur_all_list_filters(None);
+            }
             self.touch_active_locus_mru();
+            self.reconcile_visible_panels_hydration();
             self.record_current_nav(kind);
             true
         } else {

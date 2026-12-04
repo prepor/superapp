@@ -1664,3 +1664,220 @@ fn cmd_shift_f_toggles_fullscreen_restores_width_and_exits_on_child_open(cx: &mu
         "exiting Fullscreen must restore exact manual pan ({saved_pan}px), got {restored_pan}px"
     );
 }
+
+#[gpui::test]
+fn send_panel_to_sidebar_preserves_panel_and_text_input_focus(cx: &mut TestAppContext) {
+    let (shell, cx, _probe) = mount_shell(cx, ShellState::demo());
+
+    // 1. Non-text child panel in non-empty Main (`[Inbox, Thread]`): `⇧⌘S` keeps focus on Thread in Sidebar.
+    let inbox_pid = shell.read_with(cx, |s, _| s.state().loci[0].main.panels[0]);
+    cx.simulate_keystrokes("right");
+    cx.simulate_frame();
+    let thread_pid = shell.read_with(cx, |s, _| s.state().focused_panel_id().unwrap());
+    assert_ne!(thread_pid, inbox_pid);
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.simulate_frame();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.state().focused_panel_id(), Some(thread_pid));
+        assert!(s.state().is_focus_in_sidebar());
+        assert_eq!(s.state().current_locus().main.panels, vec![inbox_pid]);
+        assert_eq!(s.editing_panel(), None);
+        assert_eq!(s.active_form_field(), None);
+    });
+
+    // 2. Multiline Editor / Agent Composer (`⇧⌘A` opens chat beside Inbox with focused composer):
+    //    type "hello", move caret left 2 ("hel|lo"), `⇧⌘S` -> focus & caret stay in composer, typing "x" -> "helxlo".
+    shell.update(cx, |s, cx| {
+        s.state_mut().focus_panel(inbox_pid);
+        s.notify_state_changed_now(cx);
+    });
+    cx.simulate_frame();
+    cx.simulate_keystrokes("cmd-shift-a");
+    cx.simulate_frame();
+    let chat_pid = shell.read_with(cx, |s, _| s.state().focused_panel_id().unwrap());
+    assert_eq!(shell.read_with(cx, |s, _| s.editing_panel()), Some(chat_pid));
+    cx.simulate_keystrokes("h e l l o left left");
+    cx.simulate_frame();
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.simulate_frame();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.state().focused_panel_id(), Some(chat_pid));
+        assert!(s.state().is_focus_in_sidebar());
+        assert_eq!(s.editing_panel(), Some(chat_pid));
+        assert_eq!(s.state().current_locus().main.panels, vec![inbox_pid]);
+    });
+    cx.simulate_keystrokes("x");
+    cx.simulate_frame();
+    let chat_text = shell.read_with(cx, |s, _| {
+        s.state().panels[&chat_pid].editor_text().unwrap().to_string()
+    });
+    assert_eq!(chat_text, "helxlo");
+
+    // 3. Inline `+ Context` picker (`⌘P`) in Agent Chat stays open and focused across `⇧⌘S`.
+    shell.update(cx, |s, cx| {
+        s.state_mut().focus_panel(inbox_pid);
+        s.notify_state_changed_now(cx);
+    });
+    cx.simulate_frame();
+    cx.simulate_keystrokes("cmd-shift-a");
+    cx.simulate_frame();
+    let picker_chat_pid = shell.read_with(cx, |s, _| s.state().focused_panel_id().unwrap());
+    cx.simulate_keystrokes("cmd-p i n");
+    cx.simulate_frame();
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.simulate_frame();
+    cx.simulate_keystrokes("b");
+    cx.simulate_frame();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.state().focused_panel_id(), Some(picker_chat_pid));
+        assert!(s.state().is_focus_in_sidebar());
+        match &s.state().panels[&picker_chat_pid].state {
+            PanelState::AgentConversation {
+                picker_open,
+                picker_query,
+                ..
+            } => {
+                assert!(*picker_open);
+                assert_eq!(picker_query, "inb");
+            }
+            other => panic!("expected AgentConversation, got {other:?}"),
+        }
+    });
+
+    // 4. Form TextLine (`subject` on a MailDraft child in non-empty Main):
+    //    type "ab", move caret left 1 ("a|b"), `⇧⌘S` -> focus & caret stay in `subject`, typing "z" -> "azb".
+    let draft_pid = shell.update(cx, |s, cx| {
+        s.state_mut().focus_panel(inbox_pid);
+        s.state_mut().open_child_from(
+            inbox_pid,
+            superapp_core::NavTarget::new("mail.draft", "new", "Draft"),
+            false,
+        );
+        let pid = s.state().focused_panel_id().unwrap();
+        s.state_mut().set_panel_form_field(pid, "subject", String::new());
+        s.focus_form_field_for_test(pid, "subject");
+        s.notify_state_changed_now(cx);
+        pid
+    });
+    cx.simulate_frame();
+    cx.simulate_keystrokes("a b left");
+    cx.simulate_frame();
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.simulate_frame();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.state().focused_panel_id(), Some(draft_pid));
+        assert!(s.state().is_focus_in_sidebar());
+        assert_eq!(s.active_form_field(), Some((draft_pid, "subject")));
+        assert_eq!(s.state().current_locus().main.panels, vec![inbox_pid]);
+    });
+    cx.simulate_keystrokes("z");
+    cx.simulate_frame();
+    let subject = shell.read_with(cx, |s, _| match &s.state().panels[&draft_pid].state {
+        PanelState::MailDraft { draft, .. } => draft.subject.clone(),
+        other => panic!("expected MailDraft, got {other:?}"),
+    });
+    assert_eq!(subject, "azb");
+
+    // 5. ListView filter (`SqlQuery` child in Locus 2 `[SqlTables, SqlQuery, SqlRow]`):
+    //    press `/`, type "ab", move caret left 1 ("a|b"), `⇧⌘S` -> focus & caret stay in filter,
+    //    typing "z" -> "azb"; repeating `⇧⌘S` while already in Sidebar also keeps focus & caret ("azqb").
+    cx.simulate_keystrokes("cmd-2");
+    cx.simulate_frame();
+    let (tables_pid, query_pid) = shell.read_with(cx, |s, _| {
+        let l = s.state().current_locus();
+        (l.main.panels[0], s.state().focused_panel_id().unwrap())
+    });
+    assert_ne!(tables_pid, query_pid);
+    cx.simulate_keystrokes("/ a b left");
+    cx.simulate_frame();
+    assert!(shell.read_with(cx, |s, _| s.state().is_focused_filter_active()));
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.simulate_frame();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.state().focused_panel_id(), Some(query_pid));
+        assert!(s.state().is_focus_in_sidebar());
+        assert!(s.state().is_focused_filter_active());
+        assert_eq!(s.state().current_locus().main.panels, vec![tables_pid]);
+    });
+    cx.simulate_keystrokes("z");
+    cx.simulate_frame();
+    let filter_after = shell.read_with(cx, |s, _| {
+        s.state().panels[&query_pid]
+            .list_state()
+            .unwrap()
+            .filter_text
+            .clone()
+    });
+    assert_eq!(filter_after, "azb");
+
+    // Re-triggering `⇧⌘S` while already root of Sidebar (no-op) preserves filter focus & caret too.
+    cx.simulate_keystrokes("cmd-shift-s q");
+    cx.simulate_frame();
+    let filter_after_noop = shell.read_with(cx, |s, _| {
+        assert_eq!(s.state().focused_panel_id(), Some(query_pid));
+        assert!(s.state().is_focus_in_sidebar());
+        assert!(s.state().is_focused_filter_active());
+        s.state().panels[&query_pid]
+            .list_state()
+            .unwrap()
+            .filter_text
+            .clone()
+    });
+    assert_eq!(filter_after_noop, "azqb");
+
+    // 6. Moving an unfocused panel into an already-focused Sidebar keeps the focused Sidebar
+    //    panel and its active filter/caret untouched.
+    shell.update(cx, |s, cx| {
+        assert!(s.state_mut().move_panel_to_current_sidebar(tables_pid));
+        s.notify_state_changed_now(cx);
+    });
+    cx.simulate_frame();
+    cx.simulate_keystrokes("w");
+    cx.simulate_frame();
+    let filter_after_bg_move = shell.read_with(cx, |s, _| {
+        assert_eq!(s.state().focused_panel_id(), Some(query_pid));
+        assert!(s.state().is_focus_in_sidebar());
+        assert!(s.state().is_focused_filter_active());
+        s.state().panels[&query_pid]
+            .list_state()
+            .unwrap()
+            .filter_text
+            .clone()
+    });
+    assert_eq!(filter_after_bg_move, "azqwb");
+
+    // 7. Fullscreen (`⇧⌘F`) panel with active text input -> `⇧⌘S` exits Fullscreen, keeps panel
+    //    focused in Sidebar, and preserves exact composer caret.
+    cx.simulate_keystrokes("cmd-1");
+    cx.simulate_frame();
+    shell.update(cx, |s, cx| {
+        s.state_mut().focus_panel(inbox_pid);
+        s.notify_state_changed_now(cx);
+    });
+    cx.simulate_frame();
+    cx.simulate_keystrokes("cmd-shift-a");
+    cx.simulate_frame();
+    let fs_chat_pid = shell.read_with(cx, |s, _| s.state().focused_panel_id().unwrap());
+    cx.simulate_keystrokes("cmd-shift-f");
+    cx.simulate_frame();
+    assert!(shell.read_with(cx, |s, _| s.state().is_fullscreen()));
+    cx.simulate_keystrokes("f s left");
+    cx.simulate_frame();
+    cx.simulate_keystrokes("cmd-shift-s");
+    cx.simulate_frame();
+    shell.read_with(cx, |s, _| {
+        assert!(!s.state().is_fullscreen());
+        assert_eq!(s.state().focused_panel_id(), Some(fs_chat_pid));
+        assert!(s.state().is_focus_in_sidebar());
+        assert_eq!(s.editing_panel(), Some(fs_chat_pid));
+    });
+    cx.simulate_keystrokes("!");
+    cx.simulate_frame();
+    let fs_chat_text = shell.read_with(cx, |s, _| {
+        s.state().panels[&fs_chat_pid]
+            .editor_text()
+            .unwrap()
+            .to_string()
+    });
+    assert_eq!(fs_chat_text, "f!s");
+}

@@ -398,6 +398,34 @@ fn atomic_editor_and_relocation_commands_work_end_to_end() {
     assert_eq!(state.loci.len(), loci_before + 1);
 }
 
+#[test]
+fn move_focused_to_sidebar_preserves_panel_and_filter_focus_in_snapshot() {
+    let mut state = ShellState::demo();
+    // Locus 2 has Main = [SQL Tables, SQL Query (focused), SQL Row (preview)].
+    state.switch_locus_index(1);
+    let query_id = state.focused_panel_id().unwrap().0;
+    apply_command(
+        &mut state,
+        CoreCommand::FocusListFilter {
+            panel_id: query_id,
+            focused: true,
+        },
+    );
+    apply_command(&mut state, CoreCommand::MoveFocusedToSidebar);
+
+    let snap = build_snapshot(&state, 2, None);
+    assert_snapshot_invariants(&snap);
+    let locus = &snap.loci[snap.active_locus];
+    assert_eq!(snap.focused_panel_id, Some(query_id));
+    assert!(!locus.main_panel_ids.is_empty());
+    assert!(locus.sidebar_open);
+    assert!(locus.focus_in_sidebar);
+    let sb = locus.sidebar_info.as_ref().expect("sidebar_info");
+    assert_eq!(sb.active_panel, query_id);
+    assert!(sb.is_focused);
+    assert!(find_listview(&snap, query_id).filter_focused);
+}
+
 #[cfg(feature = "test-harness")]
 #[test]
 fn tick_command_drives_logical_auto_read_and_draft_autosave() {

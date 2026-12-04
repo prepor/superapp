@@ -22,7 +22,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -34,20 +38,36 @@ import androidx.compose.ui.unit.sp
 internal fun EditorBrick(
     panelId: Long,
     editor: BrickDto.Editor,
+    isPanelFocused: Boolean,
+    inSidebar: Boolean,
+    isFullscreen: Boolean,
     isEditable: Boolean,
     interactive: Boolean,
     store: CoreStore,
 ) {
+    val scrollStore = LocalPanelScrollStore.current
+    val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
+    val focusRequester = remember(panelId) { FocusRequester() }
     var fieldValue by remember(panelId) {
-        mutableStateOf(TextFieldValue(editor.content, TextRange(editor.content.length)))
+        mutableStateOf(scrollStore.textFieldValueFor(panelId, "editor", editor.content))
     }
+    var hasLocalFocus by remember(panelId) { mutableStateOf(false) }
 
     // Reconcile external updates (e.g. panel-local Undo/Redo, Send locking the draft, or
     // rejected edits) without disturbing IME composition when text matches what we dispatched.
     LaunchedEffect(panelId, editor.content, isEditable) {
         if (fieldValue.text != editor.content) {
             val clampedCursor = fieldValue.selection.end.coerceIn(0, editor.content.length)
-            fieldValue = TextFieldValue(editor.content, TextRange(clampedCursor))
+            val next = TextFieldValue(editor.content, TextRange(clampedCursor))
+            fieldValue = next
+            scrollStore.updateTextFieldValue(panelId, "editor", next)
+        }
+    }
+
+    LaunchedEffect(panelId, interactive, isPanelFocused, isEditable) {
+        if (interactive && isPanelFocused && isEditable && scrollStore.isInputFocused(panelId, "editor")) {
+            runCatching { focusRequester.requestFocus() }
+            keyboardController?.show()
         }
     }
 
@@ -89,6 +109,7 @@ internal fun EditorBrick(
                     value = fieldValue,
                     onValueChange = { next ->
                         fieldValue = next
+                        scrollStore.updateTextFieldValue(panelId, "editor", next)
                         if (next.text != editor.content) {
                             store.editPanelText(panelId, next.text)
                         }
@@ -100,7 +121,26 @@ internal fun EditorBrick(
                         fontFamily = SuperappColors.Sans,
                     ),
                     cursorBrush = SolidColor(SuperappColors.Ink),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { fs ->
+                            val prev = hasLocalFocus
+                            hasLocalFocus = fs.isFocused
+                            if (fs.isFocused) {
+                                scrollStore.setInputFocused(panelId, "editor")
+                            } else if (
+                                prev &&
+                                !scrollStore.isPanelRemounting(
+                                    store.snapshot.value,
+                                    panelId,
+                                    inSidebar,
+                                    isFullscreen,
+                                )
+                            ) {
+                                scrollStore.clearInputFocusIfMatches(panelId, "editor")
+                            }
+                        },
                 )
             } else if (interactive) {
                 SelectionContainer {

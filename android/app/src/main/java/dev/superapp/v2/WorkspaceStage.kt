@@ -17,11 +17,35 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 
 /**
- * Hoisted per-panel and per-Locus scroll state registry so entering/exiting Fullscreen
- * (or moving panels across stages) preserves exact vertical, list, and horizontal pan positions.
+ * Pure check for whether a losing-focus event on `panelId` in `(inSidebar, isFullscreen)` is
+ * caused by Compose detaching the old slot during an in-place remount (e.g. Main -> Sidebar,
+ * Fullscreen -> Sidebar, Main <-> Fullscreen) rather than a genuine blur/focus change.
+ */
+internal fun isPanelRemountingInPlace(
+    focusedPanelId: Long?,
+    fullscreenPanelId: Long?,
+    focusInSidebar: Boolean,
+    overlay: String,
+    overviewOpen: Boolean,
+    panelId: Long,
+    inSidebar: Boolean,
+    isFullscreen: Boolean,
+): Boolean {
+    if (overlay != "None" || overviewOpen || focusedPanelId != panelId) return false
+    val nowFullscreen = fullscreenPanelId == panelId
+    if (nowFullscreen != isFullscreen) return true
+    return !nowFullscreen && focusInSidebar != inSidebar
+}
+
+/**
+ * Hoisted per-panel and per-Locus scroll & text-input state registry so entering/exiting
+ * Fullscreen or moving panels across Main <-> Sidebar preserves exact scroll offsets,
+ * active text-input focus, and caret/selection ranges.
  */
 internal class PanelScrollStore {
     private val bodyScrolls = mutableMapOf<Long, ScrollState>()
@@ -30,6 +54,9 @@ internal class PanelScrollStore {
     private val listLastFilterFocused = mutableMapOf<Long, Boolean>()
     private val locusMainScrolls = mutableMapOf<Long, ScrollState>()
     private val locusLastCameraKeys = mutableMapOf<Long, Any>()
+    private val inputValues = mutableMapOf<Pair<Long, String>, TextFieldValue>()
+    var activeInput: Pair<Long, String>? = null
+        private set
 
     fun bodyScrollFor(panelId: Long): ScrollState =
         bodyScrolls.getOrPut(panelId) { ScrollState(initial = 0) }
@@ -39,6 +66,61 @@ internal class PanelScrollStore {
 
     fun locusMainScrollFor(locusId: Long, initialPx: Int): ScrollState =
         locusMainScrolls.getOrPut(locusId) { ScrollState(initial = initialPx) }
+
+    fun textFieldValueFor(panelId: Long, fieldKey: String, serverText: String): TextFieldValue {
+        val key = panelId to fieldKey
+        val cached = inputValues[key]
+        if (cached != null) {
+            if (cached.text == serverText) return cached
+            val start = cached.selection.start.coerceIn(0, serverText.length)
+            val end = cached.selection.end.coerceIn(0, serverText.length)
+            val reconciled = TextFieldValue(serverText, TextRange(start, end))
+            inputValues[key] = reconciled
+            return reconciled
+        }
+        val initial = TextFieldValue(serverText, TextRange(serverText.length))
+        inputValues[key] = initial
+        return initial
+    }
+
+    fun updateTextFieldValue(panelId: Long, fieldKey: String, value: TextFieldValue) {
+        inputValues[panelId to fieldKey] = value
+    }
+
+    fun setInputFocused(panelId: Long, fieldKey: String) {
+        activeInput = panelId to fieldKey
+    }
+
+    fun clearInputFocusIfMatches(panelId: Long, fieldKey: String) {
+        if (activeInput == (panelId to fieldKey)) {
+            activeInput = null
+        }
+    }
+
+    fun isInputFocused(panelId: Long, fieldKey: String): Boolean =
+        activeInput == (panelId to fieldKey)
+
+    fun syncFocusedPanel(focusedPanelId: Long?, overlay: String, overviewOpen: Boolean) {
+        if (overlay != "None" || overviewOpen || activeInput?.first != focusedPanelId) {
+            activeInput = null
+        }
+    }
+
+    fun isPanelRemounting(
+        snapshot: AppSnapshot,
+        panelId: Long,
+        inSidebar: Boolean,
+        isFullscreen: Boolean,
+    ): Boolean = isPanelRemountingInPlace(
+        focusedPanelId = snapshot.focusedPanelId,
+        fullscreenPanelId = snapshot.fullscreenPanelId,
+        focusInSidebar = snapshot.currentLocus()?.focusInSidebar == true,
+        overlay = snapshot.overlay,
+        overviewOpen = snapshot.overviewOpen,
+        panelId = panelId,
+        inSidebar = inSidebar,
+        isFullscreen = isFullscreen,
+    )
 
     /**
      * Returns `true` only when `cursorIndex` genuinely changed for `panelId`, preventing
@@ -80,6 +162,10 @@ internal class PanelScrollStore {
         listLastFilterFocused.keys.retainAll(livePanelIds)
         locusMainScrolls.keys.retainAll(liveLocusIds)
         locusLastCameraKeys.keys.retainAll(liveLocusIds)
+        inputValues.keys.retainAll { it.first in livePanelIds }
+        if (activeInput != null && activeInput?.first !in livePanelIds) {
+            activeInput = null
+        }
     }
 }
 
