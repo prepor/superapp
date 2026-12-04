@@ -12,7 +12,9 @@ mod sql;
 mod store;
 mod system;
 
-pub use catalog::{LaunchTemplate, launch_catalog, launch_catalog_for_search};
+pub use catalog::{
+    LaunchTemplate, launch_catalog, launch_catalog_for_search, launch_catalog_non_threads,
+};
 pub use sql::{SqlTableLayout, SqlTablesSort};
 pub use store::{
     AgentSessionData, DemoStore, MailMessage, MailThreadData, SqlColumnInfo, SqlDesiredQuery,
@@ -118,6 +120,7 @@ pub enum PanelState {
     CustomPanelDetail { slug: String },
     CustomPanel {
         slug: String,
+        transient: bool,
         arg: String,
         list_states: HashMap<String, ListState>,
         active_list_id: Option<String>,

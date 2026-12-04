@@ -154,6 +154,22 @@ impl SuperappShell {
                     self.refresh_sql_explorer_snapshot_async(cx);
                     changed = true;
                 }
+                AgentEvent::OpenTransientCustomPanel {
+                    chat_id,
+                    spec,
+                    open_panel_input_json,
+                } => {
+                    let meta = spec.to_meta();
+                    if let Some(ref cp_engine) = self.custom_panel_engine {
+                        cp_engine.register_transient(spec);
+                    }
+                    self.state.register_transient_custom_panel(meta);
+                    self.state
+                        .open_panel_from_agent(chat_id, &open_panel_input_json);
+                    self.sync_open_custom_panels();
+                    self.animate_camera_to_focus();
+                    changed = true;
+                }
                 AgentEvent::EffectOutcome {
                     effect_id,
                     ok,

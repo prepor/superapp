@@ -22,6 +22,20 @@ use crate::theme::{FONT_MONO, Theme};
 const MAX_OVERVIEW_DEPTH: usize = 16;
 const MAX_INTERACTIVE_DEPTH: usize = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentLayout {
+    Column,
+    Row,
+    Wrap,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSlot {
+    Default,
+    AbsorbFlex,
+    KeepIntrinsic,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_custom_node<F>(
     panel_id: PanelId,
@@ -45,6 +59,8 @@ where
         node_path,
         node,
         0,
+        ParentLayout::Column,
+        RowSlot::Default,
         active_form_field,
         interactive,
         allow_hover,
@@ -99,6 +115,94 @@ fn resolve_ink(style: &CustomStyle, theme: &Theme) -> gpui::Hsla {
     }
 }
 
+fn node_defaults_flex_in_row(node: &CustomUiNode) -> bool {
+    matches!(
+        node.kind,
+        CustomNodeKind::Column
+            | CustomNodeKind::Wrap
+            | CustomNodeKind::Card { .. }
+            | CustomNodeKind::Scroll { .. }
+            | CustomNodeKind::Metric { .. }
+            | CustomNodeKind::Progress { .. }
+            | CustomNodeKind::BarChart { .. }
+            | CustomNodeKind::Sparkline { .. }
+            | CustomNodeKind::Input { .. }
+    )
+}
+
+fn node_is_flex_in_row(node: &CustomUiNode) -> bool {
+    node.style.flex_weight.is_some_and(|w| w > 0)
+        || node.style.fill_width
+        || node_defaults_flex_in_row(node)
+}
+
+fn apply_flex_weight(mut el: gpui::Div, weight: u8) -> gpui::Div {
+    let s = el.style();
+    s.flex_grow = Some(weight as f32);
+    s.flex_shrink = Some(1.0);
+    s.flex_basis = Some(px(0.0).into());
+    el.min_w_0()
+}
+
+fn apply_layout_sizing(
+    mut el: gpui::Div,
+    parent: ParentLayout,
+    row_slot: RowSlot,
+    default_fill_in_col: bool,
+    default_flex_in_row: bool,
+    style: &CustomStyle,
+) -> gpui::Div {
+    match parent {
+        ParentLayout::Row => {
+            if let Some(weight) = style.flex_weight
+                && weight > 0
+            {
+                el = apply_flex_weight(el, weight);
+            } else if row_slot == RowSlot::AbsorbFlex {
+                el = apply_flex_weight(el, 1);
+            } else if row_slot == RowSlot::KeepIntrinsic {
+                el = el.flex_none();
+            } else if style.fill_width || default_flex_in_row {
+                el = apply_flex_weight(el, 1);
+            } else {
+                el = el.min_w_0().flex_shrink();
+            }
+        }
+        ParentLayout::Column => {
+            // Never allow vertical siblings inside a Column to be flex-shrunk into overlapping
+            // the next sibling when content exceeds the scrollable panel viewport height.
+            el = el.flex_shrink_0().min_w_0();
+            if style.fill_width || default_fill_in_col {
+                el = el.w_full();
+            } else {
+                el = el.max_w_full();
+            }
+        }
+        ParentLayout::Wrap => {
+            el = el.min_w_0();
+            if style.fill_width {
+                el = el.w_full();
+            } else {
+                el = el.max_w_full();
+            }
+        }
+    }
+    el
+}
+
+fn is_short_row_trailing_node(node: &CustomUiNode) -> bool {
+    if node.style.flex_weight.is_some() || node.style.fill_width {
+        return false;
+    }
+    match &node.kind {
+        CustomNodeKind::Badge { .. } | CustomNodeKind::Button { .. } => true,
+        CustomNodeKind::Text { text, .. } => {
+            text.chars().count() <= 24 && !text.contains('\n') && !text.contains('\r')
+        }
+        _ => false,
+    }
+}
+
 fn apply_common_style(mut el: gpui::Div, style: &CustomStyle, theme: &Theme) -> gpui::Div {
     el = el.min_w_0();
     match style.surface {
@@ -125,14 +229,6 @@ fn apply_common_style(mut el: gpui::Div, style: &CustomStyle, theme: &Theme) -> 
     }
     if style.gap_px > 0 {
         el = el.gap(px(style.gap_px as f32));
-    }
-    if style.fill_width {
-        el = el.w_full();
-    }
-    if let Some(weight) = style.flex_weight
-        && weight > 0
-    {
-        el = el.flex_1();
     }
     el = match style.align {
         CustomAlign::Start => el.items_start(),
@@ -171,6 +267,8 @@ fn render_children<F>(
     parent_path: &str,
     children: &[CustomUiNode],
     depth: usize,
+    parent_layout: ParentLayout,
+    space_between_pair: bool,
     active_form_field: Option<&(PanelId, String)>,
     interactive: bool,
     allow_hover: bool,
@@ -182,17 +280,38 @@ fn render_children<F>(
 where
     F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 {
+    let absorb_leading_text = space_between_pair
+        && parent_layout == ParentLayout::Row
+        && children.len() == 2
+        && matches!(children[0].kind, CustomNodeKind::Text { .. })
+        && is_short_row_trailing_node(&children[1]);
+    let has_flex_sibling = parent_layout == ParentLayout::Row
+        && (absorb_leading_text || children.iter().any(node_is_flex_in_row));
+
     children
         .iter()
         .enumerate()
         .map(|(idx, child)| {
             let child_path = format!("{parent_path}-{idx}");
+            let slot = if absorb_leading_text {
+                if idx == 0 {
+                    RowSlot::AbsorbFlex
+                } else {
+                    RowSlot::KeepIntrinsic
+                }
+            } else if has_flex_sibling && is_short_row_trailing_node(child) {
+                RowSlot::KeepIntrinsic
+            } else {
+                RowSlot::Default
+            };
             render_node_inner(
                 panel_id,
                 generation,
                 &child_path,
                 child,
                 depth + 1,
+                parent_layout,
+                slot,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -212,6 +331,8 @@ fn render_node_inner<F>(
     node_path: &str,
     node: &CustomUiNode,
     depth: usize,
+    parent_layout: ParentLayout,
+    row_slot: RowSlot,
     active_form_field: Option<&(PanelId, String)>,
     interactive: bool,
     allow_hover: bool,
@@ -242,6 +363,8 @@ where
                 node_path,
                 &node.children,
                 depth,
+                ParentLayout::Column,
+                false,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -250,7 +373,15 @@ where
                 form_cursor,
                 &on_event,
             );
-            apply_common_style(div().w_full().flex().flex_col(), style, theme)
+            let el = apply_layout_sizing(
+                div().flex().flex_col(),
+                parent_layout,
+                row_slot,
+                true,
+                true,
+                style,
+            );
+            apply_common_style(el, style, theme)
                 .children(kids)
                 .into_any_element()
         }
@@ -261,6 +392,8 @@ where
                 node_path,
                 &node.children,
                 depth,
+                ParentLayout::Row,
+                style.justify == CustomJustify::SpaceBetween,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -269,7 +402,15 @@ where
                 form_cursor,
                 &on_event,
             );
-            apply_common_style(div().flex().flex_row(), style, theme)
+            let el = apply_layout_sizing(
+                div().flex().flex_row(),
+                parent_layout,
+                row_slot,
+                true,
+                false,
+                style,
+            );
+            apply_common_style(el, style, theme)
                 .children(kids)
                 .into_any_element()
         }
@@ -280,6 +421,8 @@ where
                 node_path,
                 &node.children,
                 depth,
+                ParentLayout::Wrap,
+                false,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -288,7 +431,15 @@ where
                 form_cursor,
                 &on_event,
             );
-            apply_common_style(div().w_full().flex().flex_row().flex_wrap(), style, theme)
+            let el = apply_layout_sizing(
+                div().flex().flex_row().flex_wrap(),
+                parent_layout,
+                row_slot,
+                true,
+                true,
+                style,
+            );
+            apply_common_style(el, style, theme)
                 .children(kids)
                 .into_any_element()
         }
@@ -299,6 +450,8 @@ where
                 node_path,
                 &node.children,
                 depth,
+                ParentLayout::Column,
+                false,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -307,48 +460,49 @@ where
                 form_cursor,
                 &on_event,
             );
-            let mut card = div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .bg(match style.surface {
-                    CustomSurface::Transparent => theme.inset_bg,
-                    CustomSurface::Surface => theme.panel_focused_bg,
-                    CustomSurface::Inset => theme.inset_bg,
-                    CustomSurface::Cursor => theme.cursor_bg,
-                })
-                .border_1()
-                .border_color(if style.tone == Tone::Alert {
-                    theme.alert
-                } else {
-                    theme.border_subtle
-                })
-                .rounded(px(if style.radius_px > 0 {
-                    style.radius_px as f32
-                } else {
-                    4.0
-                }))
-                .px(px(if style.pad_x_px > 0 {
-                    style.pad_x_px as f32
-                } else {
-                    12.0
-                }))
-                .py(px(if style.pad_y_px > 0 {
-                    style.pad_y_px as f32
-                } else {
-                    10.0
-                }))
-                .gap(px(if style.gap_px > 0 {
-                    style.gap_px as f32
-                } else {
-                    6.0
-                }));
-            if let Some(weight) = style.flex_weight
-                && weight > 0
-            {
-                card = card.flex_1();
-            }
+            let mut card = apply_layout_sizing(
+                div()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .bg(match style.surface {
+                        CustomSurface::Transparent => theme.inset_bg,
+                        CustomSurface::Surface => theme.panel_focused_bg,
+                        CustomSurface::Inset => theme.inset_bg,
+                        CustomSurface::Cursor => theme.cursor_bg,
+                    })
+                    .border_1()
+                    .border_color(if style.tone == Tone::Alert {
+                        theme.alert
+                    } else {
+                        theme.border_subtle
+                    })
+                    .rounded(px(if style.radius_px > 0 {
+                        style.radius_px as f32
+                    } else {
+                        4.0
+                    }))
+                    .px(px(if style.pad_x_px > 0 {
+                        style.pad_x_px as f32
+                    } else {
+                        12.0
+                    }))
+                    .py(px(if style.pad_y_px > 0 {
+                        style.pad_y_px as f32
+                    } else {
+                        10.0
+                    }))
+                    .gap(px(if style.gap_px > 0 {
+                        style.gap_px as f32
+                    } else {
+                        6.0
+                    })),
+                parent_layout,
+                row_slot,
+                true,
+                true,
+                style,
+            );
             if let Some(cb_id) = *on_click
                 && interactive
             {
@@ -380,6 +534,8 @@ where
                 node_path,
                 &node.children,
                 depth,
+                ParentLayout::Column,
+                false,
                 active_form_field,
                 interactive,
                 allow_hover,
@@ -388,7 +544,15 @@ where
                 form_cursor,
                 &on_event,
             );
-            let mut el = apply_common_style(div().w_full().flex().flex_col(), style, theme);
+            let el = apply_layout_sizing(
+                div().flex().flex_col(),
+                parent_layout,
+                row_slot,
+                true,
+                true,
+                style,
+            );
+            let mut el = apply_common_style(el, style, theme);
             if let Some(mh) = max_height_px {
                 el = el.max_h(px(*mh as f32));
                 if interactive {
@@ -404,6 +568,7 @@ where
             el.children(kids).into_any_element()
         }
         CustomNodeKind::Divider => div()
+            .flex_shrink_0()
             .w_full()
             .h(px(1.0))
             .bg(theme.border_subtle)
@@ -415,7 +580,16 @@ where
             .h(px(*size_px as f32))
             .into_any_element(),
         CustomNodeKind::Text { text, selectable } => {
-            let mut el = apply_common_style(div(), style, theme)
+            let keep_single_line = row_slot == RowSlot::KeepIntrinsic;
+            let base = apply_layout_sizing(
+                div().overflow_hidden(),
+                parent_layout,
+                row_slot,
+                true,
+                false,
+                style,
+            );
+            let mut el = apply_common_style(base, style, theme)
                 .text_size(px(style.font_size.px()))
                 .line_height(relative(1.45))
                 .font_weight(map_weight(style.font_weight))
@@ -424,12 +598,16 @@ where
                 el = el.font_family(FONT_MONO);
             }
             if style.truncate {
-                el = el.overflow_hidden().whitespace_nowrap().text_ellipsis();
+                el = el.truncate();
+            } else if keep_single_line {
+                // Keep non-flex row counters/labels (e.g. "423 / 508") on one intrinsic line so
+                // Taffy never squishes SelectableText into a 1-char-wide vertical stack.
+                el = el.whitespace_nowrap();
             }
             el.child(render_text_content(
                 format!("{node_path}-t"),
                 text.clone(),
-                *selectable && !style.truncate,
+                *selectable && !style.truncate && !keep_single_line,
                 interactive,
                 selection,
                 theme,
@@ -446,8 +624,9 @@ where
                 Tone::Alert => theme.alert,
                 _ => theme.ink,
             };
-            let mut box_el = apply_common_style(
+            let base = apply_layout_sizing(
                 div()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -470,12 +649,17 @@ where
                     .rounded(px(4.0))
                     .border_1()
                     .border_color(theme.border_subtle),
+                parent_layout,
+                row_slot,
+                true,
+                true,
                 style,
-                theme,
             );
+            let mut box_el = apply_common_style(base, style, theme);
             box_el = box_el
                 .child(
                     div()
+                        .w_full()
                         .min_w_0()
                         .flex()
                         .flex_row()
@@ -497,19 +681,20 @@ where
                         })
                         .child(
                             div()
+                                .flex_auto()
                                 .min_w_0()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.ink_muted)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
+                                .truncate()
                                 .child(label.clone()),
                         ),
                 )
                 .child(
                     div()
+                        .w_full()
                         .min_w_0()
+                        .overflow_hidden()
                         .text_size(px(22.0))
                         .line_height(relative(1.15))
                         .font_weight(FontWeight::LIGHT)
@@ -528,7 +713,9 @@ where
             {
                 box_el = box_el.child(
                     div()
+                        .w_full()
                         .min_w_0()
+                        .overflow_hidden()
                         .text_size(px(11.5))
                         .text_color(theme.ink_secondary)
                         .child(render_text_content(
@@ -552,6 +739,9 @@ where
             };
             div()
                 .flex_none()
+                .when(parent_layout != ParentLayout::Row, |d| d.max_w_full())
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -574,6 +764,8 @@ where
                 })
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
@@ -593,7 +785,15 @@ where
                 _ => theme.ink,
             };
             let pct_text = format!("{}%", (frac * 100.0).round() as u32);
-            let mut col = apply_common_style(div().w_full().flex().flex_col().gap(px(4.0)), style, theme);
+            let base = apply_layout_sizing(
+                div().flex().flex_col().gap(px(4.0)),
+                parent_layout,
+                row_slot,
+                true,
+                true,
+                style,
+            );
+            let mut col = apply_common_style(base, style, theme);
             if let Some(lbl) = label {
                 col = col.child(
                     div()
@@ -610,9 +810,7 @@ where
                                 .min_w_0()
                                 .text_size(px(12.0))
                                 .text_color(theme.ink_secondary)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
+                                .truncate()
                                 .child(lbl.clone()),
                         )
                         .child(
@@ -647,69 +845,71 @@ where
                         .unwrap_or(1)
                         .max(1)
                 });
-            apply_common_style(
-                div().w_full().flex().flex_col().gap(px(7.0)),
+            let base = apply_layout_sizing(
+                div().flex().flex_col().gap(px(7.0)),
+                parent_layout,
+                row_slot,
+                true,
+                true,
                 style,
-                theme,
-            )
-            .children(items.iter().map(|item| {
-                let frac = (item.value.max(0) as f32 / max_v as f32).clamp(0.0, 1.0);
-                let bar_color = match item.tone {
-                    Tone::Alert => theme.alert,
-                    Tone::Signal => theme.signal,
-                    Tone::Strong => theme.ink,
-                    Tone::Neutral => theme.ink_secondary,
-                };
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.ink)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(item.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.5))
-                                    .font_family(FONT_MONO)
-                                    .text_color(theme.ink_muted)
-                                    .child(
-                                        item.detail
-                                            .clone()
-                                            .unwrap_or_else(|| item.value.to_string()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(6.0))
-                            .rounded(px(2.0))
-                            .bg(theme.inset_bg)
-                            .overflow_hidden()
-                            .child(div().h_full().w(relative(frac)).bg(bar_color)),
-                    )
-            }))
-            .into_any_element()
+            );
+            apply_common_style(base, style, theme)
+                .children(items.iter().map(|item| {
+                    let frac = (item.value.max(0) as f32 / max_v as f32).clamp(0.0, 1.0);
+                    let bar_color = match item.tone {
+                        Tone::Alert => theme.alert,
+                        Tone::Signal => theme.signal,
+                        Tone::Strong => theme.ink,
+                        Tone::Neutral => theme.ink_secondary,
+                    };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.ink)
+                                        .truncate()
+                                        .child(item.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.5))
+                                        .font_family(FONT_MONO)
+                                        .text_color(theme.ink_muted)
+                                        .child(
+                                            item.detail
+                                                .clone()
+                                                .unwrap_or_else(|| item.value.to_string()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded(px(2.0))
+                                .bg(theme.inset_bg)
+                                .overflow_hidden()
+                                .child(div().h_full().w(relative(frac)).bg(bar_color)),
+                        )
+                }))
+                .into_any_element()
         }
         CustomNodeKind::Sparkline {
             values,
@@ -724,12 +924,21 @@ where
                 Tone::Signal => theme.signal,
                 _ => theme.ink,
             };
-            let mut col =
-                apply_common_style(div().w_full().flex().flex_col().gap(px(4.0)), style, theme);
+            let base = apply_layout_sizing(
+                div().flex().flex_col().gap(px(4.0)),
+                parent_layout,
+                row_slot,
+                true,
+                true,
+                style,
+            );
+            let mut col = apply_common_style(base, style, theme);
             if let Some(lbl) = label {
                 col = col.child(
                     div()
+                        .w_full()
                         .min_w_0()
+                        .truncate()
                         .text_size(px(11.5))
                         .text_color(theme.ink_muted)
                         .child(lbl.clone()),
@@ -754,29 +963,37 @@ where
             );
             col.into_any_element()
         }
-        CustomNodeKind::Spinner { label } => div()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(7.0))
-            .py(px(2.0))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded_full()
-                    .bg(theme.ink_muted),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(px(12.5))
-                    .text_color(theme.ink_secondary)
-                    .child(label.clone().unwrap_or_else(|| "Loading…".into())),
-            )
-            .into_any_element(),
+        CustomNodeKind::Spinner { label } => apply_layout_sizing(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .py(px(2.0)),
+            parent_layout,
+            row_slot,
+            true,
+            false,
+            style,
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .bg(theme.ink_muted),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(12.5))
+                .text_color(theme.ink_secondary)
+                .child(label.clone().unwrap_or_else(|| "Loading…".into())),
+        )
+        .into_any_element(),
         CustomNodeKind::Button {
             label,
             tone,
@@ -799,6 +1016,9 @@ where
             };
             let mut btn = div()
                 .flex_none()
+                .when(parent_layout != ParentLayout::Row, |d| d.max_w_full())
+                .min_w_0()
+                .overflow_hidden()
                 .px(px(11.0))
                 .py(px(5.0))
                 .rounded(px(4.0))
@@ -808,7 +1028,7 @@ where
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
-                .child(label.clone());
+                .child(div().min_w_0().truncate().child(label.clone()));
             if interactive && !*disabled {
                 let cb = on_event.clone();
                 let cb_id = *on_click;
@@ -838,49 +1058,57 @@ where
             on_change,
         } => {
             let next_checked = !*checked;
-            let mut row = div()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .py(px(3.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(28.0))
-                        .h(px(16.0))
-                        .rounded(px(8.0))
-                        .px(px(2.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .when(*checked, |d| d.justify_end().bg(theme.ink))
-                        .when(!*checked, |d| {
-                            d.justify_start()
-                                .bg(theme.border)
-                                .border_1()
-                                .border_color(theme.border_preview)
-                        })
-                        .child(
-                            div()
-                                .w(px(12.0))
-                                .h(px(12.0))
-                                .rounded_full()
-                                .bg(theme.panel_focused_bg),
-                        ),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_size(px(13.0))
-                        .text_color(if *disabled {
-                            theme.ink_muted
-                        } else {
-                            theme.ink
-                        })
-                        .child(label.clone()),
-                );
+            let mut row = apply_layout_sizing(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(3.0)),
+                parent_layout,
+                row_slot,
+                true,
+                false,
+                style,
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(28.0))
+                    .h(px(16.0))
+                    .rounded(px(8.0))
+                    .px(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .when(*checked, |d| d.justify_end().bg(theme.ink))
+                    .when(!*checked, |d| {
+                        d.justify_start()
+                            .bg(theme.border)
+                            .border_1()
+                            .border_color(theme.border_preview)
+                    })
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(theme.panel_focused_bg),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_size(px(13.0))
+                    .text_color(if *disabled {
+                        theme.ink_muted
+                    } else {
+                        theme.ink
+                    })
+                    .child(label.clone()),
+            );
             if interactive && !*disabled {
                 let cb = on_event.clone();
                 let cb_id = *on_change;
@@ -909,6 +1137,7 @@ where
         } => {
             let cb_id = *on_select;
             div()
+                .flex_shrink_0()
                 .w_full()
                 .min_w_0()
                 .flex()
@@ -926,6 +1155,9 @@ where
                     let hover_bg = theme.hover_bg;
                     let mut tab = div()
                         .flex_none()
+                        .max_w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(9.0))
                         .py(px(4.0))
                         .rounded(px(4.0))
@@ -945,7 +1177,7 @@ where
                         } else {
                             theme.ink_secondary
                         })
-                        .child(item.label.clone());
+                        .child(div().min_w_0().truncate().child(item.label.clone()));
                     if interactive {
                         tab = tab
                             .cursor_pointer()
@@ -985,23 +1217,29 @@ where
             let field_caret = input_id.clone();
             let on_click_cb = on_event.clone();
             let on_caret_cb = on_event;
-            let mut box_el = div()
-                .w_full()
-                .min_w_0()
-                .px(px(10.0))
-                .py(px(7.0))
-                .when(*multiline, |d| d.min_h(px(72.0)))
-                .rounded(px(4.0))
-                .bg(theme.panel_focused_bg)
-                .border_1()
-                .border_color(if is_active_field {
-                    theme.border_focused
-                } else {
-                    theme.border
-                })
-                .text_size(px(13.0))
-                .line_height(relative(1.45))
-                .text_color(theme.ink);
+            let mut box_el = apply_layout_sizing(
+                div()
+                    .overflow_hidden()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .when(*multiline, |d| d.min_h(px(72.0)))
+                    .rounded(px(4.0))
+                    .bg(theme.panel_focused_bg)
+                    .border_1()
+                    .border_color(if is_active_field {
+                        theme.border_focused
+                    } else {
+                        theme.border
+                    })
+                    .text_size(px(13.0))
+                    .line_height(relative(1.45))
+                    .text_color(theme.ink),
+                parent_layout,
+                row_slot,
+                true,
+                true,
+                style,
+            );
             if interactive {
                 box_el = box_el
                     .cursor_text()

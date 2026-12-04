@@ -81,17 +81,43 @@ pub fn validate_custom_panel_slug(slug: &str) -> Result<(), String> {
     {
         return Err("slug may contain only lowercase ASCII letters, digits, '_' and '-'".into());
     }
-    if matches!(slug, "panels" | "panel_detail") {
+    if matches!(slug, "panels" | "panel_detail" | "transient") {
         return Err(format!("slug '{slug}' is reserved for built-in Custom Panels views"));
     }
     Ok(())
 }
 
-/// Extracts `<slug>` from canonical custom panel kind `custom.<slug>` (excluding reserved
-/// built-in manager kinds `custom.panels` and `custom.panel_detail`).
+/// Prefix for in-memory ephemeral (transient) custom panels that are NOT persisted to `superapp.db`.
+pub const TRANSIENT_CUSTOM_PANEL_PREFIX: &str = "custom.transient.";
+
+/// Returns `true` when `kind` refers to an ephemeral in-memory transient custom panel
+/// (`custom.transient.<slug>`).
+pub fn is_transient_custom_panel_kind(kind: &str) -> bool {
+    transient_custom_panel_slug_from_kind(kind).is_some()
+}
+
+/// Extracts `<slug>` from a transient custom panel kind `custom.transient.<slug>`.
+pub fn transient_custom_panel_slug_from_kind(kind: &str) -> Option<&str> {
+    let rest = kind.strip_prefix(TRANSIENT_CUSTOM_PANEL_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Canonical panel kind string (`custom.transient.<slug>`) for a transient custom panel.
+pub fn transient_custom_panel_kind(slug: &str) -> String {
+    format!("{TRANSIENT_CUSTOM_PANEL_PREFIX}{slug}")
+}
+
+/// Extracts `<slug>` from canonical persistent custom panel kind `custom.<slug>` (excluding
+/// reserved built-in manager kinds `custom.panels`, `custom.panel_detail`, and `custom.transient.*`).
 pub fn custom_panel_slug_from_kind(kind: &str) -> Option<&str> {
+    if kind.starts_with(TRANSIENT_CUSTOM_PANEL_PREFIX) {
+        return None;
+    }
     let rest = kind.strip_prefix("custom.")?;
-    if rest.is_empty() || matches!(rest, "panels" | "panel_detail") {
+    if rest.is_empty() || matches!(rest, "panels" | "panel_detail" | "transient") {
         return None;
     }
     Some(rest)
@@ -174,12 +200,48 @@ impl Default for CustomViewport {
     }
 }
 
+/// Lightweight in-memory metadata for an ephemeral transient custom panel (never persisted to SQLite).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TransientCustomPanelMeta {
+    pub slug: String,
+    pub title: String,
+    pub kind_label: String,
+    pub default_width: u8,
+    pub capabilities: Vec<CustomPanelCapability>,
+}
+
+/// Full in-memory specification for an ephemeral transient custom panel registered in `CustomPanelEngine`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TransientCustomPanelSpec {
+    pub slug: String,
+    pub title: String,
+    pub kind_label: String,
+    pub default_width: u8,
+    pub capabilities: Vec<CustomPanelCapability>,
+    pub code_js: String,
+}
+
+impl TransientCustomPanelSpec {
+    pub fn to_meta(&self) -> TransientCustomPanelMeta {
+        TransientCustomPanelMeta {
+            slug: self.slug.clone(),
+            title: self.title.clone(),
+            kind_label: self.kind_label.clone(),
+            default_width: self.default_width,
+            capabilities: self.capabilities.clone(),
+        }
+    }
+}
+
 /// Mount descriptor synchronized from `ShellState` -> `CustomPanelEngine`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CustomPanelMountSpec {
     pub panel_id: u64,
     pub slug: String,
+    pub transient: bool,
     pub arg: String,
     pub viewport: CustomViewport,
 }

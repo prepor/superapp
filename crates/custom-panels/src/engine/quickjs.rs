@@ -135,77 +135,83 @@ export function text(content = "", opts = {}) {
 }
 
 export function metric(opts = {}) {
+  const { label, value, detail, tone = "neutral", style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "metric",
-    label: String(opts.label ?? ""),
-    value: String(opts.value ?? ""),
-    detail: opts.detail != null ? String(opts.detail) : null,
-    tone: opts.tone ?? "neutral",
-    style: opts.style ?? {},
+    label: String(label ?? ""),
+    value: String(value ?? ""),
+    detail: detail != null ? String(detail) : null,
+    tone,
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function badge(label = "", opts = {}) {
+  const { tone = "neutral", style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "badge",
     label: String(label ?? ""),
-    tone: opts.tone ?? "neutral",
-    style: opts.style ?? {},
+    tone,
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function progress(opts = {}) {
+  const { value = 0, max = 100, label, tone = "neutral", style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "progress",
-    value: Number(opts.value ?? 0),
-    max: Number(opts.max ?? 100),
-    label: opts.label != null ? String(opts.label) : null,
-    tone: opts.tone ?? "neutral",
-    style: opts.style ?? {},
+    value: Number(value),
+    max: Number(max),
+    label: label != null ? String(label) : null,
+    tone,
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function barChart(opts = {}) {
+  const { items, max, style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "barChart",
-    items: Array.isArray(opts.items) ? opts.items : [],
-    max: opts.max != null ? Number(opts.max) : null,
-    style: opts.style ?? {},
+    items: Array.isArray(items) ? items : [],
+    max: max != null ? Number(max) : null,
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function sparkline(opts = {}) {
+  const { values, label, tone = "neutral", style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "sparkline",
-    values: Array.isArray(opts.values) ? opts.values : [],
-    label: opts.label != null ? String(opts.label) : null,
-    tone: opts.tone ?? "neutral",
-    style: opts.style ?? {},
+    values: Array.isArray(values) ? values : [],
+    label: label != null ? String(label) : null,
+    tone,
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function spinner(opts = {}) {
+  const { label, style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "spinner",
-    label: opts.label != null ? String(opts.label) : null,
-    style: opts.style ?? {},
+    label: label != null ? String(label) : null,
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function button(label = "Button", opts = {}) {
-  const { tone = "neutral", disabled = false, onClick, style = {} } = opts || {};
+  const { tone = "neutral", disabled = false, onClick, style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "button",
@@ -213,47 +219,50 @@ export function button(label = "Button", opts = {}) {
     tone,
     disabled: Boolean(disabled),
     onClick: regCb(onClick),
-    style,
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function toggle(opts = {}) {
+  const { label, checked, disabled, onChange, style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "toggle",
-    label: String(opts.label ?? ""),
-    checked: Boolean(opts.checked),
-    disabled: Boolean(opts.disabled),
-    onChange: regCb(opts.onChange),
-    style: opts.style ?? {},
+    label: String(label ?? ""),
+    checked: Boolean(checked),
+    disabled: Boolean(disabled),
+    onChange: regCb(onChange),
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function tabs(opts = {}) {
+  const { items, activeId, onSelect, style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "tabs",
-    items: Array.isArray(opts.items) ? opts.items : [],
-    activeId: String(opts.activeId ?? ""),
-    onSelect: regCb(opts.onSelect),
-    style: opts.style ?? {},
+    items: Array.isArray(items) ? items : [],
+    activeId: String(activeId ?? ""),
+    onSelect: regCb(onSelect),
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
 
 export function input(opts = {}) {
+  const { id, value, placeholder, multiline, onChange, onSubmit, style, ...rest } = opts || {};
   return {
     $brick: "custom",
     node: "input",
-    inputId: String(opts.id ?? ""),
-    value: String(opts.value ?? ""),
-    placeholder: String(opts.placeholder ?? ""),
-    multiline: Boolean(opts.multiline),
-    onChange: regCb(opts.onChange),
-    onSubmit: regCb(opts.onSubmit),
-    style: opts.style ?? {},
+    inputId: String(id ?? ""),
+    value: String(value ?? ""),
+    placeholder: String(placeholder ?? ""),
+    multiline: Boolean(multiline),
+    onChange: regCb(onChange),
+    onSubmit: regCb(onSubmit),
+    style: { ...rest, ...(style || {}) },
     children: [],
   };
 }
@@ -900,6 +909,14 @@ impl QuickJsPanelVm {
                 if !br.has_cap(CustomPanelCapability::Kv) {
                     return err_json("capability_denied", "Panel lacks 'kv' capability");
                 }
+                if let Some(ref mem_kv) = br.cfg.transient_kv {
+                    let v = mem_kv
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&key)
+                        .cloned();
+                    return ok_json(&serde_json::json!(v));
+                }
                 match CustomPanelsDb::open(&br.cfg.db_path).and_then(|db| db.kv_get(&br.cfg.slug, &key)) {
                     Ok(v) => ok_json(&serde_json::json!(v)),
                     Err(e) => err_json("kv_error", &e),
@@ -917,6 +934,24 @@ impl QuickJsPanelVm {
                 }
                 if br.cfg.checking {
                     br.warnings.push(format!("kv.set('{key}') skipped during check"));
+                    return ok_json(&serde_json::Value::Bool(true));
+                }
+                if let Some(ref mem_kv) = br.cfg.transient_kv {
+                    if key.is_empty() || key.len() > 256 {
+                        return err_json("kv_error", "kv key must be 1..=256 bytes");
+                    }
+                    if value_json.len() > 64 * 1024 {
+                        return err_json("kv_error", "kv value exceeds 64 KiB limit");
+                    }
+                    let mut map = mem_kv.lock().unwrap_or_else(|e| e.into_inner());
+                    let existing_len = map.get(&key).map(String::len).unwrap_or(0);
+                    let total: usize = map.values().map(String::len).sum();
+                    if total.saturating_sub(existing_len).saturating_add(value_json.len())
+                        > 1024 * 1024
+                    {
+                        return err_json("kv_error", "transient kv exceeds 1 MiB session quota");
+                    }
+                    map.insert(key, value_json);
                     return ok_json(&serde_json::Value::Bool(true));
                 }
                 match CustomPanelsDb::open(&br.cfg.db_path)
@@ -941,6 +976,14 @@ impl QuickJsPanelVm {
                         .push(format!("kv.delete('{key}') skipped during check"));
                     return ok_json(&serde_json::Value::Bool(false));
                 }
+                if let Some(ref mem_kv) = br.cfg.transient_kv {
+                    let deleted = mem_kv
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key)
+                        .is_some();
+                    return ok_json(&serde_json::Value::Bool(deleted));
+                }
                 match CustomPanelsDb::open(&br.cfg.db_path)
                     .and_then(|db| db.kv_delete(&br.cfg.slug, &key))
                 {
@@ -957,6 +1000,16 @@ impl QuickJsPanelVm {
                 let br = b.borrow();
                 if !br.has_cap(CustomPanelCapability::Kv) {
                     return err_json("capability_denied", "Panel lacks 'kv' capability");
+                }
+                if let Some(ref mem_kv) = br.cfg.transient_kv {
+                    let mut keys: Vec<String> = mem_kv
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .keys()
+                        .cloned()
+                        .collect();
+                    keys.sort();
+                    return ok_json(&serde_json::json!(keys));
                 }
                 match CustomPanelsDb::open(&br.cfg.db_path).and_then(|db| db.kv_keys(&br.cfg.slug)) {
                     Ok(keys) => ok_json(&serde_json::json!(keys)),

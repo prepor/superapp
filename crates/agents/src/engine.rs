@@ -103,6 +103,12 @@ pub enum AgentEvent {
         /// Optional `panels.open` JSON payload to open a newly created custom panel beside chat.
         open_panel_input_json: Option<String>,
     },
+    /// Emitted when `custom_panels.open_transient` opens or updates an ephemeral in-memory panel.
+    OpenTransientCustomPanel {
+        chat_id: i64,
+        spec: superapp_core::TransientCustomPanelSpec,
+        open_panel_input_json: String,
+    },
     EffectOutcome {
         effect_id: Option<u64>,
         ok: bool,
@@ -1889,6 +1895,13 @@ async fn execute_single_call(
                 .await;
                 match outcome {
                     Ok(res) => {
+                        if let Some((spec, open_input)) = res.transient_panel {
+                            shared.push(AgentEvent::OpenTransientCustomPanel {
+                                chat_id,
+                                spec,
+                                open_panel_input_json: open_input.to_string(),
+                            });
+                        }
                         if let Some((reload_slug, closed_slug)) = res.notify_db {
                             shared.push(AgentEvent::CustomPanelsChanged {
                                 chat_id,
@@ -2282,6 +2295,14 @@ fn format_initial_call_label(canonical_name: &str, input: &Value) -> String {
             format!("Read custom.{slug}")
         }
         "custom_panels.check" => "Check custom panel".into(),
+        "custom_panels.open_transient" => {
+            let title = input.get("title").and_then(Value::as_str).unwrap_or("");
+            if title.is_empty() {
+                "Open transient panel".into()
+            } else {
+                format!("Open transient · {title}")
+            }
+        }
         "custom_panels.create" => {
             let slug = input.get("slug").and_then(Value::as_str).unwrap_or("");
             format!("Create custom.{slug}")

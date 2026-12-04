@@ -730,7 +730,8 @@ fn parse_markdown_link(s: &str, start: usize) -> Option<(&str, &str, usize)> {
     if url.is_empty()
         || !(url.starts_with("https://")
             || url.starts_with("http://")
-            || url.starts_with("mailto:"))
+            || url.starts_with("mailto:")
+            || crate::panel::parse_superapp_panel_link(url).is_some())
     {
         return None;
     }
@@ -919,5 +920,35 @@ SELECT id, subject FROM threads LIMIT 5;
         assert_eq!(doc.blocks.len(), 2);
         assert!(matches!(doc.blocks[0], DocBlock::Paragraph { .. }));
         assert!(matches!(doc.blocks[1], DocBlock::CodeBlock { ref text } if text == "SELECT COUNT(*) FROM threads"));
+    }
+
+    #[test]
+    fn parses_superapp_panel_links_and_rejects_unsafe_schemes() {
+        let md = "Open [Inbox Dashboard](superapp://panel/custom.inbox-dashboard), \
+                  [Billing Thread](superapp://panel/mail.thread/thr-101), \
+                  [Spend Chart](panel://custom.transient.spend-1), and ignore [XSS](javascript:alert(1)).";
+        let doc = parse_markdown_to_rich_doc(md);
+        let DocBlock::Paragraph { spans, .. } = &doc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, link: Some(u), .. }
+            if text == "Inbox Dashboard" && u == "superapp://panel/custom.inbox-dashboard"
+        )));
+        assert!(spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, link: Some(u), .. }
+            if text == "Billing Thread" && u == "superapp://panel/mail.thread/thr-101"
+        )));
+        assert!(spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, link: Some(u), .. }
+            if text == "Spend Chart" && u == "panel://custom.transient.spend-1"
+        )));
+        assert!(!spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { link: Some(u), .. } if u.contains("javascript:")
+        )));
     }
 }

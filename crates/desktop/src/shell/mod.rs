@@ -36,8 +36,8 @@ use superapp_core::{
 };
 
 use crate::overlays::{
-    render_context_inspector, render_help_overlay, render_history_overlay, render_launcher,
-    render_locus_switcher,
+    CachedLauncherRow, build_cached_launcher_rows, render_context_inspector, render_help_overlay,
+    render_history_overlay, render_launcher, render_locus_switcher,
 };
 use crate::selectable::{SharedSelection, TextSelectionState};
 use crate::text_input::{SharedCursor, TextCursorState};
@@ -109,6 +109,9 @@ pub struct SuperappShell {
     /// Per-state cached `PanelView`s (cleared on content state mutation; reused across animation frames).
     pub(super) view_cache: RefCell<HashMap<PanelId, Rc<PanelView>>>,
     pub(super) footer_cache: RefCell<Option<Rc<FooterSnapshot>>>,
+    /// Cached Launcher results + precomputed fuzzy highlight ranges keyed by `launcher_query`
+    /// (cleared whenever `state_dirty` fires; reused across hover, arrows, scroll & cursor blink).
+    pub(super) launcher_cache: RefCell<Option<(String, Rc<Vec<CachedLauncherRow>>)>>,
     pub(super) state_dirty: bool,
     /// Suppresses stale row hover styling while navigating by keyboard until the pointer actually moves.
     pub(super) pointer_hover_enabled: bool,
@@ -286,6 +289,7 @@ impl SuperappShell {
             metrics: AnimMetrics::default(),
             view_cache: RefCell::new(HashMap::new()),
             footer_cache: RefCell::new(None),
+            launcher_cache: RefCell::new(None),
             state_dirty: true,
             pointer_hover_enabled: true,
             last_pointer_pos: None,
@@ -423,6 +427,20 @@ impl SuperappShell {
 
     pub(super) fn invalidate_view_caches(&mut self) {
         self.state_dirty = true;
+        *self.launcher_cache.borrow_mut() = None;
+    }
+
+    pub(super) fn cached_launcher_rows(&self) -> Rc<Vec<CachedLauncherRow>> {
+        if !self.state_dirty
+            && let Some((ref cached_q, ref rows)) = *self.launcher_cache.borrow()
+            && *cached_q == self.state.launcher_query
+        {
+            return Rc::clone(rows);
+        }
+        let rows = Rc::new(build_cached_launcher_rows(&self.state));
+        *self.launcher_cache.borrow_mut() =
+            Some((self.state.launcher_query.clone(), Rc::clone(&rows)));
+        rows
     }
 
     pub(super) fn reconcile_focus_state(&mut self, now_ms: u64) {
@@ -1003,6 +1021,7 @@ impl Render for SuperappShell {
         if self.state_dirty {
             self.view_cache.borrow_mut().clear();
             *self.footer_cache.borrow_mut() = None;
+            *self.launcher_cache.borrow_mut() = None;
             self.state_dirty = false;
         }
         let raw_dt = render_start.duration_since(self.last_frame_at).as_secs_f32();
@@ -1057,15 +1076,19 @@ impl Render for SuperappShell {
         let entity_ol = cx.entity().clone();
         let overlay_el: Option<AnyElement> = match self.state.overlay {
             OverlayMode::None => None,
-            OverlayMode::Launcher => Some(render_launcher(
-                &self.state,
-                &theme,
-                &self.launcher_cursor,
-                &self.launcher_scroll,
-                move |act, w, cx| {
-                    entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
-                },
-            )),
+            OverlayMode::Launcher => {
+                let cached_rows = self.cached_launcher_rows();
+                Some(render_launcher(
+                    &self.state,
+                    &cached_rows,
+                    &theme,
+                    &self.launcher_cursor,
+                    &self.launcher_scroll,
+                    move |act, w, cx| {
+                        entity_ol.update(cx, |shell, cx| shell.handle_overlay_action(act, w, cx));
+                    },
+                ))
+            }
             OverlayMode::ContextInspector => Some(render_context_inspector(
                 &self.state,
                 &theme,

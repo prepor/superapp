@@ -1,18 +1,55 @@
 //! `⌘K` Command Launcher overlay for opening or relocating panels into Main, Sidebar, or New Locus.
 
+use std::ops::Range;
+
 use gpui::{
     AnyElement, FontWeight, HighlightStyle, ScrollHandle, SharedString, StyledText, Window, div,
     prelude::*, px,
 };
-use superapp_core::{ShellState, fuzzy_match_ranges};
+use superapp_core::{LauncherItem, ShellState, fuzzy_match_ranges};
 
 use crate::text_input::{EditableText, SharedCursor};
 use crate::theme::{FONT_MONO, Theme};
 
 use super::{OverlayAction, mono_pill};
 
+/// Precomputed Launcher row + fuzzy highlight byte ranges cached across mouse moves, hover
+/// updates, cursor blinks, and arrow navigation.
+#[derive(Clone, Debug)]
+pub struct CachedLauncherRow {
+    pub item: LauncherItem,
+    pub title_hits: Vec<Range<usize>>,
+    pub sub_hits: Vec<Range<usize>>,
+}
+
+pub fn build_cached_launcher_rows(state: &ShellState) -> Vec<CachedLauncherRow> {
+    let results = state.launcher_results();
+    let query_trimmed = state.launcher_query.trim();
+    results
+        .into_iter()
+        .map(|item| {
+            let title_hits = if query_trimmed.is_empty() {
+                Vec::new()
+            } else {
+                fuzzy_match_ranges(query_trimmed, &item.template.title)
+            };
+            let sub_hits = if title_hits.is_empty() && !query_trimmed.is_empty() {
+                fuzzy_match_ranges(query_trimmed, &item.template.subtitle)
+            } else {
+                Vec::new()
+            };
+            CachedLauncherRow {
+                item,
+                title_hits,
+                sub_hits,
+            }
+        })
+        .collect()
+}
+
 pub fn render_launcher<F>(
     state: &ShellState,
+    cached_rows: &[CachedLauncherRow],
     theme: &Theme,
     launcher_cursor: &SharedCursor,
     scroll_handle: &ScrollHandle,
@@ -21,10 +58,11 @@ pub fn render_launcher<F>(
 where
     F: Fn(OverlayAction, &mut Window, &mut gpui::App) + Clone + 'static,
 {
-    let results = state.launcher_results();
-    let results_empty = results.is_empty();
-    let query_trimmed = state.launcher_query.trim().to_string();
-    let sel = state.launcher_selected.min(results.len().saturating_sub(1));
+    let results_empty = cached_rows.is_empty();
+    let query_trimmed = state.launcher_query.trim();
+    let sel = state
+        .launcher_selected
+        .min(cached_rows.len().saturating_sub(1));
     let main_is_empty = state.current_locus().main.is_empty();
     let close_cb = on_action.clone();
 
@@ -96,7 +134,7 @@ where
                                 .text_size(px(11.0))
                                 .font_family(FONT_MONO)
                                 .text_color(theme.ink_muted)
-                                .child(format!("{}", results.len())),
+                                .child(format!("{}", cached_rows.len())),
                         ),
                 )
                 .child(
@@ -110,16 +148,12 @@ where
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .children(results.into_iter().enumerate().map(|(idx, item)| {
+                        .children(cached_rows.iter().enumerate().map(|(idx, row)| {
                             let is_sel = idx == sel;
-                            let tpl = item.template;
-                            let existing = item.existing;
-                            let title_hits = fuzzy_match_ranges(&query_trimmed, &tpl.title);
-                            let sub_hits = if title_hits.is_empty() && !query_trimmed.is_empty() {
-                                fuzzy_match_ranges(&query_trimmed, &tpl.subtitle)
-                            } else {
-                                Vec::new()
-                            };
+                            let tpl = &row.item.template;
+                            let existing = &row.item.existing;
+                            let title_hits = &row.title_hits;
+                            let sub_hits = &row.sub_hits;
                             let on_row = on_action.clone();
                             let on_primary = on_action.clone();
                             let on_secondary = on_action.clone();
@@ -201,7 +235,8 @@ where
                                                             StyledText::new(tpl.title.clone())
                                                                 .with_highlights(
                                                                     title_hits
-                                                                        .into_iter()
+                                                                        .iter()
+                                                                        .cloned()
                                                                         .map(move |r| (r, hl)),
                                                                 ),
                                                         )
@@ -256,7 +291,8 @@ where
                                                     StyledText::new(tpl.subtitle.clone())
                                                         .with_highlights(
                                                             sub_hits
-                                                                .into_iter()
+                                                                .iter()
+                                                                .cloned()
                                                                 .map(move |r| (r, hl)),
                                                         ),
                                                 )

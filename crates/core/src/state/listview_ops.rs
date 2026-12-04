@@ -405,9 +405,15 @@ impl ShellState {
             self.run_panel_action(pid, "list.open");
         } else if matches!(
             self.panels.get(&pid).map(|p| &p.state),
+            Some(PanelState::CustomPanelDetail { .. })
+        ) {
+            self.run_panel_action(pid, "custom_panel.open_live");
+        } else if matches!(
+            self.panels.get(&pid).map(|p| &p.state),
             Some(PanelState::NavHistoryLog { .. })
         ) {
             self.run_panel_action(pid, "history.jump");
+        } else if !is_list_panel && self.run_focused_shortcut("⏎", false) {
         } else {
             // Checkable task list: Enter toggles completion.
             self.run_panel_action(pid, "milestone.toggle_task");
@@ -432,6 +438,22 @@ impl ShellState {
         if (action_id == "width.narrow" || action_id == "width.widen")
             && self.active_fullscreen_panel() == Some(panel_id)
         {
+            return;
+        }
+
+        // If `Run Panel` is triggered from `custom.panel_detail` that was opened via `Code`
+        // directly from the already-open live `custom.<slug>` parent, focus that parent cleanly
+        // instead of spawning a duplicate live instance beside it.
+        if action_id == "custom_panel.open_live"
+            && let Some(PanelState::CustomPanelDetail { slug }) =
+                self.panels.get(&panel_id).map(|p| &p.state)
+            && let Some(parent) = self.parent_panel_of(panel_id)
+            && let Some(parent_inst) = self.panels.get(&parent)
+            && parent_inst.key.kind == crate::custom_panel_model::custom_panel_kind(slug)
+            && parent_inst.key.arg.is_empty()
+        {
+            self.fullscreen_panel = None;
+            self.focus_panel(parent);
             return;
         }
 

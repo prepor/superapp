@@ -12,7 +12,9 @@ use gpui::{
     AnyElement, FontWeight, ListSizingBehavior, MouseButton, SharedString, UniformListScrollHandle,
     Window, div, prelude::*, px, uniform_list,
 };
-use superapp_core::{Brick, ListViewModel, PanelId, PanelView, ProjectedRow, Tone};
+use superapp_core::{
+    Brick, ListViewModel, PanelId, PanelView, ProjectedRow, Tone, sanitize_single_line,
+};
 
 use crate::text_input::{EditableText, SharedCursor};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
@@ -423,7 +425,7 @@ where
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.ink)
-                                            .child(item.display.clone()),
+                                            .child(sanitize_single_line(&item.display)),
                                     )
                                     .child(
                                         div()
@@ -432,7 +434,7 @@ where
                                             .text_size(px(11.0))
                                             .text_color(theme.ink_muted)
                                             .truncate()
-                                            .child(item.detail.clone()),
+                                            .child(sanitize_single_line(&item.detail)),
                                     )
                             })),
                     )
@@ -502,7 +504,7 @@ where
                                             .truncate()
                                             .text_size(px(12.0))
                                             .text_color(theme.ink)
-                                            .child(row.title.clone()),
+                                            .child(sanitize_single_line(&row.title)),
                                     )
                                     .when(interactive, |d| {
                                         let tm_list_id = list_id.clone();
@@ -574,7 +576,7 @@ where
                             .text_size(px(9.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted)
-                            .child(col.to_uppercase());
+                            .child(sanitize_single_line(&col.to_uppercase()));
                         cell.style().flex_grow = Some(weight);
                         cell.style().flex_shrink = Some(1.0);
                         cell.style().flex_basis = Some(px(0.0).into());
@@ -824,14 +826,14 @@ where
                 }),
         )
         // Row content
-        .child(
-            div()
+        .child({
+            let content = div()
                 .flex_1()
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
                 .pr(px(8.0))
-                .py(px(8.5))
+                .py(px(6.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.5))
@@ -895,7 +897,7 @@ where
                                             theme.ink
                                         })
                                         .when(row.checked == Some(true), |t| t.line_through())
-                                        .child(row.title.clone()),
+                                        .child(sanitize_single_line(&row.title)),
                                 ),
                         )
                         .child(
@@ -927,7 +929,7 @@ where
                                         .truncate()
                                         .text_size(px(11.0))
                                         .text_color(theme.ink_muted)
-                                        .child(row.meta.clone()),
+                                        .child(sanitize_single_line(&row.meta)),
                                 ),
                         ),
                 )
@@ -948,7 +950,7 @@ where
                                     .truncate()
                                     .text_size(px(12.0))
                                     .text_color(theme.ink_secondary)
-                                    .child(row.subtitle.clone()),
+                                    .child(sanitize_single_line(&row.subtitle)),
                             )
                             .when_some(row.badge.clone(), |r, (label, tone)| {
                                 let (bg, fg) = if tone == Tone::Alert {
@@ -966,12 +968,23 @@ where
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(fg)
-                                        .child(label),
+                                        .child(sanitize_single_line(&label)),
                                 )
                             }),
                     )
-                }),
-        )
+                })
+                .into_any_element();
+            #[cfg(feature = "test-harness")]
+            let content = {
+                let rk = row.key.clone();
+                crate::test_probe::probe_layout(content, move |bounds, _clip, _window, cx| {
+                    if let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>() {
+                        probe.record_list_row_content(panel_id, rk.clone(), bounds);
+                    }
+                })
+            };
+            content
+        })
         .into_any_element()
 }
 
@@ -1096,7 +1109,7 @@ where
                         } else {
                             theme.ink_secondary
                         })
-                        .child(cell.clone());
+                        .child(sanitize_single_line(cell));
                     el.style().flex_grow = Some(weight);
                     el.style().flex_shrink = Some(1.0);
                     el.style().flex_basis = Some(px(0.0).into());

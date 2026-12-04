@@ -1681,3 +1681,103 @@ async fn custom_panel_p0_security_regression_same_batch_toctou_whitespace_slug_f
         "AutoRun update against an exec panel must fail closed inside transaction"
     );
 }
+
+#[test]
+fn transient_custom_panel_tool_skips_db_emits_panel_link_and_gates_exec_net_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = superapp_storage::ensure_unified_db(dir.path()).expect("unified db");
+    let cp_db = superapp_custom_panels::CustomPanelsDb::open(&db_path).expect("cp db");
+
+    let safe_code = r#"
+import { View, header, metric } from "superapp/ui";
+export default class OneOff extends View {
+  render() { return [header("One-Off View"), metric({ label: "Status", value: "OK" })]; }
+}
+"#;
+    let safe_input = serde_json::json!({
+        "title": "One-Off View",
+        "code_js": safe_code,
+        "capabilities": ["sql_read", "actions"],
+    });
+
+    // Safe transient panel auto-runs, returns panel_link, produces transient_panel payload, and
+    // writes ZERO rows to `custom_panels` in `superapp.db`!
+    assert_eq!(
+        superapp_agents::custom_panel_tools::resolve_effective_action_gate(
+            &db_path,
+            "custom_panels.open_transient",
+            &safe_input,
+            superapp_core::ActionGate::AutoRun,
+        ),
+        superapp_core::ActionGate::AutoRun
+    );
+    let safe_out = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.open_transient",
+        &safe_input,
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::AutoRun,
+    );
+    assert!(safe_out.ok, "safe transient panel must succeed: {}", safe_out.output_json);
+    assert!(safe_out.notify_db.is_none());
+    let (spec, open_input) = safe_out.transient_panel.expect("transient_panel payload missing");
+    assert_eq!(spec.title, "One-Off View");
+    let expected_kind = format!("custom.transient.{}", spec.slug);
+    assert_eq!(open_input["kind"].as_str(), Some(expected_kind.as_str()));
+    let parsed: serde_json::Value = serde_json::from_str(&safe_out.output_json).unwrap();
+    assert_eq!(parsed["transient"].as_bool(), Some(true));
+    assert_eq!(parsed["persisted"].as_bool(), Some(false));
+    assert_eq!(
+        parsed["panel_link"].as_str(),
+        Some(format!("superapp://panel/{expected_kind}").as_str())
+    );
+    assert!(
+        cp_db.list_summaries().unwrap().is_empty(),
+        "open_transient must NOT persist into custom_panels"
+    );
+
+    // Elevated (`exec` or `net`) transient panel MUST require approval and block AutoRun fail-closed!
+    let exec_input = serde_json::json!({
+        "title": "Shell Probe",
+        "code_js": safe_code,
+        "capabilities": ["exec"],
+    });
+    assert_eq!(
+        superapp_agents::custom_panel_tools::resolve_effective_action_gate(
+            &db_path,
+            "custom_panels.open_transient",
+            &exec_input,
+            superapp_core::ActionGate::AutoRun,
+        ),
+        superapp_core::ActionGate::AskApproval
+    );
+    let blocked = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.open_transient",
+        &exec_input,
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::AutoRun,
+    );
+    assert!(!blocked.ok, "AutoRun exec transient panel must fail closed");
+
+    let agent_db = superapp_agents::AgentDb::open(&db_path).expect("agent db");
+    let meta = agent_db.build_approval_meta(
+        "custom_panels.open_transient",
+        &exec_input.to_string(),
+    );
+    let approved = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.open_transient",
+        &exec_input,
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::Approved {
+            expected_fingerprint: meta.draft_fingerprint,
+        },
+    );
+    assert!(
+        approved.ok,
+        "approved exec transient panel must execute with matching fingerprint: {}",
+        approved.output_json
+    );
+    assert!(
+        cp_db.list_summaries().unwrap().is_empty(),
+        "approved transient panel still must NOT persist into custom_panels"
+    );
+}

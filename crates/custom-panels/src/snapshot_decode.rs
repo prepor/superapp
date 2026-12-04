@@ -548,7 +548,13 @@ fn decode_style(v: Option<&Value>) -> CustomStyle {
     let flex_weight = obj
         .get("flexWeight")
         .or_else(|| obj.get("flex_weight"))
-        .and_then(Value::as_u64)
+        .or_else(|| obj.get("flex"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().map(|f| f.round() as u64))
+                .or_else(|| v.as_bool().and_then(|b| b.then_some(1)))
+        })
+        .filter(|&w| w > 0)
         .map(|w| w.clamp(1, 12) as u8);
 
     CustomStyle {

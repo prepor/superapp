@@ -1965,3 +1965,87 @@ fn send_panel_to_sidebar_preserves_panel_and_text_input_focus(cx: &mut TestAppCo
     });
     assert_eq!(fs_chat_text, "f!s");
 }
+
+#[gpui::test]
+fn multiline_list_row_preview_never_overflows_or_clips_title(cx: &mut TestAppContext) {
+    use superapp_core::{AgentChatSummary, AgentHydration, AgentRunStatus, DEFAULT_AGENT_MODEL};
+
+    let mut state = ShellState::demo();
+    state.apply_agent_hydration(AgentHydration {
+        chats: vec![
+            AgentChatSummary {
+                id: 1,
+                title: "Single-line chat".into(),
+                model: DEFAULT_AGENT_MODEL.into(),
+                status: AgentRunStatus::Done,
+                last_preview: "The Inbox Dashboard is now open as a child panel beside the chat.".into(),
+                updated_ms: 2_000,
+                updated_label: "20:12".into(),
+                turn_count: 2,
+                awaiting_approval: false,
+                last_error: None,
+            },
+            AgentChatSummary {
+                id: 2,
+                title: "Translate DHL email".into(),
+                model: DEFAULT_AGENT_MODEL.into(),
+                status: AgentRunStatus::Done,
+                // Short first line followed by blank lines & horizontal rule (exact repro of
+                // GPUI `.truncate()` splitting on hard `\n` and shifting title off the top edge).
+                last_preview: "Here's the DHL email in English:\n\n---\n\n**Subject:** Your parcel arrives tomorrow\n\nTracking: 12345".into(),
+                updated_ms: 1_900,
+                updated_label: "19:40".into(),
+                turn_count: 2,
+                awaiting_approval: false,
+                last_error: None,
+            },
+        ],
+        chat_details: Vec::new(),
+        api_key_configured: true,
+        api_key_source: "test".into(),
+        default_model: DEFAULT_AGENT_MODEL.into(),
+        settings_status: None,
+    });
+    state.launch_into_new_locus(PanelKey::new("agent.sessions", "all"));
+    let agents_pid = state.focused_panel_id().expect("agent.sessions panel focused");
+    let (_shell, cx, probe) = mount_shell(cx, state);
+    cx.simulate_frame();
+
+    let snap = probe.snapshot();
+    let rows = snap
+        .list_rows
+        .get(&agents_pid)
+        .expect("agent.sessions list rows must be probed");
+    assert_eq!(rows.len(), 2);
+
+    let r1 = rows.iter().find(|r| r.key == "chat:1").unwrap();
+    let r2 = rows.iter().find(|r| r.key == "chat:2").unwrap();
+    let c1 = snap
+        .list_row_content_bounds
+        .get(&(agents_pid, "chat:1".into()))
+        .expect("chat:1 content bounds must be probed");
+    let c2 = snap
+        .list_row_content_bounds
+        .get(&(agents_pid, "chat:2".into()))
+        .expect("chat:2 content bounds must be probed");
+
+    let r2_top: f32 = r2.bounds.origin.y.into();
+    let r2_h: f32 = r2.bounds.size.height.into();
+    let c1_h: f32 = c1.size.height.into();
+    let c2_top: f32 = c2.origin.y.into();
+    let c2_h: f32 = c2.size.height.into();
+    let r1_h: f32 = r1.bounds.size.height.into();
+
+    assert!(
+        c2_top >= r2_top - 0.5,
+        "multiline subtitle pushed row content above top edge (content_y={c2_top}, row_y={r2_top})"
+    );
+    assert!(
+        c2_h <= r2_h + 0.5,
+        "multiline subtitle expanded content taller than row slot (content_h={c2_h}, row_h={r2_h})"
+    );
+    assert!(
+        (c2_h - c1_h).abs() < 1.0 && (r2_h - r1_h).abs() < 1.0,
+        "multiline row height must match single-line row (c1={c1_h}, c2={c2_h}, r1={r1_h}, r2={r2_h})"
+    );
+}

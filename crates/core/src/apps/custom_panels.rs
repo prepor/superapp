@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::custom_panel_model::{
     CustomListDef, CustomNodeKind, CustomPanelBrick, CustomPanelSnapshot, CustomUiNode,
-    custom_panel_kind, custom_panel_slug_from_kind,
+    custom_panel_kind, custom_panel_slug_from_kind, transient_custom_panel_slug_from_kind,
 };
 use crate::effects::Effect;
 use crate::listview::{FilterTagDef, ListRow, ListState};
@@ -38,6 +38,24 @@ pub fn from_key(key: &PanelKey, store: &DemoStore) -> (PanelWidth, PanelState) {
             },
         ),
         other => {
+            if let Some(slug) = transient_custom_panel_slug_from_kind(other) {
+                let width = store
+                    .transient_custom_panels
+                    .get(slug)
+                    .map(|p| PanelWidth::new(p.default_width))
+                    .unwrap_or_else(|| PanelWidth::new(6));
+                return (
+                    width,
+                    PanelState::CustomPanel {
+                        slug: slug.to_string(),
+                        transient: true,
+                        arg: key.arg.clone(),
+                        list_states: HashMap::new(),
+                        active_list_id: None,
+                        input_drafts: HashMap::new(),
+                    },
+                );
+            }
             let slug = custom_panel_slug_from_kind(other)
                 .unwrap_or("unknown")
                 .to_string();
@@ -52,6 +70,7 @@ pub fn from_key(key: &PanelKey, store: &DemoStore) -> (PanelWidth, PanelState) {
                 width,
                 PanelState::CustomPanel {
                     slug,
+                    transient: false,
                     arg: key.arg.clone(),
                     list_states: HashMap::new(),
                     active_list_id: None,
@@ -72,11 +91,20 @@ pub fn panel_title(panel: &PanelInstance, store: &DemoStore) -> String {
             .find(|p| p.slug == *slug)
             .map(|p| p.title.clone())
             .unwrap_or_else(|| format!("custom.{slug}")),
-        PanelState::CustomPanel { slug, .. } => {
+        PanelState::CustomPanel {
+            slug, transient, ..
+        } => {
             if let Some(snap) = store.custom_snapshots.get(&panel.id.0)
                 && !snap.title.trim().is_empty()
             {
                 return snap.title.clone();
+            }
+            if *transient {
+                return store
+                    .transient_custom_panels
+                    .get(slug)
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| format!("custom.transient.{slug}"));
             }
             store
                 .custom_panels
@@ -256,13 +284,8 @@ pub fn execute_action(
 ) -> ActionOutcome {
     match &panel.state {
         PanelState::CustomPanelList { list } => {
-            let selected_slug = list.cursor_key.clone().or_else(|| {
-                store
-                    .custom_panels
-                    .panels
-                    .first()
-                    .map(|p| p.slug.clone())
-            });
+            let (rows, tags) = panels_list_source(store);
+            let selected_slug = list.cursor_key_resolved(&rows, &tags);
             match action_id {
                 "custom_panels.open_live" => {
                     let Some(slug) = selected_slug else {
@@ -281,7 +304,10 @@ pub fn execute_action(
                     let Some(slug) = selected_slug else {
                         return ActionOutcome::none();
                     };
-                    ActionOutcome::none().with_effect(Effect::CustomPanelReload { slug })
+                    ActionOutcome::none().with_effect(Effect::CustomPanelReload {
+                        slug,
+                        transient: false,
+                    })
                 }
                 "custom_panels.toggle_enabled" => {
                     let Some(slug) = selected_slug else {
@@ -334,9 +360,12 @@ pub fn execute_action(
                         .unwrap_or_else(|| slug.clone());
                     ActionOutcome::open_child(NavTarget::new(custom_panel_kind(&slug), "", title), false)
                 }
-                "custom_panel.reload" => {
-                    ActionOutcome::none().with_effect(Effect::CustomPanelReload { slug })
-                }
+                "custom_panel.reload" => ActionOutcome::none().with_effect(
+                    Effect::CustomPanelReload {
+                        slug,
+                        transient: false,
+                    },
+                ),
                 "custom_panel.toggle_enabled" => {
                     let currently_enabled = store
                         .custom_panels
@@ -367,11 +396,13 @@ pub fn execute_action(
         }
         PanelState::CustomPanel {
             slug,
+            transient,
             list_states,
             active_list_id,
             ..
         } => {
             let slug = slug.clone();
+            let transient = *transient;
             let panel_id = panel.id.0;
             let active_id = active_list_id.as_deref();
             let active_list = active_id.and_then(|id| list_states.get(id));
@@ -380,9 +411,13 @@ pub fn execute_action(
                 .unwrap_or_default();
 
             if action_id == "custom_panel.reload" {
-                return ActionOutcome::none().with_effect(Effect::CustomPanelReload { slug });
+                return ActionOutcome::none()
+                    .with_effect(Effect::CustomPanelReload { slug, transient });
             }
             if action_id == "custom_panel.inspect" {
+                if transient {
+                    return ActionOutcome::none();
+                }
                 let title = panel_title(panel, store);
                 return ActionOutcome::open_child(
                     NavTarget::new("custom.panel_detail", &slug, title),
@@ -756,46 +791,97 @@ pub fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
         }
         PanelState::CustomPanel {
             slug,
+            transient,
             arg,
             list_states,
             input_drafts,
             ..
         } => {
-            let summary = store.custom_panels.panels.iter().find(|p| p.slug == *slug);
-            let kind_label = summary
-                .map(|p| p.kind_label.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Custom".into());
+            let transient = *transient;
+            let persistent_summary = if transient {
+                None
+            } else {
+                store.custom_panels.panels.iter().find(|p| p.slug == *slug)
+            };
+            let transient_meta = if transient {
+                store.transient_custom_panels.get(slug)
+            } else {
+                None
+            };
+            let kind_label = if transient {
+                transient_meta
+                    .map(|p| p.kind_label.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Transient".into())
+            } else {
+                persistent_summary
+                    .map(|p| p.kind_label.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Custom".into())
+            };
+            let eyebrow: String = if transient {
+                "TRANSIENT".into()
+            } else {
+                "CUSTOM".into()
+            };
 
             let Some(snap) = store.custom_snapshots.get(&panel.id.0) else {
-                let title = summary
-                    .map(|p| p.title.clone())
-                    .unwrap_or_else(|| format!("custom.{slug}"));
-                let msg = if let Some(s) = summary {
-                    if !s.enabled {
-                        format!("Custom panel '{}' is disabled.", s.title)
-                    } else if let Some(ref err) = s.last_error {
-                        format!("Failed to load custom.{slug}:\n{err}")
+                let title = if transient {
+                    transient_meta
+                        .map(|p| p.title.clone())
+                        .unwrap_or_else(|| format!("custom.transient.{slug}"))
+                } else {
+                    persistent_summary
+                        .map(|p| p.title.clone())
+                        .unwrap_or_else(|| format!("custom.{slug}"))
+                };
+                let (msg, tone) = if transient {
+                    if transient_meta.is_some() {
+                        ("Loading transient panel…".into(), Tone::Neutral)
                     } else {
-                        "Loading custom panel…".into()
+                        (
+                            format!(
+                                "Transient panel 'custom.transient.{slug}' is no longer in memory (transient panels aren't saved across restarts — ask the agent to open it again)."
+                            ),
+                            Tone::Alert,
+                        )
+                    }
+                } else if let Some(s) = persistent_summary {
+                    if !s.enabled {
+                        (
+                            format!("Custom panel '{}' is disabled.", s.title),
+                            Tone::Neutral,
+                        )
+                    } else if let Some(ref err) = s.last_error {
+                        (format!("Failed to load custom.{slug}:\n{err}"), Tone::Alert)
+                    } else {
+                        ("Loading custom panel…".into(), Tone::Neutral)
                     }
                 } else {
-                    format!("Custom panel 'custom.{slug}' was not found in superapp.db.")
+                    (
+                        format!("Custom panel 'custom.{slug}' was not found in superapp.db."),
+                        Tone::Alert,
+                    )
                 };
-                let tone = if summary.is_none()
-                    || summary.and_then(|s| s.last_error.as_ref()).is_some()
-                {
-                    Tone::Alert
-                } else {
-                    Tone::Neutral
-                };
+                let mut actions = Vec::new();
+                if !transient || transient_meta.is_some() {
+                    actions.push(PanelAction::new("custom_panel.reload", "Reload").shortcut("r"));
+                }
+                if !transient {
+                    actions
+                        .push(PanelAction::new("custom_panel.inspect", "Inspect Code").shortcut("i"));
+                }
                 return PanelView {
                     id: panel.id,
                     key: panel.key.clone(),
                     kind_label,
-                    eyebrow: "CUSTOM".into(),
+                    eyebrow,
                     title: title.clone(),
-                    about: format!("Custom panel custom.{slug}({arg})"),
+                    about: if transient {
+                        format!("Transient custom panel custom.transient.{slug}({arg})")
+                    } else {
+                        format!("Custom panel custom.{slug}({arg})")
+                    },
                     max_width: panel.max_width,
                     document: UiDocument::new(vec![
                         Brick::Header {
@@ -808,10 +894,7 @@ pub fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
                             content: msg,
                         }]),
                     ]),
-                    actions: vec![
-                        PanelAction::new("custom_panel.reload", "Reload").shortcut("r"),
-                        PanelAction::new("custom_panel.inspect", "Inspect Code").shortcut("i"),
-                    ],
+                    actions,
                     sql_queries: vec![],
                     supports_local_undo: false,
                     is_editable: false,
@@ -890,28 +973,34 @@ pub fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
             if !actions.iter().any(|a| a.id == "custom_panel.reload") {
                 actions.push(PanelAction::new("custom_panel.reload", "Reload"));
             }
-            if !actions.iter().any(|a| a.id == "custom_panel.inspect") {
+            if !transient && !actions.iter().any(|a| a.id == "custom_panel.inspect") {
                 actions.push(PanelAction::new("custom_panel.inspect", "Code"));
             }
 
             let mut sql_queries = snap.sql_queries.clone();
-            sql_queries.push(SqlQuery {
-                name: "custom_panel_source".into(),
-                sql: format!(
-                    "SELECT slug, title, version, capabilities_json, last_error FROM custom_panels WHERE slug = '{}';",
-                    super::sql_escape(slug)
-                ),
-                rows_returned: usize::from(summary.is_some()),
-            });
+            if !transient {
+                sql_queries.push(SqlQuery {
+                    name: "custom_panel_source".into(),
+                    sql: format!(
+                        "SELECT slug, title, version, capabilities_json, last_error FROM custom_panels WHERE slug = '{}';",
+                        super::sql_escape(slug)
+                    ),
+                    rows_returned: usize::from(persistent_summary.is_some()),
+                });
+            }
 
             PanelView {
                 id: panel.id,
                 key: panel.key.clone(),
                 kind_label,
-                eyebrow: "CUSTOM".into(),
+                eyebrow,
                 title: snap.title.clone(),
                 about: if snap.about.is_empty() {
-                    format!("Custom panel custom.{slug} (v{})", snap.version)
+                    if transient {
+                        format!("Transient custom panel custom.transient.{slug}")
+                    } else {
+                        format!("Custom panel custom.{slug} (v{})", snap.version)
+                    }
                 } else {
                     snap.about.clone()
                 },

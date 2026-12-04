@@ -758,9 +758,21 @@ impl ShellState {
     }
 
     /// Fire-and-forget `panels.open` triggered alongside a background tool (such as
-    /// `custom_panels.create`) without emitting an `AgentCoreActionResult`.
+    /// `custom_panels.create` or `custom_panels.open_transient`) without emitting an
+    /// `AgentCoreActionResult`.
     pub fn open_panel_from_agent(&mut self, chat_id: i64, input_json: &str) {
         let input: Value = serde_json::from_str(input_json).unwrap_or_else(|_| json!({}));
+        if let Some(kind) = input.get("kind").and_then(Value::as_str)
+            && crate::custom_panel_model::is_transient_custom_panel_kind(kind)
+        {
+            let arg = input.get("arg").and_then(Value::as_str).unwrap_or("");
+            let key = PanelKey::new(kind, arg);
+            // If this transient panel is already open (e.g. agent hot-updated it with the same
+            // slug), keep the existing instance in place instead of spawning a duplicate.
+            if self.find_existing_by_key(&key).is_some() {
+                return;
+            }
+        }
         let chat_arg = format!("chat:{chat_id}");
         let chat_pid = self
             .panels

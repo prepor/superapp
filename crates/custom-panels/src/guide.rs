@@ -4,7 +4,9 @@
 pub fn render_authoring_guide() -> String {
     r#"# Superapp v2 — Custom Panels Authoring Guide
 
-Custom panels are ES2023 JavaScript modules persisted in unified `superapp.db` (`custom_panels`) and executed inside an embedded non-JIT QuickJS-NG runtime on **both macOS Desktop (GPUI) and Samsung Galaxy Fold 8 (Jetpack Compose)**.
+Custom panels are ES2023 JavaScript modules executed inside an embedded non-JIT QuickJS-NG runtime on **both macOS Desktop (GPUI) and Samsung Galaxy Fold 8 (Jetpack Compose)**:
+- **Transient panels** (`custom_panels.open_transient`, kind `custom.transient.<slug>`): live in-memory interactive views for one-off analysis, charts, or comparisons. Never saved to `custom_panels` in `superapp.db` or the Launcher catalog (`kv` is session-local in-memory).
+- **Persistent panels** (`custom_panels.create`, kind `custom.<slug>`): saved in unified `superapp.db` (`custom_panels`, `custom_panel_revisions`, `custom_panel_kv`) and surfaced in Custom Panels & `⌘K` Launcher.
 
 There is NO DOM, NO HTML/CSS, and NO WebView. Your `render(cx)` method returns a pure-data tree of **Tier-1 native Superapp Bricks** and **Tier-2 curated monochrome primitives**. Rust freezes it into an immutable snapshot and renders natively at 60/120 FPS (including Overview GPU zoom).
 
@@ -16,12 +18,14 @@ There is NO DOM, NO HTML/CSS, and NO WebView. Your `render(cx)` method returns a
 5. **Design for BOTH Desktop (`4u..12u`) and Fold 8 (`4u` Cover / `2×4u` Inner)**:
    - Read `viewport()` (`{ platform, posture, widthUnits, compact }`).
    - Stack multi-column cards vertically when `viewport().compact` is `true`!
-   - Never rely on desktop-only hover or raw pixel widths; use `style.flexWeight` and `wrap(...)`.
+   - `row([...])` spans full panel width and splits `card`/`metric` children equally by default (or proportionally via `flexWeight` / `flex: 1..12`). Use `truncate: true` on long unbreakable values (like email addresses/IDs) inside tight side-by-side rows.
+   - Never rely on desktop-only hover or raw pixel widths; use `flexWeight` and `wrap(...)`.
 6. **True Monochrome Light Only**: use semantic tokens (`surface`: `transparent|surface|inset|cursor`; `ink`: `default|secondary|muted|inverse`; `tone`: `neutral|strong|signal|alert`). Reserve `alert` (Vermilion) for errors/destructive actions and `signal` (Blue) for unread/attention markers.
 7. **Capabilities**:
    - Default (auto-run): `["sql_read", "kv", "actions"]`.
    - Opt-in (triggers user approval card): `"net"` (`fetch`) and `"exec"` (macOS desktop subprocesses; on Android Fold 8 `exec.available === false` — always render a clean fallback!).
-8. **Verify before finishing**: `custom_panels.create` and `custom_panels.update` run `custom_panels.check` automatically and reject syntax/render errors immediately.
+8. **Verify before finishing**: `custom_panels.open_transient`, `custom_panels.create`, and `custom_panels.update` run `custom_panels.check` automatically and reject syntax/render errors immediately.
+9. **Panel Links in Replies & `richDoc()`**: Link to any panel with `[Label](superapp://panel/<kind>/<arg>)` (or `[Label](superapp://panel/<kind>)` when `arg` is empty, e.g. `[Inbox Dashboard](superapp://panel/custom.inbox-dashboard)` or `[Transient View](superapp://panel/custom.transient.<slug>)`). Clicking focuses it if already open or opens it beside chat.
 
 ---
 

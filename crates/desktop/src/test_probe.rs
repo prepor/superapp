@@ -44,6 +44,8 @@ pub struct FrameProbeSnapshot {
     /// Effective visible viewport (`bounds.intersect(&window.content_mask().bounds)`) per list panel.
     pub list_viewports: HashMap<PanelId, Bounds<Pixels>>,
     pub list_rows: HashMap<PanelId, Vec<ProbedListRow>>,
+    /// Live post-layout bounds of each standard list row's inner content column `(panel_id, row_key)`.
+    pub list_row_content_bounds: HashMap<(PanelId, String), Bounds<Pixels>>,
     pub rich_images: Vec<ProbedRichImage>,
     /// Live post-layout bounds of the shared footer bar (for verifying single-line vs wrapped 2-line layout).
     pub footer_bounds: Option<Bounds<Pixels>>,
@@ -71,6 +73,7 @@ impl DesktopTestProbe {
         if let Ok(mut g) = self.inner.lock() {
             g.list_viewports.clear();
             g.list_rows.clear();
+            g.list_row_content_bounds.clear();
             g.rich_images.clear();
             g.footer_bounds = None;
             g.footer_alert_bounds.clear();
@@ -135,6 +138,17 @@ impl DesktopTestProbe {
                 bounds,
                 clip_bounds,
             });
+        }
+    }
+
+    pub fn record_list_row_content(
+        &self,
+        panel_id: PanelId,
+        key: String,
+        bounds: Bounds<Pixels>,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.list_row_content_bounds.insert((panel_id, key), bounds);
         }
     }
 

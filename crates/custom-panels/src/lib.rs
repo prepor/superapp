@@ -161,6 +161,7 @@ export default class Counter extends View {
         eng.sync_mounts(vec![CustomPanelMountSpec {
             panel_id: 10,
             slug: "counter".into(),
+            transient: false,
             arg: String::new(),
             viewport: CustomViewport::default(),
         }]);
@@ -353,6 +354,7 @@ export default class Echo extends View {
         eng_mac.sync_mounts(vec![CustomPanelMountSpec {
             panel_id: 20,
             slug: "echo_test".into(),
+            transient: false,
             arg: String::new(),
             viewport: CustomViewport::default(),
         }]);
@@ -393,6 +395,7 @@ export default class Echo extends View {
         eng_android.sync_mounts(vec![CustomPanelMountSpec {
             panel_id: 21,
             slug: "echo_test".into(),
+            transient: false,
             arg: String::new(),
             viewport: CustomViewport {
                 platform: "android".into(),
@@ -483,6 +486,7 @@ export default class PipeAndSandbox extends View {
         eng.sync_mounts(vec![CustomPanelMountSpec {
             panel_id: 30,
             slug: "pipe-sandbox".into(),
+            transient: false,
             arg: String::new(),
             viewport: CustomViewport::default(),
         }]);
@@ -549,6 +553,7 @@ export default class PipeAndSandbox extends View {
         eng_and.sync_mounts(vec![CustomPanelMountSpec {
             panel_id: 31,
             slug: "pipe-sandbox".into(),
+            transient: false,
             arg: String::new(),
             viewport: CustomViewport::default(),
         }]);
@@ -627,6 +632,7 @@ export default class BurstAndGrandchild extends View {
         eng.sync_mounts(vec![CustomPanelMountSpec {
             panel_id: 40,
             slug: "burst-grand".into(),
+            transient: false,
             arg: String::new(),
             viewport: CustomViewport::default(),
         }]);
@@ -757,6 +763,7 @@ export default class HeavyTimers extends View {
         eng.sync_mounts(vec![CustomPanelMountSpec {
             panel_id: 50,
             slug: "heavy-timers".into(),
+            transient: false,
             arg: String::new(),
             viewport: CustomViewport::default(),
         }]);
@@ -829,6 +836,7 @@ export default class LargeCallbacks extends View {
         eng.sync_mounts(vec![CustomPanelMountSpec {
             panel_id: 60,
             slug: "large-cbs".into(),
+            transient: false,
             arg: String::new(),
             viewport: CustomViewport::default(),
         }]);
@@ -924,6 +932,146 @@ export default class LargeCallbacks extends View {
             get_metric(&final_snap, "Clicks").as_deref(),
             Some("4"),
             "all 4 queued button clicks on 512-callback panel must succeed"
+        );
+        eng.shutdown();
+    }
+
+    #[test]
+    fn transient_panel_runs_in_memory_without_persisting_to_sqlite_and_supports_flat_flex_styles() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = CustomPanelEngine::start(
+            CustomPanelConfig::for_test(dir.path().to_path_buf(), false),
+            || {},
+        )
+        .unwrap();
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let _ = eng.drain_events();
+
+        let v1_code = r#"
+import { View, header, row, metric, card, text, button } from "superapp/ui";
+import { kv } from "superapp";
+export default class TempDashboard extends View {
+  init() {
+    this.n = kv.get("n") || 0;
+  }
+  render() {
+    return [
+      header("Temp Dashboard"),
+      row([
+        metric({ label: "Older than 30d", value: String(this.n), tone: "alert", flex: 2 }),
+        card([
+          row([
+            text("andrey.rudenko@stelaxis.com", { truncate: true }),
+            text("47 / 57", { mono: true }),
+          ], { justify: "between", gap: 8 }),
+        ], { flexWeight: 3 }),
+      ], { gap: 8 }),
+      button("Inc", { onClick: (cx) => { this.n += 1; kv.set("n", this.n); cx.notify(); } }),
+    ];
+  }
+}
+"#;
+        eng.register_transient(superapp_core::TransientCustomPanelSpec {
+            slug: "temp-dash".into(),
+            title: "Temp Dashboard".into(),
+            kind_label: "Transient".into(),
+            default_width: 7,
+            capabilities: CustomPanelCapability::DEFAULT_SET.to_vec(),
+            code_js: v1_code.into(),
+        });
+        eng.sync_mounts(vec![CustomPanelMountSpec {
+            panel_id: 77,
+            slug: "temp-dash".into(),
+            transient: true,
+            arg: String::new(),
+            viewport: CustomViewport::default(),
+        }]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+
+        let evs = eng.drain_events();
+        let snap1 = evs
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("transient snapshot missing");
+
+        // Verify flat `flex: 2` on `metric()` and `flexWeight: 3` on `card()` decoded properly!
+        let row_node = snap1
+            .bricks
+            .iter()
+            .find_map(|b| match b {
+                CustomPanelBrick::Custom(n) if matches!(n.kind, CustomNodeKind::Row) => Some(n),
+                _ => None,
+            })
+            .expect("row node missing");
+        assert_eq!(row_node.children[0].style.flex_weight, Some(2));
+        assert_eq!(row_node.children[1].style.flex_weight, Some(3));
+
+        // Click button -> updates in-memory KV, NEVER touches SQLite `custom_panels` or `custom_panel_kv`!
+        let btn_cb = snap1
+            .bricks
+            .iter()
+            .find_map(|b| match b {
+                CustomPanelBrick::Custom(n) => match n.kind {
+                    CustomNodeKind::Button { on_click, .. } => Some(on_click),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("Inc button callback missing");
+        eng.dispatch_effect(
+            None,
+            Effect::CustomPanelEvent {
+                panel_id: 77,
+                slug: "temp-dash".into(),
+                generation: snap1.generation,
+                callback_id: btn_cb,
+                payload_json: "{}".into(),
+            },
+        );
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let _ = eng.drain_events();
+
+        // Reload transient panel -> in-memory session KV persists across reload while SQLite stays 100% empty!
+        eng.dispatch_effect(
+            None,
+            Effect::CustomPanelReload {
+                slug: "temp-dash".into(),
+                transient: true,
+            },
+        );
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs2 = eng.drain_events();
+        let snap2 = evs2
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("reloaded transient snapshot missing");
+        let metric_val = snap2.bricks.iter().find_map(|b| match b {
+            CustomPanelBrick::Custom(n) if matches!(n.kind, CustomNodeKind::Row) => {
+                match &n.children[0].kind {
+                    CustomNodeKind::Metric { value, .. } => Some(value.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        assert_eq!(metric_val.as_deref(), Some("1"));
+
+        let db = CustomPanelsDb::open(eng.db_path()).unwrap();
+        assert!(
+            db.list_summaries().unwrap().is_empty(),
+            "transient panel MUST NEVER be written to custom_panels in superapp.db"
+        );
+        assert!(
+            db.kv_keys("temp-dash").unwrap().is_empty(),
+            "transient panel KV MUST NEVER be written to custom_panel_kv in superapp.db"
         );
         eng.shutdown();
     }

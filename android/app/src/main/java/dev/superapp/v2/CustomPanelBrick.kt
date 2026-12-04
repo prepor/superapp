@@ -54,6 +54,34 @@ import androidx.compose.ui.unit.sp
 private const val MAX_INTERACTIVE_DEPTH = 32
 private const val MAX_OVERVIEW_DEPTH = 12
 
+private enum class ParentLayout {
+    Column,
+    Row,
+    Wrap,
+}
+
+private fun isBlockFlexInRow(kind: CustomNodeKindDto): Boolean = when (kind) {
+    is CustomNodeKindDto.Card,
+    is CustomNodeKindDto.Metric,
+    is CustomNodeKindDto.Column,
+    is CustomNodeKindDto.Scroll,
+    is CustomNodeKindDto.Progress,
+    is CustomNodeKindDto.BarChart,
+    is CustomNodeKindDto.Sparkline,
+    is CustomNodeKindDto.Input,
+    -> true
+    else -> false
+}
+
+private fun isShortRowTrailingNode(node: CustomUiNodeDto): Boolean {
+    if (node.style.flexWeight != null || node.style.fillWidth) return false
+    return when (val k = node.kind) {
+        is CustomNodeKindDto.Badge, is CustomNodeKindDto.Button -> true
+        is CustomNodeKindDto.Text -> k.text.length <= 24
+        else -> false
+    }
+}
+
 @Composable
 fun CustomPanelBrick(
     panelId: Long,
@@ -68,6 +96,7 @@ fun CustomPanelBrick(
         generation = generation,
         node = node,
         depth = 0,
+        parentLayout = ParentLayout.Column,
         interactive = interactive,
         store = store,
         modifier = modifier,
@@ -163,6 +192,7 @@ private fun CustomNodeView(
     generation: Long,
     node: CustomUiNodeDto,
     depth: Int,
+    parentLayout: ParentLayout,
     interactive: Boolean,
     store: CoreStore,
     modifier: Modifier = Modifier,
@@ -171,6 +201,7 @@ private fun CustomNodeView(
     if (depth >= maxDepth) return
 
     val style = node.style
+    val fillInCol = if (parentLayout == ParentLayout.Column) Modifier.fillMaxWidth() else Modifier
 
     when (val kind = node.kind) {
         is CustomNodeKindDto.Column -> {
@@ -186,7 +217,7 @@ private fun CustomNodeView(
                 else -> if (style.gapPx > 0) Arrangement.spacedBy(style.gapPx.dp) else Arrangement.Top
             }
             Column(
-                modifier = applyStyleModifier(modifier.fillMaxWidth(), style),
+                modifier = applyStyleModifier(modifier.then(fillInCol), style),
                 verticalArrangement = vArr,
                 horizontalAlignment = hAlign,
             ) {
@@ -196,6 +227,7 @@ private fun CustomNodeView(
                         generation = generation,
                         node = child,
                         depth = depth + 1,
+                        parentLayout = ParentLayout.Column,
                         interactive = interactive,
                         store = store,
                     )
@@ -215,23 +247,30 @@ private fun CustomNodeView(
                 "spaceBetween" -> Arrangement.SpaceBetween
                 else -> if (style.gapPx > 0) Arrangement.spacedBy(style.gapPx.dp) else Arrangement.Start
             }
+            val absorbLeadingText = style.justify == "spaceBetween" &&
+                node.children.size == 2 &&
+                node.children[0].kind is CustomNodeKindDto.Text &&
+                node.children[0].style.flexWeight == null &&
+                isShortRowTrailingNode(node.children[1])
             Row(
-                modifier = applyStyleModifier(modifier.fillMaxWidth(), style),
+                modifier = applyStyleModifier(modifier.then(fillInCol), style),
                 horizontalArrangement = hArr,
                 verticalAlignment = vAlign,
             ) {
-                for (child in node.children) {
+                node.children.forEachIndexed { idx, child ->
                     val weight = child.style.flexWeight
-                    val childMod = if (weight != null && weight > 0) {
-                        Modifier.weight(weight.toFloat())
-                    } else {
-                        Modifier
+                    val childMod = when {
+                        weight != null && weight > 0 -> Modifier.weight(weight.toFloat())
+                        absorbLeadingText && idx == 0 -> Modifier.weight(1f)
+                        isBlockFlexInRow(child.kind) -> Modifier.weight(1f)
+                        else -> Modifier
                     }
                     CustomNodeView(
                         panelId = panelId,
                         generation = generation,
                         node = child,
                         depth = depth + 1,
+                        parentLayout = ParentLayout.Row,
                         interactive = interactive,
                         store = store,
                         modifier = childMod,
@@ -243,7 +282,7 @@ private fun CustomNodeView(
         is CustomNodeKindDto.Wrap -> {
             val gap = style.gapPx.coerceAtLeast(4).dp
             FlowRow(
-                modifier = applyStyleModifier(modifier.fillMaxWidth(), style),
+                modifier = applyStyleModifier(modifier.then(fillInCol), style),
                 horizontalArrangement = Arrangement.spacedBy(gap),
                 verticalArrangement = Arrangement.spacedBy(gap),
             ) {
@@ -253,6 +292,7 @@ private fun CustomNodeView(
                         generation = generation,
                         node = child,
                         depth = depth + 1,
+                        parentLayout = ParentLayout.Wrap,
                         interactive = interactive,
                         store = store,
                     )
@@ -270,7 +310,7 @@ private fun CustomNodeView(
             val gap = (if (style.gapPx > 0) style.gapPx else 6).dp
             val clickCb = kind.onClick
             val cardMod = modifier
-                .fillMaxWidth()
+                .then(fillInCol)
                 .clip(shape)
                 .background(bg, shape)
                 .border(1.dp, borderColor, shape)
@@ -294,6 +334,7 @@ private fun CustomNodeView(
                         generation = generation,
                         node = child,
                         depth = depth + 1,
+                        parentLayout = ParentLayout.Column,
                         interactive = interactive,
                         store = store,
                     )
@@ -305,13 +346,13 @@ private fun CustomNodeView(
             val maxH = kind.maxHeightPx
             val scrollMod = if (interactive && maxH != null) {
                 modifier
-                    .fillMaxWidth()
+                    .then(fillInCol)
                     .heightIn(max = maxH.dp)
                     .verticalScroll(rememberScrollState())
             } else if (maxH != null) {
-                modifier.fillMaxWidth().heightIn(max = maxH.dp)
+                modifier.then(fillInCol).heightIn(max = maxH.dp)
             } else {
-                modifier.fillMaxWidth()
+                modifier.then(fillInCol)
             }
             Column(
                 modifier = applyStyleModifier(scrollMod, style),
@@ -323,6 +364,7 @@ private fun CustomNodeView(
                         generation = generation,
                         node = child,
                         depth = depth + 1,
+                        parentLayout = ParentLayout.Column,
                         interactive = interactive,
                         store = store,
                     )
@@ -376,6 +418,7 @@ private fun CustomNodeView(
             val valColor = if (kind.tone == "alert") SuperappColors.Alert else SuperappColors.Ink
             Column(
                 modifier = modifier
+                    .then(fillInCol)
                     .clip(shape)
                     .background(bg, shape)
                     .border(1.dp, SuperappColors.BorderSubtle, shape)
@@ -383,6 +426,7 @@ private fun CustomNodeView(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -398,6 +442,7 @@ private fun CustomNodeView(
                     }
                     Text(
                         text = kind.label,
+                        modifier = Modifier.weight(1f, fill = false),
                         color = SuperappColors.InkMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
@@ -452,6 +497,7 @@ private fun CustomNodeView(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -668,6 +714,7 @@ private fun CustomNodeView(
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -749,6 +796,7 @@ private fun CustomNodeView(
                             fontSize = 12.5.sp,
                             fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }

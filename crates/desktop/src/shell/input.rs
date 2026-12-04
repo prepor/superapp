@@ -1072,7 +1072,7 @@ impl SuperappShell {
                             return KeyOutcome::HandledUiOnly;
                         }
                         OverlayMode::Launcher => {
-                            let last = self.state.launcher_results().len().saturating_sub(1);
+                            let last = self.cached_launcher_rows().len().saturating_sub(1);
                             self.state.launcher_selected = last;
                             self.scroll_launcher_to_selected();
                             return KeyOutcome::HandledUiOnly;
@@ -1428,7 +1428,7 @@ impl SuperappShell {
 
         // Launcher navigation controls (all text-input editing is handled in `process_active_text_input`)
         if self.state.overlay == OverlayMode::Launcher {
-            let results = self.state.launcher_results();
+            let results = self.cached_launcher_rows();
             let last = results.len().saturating_sub(1);
             match key {
                 "down" => {

@@ -527,8 +527,12 @@ impl SuperappShell {
                 self.state.focus_panel(panel_id);
                 self.state.toggle_thread_quote(panel_id, &quote_key);
             }
-            BlockEvent::OpenExternalUrl { url } => {
-                self.state.open_external_url(url);
+            BlockEvent::OpenExternalUrl { panel_id, url } => {
+                if self.state.open_link_from_panel(Some(panel_id), url) {
+                    self.active_form_field = None;
+                    self.editing_panel = None;
+                    self.animate_camera_to_focus();
+                }
             }
             BlockEvent::ClickAttachment {
                 panel_id,
@@ -784,12 +788,13 @@ impl SuperappShell {
     }
 
     pub(super) fn confirm_launcher(&mut self, cmd: bool, shift: bool, alt: bool) {
-        let results = self.state.launcher_results();
+        let rows = self.cached_launcher_rows();
         let sel = self
             .state
             .launcher_selected
-            .min(results.len().saturating_sub(1));
-        if let Some(item) = results.get(sel) {
+            .min(rows.len().saturating_sub(1));
+        if let Some(row) = rows.get(sel) {
+            let item = &row.item;
             if let Some(ex) = &item.existing {
                 if cmd {
                     self.state.launcher_move_existing_to_sidebar(ex.panel_id);

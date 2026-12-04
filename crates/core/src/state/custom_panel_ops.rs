@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::apps::{CustomInputDraft, PanelState};
 use crate::custom_panel_model::{
     CustomNodeKind, CustomPanelMountSpec, CustomPanelSnapshot, CustomPanelsHydration, CustomUiNode,
-    CustomViewport,
+    CustomViewport, TransientCustomPanelMeta,
 };
 use crate::effects::{Effect, EffectStatus};
 use crate::panel::{PanelId, PanelKey, PanelWidth};
@@ -59,11 +59,61 @@ fn find_input_value_in_node<'a>(node: &'a CustomUiNode, target_id: &str) -> Opti
 }
 
 impl ShellState {
-    pub fn apply_custom_panels_hydration(&mut self, hydration: CustomPanelsHydration) {
-        // Update max_width on newly mounted custom panels if they still use the default and
-        // clean up snapshots for deleted/disabled panels.
+    pub fn register_transient_custom_panel(&mut self, meta: TransientCustomPanelMeta) {
+        const MAX_TRANSIENT_META: usize = 64;
+        if self.store.transient_custom_panels.len() >= MAX_TRANSIENT_META
+            && !self.store.transient_custom_panels.contains_key(&meta.slug)
+        {
+            // Evict one closed transient metadata entry if at capacity.
+            let open_transient_slugs: std::collections::HashSet<&str> = self
+                .panels
+                .values()
+                .filter_map(|p| match &p.state {
+                    PanelState::CustomPanel {
+                        slug,
+                        transient: true,
+                        ..
+                    } => Some(slug.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let evict_key = self
+                .store
+                .transient_custom_panels
+                .keys()
+                .find(|k| !open_transient_slugs.contains(k.as_str()))
+                .cloned();
+            if let Some(k) = evict_key {
+                self.store.transient_custom_panels.remove(&k);
+            }
+        }
+        // Update default width on already-open transient instances before first snapshot.
         for panel in self.panels.values_mut() {
-            if let PanelState::CustomPanel { slug, .. } = &panel.state
+            if let PanelState::CustomPanel {
+                slug,
+                transient: true,
+                ..
+            } = &panel.state
+                && *slug == meta.slug
+                && !self.store.custom_snapshots.contains_key(&panel.id.0)
+            {
+                panel.max_width = PanelWidth::new(meta.default_width);
+            }
+        }
+        self.store
+            .transient_custom_panels
+            .insert(meta.slug.clone(), meta);
+    }
+
+    pub fn apply_custom_panels_hydration(&mut self, hydration: CustomPanelsHydration) {
+        // Update max_width on newly mounted persistent custom panels if they still use the default
+        // and clean up snapshots for deleted/disabled persistent panels (preserving transient ones!).
+        for panel in self.panels.values_mut() {
+            if let PanelState::CustomPanel {
+                slug,
+                transient: false,
+                ..
+            } = &panel.state
                 && let Some(summary) = hydration.panels.iter().find(|p| p.slug == *slug)
                 && !self.store.custom_snapshots.contains_key(&panel.id.0)
             {
@@ -79,8 +129,21 @@ impl ShellState {
             .filter(|p| p.enabled)
             .map(|p| p.slug.as_str())
             .collect();
+        let panels = &self.panels;
+        let transients = &self.store.transient_custom_panels;
         self.store.custom_snapshots.retain(|pid, snap| {
-            self.panels.contains_key(&PanelId(*pid)) && active_slugs.contains(snap.slug.as_str())
+            let Some(panel) = panels.get(&PanelId(*pid)) else {
+                return false;
+            };
+            match &panel.state {
+                PanelState::CustomPanel {
+                    transient: true, ..
+                } => transients.contains_key(&snap.slug),
+                PanelState::CustomPanel {
+                    transient: false, ..
+                } => active_slugs.contains(snap.slug.as_str()),
+                _ => false,
+            }
         });
     }
 
@@ -239,7 +302,13 @@ impl ShellState {
                     let Some(panel) = self.panels.get(&pid) else {
                         continue;
                     };
-                    if let PanelState::CustomPanel { slug, arg, .. } = &panel.state {
+                    if let PanelState::CustomPanel {
+                        slug,
+                        transient,
+                        arg,
+                        ..
+                    } = &panel.state
+                    {
                         let width_units = if !is_main || posture != "desktop" {
                             4
                         } else {
@@ -249,6 +318,7 @@ impl ShellState {
                         mounts.push(CustomPanelMountSpec {
                             panel_id: pid.0,
                             slug: slug.clone(),
+                            transient: *transient,
                             arg: arg.clone(),
                             viewport: CustomViewport {
                                 platform: platform.to_string(),
@@ -615,13 +685,17 @@ impl ShellState {
         saved_draft
     }
 
-    /// Closes all mounted instances of a deleted or disabled custom panel `slug`.
+    /// Closes all mounted instances of a deleted or disabled persistent custom panel `slug`.
     pub fn close_custom_panels_by_slug(&mut self, slug: &str) {
         let ids: Vec<PanelId> = self
             .panels
             .iter()
             .filter_map(|(&pid, p)| match &p.state {
-                PanelState::CustomPanel { slug: s, .. } if s == slug => Some(pid),
+                PanelState::CustomPanel {
+                    slug: s,
+                    transient: false,
+                    ..
+                } if s == slug => Some(pid),
                 _ => None,
             })
             .collect();
@@ -1145,6 +1219,222 @@ mod tests {
                 }
             )),
             "click on removed row 'a2' must be rejected even if raw cursor still held 'a2': {after_removed_click:?}"
+        );
+    }
+
+    #[test]
+    fn transient_panel_stays_out_of_registry_launcher_and_handles_restart_cleanly() {
+        let mut state = ShellState::demo();
+        state.register_transient_custom_panel(crate::custom_panel_model::TransientCustomPanelMeta {
+            slug: "q3-spend".into(),
+            title: "Q3 Spend".into(),
+            kind_label: "Transient".into(),
+            default_width: 7,
+            capabilities: vec![CustomPanelCapability::SqlRead],
+        });
+
+        // Transient panels MUST NOT appear in Custom Panels registry or default Launcher catalog!
+        let (reg_rows, _) = crate::apps::custom_panels::panels_list_source(&state.store);
+        assert!(
+            reg_rows.iter().all(|r| r.key != "q3-spend"),
+            "transient panel must not appear in persistent custom panels registry"
+        );
+        let default_launcher = state.launcher_results();
+        assert!(
+            default_launcher
+                .iter()
+                .all(|i| i.template.key.kind != "custom.transient.q3-spend"),
+            "closed transient panel must not pollute launcher catalog"
+        );
+
+        // Open transient panel -> mounts with transient=true, eyebrow=TRANSIENT, no "Code" action.
+        state.launch_into_new_locus(PanelKey::new("custom.transient.q3-spend", ""));
+        let tpid = state.focused_panel_id().unwrap();
+        let mounts = state.open_custom_panel_mounts("macos", "desktop");
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.panel_id == tpid.0 && m.slug == "q3-spend" && m.transient),
+            "mount spec must carry transient=true"
+        );
+        state.apply_custom_panel_snapshot(CustomPanelSnapshot {
+            panel_id: tpid.0,
+            slug: "q3-spend".into(),
+            arg: String::new(),
+            generation: 1,
+            version: 1,
+            title: "Q3 Spend".into(),
+            about: "Temporary breakdown".into(),
+            width_units: 7,
+            bricks: vec![],
+            actions: vec![],
+            sql_queries: vec![],
+            error: None,
+        });
+        // Persistent DB hydration MUST NOT evict the live transient snapshot!
+        state.apply_custom_panels_hydration(CustomPanelsHydration::default());
+        assert!(state.store.custom_snapshots.contains_key(&tpid.0));
+
+        let view = state.panel_view(tpid).unwrap();
+        assert_eq!(view.eyebrow, "TRANSIENT");
+        assert!(
+            !view.actions.iter().any(|a| a.id == "custom_panel.inspect"),
+            "transient panels must not offer persistent Code inspection"
+        );
+        assert!(
+            view.sql_queries.is_empty(),
+            "transient panel context must not query custom_panels table"
+        );
+
+        // Opening an expired transient slug (e.g. from an old chat link after restart) renders a
+        // clear expired message rather than crashing or referencing superapp.db.
+        state.launch_into_new_locus(PanelKey::new("custom.transient.expired-one", ""));
+        let epid = state.focused_panel_id().unwrap();
+        let eview = state.panel_view(epid).unwrap();
+        assert_eq!(eview.eyebrow, "TRANSIENT");
+        assert!(
+            eview.document.bricks.iter().any(|b| matches!(
+                b,
+                Brick::Text(runs) if runs.iter().any(|r| r.content.contains("no longer in memory"))
+            )),
+            "expired transient panel must explain restart expiration cleanly"
+        );
+    }
+
+    #[test]
+    fn panel_link_focuses_existing_or_opens_child_and_blocks_mail_sources() {
+        let mut state = ShellState::demo();
+        // Locus 0 already has `mail.inbox:primary` open! Capture its PanelId.
+        let inbox_pid = state
+            .find_existing_by_key(&PanelKey::new("mail.inbox", "primary"))
+            .expect("demo inbox open")
+            .panel_id;
+
+        // Open an Agent Chat in a new Locus (Locus 1).
+        state.launch_into_new_locus(PanelKey::new("agent.session", "new"));
+        let chat_pid = state.focused_panel_id().unwrap();
+        let chat_locus = state.active_locus;
+        assert_ne!(chat_pid, inbox_pid);
+
+        // 1) Clicking a panel link for a NOT-YET-OPEN panel opens it as a focused child beside chat!
+        let opened = state.open_link_from_panel(
+            Some(chat_pid),
+            "superapp://panel/custom.panels".into(),
+        );
+        assert!(opened);
+        let cp_list_pid = state.focused_panel_id().unwrap();
+        assert_ne!(cp_list_pid, chat_pid);
+        assert_eq!(
+            state.panels[&cp_list_pid].key,
+            PanelKey::new("custom.panels", "all")
+        );
+        assert_eq!(state.active_locus, chat_locus);
+
+        // 2) Clicking a panel link for an ALREADY-OPEN panel (in Locus 0!) moves focus directly
+        //    to the existing panel without opening a duplicate!
+        state.focus_panel(chat_pid);
+        let panel_count_before = state.panels.len();
+        let focused = state.open_link_from_panel(
+            Some(chat_pid),
+            "superapp://panel/mail.inbox".into(),
+        );
+        assert!(focused);
+        assert_eq!(state.focused_panel_id(), Some(inbox_pid));
+        assert_eq!(
+            state.panels.len(),
+            panel_count_before,
+            "clicking link to an already-open panel must move focus, never duplicate"
+        );
+
+        // 3) Untrusted MailThread panel MUST NOT be able to trigger internal panel links!
+        state.launch_into_new_locus(PanelKey::new("mail.thread", "thr-101"));
+        let mail_pid = state.focused_panel_id().unwrap();
+        let ignored = state.open_link_from_panel(
+            Some(mail_pid),
+            "superapp://panel/mail.inbox".into(),
+        );
+        assert!(!ignored);
+        assert_eq!(
+            state.focused_panel_id(),
+            Some(mail_pid),
+            "mail thread links must never navigate internal superapp://panel links"
+        );
+    }
+
+    #[test]
+    fn launcher_search_over_5000_live_mail_threads_is_fast_and_accurate() {
+        let mut state = ShellState::demo();
+        state.store.mail_live_mode = true;
+        state.store.mail.threads = (0..5_000)
+            .map(|i| crate::mail_model::MailThreadRecord {
+                id: format!("fm:user@example.com:t:T{i:05}"),
+                account_id: "fm:user@example.com".into(),
+                account_label: "Work".into(),
+                remote_thread_id: format!("T{i:05}"),
+                folder: crate::mail_model::MailFolder::Inbox,
+                subject: if i == 4_321 {
+                    "Quarterly Budget Approval".into()
+                } else {
+                    format!("Routine notification batch #{i} from service")
+                },
+                snippet: String::new(),
+                from_name: if i == 4_321 {
+                    "Elena Rostova".into()
+                } else {
+                    format!("Service Bot {i}")
+                },
+                from_email: format!("bot{i}@example.com"),
+                last_message_at: 1_700_000_000_000 + i as i64,
+                time_label: "12:00".into(),
+                unread: false,
+                starred: false,
+                has_attachments: false,
+                has_draft: false,
+                message_count: 1,
+                messages_loaded: false,
+                messages: vec![],
+            })
+            .collect();
+
+        // Exact/subsequence + typo matching across 5,000 live mail threads!
+        let t0 = std::time::Instant::now();
+        for q in [
+            "inobx",
+            "quarterly budget",
+            "elena",
+            "acocu",
+            "custom",
+            "zzzznotfound",
+        ] {
+            state.launcher_query = q.into();
+            let res = state.launcher_results();
+            match q {
+                "inobx" => assert!(
+                    res.iter().any(|r| r.template.key == PanelKey::new("mail.inbox", "primary")),
+                    "typo query 'inobx' must still match Inbox"
+                ),
+                "quarterly budget" => assert_eq!(
+                    res.first().map(|r| r.template.title.as_str()),
+                    Some("Quarterly Budget Approval"),
+                    "exact thread match must rank #1 across 5,000 threads"
+                ),
+                "elena" => assert!(
+                    res.iter()
+                        .any(|r| r.template.title == "Quarterly Budget Approval"),
+                    "sender match must surface thread"
+                ),
+                "acocu" => assert!(
+                    res.iter()
+                        .any(|r| r.template.key == PanelKey::new("mail.accounts", "all")),
+                    "prefix typo 'acocu' must still match Mail Accounts"
+                ),
+                _ => {}
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(800),
+            "6 launcher queries over 5,000 live mail threads took {elapsed:?} (should be fast even in debug builds)"
         );
     }
 }

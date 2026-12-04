@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use crate::agent_model::AgentHydration;
-use crate::custom_panel_model::{CustomPanelSnapshot, CustomPanelsHydration};
+use crate::custom_panel_model::{
+    CustomPanelSnapshot, CustomPanelsHydration, TransientCustomPanelMeta,
+};
 use crate::mail_model::MailHydration;
 use crate::ui::FeedEntry;
 
@@ -673,6 +675,7 @@ pub struct DemoStore {
     pub agents: AgentHydration,
     pub agents_live_mode: bool,
     pub custom_panels: CustomPanelsHydration,
+    pub transient_custom_panels: HashMap<String, TransientCustomPanelMeta>,
     pub custom_snapshots: HashMap<u64, CustomPanelSnapshot>,
 }
 
@@ -1110,6 +1113,7 @@ impl DemoStore {
             agents: AgentHydration::default(),
             agents_live_mode: false,
             custom_panels: CustomPanelsHydration::default(),
+            transient_custom_panels: HashMap::new(),
             custom_snapshots: HashMap::new(),
         }
     }

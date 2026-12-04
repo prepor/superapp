@@ -6,7 +6,10 @@ use std::collections::{BTreeSet, HashMap};
 use crate::ui::NavTarget;
 
 use super::autocomplete::compute_autocomplete_items;
-use super::model::{AutocompleteItem, FilterTagDef, ListRow, ListViewModel, ProjectedRow, TagKind};
+use super::model::{
+    AutocompleteItem, FilterTagDef, ListRow, ListViewModel, ProjectedRow, TagKind,
+    sanitize_single_line,
+};
 use super::query::{FilterTerm, parse_filter, plain_text_relevance};
 
 /// Reusable state owned by any list / table / checklist panel.
@@ -563,14 +566,17 @@ impl ListState {
             .enumerate()
             .map(|(idx, (r, is_retained))| ProjectedRow {
                 key: r.key.clone(),
-                title: r.title.clone(),
-                subtitle: r.subtitle.clone(),
-                meta: r.meta.clone(),
-                badge: r.badge.clone(),
+                title: sanitize_single_line(&r.title),
+                subtitle: sanitize_single_line(&r.subtitle),
+                meta: sanitize_single_line(&r.meta),
+                badge: r
+                    .badge
+                    .as_ref()
+                    .map(|(label, tone)| (sanitize_single_line(label), *tone)),
                 unread: r.unread,
                 starred: r.starred,
                 checked: r.checked,
-                cells: r.cells.clone(),
+                cells: r.cells.iter().map(|c| sanitize_single_line(c)).collect(),
                 cell_nulls: r.cell_nulls.clone(),
                 target: r.target.clone(),
                 is_cursor: resolved_cursor_idx == Some(idx),
@@ -583,14 +589,17 @@ impl ListState {
             .iter()
             .map(|r| ProjectedRow {
                 key: r.key.clone(),
-                title: r.title.clone(),
-                subtitle: r.subtitle.clone(),
-                meta: r.meta.clone(),
-                badge: r.badge.clone(),
+                title: sanitize_single_line(&r.title),
+                subtitle: sanitize_single_line(&r.subtitle),
+                meta: sanitize_single_line(&r.meta),
+                badge: r
+                    .badge
+                    .as_ref()
+                    .map(|(label, tone)| (sanitize_single_line(label), *tone)),
                 unread: r.unread,
                 starred: r.starred,
                 checked: r.checked,
-                cells: r.cells.clone(),
+                cells: r.cells.iter().map(|c| sanitize_single_line(c)).collect(),
                 cell_nulls: r.cell_nulls.clone(),
                 target: r.target.clone(),
                 is_cursor: false,
@@ -925,5 +934,42 @@ mod tests {
         let vm_cleared = ls.project(&page2, &tags);
         assert_eq!(vm_cleared.marked_count, 0);
         assert!(vm_cleared.hidden_marked.is_empty());
+    }
+
+    #[test]
+    fn project_sanitizes_multiline_row_fields_to_single_line() {
+        let tags = sample_tags();
+        let rows = vec![
+            ListRow::new("r1", "Translate\r\nDHL")
+                .subtitle("Here's the DHL email in English:\n\n---\n\n**Subject:** Package\u{2028}arrived")
+                .meta("Opus 5.5\n· 20:12")
+                .badge("waiting\tapproval", crate::ui::Tone::Strong)
+                .cells(vec!["col1\nline2".into(), "plain value".into()])
+                .with_bool_tag("unread", true),
+            ListRow::new("r2", "Hidden\nMarked")
+                .subtitle("Line 1\n\nLine 2"),
+        ];
+        let mut ls = ListState::new("agents", "Filter...");
+        ls.toggle_mark_key("r2");
+        ls.set_filter("@unread".into());
+
+        let vm = ls.project(&rows, &tags);
+        assert_eq!(vm.rows.len(), 1);
+        let r = &vm.rows[0];
+        assert_eq!(r.title, "Translate DHL");
+        assert_eq!(
+            r.subtitle,
+            "Here's the DHL email in English: --- **Subject:** Package arrived"
+        );
+        assert_eq!(r.meta, "Opus 5.5 · 20:12");
+        assert_eq!(
+            r.badge.as_ref().map(|(l, _)| l.as_str()),
+            Some("waiting approval")
+        );
+        assert_eq!(r.cells, vec!["col1 line2", "plain value"]);
+
+        assert_eq!(vm.hidden_marked.len(), 1);
+        assert_eq!(vm.hidden_marked[0].title, "Hidden Marked");
+        assert_eq!(vm.hidden_marked[0].subtitle, "Line 1 Line 2");
     }
 }

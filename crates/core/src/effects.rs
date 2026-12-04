@@ -194,6 +194,7 @@ pub enum Effect {
     },
     CustomPanelReload {
         slug: String,
+        transient: bool,
     },
     CustomPanelSetEnabled {
         slug: String,
@@ -409,7 +410,13 @@ impl Effect {
             Effect::CustomPanelAction {
                 slug, action_id, ..
             } => format!("Custom panel action · {slug}.{action_id}"),
-            Effect::CustomPanelReload { slug } => format!("Reload custom panel · {slug}"),
+            Effect::CustomPanelReload { slug, transient } => {
+                if *transient {
+                    format!("Reload transient panel · {slug}")
+                } else {
+                    format!("Reload custom panel · {slug}")
+                }
+            }
             Effect::CustomPanelSetEnabled { slug, enabled } => format!(
                 "{} custom panel · {slug}",
                 if *enabled { "Enable" } else { "Disable" }
@@ -518,7 +525,13 @@ impl Effect {
                 action_id,
                 ..
             } => format!("panel={panel_id} · action={action_id}"),
-            Effect::CustomPanelReload { slug } => format!("Hot-reload custom.{slug}"),
+            Effect::CustomPanelReload { slug, transient } => {
+                if *transient {
+                    format!("Hot-reload custom.transient.{slug}")
+                } else {
+                    format!("Hot-reload custom.{slug}")
+                }
+            }
             Effect::CustomPanelSetEnabled { slug, enabled } => {
                 format!("custom.{slug} enabled={enabled}")
             }
@@ -774,8 +787,8 @@ impl Effect {
             } => format!(
                 "kind: custom_panel.action\npanel_id: {panel_id}\nslug: {slug}\ngeneration: {generation}\naction_id: {action_id}\ncallback_id: {callback_id}\npayload: {payload_json}"
             ),
-            Effect::CustomPanelReload { slug } => {
-                format!("kind: custom_panel.reload\nslug: {slug}")
+            Effect::CustomPanelReload { slug, transient } => {
+                format!("kind: custom_panel.reload\nslug: {slug}\ntransient: {transient}")
             }
             Effect::CustomPanelSetEnabled { slug, enabled } => {
                 format!("kind: custom_panel.set_enabled\nslug: {slug}\nenabled: {enabled}")

@@ -156,6 +156,51 @@ impl ShellState {
         }
     }
 
+    /// Opens either an internal Superapp panel link (`superapp://panel/<kind>/<arg>` /
+    /// `panel://<kind>/<arg>`) or an external `http(s)` / `mailto:` URL clicked inside
+    /// `source_panel_id`.
+    ///
+    /// For panel links:
+    /// - Strictly ignored if clicked inside an untrusted mail panel (`MailThread` / `MailDraft`).
+    /// - If the target panel is ALREADY open anywhere (current locus, sidebar, or another locus),
+    ///   moves focus directly to it (never opens a duplicate).
+    /// - Otherwise opens it as a focused child beside `source_panel_id` (or in a new locus if
+    ///   `source_panel_id` is absent).
+    ///
+    /// Returns `true` when workspace focus/navigation changed (so UI shells can animate the camera).
+    pub fn open_link_from_panel(
+        &mut self,
+        source_panel_id: Option<PanelId>,
+        url: String,
+    ) -> bool {
+        if let Some((kind, arg)) = crate::panel::parse_superapp_panel_link(&url) {
+            if let Some(src_pid) = source_panel_id
+                && matches!(
+                    self.panels.get(&src_pid).map(|p| &p.state),
+                    Some(PanelState::MailThread { .. } | PanelState::MailDraft { .. })
+                )
+            {
+                return false;
+            }
+            let key = PanelKey::new(&kind, &arg);
+            if let Some(existing) = self.find_existing_by_key(&key) {
+                self.focus_panel(existing.panel_id);
+                return true;
+            }
+            let label = self.make_pill_ref_for_key(&key).title;
+            if let Some(parent) = source_panel_id
+                && self.panels.contains_key(&parent)
+            {
+                self.open_child_from(parent, NavTarget::new(kind, arg, label), false);
+            } else {
+                let _ = self.launch_into_new_locus_id(key);
+            }
+            return true;
+        }
+        self.open_external_url(url);
+        false
+    }
+
     pub fn request_attachment_download(
         &mut self,
         panel_id: PanelId,

@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use superapp_core::{
     CustomPanelMountSpec, CustomPanelSnapshot, CustomPanelsHydration, Effect,
+    TransientCustomPanelSpec,
 };
 use superapp_storage::ensure_unified_db;
 use tokio::sync::{mpsc, oneshot};
@@ -100,6 +101,7 @@ pub enum CustomPanelEvent {
 #[derive(Debug)]
 enum WorkerMsg {
     SyncMounts(Vec<CustomPanelMountSpec>),
+    RegisterTransient(TransientCustomPanelSpec),
     DispatchEffect {
         effect_id: Option<u64>,
         effect: Effect,
@@ -139,6 +141,15 @@ const MAX_CONCURRENT_EXEC_PER_INSTANCE: usize = 4;
 const MIN_ONESHOT_TIMER_MS: u64 = 50;
 const MIN_REPEATING_TIMER_MS: u64 = 500;
 const MAX_TIMER_MS: u64 = 3_600_000;
+
+struct TransientEntry {
+    spec: TransientCustomPanelSpec,
+    version: i64,
+    seq: u64,
+    kv: Arc<Mutex<HashMap<String, String>>>,
+}
+
+const MAX_TRANSIENT_DEFS: usize = 64;
 
 struct MountedInstance {
     spec: CustomPanelMountSpec,
@@ -388,6 +399,15 @@ impl CustomPanelEngine {
         }
     }
 
+    /// Registers or hot-updates an ephemeral in-memory transient custom panel (never persisted to
+    /// `superapp.db`), immediately reloading any open instances of `spec.slug`.
+    pub fn register_transient(&self, spec: TransientCustomPanelSpec) {
+        self.shared.idle.inc();
+        if self.tx.send(WorkerMsg::RegisterTransient(spec)).is_err() {
+            self.shared.idle.dec();
+        }
+    }
+
     /// Triggers immediate re-hydration and optional atomic hot-reload of a modified panel `slug`
     /// (called right after `AgentEngine` executes `custom_panels.create/update/rollback/set_enabled/delete`).
     pub fn notify_db_changed(&self, reload_slug: Option<String>, closed_slug: Option<String>) {
@@ -459,6 +479,8 @@ fn run_worker_thread(
     shared.idle.dec();
 
     let mut mounted: HashMap<u64, MountedInstance> = HashMap::new();
+    let mut transient_defs: HashMap<String, TransientEntry> = HashMap::new();
+    let mut transient_seq: u64 = 1;
     let mut next_generation: u64 = 1;
 
     enum NextWork {
@@ -524,12 +546,14 @@ fn run_worker_thread(
                     }
                 }
 
-                // Mount new panels or update viewport/re-mount changed slug/arg.
+                // Mount new panels or update viewport/re-mount changed slug/transient/arg.
                 for (panel_id, spec) in desired_ids {
                     let needs_mount = match mounted.get(&panel_id) {
                         None => true,
                         Some(existing) => {
-                            existing.spec.slug != spec.slug || existing.spec.arg != spec.arg
+                            existing.spec.slug != spec.slug
+                                || existing.spec.transient != spec.transient
+                                || existing.spec.arg != spec.arg
                         }
                     };
                     if needs_mount {
@@ -548,6 +572,7 @@ fn run_worker_thread(
                         };
                         mount_or_reload_instance(
                             &mut inst,
+                            &transient_defs,
                             &mut next_generation,
                             &shared,
                             &rt,
@@ -569,6 +594,53 @@ fn run_worker_thread(
                 }
                 shared.idle.dec();
             }
+            NextWork::Ctrl(WorkerMsg::RegisterTransient(spec)) => {
+                let slug = spec.slug.clone();
+                if !transient_defs.contains_key(&slug) && transient_defs.len() >= MAX_TRANSIENT_DEFS
+                {
+                    let open_transient_slugs: HashSet<&str> = mounted
+                        .values()
+                        .filter(|i| i.spec.transient)
+                        .map(|i| i.spec.slug.as_str())
+                        .collect();
+                    let evict = transient_defs
+                        .iter()
+                        .filter(|(k, _)| !open_transient_slugs.contains(k.as_str()))
+                        .min_by_key(|(_, e)| e.seq)
+                        .map(|(k, _)| k.clone());
+                    if let Some(old_slug) = evict {
+                        transient_defs.remove(&old_slug);
+                    }
+                }
+                let seq = transient_seq;
+                transient_seq = transient_seq.wrapping_add(1);
+                if let Some(existing) = transient_defs.get_mut(&slug) {
+                    existing.spec = spec;
+                    existing.version += 1;
+                    existing.seq = seq;
+                } else {
+                    transient_defs.insert(
+                        slug.clone(),
+                        TransientEntry {
+                            spec,
+                            version: 1,
+                            seq,
+                            kv: Arc::new(Mutex::new(HashMap::new())),
+                        },
+                    );
+                }
+                reload_mounted_slug(
+                    &slug,
+                    true,
+                    &mut mounted,
+                    &transient_defs,
+                    &mut next_generation,
+                    &shared,
+                    &rt,
+                    &channels,
+                );
+                shared.idle.dec();
+            }
             NextWork::Ctrl(WorkerMsg::NotifyDbChanged {
                 reload_slug,
                 closed_slug,
@@ -577,7 +649,9 @@ fn run_worker_thread(
                 if let Some(slug) = closed_slug {
                     let to_remove: Vec<u64> = mounted
                         .iter()
-                        .filter_map(|(&pid, inst)| (inst.spec.slug == slug).then_some(pid))
+                        .filter_map(|(&pid, inst)| {
+                            (!inst.spec.transient && inst.spec.slug == slug).then_some(pid)
+                        })
                         .collect();
                     for pid in to_remove {
                         if let Some(mut inst) = mounted.remove(&pid) {
@@ -588,7 +662,16 @@ fn run_worker_thread(
                     shared.push(CustomPanelEvent::CloseSlug { slug });
                 }
                 if let Some(slug) = reload_slug {
-                    reload_mounted_slug(&slug, &mut mounted, &mut next_generation, &shared, &rt, &channels);
+                    reload_mounted_slug(
+                        &slug,
+                        false,
+                        &mut mounted,
+                        &transient_defs,
+                        &mut next_generation,
+                        &shared,
+                        &rt,
+                        &channels,
+                    );
                 }
                 shared.idle.dec();
             }
@@ -597,6 +680,7 @@ fn run_worker_thread(
                     effect_id,
                     effect,
                     &mut mounted,
+                    &transient_defs,
                     &mut next_generation,
                     &shared,
                     &rt,
@@ -657,6 +741,7 @@ fn handle_effect(
     effect_id: Option<u64>,
     effect: Effect,
     mounted: &mut HashMap<u64, MountedInstance>,
+    transient_defs: &HashMap<String, TransientEntry>,
     next_generation: &mut u64,
     shared: &Arc<SharedEngine>,
     rt: &tokio::runtime::Runtime,
@@ -690,13 +775,28 @@ fn handle_effect(
                 }
             }
         }
-        Effect::CustomPanelReload { slug } => {
-            reload_mounted_slug(&slug, mounted, next_generation, shared, rt, channels);
-            shared.emit_hydration();
+        Effect::CustomPanelReload { slug, transient } => {
+            reload_mounted_slug(
+                &slug,
+                transient,
+                mounted,
+                transient_defs,
+                next_generation,
+                shared,
+                rt,
+                channels,
+            );
+            if !transient {
+                shared.emit_hydration();
+            }
             shared.push(CustomPanelEvent::EffectOutcome {
                 effect_id,
                 ok: true,
-                message: format!("Reloaded custom.{slug}"),
+                message: if transient {
+                    format!("Reloaded custom.transient.{slug}")
+                } else {
+                    format!("Reloaded custom.{slug}")
+                },
             });
         }
         Effect::CustomPanelSetEnabled { slug, enabled } => {
@@ -708,7 +808,10 @@ fn handle_effect(
                     if !enabled {
                         // Keep `mounted` entries (with VMs closed) so re-enabling or reloading can
                         // remount open panels cleanly instead of getting stuck on "Loading…".
-                        for inst in mounted.values_mut().filter(|i| i.spec.slug == slug) {
+                        for inst in mounted
+                            .values_mut()
+                            .filter(|i| !i.spec.transient && i.spec.slug == slug)
+                        {
                             inst.close();
                             inst.last_good_snapshot = None;
                             shared.push(CustomPanelEvent::Unmounted {
@@ -716,7 +819,16 @@ fn handle_effect(
                             });
                         }
                     } else {
-                        reload_mounted_slug(&slug, mounted, next_generation, shared, rt, channels);
+                        reload_mounted_slug(
+                            &slug,
+                            false,
+                            mounted,
+                            transient_defs,
+                            next_generation,
+                            shared,
+                            rt,
+                            channels,
+                        );
                     }
                     shared.push(CustomPanelEvent::EffectOutcome {
                         effect_id,
@@ -742,7 +854,16 @@ fn handle_effect(
             match res {
                 Ok(_) => {
                     shared.emit_hydration();
-                    reload_mounted_slug(&slug, mounted, next_generation, shared, rt, channels);
+                    reload_mounted_slug(
+                        &slug,
+                        false,
+                        mounted,
+                        transient_defs,
+                        next_generation,
+                        shared,
+                        rt,
+                        channels,
+                    );
                     shared.push(CustomPanelEvent::EffectOutcome {
                         effect_id,
                         ok: true,
@@ -765,7 +886,9 @@ fn handle_effect(
                 Ok(_) => {
                     let to_remove: Vec<u64> = mounted
                         .iter()
-                        .filter_map(|(&pid, inst)| (inst.spec.slug == slug).then_some(pid))
+                        .filter_map(|(&pid, inst)| {
+                            (!inst.spec.transient && inst.spec.slug == slug).then_some(pid)
+                        })
                         .collect();
                     for pid in to_remove {
                         if let Some(mut inst) = mounted.remove(&pid) {
@@ -794,9 +917,12 @@ fn handle_effect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reload_mounted_slug(
     slug: &str,
+    transient: bool,
     mounted: &mut HashMap<u64, MountedInstance>,
+    transient_defs: &HashMap<String, TransientEntry>,
     next_generation: &mut u64,
     shared: &Arc<SharedEngine>,
     rt: &tokio::runtime::Runtime,
@@ -804,52 +930,90 @@ fn reload_mounted_slug(
 ) {
     let matching: Vec<u64> = mounted
         .iter()
-        .filter_map(|(&pid, inst)| (inst.spec.slug == slug).then_some(pid))
+        .filter_map(|(&pid, inst)| {
+            (inst.spec.transient == transient && inst.spec.slug == slug).then_some(pid)
+        })
         .collect();
     for pid in matching {
         if let Some(inst) = mounted.get_mut(&pid) {
-            mount_or_reload_instance(inst, next_generation, shared, rt, channels);
+            mount_or_reload_instance(
+                inst,
+                transient_defs,
+                next_generation,
+                shared,
+                rt,
+                channels,
+            );
         }
     }
 }
 
-/// Atomically mounts or hot-reloads one panel instance.
+/// Atomically mounts or hot-reloads one panel instance (persistent SQLite OR in-memory transient).
 ///
 /// If compiling, `init()`, or initial `render()` fails during hot-reload, the previous VM and
-/// `last_good_snapshot` stay alive and the error is attached cleanly to the snapshot banner and
-/// persisted to `custom_panels.last_error`.
+/// `last_good_snapshot` stay alive and the error is attached cleanly to the snapshot banner (and
+/// persisted to `custom_panels.last_error` for persistent panels only).
 fn mount_or_reload_instance(
     inst: &mut MountedInstance,
+    transient_defs: &HashMap<String, TransientEntry>,
     next_generation: &mut u64,
     shared: &Arc<SharedEngine>,
     rt: &tokio::runtime::Runtime,
     channels: &WorkerChannels,
 ) {
-    let loaded = CustomPanelsDb::open(&shared.db_path)
-        .and_then(|db| db.get_panel(&inst.spec.slug));
-    let (summary, code_js) = match loaded {
-        Ok(Some((s, code))) => (s, code),
-        Ok(None) => {
-            publish_runtime_error(
-                inst,
-                format!("Custom panel 'custom.{}' not found in superapp.db", inst.spec.slug),
-                shared,
-            );
+    let (title, version, default_width, capabilities, code_js, transient_kv) = if inst.spec.transient
+    {
+        let Some(entry) = transient_defs.get(&inst.spec.slug) else {
+            // Do not push an error snapshot when an expired transient panel is opened; `ShellState`
+            // already renders a clean "Transient panel expired" callout without a snapshot.
             return;
-        }
-        Err(err) => {
-            publish_runtime_error(inst, err, shared);
-            return;
-        }
-    };
+        };
+        (
+            entry.spec.title.clone(),
+            entry.version,
+            entry.spec.default_width,
+            entry.spec.capabilities.clone(),
+            entry.spec.code_js.clone(),
+            Some(Arc::clone(&entry.kv)),
+        )
+    } else {
+        let loaded = CustomPanelsDb::open(&shared.db_path)
+            .and_then(|db| db.get_panel(&inst.spec.slug));
+        let (summary, code_js) = match loaded {
+            Ok(Some((s, code))) => (s, code),
+            Ok(None) => {
+                publish_runtime_error(
+                    inst,
+                    format!(
+                        "Custom panel 'custom.{}' not found in superapp.db",
+                        inst.spec.slug
+                    ),
+                    shared,
+                );
+                return;
+            }
+            Err(err) => {
+                publish_runtime_error(inst, err, shared);
+                return;
+            }
+        };
 
-    if !summary.enabled {
-        inst.close();
-        shared.push(CustomPanelEvent::Unmounted {
-            panel_id: inst.spec.panel_id,
-        });
-        return;
-    }
+        if !summary.enabled {
+            inst.close();
+            shared.push(CustomPanelEvent::Unmounted {
+                panel_id: inst.spec.panel_id,
+            });
+            return;
+        }
+        (
+            summary.title,
+            summary.version,
+            summary.default_width,
+            summary.capabilities,
+            code_js,
+            None,
+        )
+    };
 
     let generation = *next_generation;
     *next_generation += 1;
@@ -858,11 +1022,12 @@ fn mount_or_reload_instance(
         panel_id: inst.spec.panel_id,
         slug: inst.spec.slug.clone(),
         arg: inst.spec.arg.clone(),
-        version: summary.version,
-        title: summary.title.clone(),
-        default_width: summary.default_width,
-        capabilities: summary.capabilities.clone(),
+        version,
+        title,
+        default_width,
+        capabilities,
         db_path: shared.db_path.clone(),
+        transient_kv,
         viewport: inst.spec.viewport.clone(),
         allow_exec: shared.allow_exec,
         checking: false,
@@ -873,9 +1038,11 @@ fn mount_or_reload_instance(
         Ok(pair) => pair,
         Err(err) => {
             if !shared.shutdown.load(Ordering::Acquire) {
-                record_db_error(&shared.db_path, &inst.spec.slug, Some(&err));
+                if !inst.spec.transient {
+                    record_db_error(&shared.db_path, &inst.spec.slug, Some(&err));
+                    shared.emit_hydration();
+                }
                 publish_runtime_error(inst, format!("Reload failed: {err}"), shared);
-                shared.emit_hydration();
             }
             return;
         }
@@ -886,9 +1053,11 @@ fn mount_or_reload_instance(
         Err(err) => {
             new_vm.close();
             if !shared.shutdown.load(Ordering::Acquire) {
-                record_db_error(&shared.db_path, &inst.spec.slug, Some(&err));
+                if !inst.spec.transient {
+                    record_db_error(&shared.db_path, &inst.spec.slug, Some(&err));
+                    shared.emit_hydration();
+                }
                 publish_runtime_error(inst, format!("Render failed: {err}"), shared);
-                shared.emit_hydration();
             }
             return;
         }
@@ -900,7 +1069,9 @@ fn mount_or_reload_instance(
     inst.generation = generation;
     inst.last_good_snapshot = Some(decoded.snapshot.clone());
 
-    record_db_error(&shared.db_path, &inst.spec.slug, None);
+    if !inst.spec.transient {
+        record_db_error(&shared.db_path, &inst.spec.slug, None);
+    }
     shared.push(CustomPanelEvent::Snapshot(decoded.snapshot));
 
     // Process async ops / navs queued during init() and initial render().
@@ -933,7 +1104,9 @@ fn render_and_publish(
         }
         Err(err) => {
             if !shared.shutdown.load(Ordering::Acquire) {
-                record_db_error(&shared.db_path, &inst.spec.slug, Some(&err));
+                if !inst.spec.transient {
+                    record_db_error(&shared.db_path, &inst.spec.slug, Some(&err));
+                }
                 publish_runtime_error(inst, format!("Render error: {err}"), shared);
             }
         }

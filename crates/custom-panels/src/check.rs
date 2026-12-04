@@ -47,6 +47,7 @@ pub fn check_panel(
         default_width: default_width.clamp(4, 12),
         capabilities: capabilities.to_vec(),
         db_path: db_path.to_path_buf(),
+        transient_kv: None,
         viewport: CustomViewport::default(),
         allow_exec,
         checking: true,

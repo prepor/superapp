@@ -5,9 +5,10 @@
 
 pub mod quickjs;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use superapp_core::{CustomPanelCapability, CustomViewport};
 
@@ -68,6 +69,8 @@ pub struct VmHostConfig {
     pub default_width: u8,
     pub capabilities: Vec<CustomPanelCapability>,
     pub db_path: PathBuf,
+    /// When `Some`, `kv.*` operates strictly in memory (used by transient panels; never writes to SQLite).
+    pub transient_kv: Option<Arc<Mutex<HashMap<String, String>>>>,
     pub viewport: CustomViewport,
     pub allow_exec: bool,
     pub checking: bool,

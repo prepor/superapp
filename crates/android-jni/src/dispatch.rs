@@ -465,8 +465,8 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
         } => {
             state.toggle_thread_quote(PanelId(panel_id), &quote_key);
         }
-        CoreCommand::OpenExternalUrl { url } => {
-            state.open_external_url(url);
+        CoreCommand::OpenExternalUrl { url, panel_id } => {
+            state.open_link_from_panel(panel_id.map(PanelId), url);
         }
         CoreCommand::ClickAttachment {
             panel_id,

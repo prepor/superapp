@@ -1,45 +1,97 @@
 //! Command launcher search, existing-panel detection, and launch targets.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::apps::{LaunchTemplate, launch_catalog, launch_catalog_for_search};
+use crate::apps::{LaunchTemplate, launch_catalog, launch_catalog_non_threads};
 use crate::hierarchy::Hierarchy;
 use crate::history::NavEventKind;
 use crate::locus::{FocusRegion, Locus};
-use crate::panel::{PanelId, PanelKey};
+use crate::panel::{PanelId, PanelKey, PanelWidth};
 
-use super::fuzzy::score_launcher_entry;
+use super::fuzzy::{
+    PreparedQuery, score_launcher_entry_prepared, score_mail_thread_prepared,
+};
 use super::{ExistingMatch, LauncherItem, OverlayMode, ShellState};
 
 const MAX_SEARCH_RESULTS: usize = 60;
+const MAX_THREAD_TYPO_FALLBACK_SCAN: usize = 2_000;
 
 impl ShellState {
+    fn build_existing_maps(&self) -> (HashMap<&PanelKey, ExistingMatch>, HashMap<&str, ExistingMatch>) {
+        let mut by_key = HashMap::new();
+        let mut by_thread_id = HashMap::new();
+        for (l_idx, locus) in self.loci.iter().enumerate() {
+            for (is_main, h) in locus.all_hierarchies() {
+                for (p_idx, &pid) in h.panels.iter().enumerate() {
+                    if let Some(inst) = self.panels.get(&pid) {
+                        let ex = ExistingMatch {
+                            panel_id: pid,
+                            locus_id: locus.id,
+                            locus_index: l_idx,
+                            hierarchy_id: h.id,
+                            in_sidebar: !is_main,
+                            descendant_count: h.panels.len().saturating_sub(p_idx + 1),
+                        };
+                        by_key.entry(&inst.key).or_insert_with(|| ex.clone());
+                        if inst.key.kind == "mail.thread" {
+                            by_thread_id
+                                .entry(inst.key.arg.as_str())
+                                .or_insert(ex);
+                        }
+                    }
+                }
+            }
+        }
+        (by_key, by_thread_id)
+    }
+
     pub fn launcher_results(&self) -> Vec<LauncherItem> {
         let q = self.launcher_query.trim();
-        if q.is_empty() {
+        let (existing_by_key, existing_threads) = self.build_existing_maps();
+
+        let Some(pq) = PreparedQuery::new(q) else {
             return launch_catalog(&self.store)
                 .into_iter()
                 .map(|template| {
-                    let existing = self.find_existing_by_key(&template.key);
+                    let existing = existing_by_key.get(&template.key).cloned();
                     LauncherItem { template, existing }
                 })
                 .collect();
-        }
+        };
 
-        let mut candidates = launch_catalog_for_search(&self.store);
-        let mut seen_keys: HashSet<PanelKey> =
-            candidates.iter().map(|tpl| tpl.key.clone()).collect();
+        // 1. Score non-thread catalog items (static apps, enabled custom panels, SQL tables) and
+        //    any open non-thread workspace panels with full subsequence + typo matching.
+        let mut non_thread_candidates = launch_catalog_non_threads(&self.store);
+        let mut seen_keys: HashSet<PanelKey> = non_thread_candidates
+            .iter()
+            .map(|tpl| tpl.key.clone())
+            .collect();
 
-        // Also surface any open workspace panel not already in the static catalog (e.g. open files,
-        // contacts, account setup, effect details, or live agent sessions) so ⌘K can always jump to it.
+        // Also surface any open workspace panel not already in the static catalog (e.g. open
+        // transient panels, agent sessions, effect details) so ⌘K can always jump to it.
+        // Skip open `mail.thread` panels that already exist in hydrated mail threads (scored below
+        // without allocating a 10k-entry HashSet).
         for locus in &self.loci {
             for (_, h) in locus.all_hierarchies() {
                 for &pid in &h.panels {
                     let Some(inst) = self.panels.get(&pid) else {
                         continue;
                     };
+                    if inst.key.kind == "mail.thread" {
+                        let in_store = if self.store.mail_live_mode {
+                            self.store.mail.threads.iter().any(|t| t.id == inst.key.arg)
+                        } else {
+                            self.store
+                                .threads
+                                .iter()
+                                .any(|t| !t.archived && t.id == inst.key.arg)
+                        };
+                        if in_store {
+                            continue;
+                        }
+                    }
                     if seen_keys.insert(inst.key.clone()) {
-                        candidates.push(LaunchTemplate {
+                        non_thread_candidates.push(LaunchTemplate {
                             key: inst.key.clone(),
                             title: self.panel_title(pid),
                             kind_label: self.panel_app_name(pid),
@@ -51,23 +103,128 @@ impl ShellState {
             }
         }
 
-        let mut scored: Vec<(i32, usize, LauncherItem)> = candidates
+        let base_order_offset = non_thread_candidates.len();
+        let mut scored: Vec<(i32, usize, LauncherItem)> = non_thread_candidates
             .into_iter()
             .enumerate()
             .filter_map(|(idx, template)| {
-                let existing = self.find_existing_by_key(&template.key);
+                let existing = existing_by_key.get(&template.key).cloned();
                 let key_display = template.key.display();
-                let score = score_launcher_entry(
-                    q,
+                let score = score_launcher_entry_prepared(
+                    &pq,
                     &template.title,
                     &template.kind_label,
                     &key_display,
                     &template.subtitle,
                     existing.is_some(),
+                    true,
                 )?;
                 Some((score, idx, LauncherItem { template, existing }))
             })
             .collect();
+
+        // 2. Stream directly over hydrated mail threads WITHOUT allocating `LaunchTemplate` or
+        //    formatting subtitles for non-matching threads!
+        if self.store.mail_live_mode {
+            let mut thread_hits: Vec<(i32, usize)> = Vec::new();
+            for (ti, t) in self.store.mail.threads.iter().enumerate() {
+                let is_existing = existing_threads.contains_key(t.id.as_str());
+                if let Some(score) = score_mail_thread_prepared(
+                    &pq,
+                    &t.subject,
+                    &t.from_name,
+                    &t.from_email,
+                    t.folder.title(),
+                    is_existing,
+                    false,
+                ) {
+                    thread_hits.push((score, ti));
+                }
+            }
+            // Only run typo fallback on recent threads if subsequence search returned few hits.
+            if thread_hits.len() < MAX_SEARCH_RESULTS && pq.has_typo_eligible_token() {
+                let matched_set: HashSet<usize> = thread_hits.iter().map(|&(_, i)| i).collect();
+                for (ti, t) in self
+                    .store
+                    .mail
+                    .threads
+                    .iter()
+                    .take(MAX_THREAD_TYPO_FALLBACK_SCAN)
+                    .enumerate()
+                {
+                    if matched_set.contains(&ti) {
+                        continue;
+                    }
+                    let is_existing = existing_threads.contains_key(t.id.as_str());
+                    if let Some(score) = score_mail_thread_prepared(
+                        &pq,
+                        &t.subject,
+                        &t.from_name,
+                        &t.from_email,
+                        t.folder.title(),
+                        is_existing,
+                        true,
+                    ) {
+                        thread_hits.push((score, ti));
+                    }
+                }
+            }
+            thread_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            thread_hits.truncate(MAX_SEARCH_RESULTS);
+            for (score, ti) in thread_hits {
+                let t = &self.store.mail.threads[ti];
+                let existing = existing_threads.get(t.id.as_str()).cloned();
+                let template = LaunchTemplate {
+                    key: PanelKey::new("mail.thread", &t.id),
+                    title: t.subject.clone(),
+                    kind_label: "Thread".into(),
+                    subtitle: format!("{} · {} · {}", t.from_name, t.folder.title(), t.time_label),
+                    default_width: PanelWidth::new(6),
+                };
+                scored.push((
+                    score,
+                    base_order_offset + ti,
+                    LauncherItem { template, existing },
+                ));
+            }
+        } else {
+            let mut thread_hits: Vec<(i32, usize)> = Vec::new();
+            for (ti, t) in self.store.threads.iter().enumerate() {
+                if t.archived {
+                    continue;
+                }
+                let is_existing = existing_threads.contains_key(t.id.as_str());
+                if let Some(score) = score_mail_thread_prepared(
+                    &pq,
+                    &t.subject,
+                    &t.from_name,
+                    &t.from_email,
+                    "Inbox",
+                    is_existing,
+                    true,
+                ) {
+                    thread_hits.push((score, ti));
+                }
+            }
+            thread_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            thread_hits.truncate(MAX_SEARCH_RESULTS);
+            for (score, ti) in thread_hits {
+                let t = &self.store.threads[ti];
+                let existing = existing_threads.get(t.id.as_str()).cloned();
+                let template = LaunchTemplate {
+                    key: PanelKey::new("mail.thread", &t.id),
+                    title: t.subject.clone(),
+                    kind_label: "Thread".into(),
+                    subtitle: format!("{} · {}", t.from_name, t.time),
+                    default_width: PanelWidth::new(6),
+                };
+                scored.push((
+                    score,
+                    base_order_offset + ti,
+                    LauncherItem { template, existing },
+                ));
+            }
+        }
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         scored.truncate(MAX_SEARCH_RESULTS);

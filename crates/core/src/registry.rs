@@ -1469,6 +1469,17 @@ pub static CUSTOM_PANELS_ACTIONS: &[AppActionSpec] = &[
         always_loaded: false,
     },
     AppActionSpec {
+        name: "custom_panels.open_transient",
+        app_id: "custom_panels",
+        summary: "Validate and open an ephemeral in-memory JS panel beside chat without saving it to the Custom Panels registry (asks approval if `exec` or `net` requested)",
+        description: "Runs `custom_panels.check` automatically and opens a live interactive JS panel strictly in memory (`custom.transient.<slug>`) without writing to `custom_panels` in `superapp.db` or adding it to the Custom Panels registry / Launcher catalog. Ideal for one-off dashboards, charts, comparisons, or temporary analysis views. Pass the same `slug` again to hot-reload it in place. Auto-runs for `sql_read`/`kv`/`actions`; pauses for explicit Allow/Refuse approval whenever `exec` or `net` is requested.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1,"maxLength":48,"description":"Optional lowercase slug (auto-generated from title if omitted; pass the same slug again to update an open transient panel)."},"title":{"type":"string","minLength":1},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}},"code_js":{"type":"string","minLength":1},"placement":{"type":"string","enum":["preview","child","sidebar","new_locus"]},"arg":{"type":"string"}},"required":["title","code_js"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
         name: "custom_panels.create",
         app_id: "custom_panels",
         summary: "Validate and create a new custom panel in superapp.db (asks approval if `exec` or `net` requested)",

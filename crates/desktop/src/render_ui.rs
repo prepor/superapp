@@ -65,6 +65,7 @@ pub enum BlockEvent {
         quote_key: String,
     },
     OpenExternalUrl {
+        panel_id: PanelId,
         url: String,
     },
     ClickAttachment {

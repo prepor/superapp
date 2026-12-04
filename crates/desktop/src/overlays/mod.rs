@@ -11,7 +11,7 @@ mod switcher;
 pub use context::render_context_inspector;
 pub use help::render_help_overlay;
 pub use history::render_history_overlay;
-pub use launcher::render_launcher;
+pub use launcher::{CachedLauncherRow, build_cached_launcher_rows, render_launcher};
 pub use switcher::render_locus_switcher;
 
 use gpui::{AnyElement, FontWeight, SharedString, Window, div, prelude::*, px};

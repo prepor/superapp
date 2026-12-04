@@ -645,7 +645,8 @@ impl AgentDb {
                     draft_fingerprint: None,
                 }
             }
-            "custom_panels.create"
+            "custom_panels.open_transient"
+            | "custom_panels.create"
             | "custom_panels.update"
             | "custom_panels.rollback"
             | "custom_panels.set_enabled"
@@ -1084,7 +1085,7 @@ impl AgentDb {
             "SELECT c.id, c.title, c.model, c.updated_ms,
                     COALESCE((SELECT r.status FROM agent_runs r WHERE r.chat_id = c.id ORDER BY r.id DESC LIMIT 1), 'done'),
                     (SELECT r.error FROM agent_runs r WHERE r.chat_id = c.id ORDER BY r.id DESC LIMIT 1),
-                    COALESCE((SELECT t.text_preview FROM agent_turns t WHERE t.chat_id = c.id AND t.role IN ('user','assistant') AND TRIM(t.text_preview) != '' ORDER BY t.seq DESC, t.id DESC LIMIT 1), ''),
+                    COALESCE((SELECT t.text_preview FROM agent_turns t WHERE t.chat_id = c.id AND t.role IN ('user','assistant') AND TRIM(t.text_preview, char(9, 10, 13, 32)) != '' ORDER BY t.seq DESC, t.id DESC LIMIT 1), ''),
                     (SELECT COUNT(*) FROM agent_turns t WHERE t.chat_id = c.id AND t.role IN ('user','assistant'))
              FROM agent_chats c
              ORDER BY c.updated_ms DESC, c.id DESC",
@@ -1100,7 +1101,7 @@ impl AgentDb {
                     title: r.get(1)?,
                     model: r.get(2)?,
                     status,
-                    last_preview: r.get::<_, String>(6)?.chars().take(120).collect(),
+                    last_preview: collapse_preview(&r.get::<_, String>(6)?, 120),
                     updated_ms,
                     updated_label: format_short_time(updated_ms),
                     turn_count: r.get::<_, i64>(7)?.max(0) as usize,
@@ -1346,8 +1347,10 @@ impl AgentDb {
         let last_preview = turns
             .iter()
             .rev()
-            .find(|t| !t.text.trim().is_empty())
-            .map(|t| clip_chars(t.text.trim(), 120))
+            .find_map(|t| {
+                let preview = collapse_preview(&t.text, 120);
+                (!preview.is_empty()).then_some(preview)
+            })
             .unwrap_or_default();
 
         let summary = AgentChatSummary {
@@ -1376,12 +1379,11 @@ impl AgentDb {
 }
 
 pub fn derive_chat_title(first_message: &str) -> String {
-    let first_line = first_message
-        .lines()
-        .map(str::trim)
+    first_message
+        .split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'])
+        .map(|l| collapse_preview(l, 60))
         .find(|l| !l.is_empty())
-        .unwrap_or("New Chat");
-    clip_chars(first_line, 60)
+        .unwrap_or_else(|| "New Chat".to_string())
 }
 
 fn format_usage_line(input: i64, cache_read: i64, output: i64) -> String {
@@ -1436,6 +1438,51 @@ fn extract_input_fields(input_json: &str) -> Vec<(String, String)> {
             (k.clone(), v)
         })
         .collect()
+}
+
+fn collapse_preview(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count == max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+
+    if truncated {
+        if let Some((last_idx, _)) = out.char_indices().last() {
+            out.truncate(last_idx);
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
 }
 
 fn clip_chars(s: &str, max: usize) -> String {
@@ -1508,5 +1555,51 @@ mod tests {
 
         let d3 = db.load_chat_detail(c3).unwrap().unwrap();
         assert_eq!(d3.active_status, AgentRunStatus::Failed);
+    }
+
+    #[test]
+    fn multiline_previews_and_titles_collapse_to_single_line() {
+        let db = AgentDb::open_in_memory().unwrap();
+        let chat_id = db
+            .create_chat("\r\n\t  Translate DHL email\u{2028}second line", DEFAULT_AGENT_MODEL)
+            .unwrap();
+        let run_id = db.create_run(chat_id, DEFAULT_AGENT_MODEL).unwrap();
+        let reply = "Here's the DHL email in English:\n\n---\n\n**Subject:** Your parcel arrives tomorrow\r\nTracking: 12345";
+        db.insert_turn_raw(
+            chat_id,
+            Some(run_id),
+            "assistant",
+            reply,
+            &[serde_json::json!({ "type": "text", "text": reply })],
+        )
+        .unwrap();
+        // A trailing whitespace/newline-only turn must NOT shadow the real preview!
+        db.insert_turn_raw(
+            chat_id,
+            Some(run_id),
+            "assistant",
+            "\n\n  \t \r\n",
+            &[serde_json::json!({ "type": "text", "text": "\n\n  \t \r\n" })],
+        )
+        .unwrap();
+
+        let expected = "Here's the DHL email in English: --- **Subject:** Your parcel arrives tomorrow Tracking: 12345";
+        let hydrated = db
+            .hydrate(&[chat_id], true, "env".into(), DEFAULT_AGENT_MODEL.into(), None)
+            .unwrap();
+        let summary = &hydrated.chats[0];
+        assert_eq!(summary.title, "Translate DHL email");
+        assert_eq!(summary.last_preview, expected);
+        assert!(!summary.last_preview.contains('\n'));
+        assert!(!summary.last_preview.contains('\r'));
+
+        let detail = db.load_chat_detail(chat_id).unwrap().unwrap();
+        assert_eq!(detail.summary.last_preview, expected);
+
+        // Truncation with ellipsis never leaves a trailing space or splits UTF-8 boundaries.
+        assert_eq!(collapse_preview("abcd ef", 6), "abcd…");
+        assert_eq!(collapse_preview("abcde   \n\t", 5), "abcde");
+        assert_eq!(collapse_preview("Привет\n\nмир!", 9), "Привет м…");
+        assert_eq!(derive_chat_title("\x07\n\n  Hello\tworld\rnext"), "Hello world");
     }
 }

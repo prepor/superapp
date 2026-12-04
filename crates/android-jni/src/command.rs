@@ -279,6 +279,8 @@ pub enum CoreCommand {
     #[serde(rename_all = "camelCase")]
     OpenExternalUrl {
         url: String,
+        #[serde(default)]
+        panel_id: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     ClickAttachment {

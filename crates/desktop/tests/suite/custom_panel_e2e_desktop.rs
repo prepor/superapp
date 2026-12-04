@@ -495,3 +495,751 @@ export default class OpsBoard extends View {
 
     cp_engine.shutdown();
 }
+
+#[gpui::test]
+fn transient_custom_panel_dashboard_layout_and_reply_panel_link_work_e2e(
+    cx: &mut gpui::TestAppContext,
+) {
+    // Reproduces the exact Inbox Dashboard layout structure (4 KPI metrics in a row, 2 side-by-side
+    // cards with long email + counter in a space-between row, and 2 bottom metrics) as a transient
+    // panel, verifies zero DB persistence, and verifies clickable panel links from agent chat!
+    let dash_code = r#"
+import { View, header, col, row, card, metric, progress, barChart, sparkline, text, tabs } from "superapp/ui";
+export default class InboxDashboard extends View {
+  init() { this.tab = "overview"; }
+  render() {
+    return [
+      header("Inbox Dashboard", {
+        stats: [
+          { label: "threads", value: "565", tone: "strong" },
+          { label: "unread", value: "470", tone: "signal" },
+          { label: "accounts", value: "2" },
+        ],
+      }),
+      tabs({
+        items: [{ id: "overview", label: "Overview" }, { id: "senders", label: "Senders" }],
+        activeId: this.tab,
+        onSelect: (cx, ev) => { this.tab = ev.id; cx.notify(); },
+      }),
+      row([
+        metric({ label: "Threads", value: "565", detail: "177 senders" }),
+        metric({ label: "Unread", value: "470", detail: "83% of inbox", tone: "signal" }),
+        metric({ label: "Last 7 days", value: "284", detail: "40.6/day" }),
+        metric({ label: "Older than 30d", value: "13", detail: "2% stale", tone: "alert" }),
+      ], { gap: 8 }),
+      progress({ value: 95, max: 565, label: "Read 95 / 565" }),
+      card([
+        text("Arrivals · last 30 days", { weight: "semibold", size: "sm" }),
+        sparkline({ values: [2, 3, 4, 10, 46, 118, 22, 18], label: "peak 118/day · today 46", tone: "signal" }),
+      ]),
+      row([
+        card([
+          text("Age of threads", { weight: "semibold", size: "sm" }),
+          barChart({ items: [{ label: "< 24h", value: 46, detail: "46 · 28 unread" }, { label: "1-7 days", value: 238, detail: "238 · 196 unread" }] }),
+        ]),
+        card([
+          text("Accounts", { weight: "semibold", size: "sm" }),
+          row([text("andrey.rudenko@stelaxis.com", { weight: "medium", size: "sm", truncate: true }), text("47 / 57", { mono: true, size: "sm" })], { justify: "between", gap: 8 }),
+          progress({ value: 82, max: 100, label: "82% unread", tone: "signal" }),
+        ]),
+      ], { gap: 10 }),
+      row([
+        metric({ label: "With attachments", value: "22" }),
+        metric({ label: "With drafts", value: "3" }),
+      ], { gap: 8 }),
+    ];
+  }
+}
+"#;
+
+    let open_transient_input = serde_json::json!({
+        "slug": "inbox-dash",
+        "title": "Inbox Dashboard",
+        "default_width": 8,
+        "capabilities": ["sql_read", "actions"],
+        "code_js": dash_code,
+    })
+    .to_string();
+
+    let base_url = start_mock_anthropic_server(vec![
+        sse_tool_turn(
+            "tu_trans",
+            "custom_panels__open_transient",
+            &open_transient_input,
+        ),
+        sse_text_turn(
+            "Opened [Inbox Dashboard](superapp://panel/custom.transient.inbox-dash) and see [Inbox](superapp://panel/mail.inbox).",
+        ),
+    ]);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+
+    let creds = Arc::new(MemoryAgentCredentialStore::default());
+    creds.set_api_key("sk-ant-test-transient").expect("set key");
+    let (ag_wake_tx, ag_wake_rx) = smol::channel::bounded::<()>(1);
+    let agent_engine = Arc::new(
+        AgentEngine::start(
+            AgentEngineConfig::for_test(data_dir.clone(), cache_dir, base_url),
+            creds,
+            None,
+            move || {
+                let _ = ag_wake_tx.try_send(());
+            },
+        )
+        .expect("start AgentEngine"),
+    );
+
+    let (cp_wake_tx, cp_wake_rx) = smol::channel::bounded::<()>(1);
+    let cp_engine = Arc::new(
+        CustomPanelEngine::start(CustomPanelConfig::for_test(data_dir, false), move || {
+            let _ = cp_wake_tx.try_send(());
+        })
+        .expect("start CustomPanelEngine"),
+    );
+
+    let deps = ShellDeps::for_test(ShellState::demo(), MailRuntimeMode::Disabled)
+        .with_agent_mode(AgentRuntimeMode::Injected {
+            engine: Arc::clone(&agent_engine),
+            wake_rx: Some(ag_wake_rx),
+        })
+        .with_custom_panel_mode(CustomPanelRuntimeMode::Injected {
+            engine: Arc::clone(&cp_engine),
+            wake_rx: Some(cp_wake_rx),
+        });
+
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.simulate_resize(size(px(1280.0), px(820.0)));
+    vcx.simulate_frame();
+
+    let chat_pid = shell.update(vcx, |s, cx| {
+        s.state_mut()
+            .launch_into_new_locus(PanelKey::new("agent.session", "new"));
+        let pid = s.state().focused_panel_id().unwrap();
+        assert!(s.state_mut().edit_panel_text(pid, "Show transient dashboard".into()));
+        assert!(s.state_mut().send_agent_composer(pid));
+        s.notify_state_changed_now(cx);
+        pid
+    });
+    vcx.simulate_frame();
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let transient_pid = loop {
+        shell.update(vcx, |s, cx| {
+            s.poll_agent_runtime_now(cx);
+            s.poll_custom_panel_runtime_now(cx);
+        });
+        vcx.simulate_frame();
+        let found = shell.read_with(vcx, |s, _| {
+            let pid = s
+                .state()
+                .panels
+                .iter()
+                .find_map(|(&id, p)| (p.key.kind == "custom.transient.inbox-dash").then_some(id))?;
+            let ready = s
+                .state()
+                .panel_view(pid)
+                .is_some_and(|v| bricks_contain_metric_value(&v.document.bricks, "565"));
+            let chat_done = s.state().store.agents.chat_details.iter().any(|d| {
+                d.active_status == AgentRunStatus::Done
+                    && d.turns.iter().any(|t| t.text.contains("superapp://panel/"))
+            });
+            (ready && chat_done).then_some(pid)
+        });
+        if let Some(pid) = found {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for transient dashboard render"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // Resize to compact width too to exercise narrow 4u clipping/wrapping without panic!
+    vcx.simulate_resize(size(px(720.0), px(720.0)));
+    vcx.simulate_frame();
+
+    // Verify zero persistence in SQLite `custom_panels`!
+    let cp_db = superapp_custom_panels::CustomPanelsDb::open(cp_engine.db_path()).unwrap();
+    assert!(
+        cp_db.list_summaries().unwrap().is_empty(),
+        "transient panel must NOT be saved in superapp.db"
+    );
+
+    // Click panel link in agent reply -> focuses existing transient panel without duplicating!
+    shell.update(vcx, |s, cx| {
+        let count_before = s.state().panels.len();
+        assert!(s.state_mut().open_link_from_panel(
+            Some(chat_pid),
+            "superapp://panel/custom.transient.inbox-dash".into()
+        ));
+        assert_eq!(s.state().focused_panel_id(), Some(transient_pid));
+        assert_eq!(s.state().panels.len(), count_before);
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+
+    cp_engine.shutdown();
+}
+
+#[gpui::test]
+fn custom_panel_detail_run_panel_works_via_footer_click_and_enter(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, point};
+    use superapp_desktop::DesktopTestProbe;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // Seed one persistent custom panel in superapp.db.
+    let db = superapp_custom_panels::CustomPanelsDb::open(&data_dir.join("superapp.db")).unwrap();
+    db.create_panel(superapp_custom_panels::CreateCustomPanelInput {
+        slug: "demo-dash".into(),
+        title: "Demo Dash".into(),
+        subtitle: "Demo subtitle".into(),
+        description: "Demo description".into(),
+        kind_label: "Custom".into(),
+        default_width: 6,
+        launcher_visible: true,
+        capabilities: vec![],
+        code_js: r#"
+import { View, header, metric } from "superapp/ui";
+export default class DemoDash extends View {
+  render() {
+    return [
+      header("Demo Dash"),
+      metric({ label: "Status", value: "LIVE-OK" }),
+    ];
+  }
+}
+"#
+        .into(),
+        note: "v1".into(),
+    })
+    .expect("seed custom panel");
+    drop(db);
+
+    let (cp_wake_tx, cp_wake_rx) = smol::channel::bounded::<()>(1);
+    let cp_engine = Arc::new(
+        CustomPanelEngine::start(CustomPanelConfig::for_test(data_dir, false), move || {
+            let _ = cp_wake_tx.try_send(());
+        })
+        .expect("start CustomPanelEngine"),
+    );
+
+    let probe = DesktopTestProbe::new();
+    cx.set_global(probe.clone());
+
+    let deps = ShellDeps::for_test(ShellState::demo(), MailRuntimeMode::Disabled)
+        .with_custom_panel_mode(CustomPanelRuntimeMode::Injected {
+            engine: Arc::clone(&cp_engine),
+            wake_rx: Some(cp_wake_rx),
+        });
+
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.simulate_resize(size(px(1280.0), px(820.0)));
+    vcx.simulate_frame();
+
+    // Wait for initial custom_panels hydration.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        shell.update(vcx, |s, cx| s.poll_custom_panel_runtime_now(cx));
+        vcx.simulate_frame();
+        let hydrated = shell.read_with(vcx, |s, _| {
+            s.state()
+                .store
+                .custom_panels
+                .panels
+                .iter()
+                .any(|p| p.slug == "demo-dash")
+        });
+        if hydrated {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for hydration");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 1. Open `custom.panel_detail` and click the `[⏎] Run Panel` footer chip directly via mouse.
+    shell.update(vcx, |s, cx| {
+        s.state_mut()
+            .launch_into_new_locus(PanelKey::new("custom.panel_detail", "demo-dash"));
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+
+    let footer = probe
+        .snapshot()
+        .footer_bounds
+        .expect("footer bounds must be recorded");
+    let run_panel_pt = point(footer.origin.x + px(48.0), footer.origin.y + px(20.0));
+    vcx.simulate_click(run_panel_pt, Modifiers::none());
+    vcx.simulate_frame();
+
+    let focused_after_click = shell.read_with(vcx, |s, _| {
+        s.state()
+            .focused_panel_id()
+            .and_then(|id| s.state().panels.get(&id))
+            .map(|p| (p.id, p.key.clone()))
+    });
+    let (live_pid_1, live_key_1) = focused_after_click.expect("panel must be focused after click");
+    assert_eq!(
+        live_key_1,
+        PanelKey::new("custom.demo-dash", ""),
+        "clicking Run Panel in footer must open & focus custom.demo-dash"
+    );
+
+    // Wait for QuickJS mount & live render of `"LIVE-OK"` on the opened panel.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        shell.update(vcx, |s, cx| s.poll_custom_panel_runtime_now(cx));
+        vcx.simulate_frame();
+        let rendered = shell.read_with(vcx, |s, _| {
+            s.state()
+                .panel_view(live_pid_1)
+                .is_some_and(|v| bricks_contain_metric_value(&v.document.bricks, "LIVE-OK"))
+        });
+        if rendered {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for LIVE-OK render");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 2. Open a fresh `custom.panel_detail` locus and press Enter (`⏎`).
+    shell.update(vcx, |s, cx| {
+        s.state_mut()
+            .launch_into_new_locus(PanelKey::new("custom.panel_detail", "demo-dash"));
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    vcx.simulate_keystrokes("enter");
+    vcx.simulate_frame();
+
+    let (live_pid_2, live_key_2) = shell
+        .read_with(vcx, |s, _| {
+            s.state()
+                .focused_panel_id()
+                .and_then(|id| s.state().panels.get(&id))
+                .map(|p| (p.id, p.key.clone()))
+        })
+        .expect("panel must be focused after Enter");
+    assert_eq!(
+        live_key_2,
+        PanelKey::new("custom.demo-dash", ""),
+        "pressing Enter on custom.panel_detail must open & focus custom.demo-dash"
+    );
+
+    // 3. From live `custom.demo-dash`, open `Code` (`custom.panel_detail`) then press Enter (`Run Panel`):
+    //    must cleanly focus back to the live parent `live_pid_2` without spawning a duplicate VM.
+    shell.update(vcx, |s, cx| {
+        s.state_mut().run_panel_action(live_pid_2, "custom_panel.inspect");
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let count_before_back = shell.read_with(vcx, |s, _| s.state().panels.len());
+    vcx.simulate_keystrokes("enter");
+    vcx.simulate_frame();
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.state().focused_panel_id(),
+            Some(live_pid_2),
+            "Run Panel from Code inspector opened off a live panel must focus the live parent"
+        );
+        assert_eq!(
+            s.state().panels.len(),
+            count_before_back,
+            "Run Panel must not spawn a duplicate live panel next to its parent"
+        );
+    });
+
+    // 4. Open `custom.panels` list and press `o` (`Run`): opens & focuses `custom.demo-dash`.
+    shell.update(vcx, |s, cx| {
+        s.state_mut()
+            .launch_into_new_locus(PanelKey::new("custom.panels", "all"));
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    vcx.simulate_keystrokes("o");
+    vcx.simulate_frame();
+    let focused_after_o = shell.read_with(vcx, |s, _| {
+        s.state()
+            .focused_panel_id()
+            .and_then(|id| s.state().panels.get(&id))
+            .map(|p| p.key.clone())
+    });
+    assert_eq!(
+        focused_after_o,
+        Some(PanelKey::new("custom.demo-dash", "")),
+        "pressing `o` (Run) in custom.panels must open & focus the highlighted custom panel"
+    );
+
+    cp_engine.shutdown();
+}
+
+#[gpui::test]
+fn inbox_dashboard_accounts_row_never_squishes_counter_or_overlaps_next_row(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Bounds, Pixels, div, prelude::*};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use superapp_core::{
+        CustomBarItem, CustomFontSize, CustomFontWeight, CustomInk, CustomJustify, CustomNodeKind,
+        CustomStyle, CustomUiNode, PanelId, Tone,
+    };
+    use superapp_desktop::render_custom::render_custom_node;
+    use superapp_desktop::test_probe::probe_layout;
+    use superapp_desktop::theme::Theme;
+
+    let node = |kind: CustomNodeKind, style: CustomStyle, children: Vec<CustomUiNode>| CustomUiNode {
+        id: None,
+        kind,
+        style,
+        children,
+    };
+    let make_account = |email: &str, count: &str, pct_permille: u16, pct_label: &str| {
+        node(
+            CustomNodeKind::Column,
+            CustomStyle {
+                gap_px: 4,
+                ..Default::default()
+            },
+            vec![
+                node(
+                    CustomNodeKind::Row,
+                    CustomStyle {
+                        justify: CustomJustify::SpaceBetween,
+                        gap_px: 8,
+                        ..Default::default()
+                    },
+                    vec![
+                        node(
+                            CustomNodeKind::Text {
+                                text: email.into(),
+                                selectable: true,
+                            },
+                            CustomStyle {
+                                font_size: CustomFontSize::Sm,
+                                truncate: true,
+                                flex_weight: Some(1),
+                                ..Default::default()
+                            },
+                            vec![],
+                        ),
+                        node(
+                            CustomNodeKind::Text {
+                                text: count.into(),
+                                selectable: true,
+                            },
+                            CustomStyle {
+                                font_size: CustomFontSize::Sm,
+                                mono: true,
+                                ink: CustomInk::Secondary,
+                                ..Default::default()
+                            },
+                            vec![],
+                        ),
+                    ],
+                ),
+                node(
+                    CustomNodeKind::Progress {
+                        value_permille: pct_permille,
+                        label: Some(pct_label.into()),
+                        tone: Tone::Signal,
+                    },
+                    CustomStyle::default(),
+                    vec![],
+                ),
+                node(
+                    CustomNodeKind::Text {
+                        text: "synced 1m ago".into(),
+                        selectable: true,
+                    },
+                    CustomStyle {
+                        font_size: CustomFontSize::Xs,
+                        ink: CustomInk::Muted,
+                        ..Default::default()
+                    },
+                    vec![],
+                ),
+            ],
+        )
+    };
+
+    let cards_row = node(
+        CustomNodeKind::Row,
+        CustomStyle {
+            gap_px: 8,
+            ..Default::default()
+        },
+        vec![
+            node(
+                CustomNodeKind::Card { on_click: None },
+                CustomStyle {
+                    border: true,
+                    radius_px: 4,
+                    pad_x_px: 12,
+                    pad_y_px: 12,
+                    gap_px: 6,
+                    flex_weight: Some(1),
+                    ..Default::default()
+                },
+                vec![
+                    node(
+                        CustomNodeKind::Text {
+                            text: "Age of threads".into(),
+                            selectable: true,
+                        },
+                        CustomStyle {
+                            font_size: CustomFontSize::Sm,
+                            font_weight: CustomFontWeight::Semibold,
+                            ..Default::default()
+                        },
+                        vec![],
+                    ),
+                    node(
+                        CustomNodeKind::BarChart {
+                            items: vec![
+                                CustomBarItem { label: "< 24h".into(), value: 46, detail: Some("46 · 28 unread".into()), tone: Tone::Strong },
+                                CustomBarItem { label: "1–7 days".into(), value: 238, detail: Some("238 · 196 unread".into()), tone: Tone::Strong },
+                                CustomBarItem { label: "8–30 days".into(), value: 268, detail: Some("268 · 246 unread".into()), tone: Tone::Strong },
+                                CustomBarItem { label: "31–90 days".into(), value: 9, detail: Some("9 · 0 unread".into()), tone: Tone::Alert },
+                                CustomBarItem { label: "> 90 days".into(), value: 4, detail: Some("4 · 0 unread".into()), tone: Tone::Alert },
+                            ],
+                            max_value: None,
+                        },
+                        CustomStyle::default(),
+                        vec![],
+                    ),
+                ],
+            ),
+            node(
+                CustomNodeKind::Card { on_click: None },
+                CustomStyle {
+                    border: true,
+                    radius_px: 4,
+                    pad_x_px: 12,
+                    pad_y_px: 12,
+                    gap_px: 8,
+                    flex_weight: Some(1),
+                    ..Default::default()
+                },
+                vec![
+                    node(
+                        CustomNodeKind::Text {
+                            text: "Accounts".into(),
+                            selectable: true,
+                        },
+                        CustomStyle {
+                            font_size: CustomFontSize::Sm,
+                            font_weight: CustomFontWeight::Semibold,
+                            ..Default::default()
+                        },
+                        vec![],
+                    ),
+                    make_account("ceo@prepor.ru", "423 / 508", 833, "83% unread"),
+                    make_account("andrey.rudenko@stelaxis.com", "47 / 57", 825, "82% unread"),
+                ],
+            ),
+        ],
+    );
+
+    let bottom_row = node(
+        CustomNodeKind::Row,
+        CustomStyle {
+            gap_px: 8,
+            ..Default::default()
+        },
+        vec![
+            node(
+                CustomNodeKind::Metric {
+                    label: "With attachments".into(),
+                    value: "22".into(),
+                    detail: None,
+                    tone: Tone::Neutral,
+                },
+                CustomStyle {
+                    flex_weight: Some(1),
+                    ..Default::default()
+                },
+                vec![],
+            ),
+            node(
+                CustomNodeKind::Metric {
+                    label: "With drafts".into(),
+                    value: "3".into(),
+                    detail: None,
+                    tone: Tone::Neutral,
+                },
+                CustomStyle {
+                    flex_weight: Some(1),
+                    ..Default::default()
+                },
+                vec![],
+            ),
+        ],
+    );
+
+    type MeasuredBounds = Rc<RefCell<Vec<(&'static str, Bounds<Pixels>)>>>;
+    let measured: MeasuredBounds = Rc::new(RefCell::new(Vec::new()));
+    struct ProbeView {
+        cards_row: CustomUiNode,
+        bottom_row: CustomUiNode,
+        measured: MeasuredBounds,
+    }
+    impl gpui::Render for ProbeView {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let theme = Theme::monochrome();
+            let sel = Rc::new(RefCell::new(Default::default()));
+            let cur = Rc::new(RefCell::new(Default::default()));
+            let m1 = self.measured.clone();
+            let m2 = self.measured.clone();
+            let m3 = self.measured.clone();
+            let m4 = self.measured.clone();
+            let m5 = self.measured.clone();
+            let m6 = self.measured.clone();
+            self.measured.borrow_mut().clear();
+
+            // Render exact InboxDashboard structure inside a constrained `overflow_y_scroll()`
+            // container (matching `workspace.rs`), plus standalone wide & narrow probes.
+            let root_col = CustomUiNode {
+                id: None,
+                kind: CustomNodeKind::Column,
+                style: CustomStyle {
+                    gap_px: 12,
+                    ..Default::default()
+                },
+                children: vec![self.cards_row.clone(), self.bottom_row.clone()],
+            };
+            let root_el = render_custom_node(
+                PanelId(1), 1, "root", &root_col, None, true, false, &theme, &sel, &cur, |_, _, _| {},
+            );
+            let acc_row = self.cards_row.children[1].children[1].children[0].clone();
+            let cards_el = render_custom_node(
+                PanelId(1), 1, "cards", &self.cards_row, None, true, false, &theme, &sel, &cur, |_, _, _| {},
+            );
+            let bottom_el = render_custom_node(
+                PanelId(1), 1, "bottom", &self.bottom_row, None, true, false, &theme, &sel, &cur, |_, _, _| {},
+            );
+            let acc_row_el = render_custom_node(
+                PanelId(1), 1, "accrow", &acc_row, None, true, false, &theme, &sel, &cur, |_, _, _| {},
+            );
+            let cards_narrow_el = render_custom_node(
+                PanelId(1), 1, "cards_narrow", &self.cards_row, None, true, false, &theme, &sel, &cur, |_, _, _| {},
+            );
+            let scroll_cards_el = render_custom_node(
+                PanelId(1), 1, "sc_cards", &self.cards_row, None, true, false, &theme, &sel, &cur, |_, _, _| {},
+            );
+            let scroll_bottom_el = render_custom_node(
+                PanelId(1), 1, "sc_bottom", &self.bottom_row, None, true, false, &theme, &sel, &cur, |_, _, _| {},
+            );
+            div()
+                .w(px(760.0))
+                .p(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                // Constrained scrollable viewport (height 240px < total content ~295px) matching `workspace.rs`:
+                // verifies children inside `Column` are never flex-shrunk into overlapping siblings!
+                .child(
+                    div()
+                        .id("test-scroll-box")
+                        .w_full()
+                        .h(px(240.0))
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(probe_layout(scroll_cards_el, move |b, _, _, _| {
+                                    m5.borrow_mut().push(("scroll_cards", b));
+                                }))
+                                .child(probe_layout(scroll_bottom_el, move |b, _, _, _| {
+                                    m6.borrow_mut().push(("scroll_bottom", b));
+                                })),
+                        ),
+                )
+                .child(probe_layout(cards_el, move |b, _, _, _| {
+                    m1.borrow_mut().push(("cards_row", b));
+                }))
+                .child(probe_layout(bottom_el, move |b, _, _, _| {
+                    m2.borrow_mut().push(("bottom_row", b));
+                }))
+                .child(
+                    div()
+                        .w(px(350.0))
+                        .flex()
+                        .flex_col()
+                        .child(probe_layout(acc_row_el, move |b, _, _, _| {
+                            m3.borrow_mut().push(("standalone_acc_row", b));
+                        })),
+                )
+                .child(
+                    div()
+                        .w(px(380.0))
+                        .flex()
+                        .flex_col()
+                        .child(probe_layout(cards_narrow_el, move |b, _, _, _| {
+                            m4.borrow_mut().push(("cards_row_narrow", b));
+                        })),
+                )
+                .child(root_el)
+        }
+    }
+
+    let (_view, vcx) = cx.add_window_view(|_, _| ProbeView {
+        cards_row,
+        bottom_row,
+        measured: measured.clone(),
+    });
+    vcx.simulate_resize(size(px(840.0), px(1100.0)));
+    vcx.simulate_frame();
+
+    let rows = measured.borrow().clone();
+    let get = |name: &str| rows.iter().find(|(n, _)| *n == name).unwrap().1;
+    let acc_h: f32 = get("standalone_acc_row").size.height.into();
+    let cards_b = get("cards_row");
+    let bottom_b = get("bottom_row");
+    let narrow_b = get("cards_row_narrow");
+    let sc_cards_b = get("scroll_cards");
+    let sc_bottom_b = get("scroll_bottom");
+
+    assert!(
+        acc_h < 32.0,
+        "account email+counter row must be single-line (<32px), got {acc_h:.1}px"
+    );
+    assert!(
+        f32::from(cards_b.size.height) < 260.0,
+        "cards_row height exploded to {:.1}px (counter wrapped vertically)",
+        f32::from(cards_b.size.height)
+    );
+    assert!(
+        f32::from(narrow_b.size.height) < 260.0,
+        "narrow cards_row height exploded to {:.1}px",
+        f32::from(narrow_b.size.height)
+    );
+    assert!(
+        f32::from(bottom_b.origin.y) >= f32::from(cards_b.origin.y) + f32::from(cards_b.size.height) - 0.5,
+        "bottom_row overlapped cards_row"
+    );
+    assert!(
+        f32::from(sc_bottom_b.origin.y)
+            >= f32::from(sc_cards_b.origin.y) + f32::from(sc_cards_b.size.height) + 10.0,
+        "scrollable column vertically squished cards_row into bottom_row (cards_bottom={:.1}, bottom_y={:.1})",
+        f32::from(sc_cards_b.origin.y) + f32::from(sc_cards_b.size.height),
+        f32::from(sc_bottom_b.origin.y)
+    );
+}

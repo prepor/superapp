@@ -1216,7 +1216,7 @@ internal sealed interface CoreCommand {
 
     @Serializable
     @SerialName("openExternalUrl")
-    data class OpenExternalUrl(val url: String) : CoreCommand
+    data class OpenExternalUrl(val url: String, val panelId: Long? = null) : CoreCommand
 
     @Serializable
     @SerialName("clickAttachment")
@@ -1640,8 +1640,8 @@ class CoreStore(
     fun toggleRichQuote(panelId: Long, quoteKey: String) =
         dispatch(CoreCommand.ToggleRichQuote(panelId, quoteKey))
 
-    fun openExternalUrl(url: String) =
-        dispatch(CoreCommand.OpenExternalUrl(url))
+    fun openExternalUrl(url: String, panelId: Long? = null) =
+        dispatch(CoreCommand.OpenExternalUrl(url, panelId))
 
     fun clickAttachment(panelId: Long, messageId: String, attachmentId: String) =
         dispatch(CoreCommand.ClickAttachment(panelId, messageId, attachmentId))

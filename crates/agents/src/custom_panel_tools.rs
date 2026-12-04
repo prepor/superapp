@@ -1,16 +1,20 @@
 //! Agent tool handlers & dynamic `exec`/`net` approval gate resolution for `custom_panels.*`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use superapp_core::{
-    ActionGate, CustomPanelCapability, capabilities_require_approval, custom_panel_kind,
+    ActionGate, CustomPanelCapability, TransientCustomPanelSpec, capabilities_require_approval,
+    custom_panel_kind, transient_custom_panel_kind, validate_custom_panel_slug,
 };
 use superapp_custom_panels::{
     CreateCustomPanelInput, CustomPanelsDb, UpdateCustomPanelInput, check_panel, normalize_caps,
     parse_caps_json, render_authoring_guide,
 };
+
+static NEXT_TRANSIENT_SLUG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct CustomPanelToolOutcome {
     pub ok: bool,
@@ -20,6 +24,35 @@ pub struct CustomPanelToolOutcome {
     pub notify_db: Option<(Option<String>, Option<String>)>,
     /// Optional follow-up `panels.open` payload to display the newly created panel beside chat.
     pub open_panel_input: Option<Value>,
+    /// Optional ephemeral in-memory transient panel definition + `panels.open` payload.
+    pub transient_panel: Option<(TransientCustomPanelSpec, Value)>,
+}
+
+fn generate_transient_slug(title: &str) -> String {
+    let seq = NEXT_TRANSIENT_SLUG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            base.push(lower);
+            prev_dash = false;
+        } else if !base.is_empty() && !prev_dash {
+            base.push('-');
+            prev_dash = true;
+        }
+        if base.len() >= 34 {
+            break;
+        }
+    }
+    let trimmed = base.trim_matches('-');
+    let prefix = if trimmed.is_empty() || matches!(trimmed, "panels" | "panel_detail" | "transient")
+    {
+        "view"
+    } else {
+        trimmed
+    };
+    format!("{prefix}-{seq}")
 }
 
 /// Authorization context passed into [`execute_custom_panel_tool`] for fail-closed TOCTOU defense.
@@ -169,7 +202,10 @@ impl CustomPanelAuthSnapshot {
     /// as a missing panel (`AutoRun`).
     fn read_from_conn(conn: &Connection, action_name: &str, input: &Value) -> Result<Self, String> {
         let slug = trimmed_slug(input);
-        if slug.is_empty() || action_name == "custom_panels.create" {
+        if slug.is_empty()
+            || action_name == "custom_panels.create"
+            || action_name == "custom_panels.open_transient"
+        {
             return Ok(Self {
                 existing: None,
                 target_rev: None,
@@ -251,7 +287,7 @@ impl CustomPanelAuthSnapshot {
             return ActionGate::AskApproval;
         }
         match canonical_name {
-            "custom_panels.create" => {
+            "custom_panels.create" | "custom_panels.open_transient" => {
                 let caps = parse_capabilities_array(input.get("capabilities"))
                     .unwrap_or_else(|| CustomPanelCapability::DEFAULT_SET.to_vec());
                 if capabilities_require_approval(&caps) {
@@ -310,13 +346,15 @@ impl CustomPanelAuthSnapshot {
     fn fingerprint(&self, action_name: &str, input: &Value) -> Option<(String, Option<i64>)> {
         let slug = trimmed_slug(input);
         match action_name {
-            "custom_panels.create" => {
+            "custom_panels.create" | "custom_panels.open_transient" => {
                 let caps = normalize_caps(
                     parse_capabilities_array(input.get("capabilities")).unwrap_or_default(),
                 );
                 let code_js = input.get("code_js").and_then(Value::as_str).unwrap_or("");
                 let caps_key = canonical_caps_key(&caps);
-                let fp = hash_128_fields(&[action_name, slug, "0", &caps_key, code_js]);
+                let title = input.get("title").and_then(Value::as_str).unwrap_or("").trim();
+                let ident = if slug.is_empty() { title } else { slug };
+                let fp = hash_128_fields(&[action_name, ident, "0", &caps_key, code_js]);
                 Some((fp, None))
             }
             "custom_panels.update" => {
@@ -464,17 +502,29 @@ pub fn build_custom_panel_approval_meta(
 
     let mut fields = Vec::new();
     match action_name {
-        "custom_panels.create" | "custom_panels.update" => {
+        "custom_panels.create" | "custom_panels.open_transient" | "custom_panels.update" => {
+            let is_transient = action_name == "custom_panels.open_transient";
             let is_create = action_name == "custom_panels.create";
             fields.push((
                 "Action".into(),
-                if is_create {
+                if is_transient {
+                    "Open transient custom panel with elevated capabilities".into()
+                } else if is_create {
                     "Create custom panel with elevated capabilities".into()
                 } else {
                     "Update custom panel with elevated capabilities".into()
                 },
             ));
-            fields.push(("Slug".into(), format!("custom.{slug}")));
+            if is_transient {
+                let slug_display = if slug.is_empty() {
+                    "custom.transient.<auto>".into()
+                } else {
+                    transient_custom_panel_kind(slug)
+                };
+                fields.push(("Panel".into(), format!("{slug_display} (ephemeral, not saved)")));
+            } else {
+                fields.push(("Slug".into(), format!("custom.{slug}")));
+            }
             let title = parsed
                 .get("title")
                 .and_then(Value::as_str)
@@ -595,7 +645,7 @@ pub fn resolve_effective_action_gate(
         return ActionGate::AskApproval;
     }
     match canonical_name {
-        "custom_panels.create" => {
+        "custom_panels.create" | "custom_panels.open_transient" => {
             let snap = CustomPanelAuthSnapshot {
                 existing: None,
                 target_rev: None,
@@ -632,6 +682,7 @@ pub fn execute_custom_panel_tool(
             summary_label: "Read custom panels API guide".into(),
             notify_db: None,
             open_panel_input: None,
+            transient_panel: None,
         },
         "custom_panels.list" => match CustomPanelsDb::open(db_path).and_then(|db| db.list_summaries())
         {
@@ -658,6 +709,7 @@ pub fn execute_custom_panel_tool(
                     summary_label: format!("List custom panels ({count})"),
                     notify_db: None,
                     open_panel_input: None,
+                    transient_panel: None,
                 }
             }
             Err(e) => fail_outcome("List custom panels failed", e),
@@ -694,6 +746,7 @@ pub fn execute_custom_panel_tool(
                         summary_label: format!("Read custom.{slug} (v{})", detail.summary.version),
                         notify_db: None,
                         open_panel_input: None,
+                        transient_panel: None,
                     }
                 }
                 Ok(None) => fail_outcome(
@@ -741,6 +794,142 @@ pub fn execute_custom_panel_tool(
                 summary_label: summary,
                 notify_db: None,
                 open_panel_input: None,
+                transient_panel: None,
+            }
+        }
+        "custom_panels.open_transient" => {
+            let title = input
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                return fail_outcome(
+                    "Open transient panel failed",
+                    "title must be non-empty".into(),
+                );
+            }
+            let raw_slug = trimmed_slug(input);
+            let slug = if raw_slug.is_empty() {
+                generate_transient_slug(&title)
+            } else {
+                if let Err(e) = validate_custom_panel_slug(raw_slug) {
+                    return fail_outcome("Open transient panel failed", e);
+                }
+                raw_slug.to_string()
+            };
+            let kind_label = input
+                .get("kind_label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Transient")
+                .to_string();
+            let default_width = input
+                .get("default_width")
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .clamp(4, 12) as u8;
+            let caps = normalize_caps(
+                parse_capabilities_array(input.get("capabilities")).unwrap_or_default(),
+            );
+            let code_js = input
+                .get("code_js")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if code_js.trim().is_empty() {
+                return fail_outcome(
+                    "Open transient panel failed",
+                    "code_js must be non-empty".into(),
+                );
+            }
+            if code_js.len() > 512 * 1024 {
+                return fail_outcome(
+                    "Open transient panel failed",
+                    "code_js exceeds 512 KiB limit".into(),
+                );
+            }
+            let placement = input
+                .get("placement")
+                .and_then(Value::as_str)
+                .unwrap_or("child");
+            let arg = input.get("arg").and_then(Value::as_str).unwrap_or("");
+
+            // Fail-closed authorization check for elevated capabilities (`exec`/`net`).
+            let pre_snap = CustomPanelAuthSnapshot {
+                existing: None,
+                target_rev: None,
+            };
+            if let Err(err) = pre_snap.verify_auth(action_name, input, auth) {
+                return fail_outcome("Open transient panel blocked", err);
+            }
+
+            // Auto-check before mounting!
+            let check = check_panel(
+                db_path,
+                &slug,
+                arg,
+                &title,
+                default_width,
+                &code_js,
+                &caps,
+                !cfg!(target_os = "android"),
+            );
+            if !check.ok {
+                return CustomPanelToolOutcome {
+                    ok: false,
+                    output_json: json!({
+                        "error": "custom_panels.check failed; transient panel was NOT opened",
+                        "check": check,
+                    })
+                    .to_string(),
+                    summary_label: format!("Transient panel '{title}' rejected by check"),
+                    notify_db: None,
+                    open_panel_input: None,
+                    transient_panel: None,
+                };
+            }
+
+            let kind = transient_custom_panel_kind(&slug);
+            let panel_link = if arg.is_empty() {
+                format!("superapp://panel/{kind}")
+            } else {
+                format!("superapp://panel/{kind}/{arg}")
+            };
+            let spec = TransientCustomPanelSpec {
+                slug: slug.clone(),
+                title: title.clone(),
+                kind_label,
+                default_width,
+                capabilities: caps.clone(),
+                code_js,
+            };
+            let open_input = json!({
+                "kind": kind,
+                "arg": arg,
+                "placement": placement,
+                "focus": false,
+            });
+            CustomPanelToolOutcome {
+                ok: true,
+                output_json: json!({
+                    "opened": true,
+                    "transient": true,
+                    "persisted": false,
+                    "slug": slug,
+                    "kind": kind,
+                    "panel_link": panel_link,
+                    "title": title,
+                    "capabilities": caps.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                    "check": check,
+                })
+                .to_string(),
+                summary_label: format!("Opened transient panel · {title}"),
+                notify_db: None,
+                open_panel_input: None,
+                transient_panel: Some((spec, open_input)),
             }
         }
         "custom_panels.create" => {
@@ -836,6 +1025,7 @@ pub fn execute_custom_panel_tool(
                     summary_label: format!("Create custom.{slug} rejected by check"),
                     notify_db: None,
                     open_panel_input: None,
+                    transient_panel: None,
                 };
             }
 
@@ -881,12 +1071,19 @@ pub fn execute_custom_panel_tool(
                     "focus": false,
                 }))
             };
+            let kind = custom_panel_kind(&summary.slug);
+            let panel_link = if open_arg.is_empty() {
+                format!("superapp://panel/{kind}")
+            } else {
+                format!("superapp://panel/{kind}/{open_arg}")
+            };
             CustomPanelToolOutcome {
                 ok: true,
                 output_json: json!({
                     "created": true,
                     "slug": summary.slug,
-                    "kind": custom_panel_kind(&summary.slug),
+                    "kind": kind,
+                    "panel_link": panel_link,
                     "title": summary.title,
                     "version": summary.version,
                     "capabilities": summary.capabilities.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
@@ -896,6 +1093,7 @@ pub fn execute_custom_panel_tool(
                 summary_label: format!("Created custom.{} ({})", summary.slug, summary.title),
                 notify_db: Some((Some(summary.slug), None)),
                 open_panel_input,
+                transient_panel: None,
             }
         }
         "custom_panels.update" => {
@@ -967,6 +1165,7 @@ pub fn execute_custom_panel_tool(
                     summary_label: format!("Update custom.{slug} rejected by check"),
                     notify_db: None,
                     open_panel_input: None,
+                    transient_panel: None,
                 };
             }
 
@@ -1055,6 +1254,7 @@ pub fn execute_custom_panel_tool(
                 summary_label: format!("Updated custom.{} → v{}", summary.slug, summary.version),
                 notify_db: Some((Some(summary.slug), None)),
                 open_panel_input: None,
+                transient_panel: None,
             }
         }
         "custom_panels.rollback" => {
@@ -1101,6 +1301,7 @@ pub fn execute_custom_panel_tool(
                 summary_label: format!("Rolled back custom.{slug} to v{version}"),
                 notify_db: Some((Some(summary.slug), None)),
                 open_panel_input: None,
+                transient_panel: None,
             }
         }
         "custom_panels.set_enabled" => {
@@ -1151,6 +1352,7 @@ pub fn execute_custom_panel_tool(
                 ),
                 notify_db: Some((Some(summary.slug), None)),
                 open_panel_input: None,
+                transient_panel: None,
             }
         }
         "custom_panels.delete" => {
@@ -1194,6 +1396,7 @@ pub fn execute_custom_panel_tool(
                 },
                 notify_db: deleted.then(|| (None, Some(slug.to_string()))),
                 open_panel_input: None,
+                transient_panel: None,
             }
         }
         other => fail_outcome(
@@ -1210,5 +1413,6 @@ fn fail_outcome(summary: &str, err: String) -> CustomPanelToolOutcome {
         summary_label: summary.to_string(),
         notify_db: None,
         open_panel_input: None,
+        transient_panel: None,
     }
 }

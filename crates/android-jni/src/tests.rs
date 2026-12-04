@@ -424,6 +424,8 @@ fn move_focused_to_sidebar_preserves_panel_and_filter_focus_in_snapshot() {
         CoreCommand::FocusListFilter {
             panel_id: query_id,
             focused: true,
+            list_id: None,
+            generation: None,
         },
     );
     apply_command(&mut state, CoreCommand::MoveFocusedToSidebar);

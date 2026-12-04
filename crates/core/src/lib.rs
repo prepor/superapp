@@ -36,8 +36,10 @@ pub use custom_panel_model::{
     CustomListDef, CustomListRowDef, CustomNodeKind, CustomPanelActionDef, CustomPanelBrick,
     CustomPanelCapability, CustomPanelDetail, CustomPanelMountSpec, CustomPanelRevision,
     CustomPanelSnapshot, CustomPanelSummary, CustomPanelsHydration, CustomStyle, CustomSurface,
-    CustomTabItem, CustomUiNode, CustomViewport, capabilities_require_approval, custom_panel_kind,
-    custom_panel_slug_from_kind, validate_custom_panel_slug,
+    CustomTabItem, CustomUiNode, CustomViewport, TRANSIENT_CUSTOM_PANEL_PREFIX,
+    TransientCustomPanelMeta, TransientCustomPanelSpec, capabilities_require_approval,
+    custom_panel_kind, custom_panel_slug_from_kind, is_transient_custom_panel_kind,
+    transient_custom_panel_kind, transient_custom_panel_slug_from_kind, validate_custom_panel_slug,
 };
 pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeClock};
 pub use headless::{HeadlessSession, run_builtin_headless_suite};
@@ -49,6 +51,7 @@ pub use layout::{
 };
 pub use listview::{
     AutocompleteItem, FilterTagDef, ListRow, ListState, ListViewModel, ProjectedRow, TagKind,
+    sanitize_single_line,
 };
 pub use locus::{FocusRegion, Locus, LocusId};
 pub use mail_model::{
@@ -60,7 +63,7 @@ pub use markdown::{parse_inline_markdown, parse_markdown_to_rich_doc};
 pub use panel::{
     ChildRef, LocalUndoStack, PANEL_CONTEXT_HEADER_PREFIX, PanelAction, PanelContext, PanelId,
     PanelKey, PanelRef, PanelView, PanelWidth, SqlQuery, format_panel_context_header,
-    parse_panel_context_header,
+    parse_panel_context_header, parse_superapp_panel_link,
 };
 pub use registry::{
     ActionGate, ActionLane, AppActionSpec, AppDescriptor, AppRegistry, ColumnDoc, PanelKindSpec,

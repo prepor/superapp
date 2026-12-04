@@ -15,16 +15,26 @@ pub struct LaunchTemplate {
     pub default_width: PanelWidth,
 }
 
-pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
-    build_launch_catalog(store, Some(40))
-}
-
 /// Full launcher catalog for active search queries (searches all hydrated live mail threads).
 pub fn launch_catalog_for_search(store: &DemoStore) -> Vec<LaunchTemplate> {
-    build_launch_catalog(store, None)
+    build_launch_catalog(store, None, true)
 }
 
-fn build_launch_catalog(store: &DemoStore, live_thread_limit: Option<usize>) -> Vec<LaunchTemplate> {
+/// Non-thread launcher catalog (static apps, enabled custom panels, SQL tables) so search can
+/// stream directly over thousands of live mail threads without allocating non-matching templates.
+pub fn launch_catalog_non_threads(store: &DemoStore) -> Vec<LaunchTemplate> {
+    build_launch_catalog(store, Some(0), false)
+}
+
+pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
+    build_launch_catalog(store, Some(40), true)
+}
+
+fn build_launch_catalog(
+    store: &DemoStore,
+    live_thread_limit: Option<usize>,
+    include_threads: bool,
+) -> Vec<LaunchTemplate> {
     let mut items = vec![
         LaunchTemplate {
             key: PanelKey::new("mail.inbox", "primary"),
@@ -157,31 +167,33 @@ fn build_launch_catalog(store: &DemoStore, live_thread_limit: Option<usize>) -> 
         }
     }
 
-    if store.mail_live_mode {
-        let iter = store.mail.threads.iter();
-        let threads: Vec<_> = match live_thread_limit {
-            Some(lim) => iter.take(lim).collect(),
-            None => iter.collect(),
-        };
-        for t in threads {
-            items.push(LaunchTemplate {
-                key: PanelKey::new("mail.thread", &t.id),
-                title: t.subject.clone(),
-                kind_label: "Thread".into(),
-                subtitle: format!("{} · {} · {}", t.from_name, t.folder.title(), t.time_label),
-                default_width: PanelWidth::new(6),
-            });
-        }
-    } else {
-        for t in &store.threads {
-            if !t.archived {
+    if include_threads {
+        if store.mail_live_mode {
+            let iter = store.mail.threads.iter();
+            let threads: Vec<_> = match live_thread_limit {
+                Some(lim) => iter.take(lim).collect(),
+                None => iter.collect(),
+            };
+            for t in threads {
                 items.push(LaunchTemplate {
                     key: PanelKey::new("mail.thread", &t.id),
                     title: t.subject.clone(),
                     kind_label: "Thread".into(),
-                    subtitle: format!("{} · {}", t.from_name, t.time),
+                    subtitle: format!("{} · {} · {}", t.from_name, t.folder.title(), t.time_label),
                     default_width: PanelWidth::new(6),
                 });
+            }
+        } else {
+            for t in &store.threads {
+                if !t.archived {
+                    items.push(LaunchTemplate {
+                        key: PanelKey::new("mail.thread", &t.id),
+                        title: t.subject.clone(),
+                        kind_label: "Thread".into(),
+                        subtitle: format!("{} · {}", t.from_name, t.time),
+                        default_width: PanelWidth::new(6),
+                    });
+                }
             }
         }
     }
