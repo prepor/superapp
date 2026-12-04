@@ -1695,8 +1695,32 @@ mod tests {
 
         // Shift+Down (multi-select) moves cursor onto fm:t:2 WITHOUT marking it read,
         // switches Inbox to batch actions (`(2)`), and HIDES & DISABLES preview actions!
+        let header_stats_before = match state
+            .panel_view(inbox_pid)
+            .unwrap()
+            .document
+            .bricks
+            .first()
+        {
+            Some(Brick::Header { stats, .. }) => stats.clone(),
+            other => panic!("expected Header brick on inbox, got {other:?}"),
+        };
         state.effects.clear_pending();
         state.move_focused_selection(1, true);
+        let header_stats_marked = match state
+            .panel_view(inbox_pid)
+            .unwrap()
+            .document
+            .bricks
+            .first()
+        {
+            Some(Brick::Header { stats, .. }) => stats.clone(),
+            other => panic!("expected Header brick on inbox, got {other:?}"),
+        };
+        assert_eq!(
+            header_stats_marked, header_stats_before,
+            "multiselection must not add or alter Header stats (which would wrap header layout)"
+        );
         let footer_multi = state.footer_snapshot();
         assert!(
             !footer_multi.has_preview && footer_multi.preview_actions.is_empty(),

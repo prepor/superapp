@@ -1744,13 +1744,6 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 if let Some(sync_stat) = aggregate_sync_stat(store) {
                     stats.push(sync_stat);
                 }
-                if marks > 0 {
-                    stats.push(InlineStat {
-                        label: "marked".into(),
-                        value: marks.to_string(),
-                        tone: Tone::Strong,
-                    });
-                }
 
                 let mut bricks = vec![Brick::Header {
                     eyebrow: Some(format!("MAIL · {}", folder.title().to_uppercase())),
@@ -1879,7 +1872,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 .count();
             let archived_count = store.threads.iter().filter(|t| t.archived).count();
 
-            let mut stats = vec![
+            let stats = vec![
                 InlineStat {
                     label: "unread".into(),
                     value: unread_count.to_string(),
@@ -1895,13 +1888,6 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     tone: Tone::Neutral,
                 },
             ];
-            if marks > 0 {
-                stats.push(InlineStat {
-                    label: "marked".into(),
-                    value: marks.to_string(),
-                    tone: Tone::Strong,
-                });
-            }
 
             let mut actions = vec![
                 PanelAction::new("list.open", "Open")
