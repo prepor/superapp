@@ -14,6 +14,7 @@
 pub mod explorer;
 pub mod query;
 pub mod validator;
+pub mod vault;
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,10 @@ pub use query::{
     ReadOnlyQueryOpts, SqlQueryOutput, execute_readonly_sql, format_query_markdown_table,
 };
 pub use validator::validate_json_schema;
+pub use vault::{
+    LegacySecretBridge, MasterKeyStore, NoopLegacyBridge, SecretVault, VAULT_FILENAME,
+    VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE, Zeroizing, default_macos_data_dir,
+};
 
 #[derive(Debug, Error)]
 pub enum StorageError {

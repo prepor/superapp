@@ -5294,7 +5294,6 @@ dependencies = [
  "image",
  "reqwest",
  "rusqlite",
- "security-framework",
  "serde",
  "serde_json",
  "superapp-core",
@@ -5361,7 +5360,6 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
- "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5379,13 +5377,17 @@ dependencies = [
 name = "superapp-storage"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
+ "ring",
  "rusqlite",
+ "security-framework",
  "serde",
  "serde_json",
  "superapp-core",
  "tempfile",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]

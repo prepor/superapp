@@ -130,52 +130,202 @@ impl CredentialStore for CallbackCredentialStore {
     }
 }
 
-/// macOS Keychain credential store (`dev.superapp.v2.mail`).
-#[cfg(target_os = "macos")]
-pub struct MacKeychainStore {
+/// Encrypted vault-backed credential store (`dev.superapp.v2.mail` namespace inside
+/// [`superapp_storage::SecretVault`]).
+pub struct VaultCredentialStore {
     service: String,
+    vault: Arc<superapp_storage::SecretVault>,
+}
+
+impl VaultCredentialStore {
+    pub const DEFAULT_SERVICE: &str = "dev.superapp.v2.mail";
+
+    pub fn new(vault: Arc<superapp_storage::SecretVault>) -> Self {
+        Self {
+            service: Self::DEFAULT_SERVICE.into(),
+            vault,
+        }
+    }
+
+    pub fn with_service(
+        service: impl Into<String>,
+        vault: Arc<superapp_storage::SecretVault>,
+    ) -> Self {
+        Self {
+            service: service.into(),
+            vault,
+        }
+    }
+}
+
+impl CredentialStore for VaultCredentialStore {
+    fn get_raw(&self, account_key: &str) -> CredResult<Option<String>> {
+        self.vault
+            .get(&self.service, account_key)
+            .map_err(CredError::Backend)
+    }
+
+    fn set_raw(&self, account_key: &str, secret_json: &str) -> CredResult<()> {
+        self.vault
+            .set(&self.service, account_key, secret_json)
+            .map_err(CredError::Backend)
+    }
+
+    fn delete_raw(&self, account_key: &str) -> CredResult<()> {
+        self.vault
+            .delete(&self.service, account_key)
+            .map_err(CredError::Backend)
+    }
+}
+
+/// macOS Keychain-backed credential store (`dev.superapp.v2.mail` via the shared single-item
+/// [`superapp_storage::SecretVault`], with transparent one-time migration of legacy Keychain
+/// items).
+#[cfg(target_os = "macos")]
+pub struct MacKeychainStore(VaultCredentialStore);
+
+#[cfg(target_os = "macos")]
+impl MacKeychainStore {
+    pub fn with_vault(vault: Arc<superapp_storage::SecretVault>) -> Self {
+        Self(VaultCredentialStore::new(vault))
+    }
 }
 
 #[cfg(target_os = "macos")]
 impl Default for MacKeychainStore {
     fn default() -> Self {
-        Self {
-            service: "dev.superapp.v2.mail".into(),
-        }
+        Self::with_vault(superapp_storage::SecretVault::macos_default(
+            superapp_storage::default_macos_data_dir(),
+        ))
     }
 }
 
 #[cfg(target_os = "macos")]
 impl CredentialStore for MacKeychainStore {
     fn get_raw(&self, account_key: &str) -> CredResult<Option<String>> {
-        use security_framework::passwords::get_generic_password;
-        match get_generic_password(&self.service, account_key) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|e| CredError::Backend(e.to_string())),
-            Err(err) => {
-                // errSecItemNotFound == -25300
-                if err.code() == -25300 {
-                    Ok(None)
-                } else {
-                    Err(CredError::Backend(err.to_string()))
-                }
-            }
-        }
+        self.0.get_raw(account_key)
     }
 
     fn set_raw(&self, account_key: &str, secret_json: &str) -> CredResult<()> {
-        use security_framework::passwords::set_generic_password;
-        set_generic_password(&self.service, account_key, secret_json.as_bytes())
-            .map_err(|e| CredError::Backend(e.to_string()))
+        self.0.set_raw(account_key, secret_json)
     }
 
     fn delete_raw(&self, account_key: &str) -> CredResult<()> {
-        use security_framework::passwords::delete_generic_password;
-        match delete_generic_password(&self.service, account_key) {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == -25300 => Ok(()),
-            Err(err) => Err(CredError::Backend(err.to_string())),
+        self.0.delete_raw(account_key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use superapp_storage::{LegacySecretBridge, MasterKeyStore, SecretVault, Zeroizing};
+
+    struct TestKeyStore {
+        key: Mutex<Option<Zeroizing<[u8; 32]>>>,
+        loads: AtomicUsize,
+        creates: AtomicUsize,
+    }
+
+    impl TestKeyStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                key: Mutex::new(None),
+                loads: AtomicUsize::new(0),
+                creates: AtomicUsize::new(0),
+            })
         }
+    }
+
+    impl MasterKeyStore for TestKeyStore {
+        fn load_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.key.lock().unwrap().clone())
+        }
+
+        fn create_key_if_absent(&self, key: &[u8; 32]) -> Result<bool, String> {
+            self.creates.fetch_add(1, Ordering::SeqCst);
+            let mut slot = self.key.lock().unwrap();
+            if slot.is_some() {
+                return Ok(false);
+            }
+            *slot = Some(Zeroizing::new(*key));
+            Ok(true)
+        }
+    }
+
+    struct TestLegacy(Mutex<HashMap<(String, String), String>>);
+
+    impl LegacySecretBridge for TestLegacy {
+        fn get_legacy(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(service.to_string(), account.to_string()))
+                .cloned())
+        }
+
+        fn delete_legacy(&self, service: &str, account: &str) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(service.to_string(), account.to_string()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn vault_credential_store_migrates_legacy_and_refreshes_gmail_without_keychain_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = TestKeyStore::new();
+        let legacy_fm = serde_json::to_string(&StoredSecret::FastmailToken {
+            token: "fm-legacy-token".into(),
+        })
+        .unwrap();
+        let mut init = HashMap::new();
+        init.insert(
+            (
+                VaultCredentialStore::DEFAULT_SERVICE.to_string(),
+                "fm:ceo@prepor.ru".to_string(),
+            ),
+            legacy_fm,
+        );
+        let legacy = Arc::new(TestLegacy(Mutex::new(init)));
+
+        let vault = SecretVault::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&master) as Arc<dyn MasterKeyStore>,
+            Arc::clone(&legacy) as Arc<dyn LegacySecretBridge>,
+        );
+        let store = VaultCredentialStore::new(vault);
+
+        // Migrates Fastmail token from legacy Keychain once.
+        match store.get("fm:ceo@prepor.ru").unwrap().unwrap() {
+            StoredSecret::FastmailToken { token } => assert_eq!(token, "fm-legacy-token"),
+            other => panic!("unexpected secret: {other:?}"),
+        }
+
+        // Stores and repeatedly refreshes Gmail OAuth tokens with ZERO extra Keychain writes.
+        for i in 1..=5 {
+            store
+                .set(
+                    "gm:andrey@example.com",
+                    &StoredSecret::GmailOAuth {
+                        client_id: "cid".into(),
+                        client_secret: None,
+                        access_token: format!("access-{i}"),
+                        refresh_token: "refresh-1".into(),
+                        expires_at_ms: 1_000_000 + i,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(master.creates.load(Ordering::SeqCst), 1);
+
+        // Delete removes both vault entry and legacy item.
+        store.delete("fm:ceo@prepor.ru").unwrap();
+        assert!(store.get("fm:ceo@prepor.ru").unwrap().is_none());
+        assert!(legacy.0.lock().unwrap().is_empty());
     }
 }

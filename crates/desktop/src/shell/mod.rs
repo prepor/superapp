@@ -64,6 +64,8 @@ pub struct SuperappShell {
     pub(super) launcher_cursor: SharedCursor,
     pub(super) mail_engine: Option<Arc<superapp_mail::MailEngine>>,
     pub(super) agent_engine: Option<Arc<superapp_agents::AgentEngine>>,
+    #[cfg(target_os = "macos")]
+    pub(super) secret_vault: Option<Arc<superapp_storage::SecretVault>>,
     pub(super) os_hooks: Arc<dyn OsHooks>,
     pub(super) anim_mode: AnimMode,
     pub(super) clock_base: Instant,
@@ -222,6 +224,8 @@ impl SuperappShell {
             launcher_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             mail_engine: None,
             agent_engine: None,
+            #[cfg(target_os = "macos")]
+            secret_vault: None,
             os_hooks,
             anim_mode,
             clock_base,
@@ -290,6 +294,20 @@ impl SuperappShell {
         shell.start_mail_runtime(mail_mode, cx);
         shell.start_agent_runtime(agent_mode, cx);
         shell
+    }
+
+    /// Lazily initializes ONE process-wide macOS [`superapp_storage::SecretVault`] shared across
+    /// `MailEngine` and `AgentEngine` so macOS Keychain is touched at most once per app launch.
+    #[cfg(target_os = "macos")]
+    pub(super) fn shared_secret_vault(
+        &mut self,
+        data_dir: &std::path::Path,
+    ) -> Arc<superapp_storage::SecretVault> {
+        self.secret_vault
+            .get_or_insert_with(|| {
+                superapp_storage::SecretVault::macos_default(data_dir.to_path_buf())
+            })
+            .clone()
     }
 
     pub(super) fn open_help_overlay(&mut self) -> bool {

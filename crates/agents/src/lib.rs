@@ -14,6 +14,7 @@ pub mod prompt;
 
 pub use credentials::{
     AgentCredentialStore, CallbackAgentCredentialStore, MemoryAgentCredentialStore,
+    VaultAgentCredentialStore,
 };
 #[cfg(target_os = "macos")]
 pub use credentials::MacAgentKeychainStore;
