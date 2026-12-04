@@ -947,3 +947,1003 @@ fn desktop_agent_settings_saves_api_key_and_hydrates_configured_status(cx: &mut 
         Some("sk-ant-api03-test-key-12345")
     );
 }
+
+#[gpui::test]
+fn agent_chat_links_switch_platform_cursor_to_pointing_hand_across_markdown_and_scroll(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{CursorStyle, Modifiers, MouseButton, point, px, size};
+    use superapp_core::{
+        AgentChatDetail, AgentChatSummary, AgentHydration, AgentStreamTail, AgentTurnRecord,
+        PanelKey,
+    };
+    use superapp_desktop::DesktopTestProbe;
+
+    let chat_id = "019a0000-0000-7000-8000-000000000999";
+    let markdown = "\
+# [Heading Panel](superapp://panel/mail.inbox)
+
+Plain intro before [Inbox Panel](superapp://panel/mail.inbox) and [External Site](https://example.com/ext) plus bare https://example.com/bare, Docs:https://example.com/colon-http, Link:superapp://panel/mail.accounts, and Superapp://panel/agent.sessions right here.
+
+Plain linkless paragraph sitting cleanly between two link paragraphs for drag selection recovery checks.
+
+Привет мир — **жирный текст** и [`threads`](superapp://panel/sql.query/threads) рядом с [**Bold** Mixed Link](superapp://panel/custom.panels) и 📧 [Emoji Link](https://example.com/emoji-link).
+
+Line one of soft-wrapped paragraph
+and line two has [Second Line Link](https://example.com/line2) after newline.
+
+Check this very long link that wraps across multiple visual lines inside the chat column: [Very Long Wrapped Agent Link Label That Definitely Exceeds A Single Line Width Inside The Chat Panel](https://example.com/wrapped-agent) right at the end.
+
+- Bullet item with [List Link](https://example.com/list-link) inside
+- Second bullet item without links
+
+> Quoted paragraph with [Quote Link](https://example.com/quote-link) inside
+
+| Item | Link |
+| --- | --- |
+| Row 1 | [Table Link](https://example.com/table-link) |";
+
+    let summary = AgentChatSummary {
+        id: chat_id.into(),
+        title: "Cursor Link Test".into(),
+        model: "claude-opus-5-5".into(),
+        status: AgentRunStatus::Done,
+        last_preview: "Links test".into(),
+        updated_ms: 1_700_000_000_000,
+        updated_label: "now".into(),
+        turn_count: 2,
+        awaiting_approval: false,
+        last_error: None,
+        sync_excluded: false,
+        active_origin_label: None,
+    };
+    let hydration = AgentHydration {
+        chats: vec![summary.clone()],
+        chat_details: vec![AgentChatDetail {
+            summary,
+            active_run_id: Some("run-links".into()),
+            active_status: AgentRunStatus::Done,
+            active_stop_reason: None,
+            active_error: None,
+            turns: vec![
+                AgentTurnRecord {
+                    id: "t1".into(),
+                    run_id: Some("run-links".into()),
+                    seq: 1,
+                    role: "user".into(),
+                    text: "Check plain user message text for drag selection without links".into(),
+                    thinking: None,
+                    contexts: Vec::new(),
+                    server_searches: Vec::new(),
+                    calls: Vec::new(),
+                    usage_label: None,
+                    stop_reason: None,
+                    created_label: "12:00".into(),
+                },
+                AgentTurnRecord {
+                    id: "t2".into(),
+                    run_id: Some("run-links".into()),
+                    seq: 2,
+                    role: "assistant".into(),
+                    text: markdown.into(),
+                    thinking: None,
+                    contexts: Vec::new(),
+                    server_searches: Vec::new(),
+                    calls: Vec::new(),
+                    usage_label: None,
+                    stop_reason: Some("end_turn".into()),
+                    created_label: "12:00".into(),
+                },
+            ],
+            stream_tail: Some(AgentStreamTail {
+                run_id: "run-stream".into(),
+                thinking: String::new(),
+                text: "Streaming [Live Link](https://example.com/stream-link) now.".into(),
+                server_searches: Vec::new(),
+            }),
+            active_run_is_remote: false,
+            active_origin_device_name: None,
+            sync_excluded: false,
+            remote_cancel_requested: false,
+        }],
+        api_key_configured: true,
+        api_key_source: "test".into(),
+        default_model: "claude-opus-5-5".into(),
+        settings_status: None,
+        local_device_id: String::new(),
+    };
+
+    let mut state = ShellState::demo();
+    state.apply_agent_hydration(hydration);
+    state.launch_into_new_locus(PanelKey::new("agent.session", format!("chat:{chat_id}")));
+    let chat_pid = state.focused_panel_id().unwrap();
+
+    let probe = DesktopTestProbe::new();
+    cx.set_global(probe.clone());
+    let deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled);
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.activate_window();
+    vcx.simulate_resize(size(px(1200.0), px(900.0)));
+    vcx.simulate_frame();
+
+    let snap = probe.snapshot();
+    // Mixed bold+plain link `[**Bold** Mixed Link](superapp://panel/custom.panels)` must coalesce
+    // into a single seamless hitbox per visual line (zero split seam between styled sub-spans).
+    let mixed_segs: Vec<_> = snap
+        .selectable_links
+        .iter()
+        .filter(|l| l.href == "superapp://panel/custom.panels")
+        .collect();
+    assert_eq!(
+        mixed_segs.len(),
+        1,
+        "adjacent styled spans sharing the same href on one line must coalesce into 1 hitbox"
+    );
+
+    for expected_href in [
+        "superapp://panel/mail.inbox",
+        "https://example.com/ext",
+        "https://example.com/bare",
+        "https://example.com/colon-http",
+        "superapp://panel/mail.accounts",
+        "Superapp://panel/agent.sessions",
+        "superapp://panel/sql.query/threads",
+        "superapp://panel/custom.panels",
+        "https://example.com/emoji-link",
+        "https://example.com/line2",
+        "https://example.com/wrapped-agent",
+        "https://example.com/list-link",
+        "https://example.com/quote-link",
+        "https://example.com/table-link",
+        "https://example.com/stream-link",
+    ] {
+        let segs: Vec<_> = snap
+            .selectable_links
+            .iter()
+            .filter(|l| l.href == expected_href)
+            .collect();
+        assert!(
+            !segs.is_empty(),
+            "missing hitbox segment for {expected_href}; all={:?}",
+            snap.selectable_links
+                .iter()
+                .map(|l| (&l.href, l.bounds))
+                .collect::<Vec<_>>()
+        );
+        for seg in &segs {
+            let visible = seg.bounds.intersect(&seg.clip_bounds);
+            assert!(
+                f32::from(visible.size.width) > 2.0 && f32::from(visible.size.height) > 2.0,
+                "link segment for {expected_href} is clipped/empty: bounds={:?} clip={:?}",
+                seg.bounds,
+                seg.clip_bounds
+            );
+            vcx.simulate_mouse_move(visible.center(), None, Modifiers::none());
+            assert_eq!(
+                vcx.active_cursor_style(),
+                CursorStyle::PointingHand,
+                "hovering {expected_href} at {:?} must set PointingHand cursor",
+                visible.center()
+            );
+        }
+    }
+
+    // Visual geometry check: double-clicking at the center of the link after Cyrillic + bold +
+    // inline code + 4-byte emoji must select a word inside `"Emoji Link"` (proving hitbox rects
+    // align pixel-for-pixel with MacTextSystem/CoreText glyph positions).
+    let emoji_seg = snap
+        .selectable_links
+        .iter()
+        .find(|l| l.href == "https://example.com/emoji-link")
+        .unwrap();
+    vcx.simulate_event(gpui::MouseDownEvent {
+        position: emoji_seg.bounds.center(),
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    vcx.simulate_keystrokes("cmd-c");
+    vcx.simulate_frame();
+    let copied_emoji_word = shell.read_with(vcx, |s, _| {
+        s.state()
+            .effects
+            .records()
+            .iter()
+            .rev()
+            .find_map(|r| match &r.effect {
+                superapp_core::Effect::CopyToClipboard { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    });
+    assert!(
+        copied_emoji_word == "Emoji" || copied_emoji_word == "Link",
+        "Emoji Link hitbox center must align with actual rendered glyphs; double-click copied {copied_emoji_word:?}"
+    );
+
+    // Moving to plain text beside an inline link must restore IBeam!
+    let ext_seg = snap
+        .selectable_links
+        .iter()
+        .find(|l| l.href == "https://example.com/ext")
+        .unwrap();
+    let beside = point(ext_seg.bounds.origin.x - px(10.0), ext_seg.bounds.center().y);
+    vcx.simulate_mouse_move(beside, None, Modifiers::none());
+    assert_eq!(
+        vcx.active_cursor_style(),
+        CursorStyle::IBeam,
+        "hovering plain text beside link must show IBeam"
+    );
+
+    // Drag-selecting across a link suppresses PointingHand and restores it on MouseUp
+    // via a REAL dirty-gated frame tick (`simulate_frame_if_dirty`).
+    vcx.simulate_mouse_down(
+        point(ext_seg.bounds.origin.x + px(2.0), ext_seg.bounds.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(ext_seg.bounds.right() - px(2.0), ext_seg.bounds.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_frame_if_dirty();
+    assert_eq!(vcx.active_cursor_style(), CursorStyle::IBeam);
+    vcx.simulate_mouse_up(
+        point(ext_seg.bounds.right() - px(2.0), ext_seg.bounds.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_frame_if_dirty();
+    assert_eq!(vcx.active_cursor_style(), CursorStyle::PointingHand);
+
+    // Regression 1: drag-selecting inside a LINKLESS text block (positioned cleanly between the
+    // intro paragraph and the Cyrillic paragraph) and releasing MouseUp MUST mark the window dirty
+    // so a normal vsync tick restores PointingHand on links in ALL other blocks!
+    let intro_bottom = snap
+        .selectable_links
+        .iter()
+        .filter(|l| l.href == "Superapp://panel/agent.sessions")
+        .map(|l| f32::from(l.bounds.bottom()))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let cyrillic_top = snap
+        .selectable_links
+        .iter()
+        .filter(|l| l.href == "superapp://panel/sql.query/threads")
+        .map(|l| f32::from(l.bounds.top()))
+        .fold(f32::INFINITY, f32::min);
+    let linkless_y = (intro_bottom + cyrillic_top) * 0.5;
+    let linkless_x = f32::from(ext_seg.bounds.origin.x);
+    vcx.simulate_mouse_move(
+        point(px(linkless_x), px(linkless_y)),
+        None,
+        Modifiers::none(),
+    );
+    assert_eq!(
+        vcx.active_cursor_style(),
+        CursorStyle::IBeam,
+        "midpoint between intro and Cyrillic paragraphs must land on the linkless paragraph"
+    );
+    vcx.simulate_mouse_down(
+        point(px(linkless_x), px(linkless_y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(linkless_x + 48.0), px(linkless_y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_frame_if_dirty();
+    assert!(
+        probe.snapshot().selectable_links.iter().all(|l| !l.pointer_cursor),
+        "dragging in linkless block suppresses PointingHand across blocks"
+    );
+    vcx.simulate_mouse_up(
+        point(px(linkless_x + 48.0), px(linkless_y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_move(ext_seg.bounds.center(), None, Modifiers::none());
+    assert_eq!(
+        vcx.active_cursor_style(),
+        CursorStyle::PointingHand,
+        "hovering a link after drag-selecting in a linkless block must restore PointingHand on the next dirty tick"
+    );
+
+    // Regression 2a: macOS Ctrl+Left-Up remaps MouseUp to MouseButton::Right; ending a drag via
+    // MouseButton::Right must clear `dragging` and immediately restore PointingHand!
+    vcx.simulate_mouse_down(
+        point(px(linkless_x), px(linkless_y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(linkless_x + 44.0), px(linkless_y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_up(
+        point(px(linkless_x + 44.0), px(linkless_y)),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_move(ext_seg.bounds.center(), None, Modifiers::none());
+    assert_eq!(
+        vcx.active_cursor_style(),
+        CursorStyle::PointingHand,
+        "Ctrl+Left-Up (remapped to Right) must end drag and restore PointingHand immediately"
+    );
+
+    // Regression 2b: if a drag ends without a MouseUp delivered (e.g. active block unmounted mid-drag)
+    // and the pointer moves with no button pressed, stale dragging state must clear and restore PointingHand!
+    vcx.simulate_mouse_down(
+        point(px(linkless_x), px(linkless_y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_move(
+        point(px(linkless_x + 40.0), px(linkless_y)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_move(ext_seg.bounds.center(), None, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    assert_eq!(
+        vcx.active_cursor_style(),
+        CursorStyle::PointingHand,
+        "missed MouseUp followed by unpressed MouseMove must restore PointingHand"
+    );
+
+    // Regression 3: clicking a panel link opens the child panel; while the Agents chat is
+    // now UNFOCUSED on the left, hovering another panel link shows PointingHand AND clicking
+    // it with an intervening frame between MouseDown and MouseUp activates on the FIRST click!
+    let sql_seg = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "superapp://panel/sql.query/threads")
+        .unwrap();
+    vcx.simulate_click(sql_seg.bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    let focused_after_first = shell.read_with(vcx, |s, _| s.state().focused_panel_id().unwrap());
+    assert_ne!(
+        focused_after_first, chat_pid,
+        "clicking superapp://panel/sql.query/threads must open & focus child panel"
+    );
+    let custom_seg = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "superapp://panel/custom.panels")
+        .unwrap();
+    let custom_vis = custom_seg.bounds.intersect(&custom_seg.clip_bounds);
+    let custom_pt = custom_vis.center();
+    vcx.simulate_mouse_move(custom_pt, None, Modifiers::none());
+    assert_eq!(
+        vcx.active_cursor_style(),
+        CursorStyle::PointingHand,
+        "hovering link in unfocused Agents chat must still show PointingHand"
+    );
+    vcx.simulate_mouse_down(custom_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_up(custom_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame();
+    let focused_kind = shell.read_with(vcx, |s, _| {
+        let fid = s.state().focused_panel_id().unwrap();
+        s.state().panels.get(&fid).unwrap().key.kind.clone()
+    });
+    assert_eq!(
+        focused_kind, "custom.panels",
+        "clicking a link in an unfocused Agents chat (with intervening frame) must navigate on the first click"
+    );
+
+    // Regression 4: Scrolled Agents chat (short viewport -> overflows & scrolls), Fullscreen,
+    // and Sidebar all register accurate PointingHand hitboxes clipped to the scroll viewport!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().focus_panel(chat_pid);
+        s.state_mut().toggle_fullscreen();
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_resize(size(px(900.0), px(420.0)));
+    vcx.simulate_frame();
+    // Scroll down to bottom so top heading link is clipped off above the pinned header and
+    // bottom stream link is visible inside the scrolled viewport.
+    vcx.simulate_keystrokes("escape");
+    vcx.simulate_frame();
+    vcx.simulate_keystrokes("end");
+    vcx.simulate_frame();
+    let (scroll_y, max_scroll) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        max_scroll > 50.0 && scroll_y < -40.0,
+        "short fullscreen Agents chat must scroll down (y={scroll_y}, max={max_scroll})"
+    );
+    let scrolled_snap = probe.snapshot();
+    let stream_seg = scrolled_snap
+        .selectable_links
+        .iter()
+        .find(|l| l.href == "https://example.com/stream-link")
+        .unwrap();
+    let stream_vis = stream_seg.bounds.intersect(&stream_seg.clip_bounds);
+    assert!(
+        f32::from(stream_vis.size.width) > 4.0 && f32::from(stream_vis.size.height) > 4.0,
+        "bottom link in scrolled chat must be visible: {stream_seg:?}"
+    );
+    vcx.simulate_mouse_move(stream_vis.center(), None, Modifiers::none());
+    assert_eq!(
+        vcx.active_cursor_style(),
+        CursorStyle::PointingHand,
+        "hovering link inside scrolled fullscreen Agents chat must show PointingHand"
+    );
+    // Scrolled-off heading link must NOT steal PointingHand over the pinned header.
+    let heading_seg = scrolled_snap
+        .selectable_links
+        .iter()
+        .find(|l| l.href == "superapp://panel/mail.inbox")
+        .unwrap();
+    assert!(
+        f32::from(heading_seg.bounds.bottom()) <= f32::from(heading_seg.clip_bounds.top()) + 1.0,
+        "heading link should be scrolled above clip viewport: {heading_seg:?}"
+    );
+    let hdr = scrolled_snap
+        .header_bounds
+        .get(&chat_pid)
+        .expect("scrolled Agents chat must record pinned header bounds");
+    vcx.simulate_mouse_move(hdr.center(), None, Modifiers::none());
+    assert_ne!(
+        vcx.active_cursor_style(),
+        CursorStyle::PointingHand,
+        "scrolled-off link behind pinned header must not show PointingHand"
+    );
+
+    // Relocate Agents chat into right 1/3 Sidebar -> links there also show PointingHand!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().toggle_fullscreen();
+        let lid = s.state().current_locus().id;
+        s.state_mut()
+            .relocate_panel(chat_pid, superapp_core::DropDestination::LocusSidebar(lid));
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_resize(size(px(1200.0), px(900.0)));
+    vcx.simulate_frame();
+    let sb_snap = probe.snapshot();
+    let sb_link = sb_snap
+        .selectable_links
+        .iter()
+        .find(|l| l.href == "https://example.com/list-link")
+        .unwrap();
+    let sb_vis = sb_link.bounds.intersect(&sb_link.clip_bounds);
+    assert!(
+        f32::from(sb_vis.size.width) > 4.0 && f32::from(sb_vis.size.height) > 4.0,
+        "sidebar link must be visible: {sb_link:?}"
+    );
+    vcx.simulate_mouse_move(sb_vis.center(), None, Modifiers::none());
+    assert_eq!(
+        vcx.active_cursor_style(),
+        CursorStyle::PointingHand,
+        "hovering link in Sidebar Agents chat must show PointingHand"
+    );
+}
+
+#[gpui::test]
+fn agent_chat_links_handle_rtl_unfocused_drag_and_streaming_shift(cx: &mut TestAppContext) {
+    use gpui::{CursorStyle, Modifiers, MouseButton, point, px, size};
+    use std::sync::Arc;
+    use superapp_core::{
+        AgentChatDetail, AgentChatSummary, AgentHydration, AgentStreamTail, AgentTurnRecord,
+        PanelKey,
+    };
+    use superapp_desktop::{DesktopTestProbe, RecordingOsHooks};
+
+    let chat_id = "019a0000-0000-7000-8000-000000000998";
+    let markdown = "\
+אבג [קישור](https://example.com/rtl-hebrew) דהו
+
+שלום [Open](https://example.com/rtl-latin) עולם
+
+Check this wide prefix text so the link stays comfortably visible on the right half when scrolled [External Link](https://example.com/ext-unfocused) and trailing prose words here.";
+
+    let summary = AgentChatSummary {
+        id: chat_id.into(),
+        title: "RTL & Focus Link Test".into(),
+        model: "claude-opus-5-5".into(),
+        status: AgentRunStatus::Done,
+        last_preview: "RTL test".into(),
+        updated_ms: 1_700_000_000_000,
+        updated_label: "now".into(),
+        turn_count: 1,
+        awaiting_approval: false,
+        last_error: None,
+        sync_excluded: false,
+        active_origin_label: None,
+    };
+    let make_hydration = |stream_text: &str| AgentHydration {
+        chats: vec![summary.clone()],
+        chat_details: vec![AgentChatDetail {
+            summary: summary.clone(),
+            active_run_id: Some("run-rtl".into()),
+            active_status: AgentRunStatus::Done,
+            active_stop_reason: None,
+            active_error: None,
+            turns: vec![AgentTurnRecord {
+                id: "t1".into(),
+                run_id: Some("run-rtl".into()),
+                seq: 1,
+                role: "assistant".into(),
+                text: markdown.into(),
+                thinking: None,
+                contexts: Vec::new(),
+                server_searches: Vec::new(),
+                calls: Vec::new(),
+                usage_label: None,
+                stop_reason: Some("end_turn".into()),
+                created_label: "12:00".into(),
+            }],
+            stream_tail: Some(AgentStreamTail {
+                run_id: "run-stream-shift".into(),
+                thinking: String::new(),
+                text: stream_text.into(),
+                server_searches: Vec::new(),
+            }),
+            active_run_is_remote: false,
+            active_origin_device_name: None,
+            sync_excluded: false,
+            remote_cancel_requested: false,
+        }],
+        api_key_configured: true,
+        api_key_source: "test".into(),
+        default_model: "claude-opus-5-5".into(),
+        settings_status: None,
+        local_device_id: String::new(),
+    };
+
+    let mut state = ShellState::demo();
+    state.apply_agent_hydration(make_hydration(
+        "Live [Stream Link A](https://example.com/stream-a) tail.",
+    ));
+    state.launch_into_new_locus(PanelKey::new("agent.session", format!("chat:{chat_id}")));
+    let chat_pid = state.focused_panel_id().unwrap();
+
+    let probe = DesktopTestProbe::new();
+    cx.set_global(probe.clone());
+    let os_hooks = RecordingOsHooks::new();
+    let mut deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled);
+    deps.os_hooks = Arc::clone(&os_hooks) as Arc<dyn superapp_desktop::OsHooks>;
+
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.activate_window();
+    vcx.simulate_resize(size(px(1200.0), px(900.0)));
+    vcx.simulate_frame();
+
+    // 1. RTL Hebrew + Latin-inside-RTL CoreText geometry: middle linked word gets non-empty
+    // visual hitbox with PointingHand, surrounding RTL words stay IBeam, and clicking opens URL.
+    let snap = probe.snapshot();
+    for href in [
+        "https://example.com/rtl-hebrew",
+        "https://example.com/rtl-latin",
+    ] {
+        let seg = snap
+            .selectable_links
+            .iter()
+            .find(|l| l.href == href)
+            .unwrap_or_else(|| panic!("missing RTL/bidi hitbox for {href}"));
+        assert!(
+            f32::from(seg.bounds.size.width) > 10.0 && f32::from(seg.bounds.size.height) > 10.0,
+            "RTL/bidi hitbox must have real visual bounds: {seg:?}"
+        );
+        vcx.simulate_mouse_move(seg.bounds.center(), None, Modifiers::none());
+        assert_eq!(
+            vcx.active_cursor_style(),
+            CursorStyle::PointingHand,
+            "hovering RTL/bidi link {href} must show PointingHand"
+        );
+        // Adjacent non-link RTL text on both left and right sides must stay IBeam.
+        let left_adj = point(seg.bounds.left() - px(8.0), seg.bounds.center().y);
+        vcx.simulate_mouse_move(left_adj, None, Modifiers::none());
+        assert_eq!(
+            vcx.active_cursor_style(),
+            CursorStyle::IBeam,
+            "left adjacent RTL text beside {href} must show IBeam"
+        );
+        let right_adj = point(seg.bounds.right() + px(8.0), seg.bounds.center().y);
+        vcx.simulate_mouse_move(right_adj, None, Modifiers::none());
+        assert_eq!(
+            vcx.active_cursor_style(),
+            CursorStyle::IBeam,
+            "right adjacent RTL text beside {href} must show IBeam"
+        );
+        vcx.simulate_click(seg.bounds.center(), Modifiers::none());
+        vcx.simulate_frame();
+    }
+    assert_eq!(
+        *os_hooks.opened_urls.lock().unwrap(),
+        vec![
+            "https://example.com/rtl-hebrew".to_string(),
+            "https://example.com/rtl-latin".to_string(),
+        ]
+    );
+    os_hooks.opened_urls.lock().unwrap().clear();
+
+    // 2. Streaming shift between MouseDown and MouseUp: if content moves another link under the
+    // stationary pointer before release, MouseUp MUST NOT open the shifted link!
+    let stream_a_pt = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "https://example.com/stream-a")
+        .expect("missing stream-a hitbox")
+        .bounds
+        .center();
+    vcx.simulate_mouse_down(stream_a_pt, MouseButton::Left, Modifiers::none());
+    shell.update(vcx, |s, cx| {
+        s.state_mut().apply_agent_hydration(make_hydration(
+            "Live [Stream Link B](https://example.com/stream-b) tail.",
+        ));
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    vcx.simulate_mouse_up(stream_a_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame();
+    assert!(
+        os_hooks.opened_urls.lock().unwrap().is_empty(),
+        "MouseUp after streaming swapped a different link under pointer must not open it: {:?}",
+        *os_hooks.opened_urls.lock().unwrap()
+    );
+
+    // 3. Unfocused panel external https:// link click (with real horizontal overflow camera pan
+    // and an intervening frame) BOTH keeps the link stationary until MouseUp, opens URL on first
+    // click, AND transfers focus + completes the deferred camera pan!
+    shell.update(vcx, |s, cx| {
+        for _ in 0..2 {
+            s.state_mut().run_panel_action(chat_pid, "width.widen");
+        }
+        s.state_mut().open_child_from(
+            chat_pid,
+            superapp_core::NavTarget::new("mail.draft", "new", "Compose"),
+            false,
+        );
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let draft_pid = shell.read_with(vcx, |s, _| s.state().focused_panel_id().unwrap());
+    assert_ne!(draft_pid, chat_pid);
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) > 50.0,
+        "widened Agents chat + MailDraft child must scroll horizontal camera > 50px"
+    );
+
+    let ext_seg = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "https://example.com/ext-unfocused")
+        .expect("missing ext-unfocused hitbox");
+    let ext_vis = ext_seg.bounds.intersect(&ext_seg.clip_bounds);
+    assert!(
+        f32::from(ext_vis.size.width) > 10.0 && f32::from(ext_vis.size.height) > 10.0,
+        "ext-unfocused link must be visible inside scrolled viewport: bounds={:?} clip={:?}",
+        ext_seg.bounds,
+        ext_seg.clip_bounds
+    );
+    let ext_pt = ext_vis.center();
+    vcx.simulate_mouse_down(ext_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    let held_ext = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "https://example.com/ext-unfocused")
+        .expect("missing ext-unfocused hitbox during press");
+    assert!(
+        (f32::from(held_ext.bounds.origin.x) - f32::from(ext_seg.bounds.origin.x)).abs() < 0.5,
+        "deferred camera pan must keep unfocused link stationary across intervening frame before MouseUp"
+    );
+    vcx.simulate_mouse_up(ext_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        *os_hooks.opened_urls.lock().unwrap(),
+        vec!["https://example.com/ext-unfocused".to_string()],
+        "clicking external link in unfocused Agents panel must open URL on first click"
+    );
+    assert_eq!(
+        shell.read_with(vcx, |s, _| s.state().focused_panel_id()),
+        Some(chat_pid),
+        "clicking external link in unfocused Agents panel must transfer panel focus"
+    );
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) < 1.0,
+        "deferred camera pan must flush after MouseUp to bring newly focused Agents panel into view"
+    );
+    os_hooks.opened_urls.lock().unwrap().clear();
+
+    // 4. Drag-selecting starting ON a link in an unfocused Agents panel while another panel's
+    // editor holds focus & a selection MUST transfer focus, clear editor focus, skip opening the
+    // link, and make Cmd+C copy the newly dragged Agents prose (not the old editor text)!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().focus_panel(draft_pid);
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    vcx.simulate_keystrokes("i");
+    vcx.simulate_frame();
+    vcx.simulate_input("OLD_DRAFT_EDITOR_TEXT");
+    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_frame();
+    assert_eq!(
+        shell.read_with(vcx, |s, _| s.editing_panel()),
+        Some(draft_pid),
+        "MailDraft editor must be actively focused before unfocused-link drag"
+    );
+
+    let ext_seg = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "https://example.com/ext-unfocused")
+        .expect("missing ext-unfocused hitbox for drag");
+    let ext_vis = ext_seg.bounds.intersect(&ext_seg.clip_bounds);
+    assert!(
+        f32::from(ext_vis.size.width) > 10.0 && f32::from(ext_vis.size.height) > 10.0,
+        "ext-unfocused link must be visible for drag test: bounds={:?} clip={:?}",
+        ext_seg.bounds,
+        ext_seg.clip_bounds
+    );
+    let drag_start = point(ext_vis.left() + px(2.0), ext_vis.center().y);
+    let drag_end = point(ext_seg.bounds.right() + px(40.0), ext_vis.center().y);
+    vcx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_move(drag_end, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+
+    assert!(
+        os_hooks.opened_urls.lock().unwrap().is_empty(),
+        "drag-selecting starting on a link must not open the link"
+    );
+    assert_eq!(
+        shell.read_with(vcx, |s, _| s.state().focused_panel_id()),
+        Some(chat_pid),
+        "drag-selecting starting on a link in an unfocused panel must transfer focus"
+    );
+    assert_eq!(
+        shell.read_with(vcx, |s, _| s.editing_panel()),
+        None,
+        "drag-selecting starting on a link in an unfocused panel must clear old editor focus"
+    );
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) < 1.0,
+        "deferred camera pan must also flush after an unfocused-link drag ends"
+    );
+    vcx.simulate_keystrokes("cmd-c");
+    vcx.simulate_frame();
+    let copied = shell.read_with(vcx, |s, _| {
+        s.state()
+            .effects
+            .records()
+            .iter()
+            .rev()
+            .find_map(|r| match &r.effect {
+                superapp_core::Effect::CopyToClipboard { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    });
+    assert!(
+        copied.contains("Link") && !copied.contains("OLD_DRAFT_EDITOR_TEXT"),
+        "Cmd+C after unfocused-link drag must copy newly selected Agents prose, not old draft editor text; got {copied:?}"
+    );
+
+    // 5. Dirty-gated returned-drag release: press an unfocused link (deferring camera pan),
+    // drag away (clearing pressed_link), drag back to the exact starting point (head == anchor),
+    // render while still held, then release -> MouseUp MUST still mark the window dirty so a
+    // single dirty-gated frame flushes the deferred camera pan (and does not open the link)!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().focus_panel(draft_pid);
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) > 50.0,
+        "refocusing MailDraft must pan horizontal camera > 50px again"
+    );
+    let ext_seg = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "https://example.com/ext-unfocused")
+        .expect("missing ext-unfocused hitbox for returned-drag test");
+    let ext_vis = ext_seg.bounds.intersect(&ext_seg.clip_bounds);
+    let anchor_pt = point(ext_vis.left() + px(4.0), ext_vis.center().y);
+    let away_pt = point(ext_vis.right() + px(36.0), ext_vis.center().y);
+    vcx.simulate_mouse_down(anchor_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_move(away_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    vcx.simulate_mouse_move(anchor_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) > 50.0,
+        "camera pan must stay deferred while drag is still held at anchor"
+    );
+    vcx.simulate_mouse_up(anchor_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    assert!(
+        os_hooks.opened_urls.lock().unwrap().is_empty(),
+        "drag away and back to anchor must not open the link"
+    );
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) < 1.0,
+        "releasing a zero-length returned drag must notify so dirty-gated render flushes deferred camera pan"
+    );
+}
+
+#[gpui::test]
+fn agent_chat_link_click_pauses_in_flight_smooth_camera_spring(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, px, size};
+    use std::sync::Arc;
+    use superapp_core::{
+        AgentChatDetail, AgentChatSummary, AgentHydration, AgentTurnRecord, PanelKey,
+    };
+    use superapp_desktop::{AnimMode, DesktopTestProbe, RecordingOsHooks};
+
+    let chat_id = "019a0000-0000-7000-8000-000000000997";
+    let summary = AgentChatSummary {
+        id: chat_id.into(),
+        title: "Smooth Camera Link Test".into(),
+        model: "claude-opus-5-5".into(),
+        status: AgentRunStatus::Done,
+        last_preview: "Smooth camera test".into(),
+        updated_ms: 1_700_000_000_000,
+        updated_label: "now".into(),
+        turn_count: 1,
+        awaiting_approval: false,
+        last_error: None,
+        sync_excluded: false,
+        active_origin_label: None,
+    };
+    let hydration = AgentHydration {
+        chats: vec![summary.clone()],
+        chat_details: vec![AgentChatDetail {
+            summary,
+            active_run_id: Some("run-smooth".into()),
+            active_status: AgentRunStatus::Done,
+            active_stop_reason: None,
+            active_error: None,
+            turns: vec![AgentTurnRecord {
+                id: "t1".into(),
+                run_id: Some("run-smooth".into()),
+                seq: 1,
+                role: "assistant".into(),
+                text: "Open [Smooth Target](https://example.com/smooth-click) right now.".into(),
+                thinking: None,
+                contexts: Vec::new(),
+                server_searches: Vec::new(),
+                calls: Vec::new(),
+                usage_label: None,
+                stop_reason: Some("end_turn".into()),
+                created_label: "12:00".into(),
+            }],
+            stream_tail: None,
+            active_run_is_remote: false,
+            active_origin_device_name: None,
+            sync_excluded: false,
+            remote_cancel_requested: false,
+        }],
+        api_key_configured: true,
+        api_key_source: "test".into(),
+        default_model: "claude-opus-5-5".into(),
+        settings_status: None,
+        local_device_id: String::new(),
+    };
+
+    let mut state = ShellState::demo();
+    state.apply_agent_hydration(hydration);
+    state.launch_into_new_locus(PanelKey::new("agent.session", format!("chat:{chat_id}")));
+    let chat_pid = state.focused_panel_id().unwrap();
+
+    let probe = DesktopTestProbe::new();
+    cx.set_global(probe.clone());
+    let os_hooks = RecordingOsHooks::new();
+    let mut deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled);
+    deps.anim_mode = AnimMode::Smooth;
+    deps.os_hooks = Arc::clone(&os_hooks) as Arc<dyn superapp_desktop::OsHooks>;
+
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.activate_window();
+    vcx.simulate_resize(size(px(1000.0), px(800.0)));
+    vcx.simulate_frame();
+
+    let initial_x = f32::from(
+        probe
+            .snapshot()
+            .selectable_links
+            .into_iter()
+            .find(|l| l.href == "https://example.com/smooth-click")
+            .expect("missing initial smooth-click hitbox")
+            .bounds
+            .origin
+            .x,
+    );
+
+    // Widen Agents chat + open a child panel so total width > 12u and starts an in-flight smooth
+    // camera glide to the right while the Agents link is still visible on screen.
+    shell.update(vcx, |s, cx| {
+        for _ in 0..3 {
+            s.state_mut().run_panel_action(chat_pid, "width.widen");
+        }
+        s.state_mut().open_child_from(
+            chat_pid,
+            superapp_core::NavTarget::new("mail.draft", "new", "Compose"),
+            false,
+        );
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+
+    let before_seg = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "https://example.com/smooth-click")
+        .expect("missing smooth-click hitbox");
+    assert!(
+        f32::from(before_seg.bounds.origin.x) < initial_x - 0.5,
+        "smooth camera glide must be genuinely in flight before MouseDown (initial={initial_x}, before={:?})",
+        before_seg.bounds
+    );
+    let before_vis = before_seg.bounds.intersect(&before_seg.clip_bounds);
+    let click_pt = before_vis.center();
+
+    // Press MouseDown mid-glide, step several real 16ms frames while holding, and verify the link
+    // stays frozen at the exact same horizontal coordinate so MouseUp opens it on the first click!
+    vcx.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::none());
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.simulate_frame();
+    }
+    let held_seg = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "https://example.com/smooth-click")
+        .expect("missing held smooth-click hitbox");
+    assert!(
+        (f32::from(held_seg.bounds.origin.x) - f32::from(before_seg.bounds.origin.x)).abs() < 0.5,
+        "in-flight smooth camera spring must pause while a link is pressed (before={:?}, held={:?})",
+        before_seg.bounds,
+        held_seg.bounds
+    );
+    vcx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        *os_hooks.opened_urls.lock().unwrap(),
+        vec!["https://example.com/smooth-click".to_string()],
+        "MouseUp after paused in-flight camera spring must activate the pressed link"
+    );
+    // Deferred camera pan must resume smoothly back toward the newly focused Agents panel.
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.simulate_frame();
+    }
+    let resumed_seg = probe
+        .snapshot()
+        .selectable_links
+        .into_iter()
+        .find(|l| l.href == "https://example.com/smooth-click")
+        .expect("missing resumed smooth-click hitbox");
+    assert!(
+        f32::from(resumed_seg.bounds.origin.x) > f32::from(held_seg.bounds.origin.x) + 0.5,
+        "deferred camera pan must resume toward focused Agents panel after MouseUp (held={:?}, resumed={:?})",
+        held_seg.bounds,
+        resumed_seg.bounds
+    );
+}

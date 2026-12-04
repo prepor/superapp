@@ -12,7 +12,7 @@ use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
     Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText,
-    TextAlign, TextLayout, Window, WrappedLineLayout, point, px, size,
+    TextAlign, TextLayout, Window, WrapBoundary, WrappedLineLayout, point, px, size,
 };
 
 #[derive(Default, Clone, Debug)]
@@ -22,6 +22,7 @@ pub struct TextSelectionState {
     pub head: usize,
     pub dragging: bool,
     pub selected_text: String,
+    pub pressed_link: Option<String>,
 }
 
 impl TextSelectionState {
@@ -40,6 +41,7 @@ impl TextSelectionState {
         self.head = 0;
         self.dragging = false;
         self.selected_text.clear();
+        self.pressed_link = None;
     }
 }
 
@@ -105,7 +107,7 @@ impl IntoElement for SelectableText {
 
 impl Element for SelectableText {
     type RequestLayoutState = ();
-    type PrepaintState = (Hitbox, Vec<(Hitbox, String)>);
+    type PrepaintState = (Hitbox, Rc<Vec<(Hitbox, String)>>);
 
     fn id(&self) -> Option<ElementId> {
         Some(ElementId::Name(SharedString::from(self.block_id.clone())))
@@ -165,7 +167,7 @@ impl Element for SelectableText {
                 link_hitboxes.push((hb, href));
             }
         }
-        (text_hitbox, link_hitboxes)
+        (text_hitbox, Rc::new(link_hitboxes))
     }
 
     fn paint(
@@ -216,6 +218,7 @@ impl Element for SelectableText {
         // Mouse down inside this text block starts selection (or word/block select on multi-click).
         {
             let hitbox = text_hitbox.clone();
+            let link_hitboxes = Rc::clone(link_hitboxes);
             let layout = layout.clone();
             let selection = self.selection.clone();
             let block_id = self.block_id.clone();
@@ -242,6 +245,7 @@ impl Element for SelectableText {
                         sel.head = text.len();
                         sel.dragging = false;
                         sel.selected_text = text.to_string();
+                        sel.pressed_link = None;
                     } else if event.click_count == 2 {
                         let word = word_bounds_at(&text, idx);
                         sel.active_block = Some(block_id.clone());
@@ -249,6 +253,7 @@ impl Element for SelectableText {
                         sel.head = word.end;
                         sel.dragging = false;
                         sel.selected_text = text[word].to_string();
+                        sel.pressed_link = None;
                     } else if event.modifiers.shift && sel.active_block.as_deref() == Some(&block_id) {
                         sel.anchor = clamp_char_boundary(&text, sel.anchor);
                         sel.head = idx;
@@ -256,12 +261,20 @@ impl Element for SelectableText {
                         let s = sel.anchor.min(sel.head);
                         let e = sel.anchor.max(sel.head);
                         sel.selected_text = text[s..e].to_string();
+                        sel.pressed_link = None;
                     } else {
                         sel.active_block = Some(block_id.clone());
                         sel.anchor = idx;
                         sel.head = idx;
                         sel.dragging = true;
                         sel.selected_text.clear();
+                        // Record the exact link hovered at MouseDown (without stopping propagation,
+                        // so parent panels still receive focus and user-interaction updates, while
+                        // deferring camera pan until MouseUp and guarding against streaming shifts).
+                        sel.pressed_link = link_hitboxes
+                            .iter()
+                            .find(|(hb, _)| hb.is_hovered(window))
+                            .map(|(_, href)| href.clone());
                     }
                     cx.notify(current_view);
                 }
@@ -269,30 +282,43 @@ impl Element for SelectableText {
         }
 
         // Dragging updates the head byte index even if cursor exits the tight text box.
+        // Also recovers stale `dragging` state (e.g., if the active block unmounts mid-drag when
+        // a streaming turn finalizes, or if another handler swallows MouseUp) so link
+        // `PointingHand` cursors across all blocks never stay stuck on `IBeam`.
         {
             let layout = layout.clone();
             let selection = self.selection.clone();
             let block_id = self.block_id.clone();
             let text = self.text.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-                if phase == DispatchPhase::Bubble && event.dragging() {
-                    let mut sel = selection.borrow_mut();
-                    if sel.dragging && sel.active_block.as_deref() == Some(&block_id) {
-                        let raw_idx = match index_for_aligned_position(
-                            &text,
-                            &layout,
-                            text_align,
-                            event.position,
-                        ) {
-                            Ok(i) | Err(i) => i,
-                        };
-                        let idx = clamp_char_boundary(&text, raw_idx);
-                        sel.anchor = clamp_char_boundary(&text, sel.anchor);
-                        if sel.head != idx {
-                            sel.head = idx;
-                            let s = sel.anchor.min(sel.head);
-                            let e = sel.anchor.max(sel.head);
-                            sel.selected_text = text[s..e].to_string();
+                if phase == DispatchPhase::Bubble {
+                    if event.dragging() {
+                        let mut sel = selection.borrow_mut();
+                        if sel.dragging && sel.active_block.as_deref() == Some(&block_id) {
+                            let raw_idx = match index_for_aligned_position(
+                                &text,
+                                &layout,
+                                text_align,
+                                event.position,
+                            ) {
+                                Ok(i) | Err(i) => i,
+                            };
+                            let idx = clamp_char_boundary(&text, raw_idx);
+                            sel.anchor = clamp_char_boundary(&text, sel.anchor);
+                            if sel.head != idx {
+                                sel.head = idx;
+                                let s = sel.anchor.min(sel.head);
+                                let e = sel.anchor.max(sel.head);
+                                sel.selected_text = text[s..e].to_string();
+                                sel.pressed_link = None;
+                                cx.notify(current_view);
+                            }
+                        }
+                    } else {
+                        let mut sel = selection.borrow_mut();
+                        if sel.dragging || sel.pressed_link.is_some() {
+                            sel.dragging = false;
+                            sel.pressed_link = None;
                             cx.notify(current_view);
                         }
                     }
@@ -300,36 +326,43 @@ impl Element for SelectableText {
             });
         }
 
-        // Mouse up ends active drag, and activates a link if clicked cleanly without dragging.
+        // Mouse up ends active drag (including macOS Ctrl+Left-Up remapped to Right), and activates
+        // a link only when a clean Left click releases over the same link that was pressed.
         {
             let hitbox = text_hitbox.clone();
-            let link_hitboxes = link_hitboxes.clone();
+            let link_hitboxes = Rc::clone(link_hitboxes);
             let selection = self.selection.clone();
             let block_id = self.block_id.clone();
             let on_link = self.on_link.clone();
-            window.on_mouse_event(move |_event: &MouseUpEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && matches!(event.button, MouseButton::Left | MouseButton::Right)
+                {
                     let mut clicked_link: Option<String> = None;
-                    let mut restore_link_cursors = false;
+                    let mut should_notify = false;
                     {
                         let mut sel = selection.borrow_mut();
                         if sel.dragging && sel.active_block.as_deref() == Some(&block_id) {
                             let had_selection = sel.anchor != sel.head;
                             sel.dragging = false;
-                            if had_selection && !link_hitboxes.is_empty() {
-                                restore_link_cursors = true;
-                            }
-                            if !had_selection
-                                && !link_hitboxes.is_empty()
+                            let pressed_link = sel.pressed_link.take();
+                            // Always repaint when an active drag transitions to released so link
+                            // cursors restore everywhere and any deferred camera pan flushes even
+                            // if a link press dragged away and back to the original anchor.
+                            should_notify = true;
+                            if event.button == MouseButton::Left
+                                && !had_selection
                                 && hitbox.is_hovered(window)
-                                && let Some((_, href)) =
-                                    link_hitboxes.iter().find(|(hb, _)| hb.is_hovered(window))
+                                && let Some(pressed) = pressed_link
+                                && link_hitboxes
+                                    .iter()
+                                    .any(|(hb, href)| hb.is_hovered(window) && href == &pressed)
                             {
-                                clicked_link = Some(href.clone());
+                                clicked_link = Some(pressed);
                             }
                         }
                     }
-                    if restore_link_cursors {
+                    if should_notify {
                         cx.notify(current_view);
                     }
                     if let (Some(href), Some(cb)) = (clicked_link, on_link.as_ref()) {
@@ -344,32 +377,32 @@ impl Element for SelectableText {
     }
 }
 
-fn subline_metrics(wrapped: &WrappedLineLayout, sub_ix: usize) -> (usize, Pixels, usize, Pixels) {
+fn subline_x_range(wrapped: &WrappedLineLayout, sub_ix: usize) -> (Pixels, Pixels) {
     let unwrapped = &wrapped.unwrapped_layout;
     let boundaries = &wrapped.wrap_boundaries;
-    let (start_idx, start_x) = if sub_ix == 0 {
-        (0, px(0.0))
+    let start_x = if sub_ix == 0 {
+        px(0.0)
     } else if let Some(b) = boundaries.get(sub_ix - 1)
         && let Some(glyph) = unwrapped
             .runs
             .get(b.run_ix)
             .and_then(|r| r.glyphs.get(b.glyph_ix))
     {
-        (glyph.index, glyph.position.x)
+        glyph.position.x
     } else {
-        (unwrapped.len, unwrapped.width)
+        unwrapped.width
     };
-    let (end_idx, end_x) = if let Some(b) = boundaries.get(sub_ix)
+    let end_x = if let Some(b) = boundaries.get(sub_ix)
         && let Some(glyph) = unwrapped
             .runs
             .get(b.run_ix)
             .and_then(|r| r.glyphs.get(b.glyph_ix))
     {
-        (glyph.index, glyph.position.x)
+        glyph.position.x
     } else {
-        (unwrapped.len, unwrapped.width)
+        unwrapped.width
     };
-    (start_idx, start_x, end_idx, end_x)
+    (start_x, end_x)
 }
 
 fn aligned_x_offset(bounds_width: Pixels, sub_width: Pixels, text_align: TextAlign) -> Pixels {
@@ -380,8 +413,79 @@ fn aligned_x_offset(bounds_width: Pixels, sub_width: Pixels, text_align: TextAli
     }
 }
 
+/// Scans visual-order glyphs on a single wrapped subline and coalesces contiguous glyphs that
+/// belong to the same inline link run into pixel-exact hitboxes. Walking shaped visual glyphs
+/// (rather than `LineLayout::x_for_index`) handles LTR, RTL (Hebrew/Arabic), mixed bidi, split
+/// bidi runs, combining diacritics, emojis, and wrapped lines identically to GPUI's painter.
+#[allow(clippy::too_many_arguments)]
+fn emit_subline_link_segments(
+    para_start: usize,
+    sub_glyphs: &[(usize, Pixels)],
+    sub_start_x: Pixels,
+    sub_end_x: Pixels,
+    sub_y: Pixels,
+    line_height: Pixels,
+    bounds: Bounds<Pixels>,
+    text_align: TextAlign,
+    link_runs: &[(Range<usize>, String)],
+    out: &mut Vec<(Bounds<Pixels>, String)>,
+) {
+    let sub_width = (sub_end_x - sub_start_x).max(px(0.0));
+    if sub_width <= px(0.0) || sub_glyphs.is_empty() {
+        return;
+    }
+    let sub_origin_x = bounds.origin.x + aligned_x_offset(bounds.size.width, sub_width, text_align);
+    let mut active: Option<(usize, Pixels, Pixels)> = None;
+
+    let flush = |active: &mut Option<(usize, Pixels, Pixels)>,
+                 out: &mut Vec<(Bounds<Pixels>, String)>| {
+        if let Some((lix, x0, x1)) = active.take()
+            && x1 > x0
+        {
+            out.push((
+                Bounds {
+                    origin: point(sub_origin_x + x0, sub_y),
+                    size: size(x1 - x0, line_height),
+                },
+                link_runs[lix].1.clone(),
+            ));
+        }
+    };
+
+    for &(glyph_idx, glyph_x) in sub_glyphs {
+        let abs_idx = para_start + glyph_idx;
+        let link_ix = link_runs
+            .iter()
+            .position(|(r, _)| abs_idx >= r.start && abs_idx < r.end);
+        if let Some(lix) = link_ix {
+            let next_x = sub_glyphs
+                .iter()
+                .filter_map(|&(_, nx)| (nx > glyph_x).then_some(nx))
+                .fold(sub_end_x, Pixels::min);
+            let gx0 = (glyph_x - sub_start_x).clamp(px(0.0), sub_width);
+            let gx1 = (next_x - sub_start_x).clamp(px(0.0), sub_width);
+            if gx1 > gx0 {
+                match &mut active {
+                    Some((cur_lix, cur_x0, cur_x1)) if *cur_lix == lix => {
+                        *cur_x0 = (*cur_x0).min(gx0);
+                        *cur_x1 = (*cur_x1).max(gx1);
+                    }
+                    _ => {
+                        flush(&mut active, out);
+                        active = Some((lix, gx0, gx1));
+                    }
+                }
+            }
+        } else {
+            flush(&mut active, out);
+        }
+    }
+    flush(&mut active, out);
+}
+
 /// Computes exact visual rectangles for every wrapped/multiline inline link segment, matching
-/// GPUI's `TextAlign` painting geometry so hover cursors and click hit-testing align pixel-for-pixel.
+/// GPUI's `TextAlign` and visual glyph painting geometry (including RTL and mixed bidi) so hover
+/// cursors and click hit-testing align pixel-for-pixel.
 fn link_segment_bounds(
     text: &str,
     layout: &TextLayout,
@@ -393,6 +497,7 @@ fn link_segment_bounds(
     let mut para_start = 0usize;
     let mut para_y = bounds.origin.y;
     let mut out = Vec::new();
+    let mut sub_glyphs: Vec<(usize, Pixels)> = Vec::new();
 
     for para in text.split('\n') {
         let para_end = para_start + para.len();
@@ -404,44 +509,48 @@ fn link_segment_bounds(
             .any(|(r, _)| r.start < para_end && r.end > para_start);
         if has_overlap {
             let unwrapped = &wrapped.unwrapped_layout;
-            let subline_count = wrapped.wrap_boundaries.len() + 1;
-            for sub_ix in 0..subline_count {
-                let (sub_start_idx, sub_start_x, sub_end_idx, sub_end_x) =
-                    subline_metrics(&wrapped, sub_ix);
-                let sub_width = (sub_end_x - sub_start_x).max(px(0.0));
-                let sub_origin_x =
-                    bounds.origin.x + aligned_x_offset(bounds.size.width, sub_width, text_align);
-                let sub_y = para_y + line_height * (sub_ix as f32);
+            let mut wraps = wrapped.wrap_boundaries.iter().peekable();
+            let mut sub_ix = 0usize;
+            let mut sub_start_x = px(0.0);
+            sub_glyphs.clear();
 
-                for (r, href) in link_runs {
-                    let seg_start_abs = r.start.max(para_start + sub_start_idx);
-                    let seg_end_abs = r.end.min(para_start + sub_end_idx);
-                    if seg_start_abs >= seg_end_abs {
-                        continue;
+            for (run_ix, run) in unwrapped.runs.iter().enumerate() {
+                for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                    if wraps.peek() == Some(&&WrapBoundary { run_ix, glyph_ix }) {
+                        wraps.next();
+                        let sub_y = para_y + line_height * (sub_ix as f32);
+                        emit_subline_link_segments(
+                            para_start,
+                            &sub_glyphs,
+                            sub_start_x,
+                            glyph.position.x,
+                            sub_y,
+                            line_height,
+                            bounds,
+                            text_align,
+                            link_runs,
+                            &mut out,
+                        );
+                        sub_ix += 1;
+                        sub_start_x = glyph.position.x;
+                        sub_glyphs.clear();
                     }
-                    let local_start = seg_start_abs - para_start;
-                    let local_end = seg_end_abs - para_start;
-                    let x0 = if local_start == sub_start_idx {
-                        px(0.0)
-                    } else {
-                        (unwrapped.x_for_index(local_start) - sub_start_x).clamp(px(0.0), sub_width)
-                    };
-                    let x1 = if local_end == sub_end_idx {
-                        sub_width
-                    } else {
-                        (unwrapped.x_for_index(local_end) - sub_start_x).clamp(px(0.0), sub_width)
-                    };
-                    if x1 > x0 {
-                        out.push((
-                            Bounds {
-                                origin: point(sub_origin_x + x0, sub_y),
-                                size: size(x1 - x0, line_height),
-                            },
-                            href.clone(),
-                        ));
-                    }
+                    sub_glyphs.push((glyph.index, glyph.position.x));
                 }
             }
+            let sub_y = para_y + line_height * (sub_ix as f32);
+            emit_subline_link_segments(
+                para_start,
+                &sub_glyphs,
+                sub_start_x,
+                unwrapped.width,
+                sub_y,
+                line_height,
+                bounds,
+                text_align,
+                link_runs,
+                &mut out,
+            );
         }
         para_y += wrapped.size(line_height).height;
         para_start = para_end + 1;
@@ -481,7 +590,7 @@ fn index_for_aligned_position(
         let subline_count = wrapped.wrap_boundaries.len() + 1;
         let sub_ix = (((position.y - para_y) / line_height).floor().max(0.0) as usize)
             .min(subline_count.saturating_sub(1));
-        let (_, sub_start_x, _, sub_end_x) = subline_metrics(&wrapped, sub_ix);
+        let (sub_start_x, sub_end_x) = subline_x_range(&wrapped, sub_ix);
         let sub_width = (sub_end_x - sub_start_x).max(px(0.0));
         let dx = aligned_x_offset(bounds.size.width, sub_width, text_align);
         return layout.index_for_position(point(position.x - dx, position.y));
@@ -647,5 +756,99 @@ mod tests {
         assert_eq!(merged[4].0, 10..14);
         assert_eq!(merged[4].1.background_color, None);
         assert_eq!(merged[4].1.font_style, Some(gpui::FontStyle::Italic));
+    }
+
+    #[test]
+    fn emit_subline_link_segments_handles_rtl_and_split_bidi_visual_glyph_order() {
+        // Simulated RTL Hebrew line `אבג קישור דהו` (24 UTF-8 bytes) shaped in visual L-to-R order:
+        // logical bytes: `אבג ` = 0..7, `קישור` = 7..17 (link), ` דהו` = 17..24.
+        let visual_glyphs = [
+            (22usize, px(0.0)),  // ו
+            (20, px(6.0)),       // ה
+            (18, px(13.0)),      // ד
+            (17, px(20.0)),      // ' '
+            (15, px(25.0)),      // ר (link)
+            (13, px(30.0)),      // ו (link)
+            (11, px(35.0)),      // ש (link)
+            (9, px(41.0)),       // י (link)
+            (7, px(46.0)),       // ק (link)
+            (6, px(52.0)),       // ' '
+            (4, px(57.0)),       // ג
+            (2, px(63.0)),       // ב
+            (0, px(69.0)),       // א
+        ];
+        let link_runs = vec![(7..17, "https://example.com/rtl".to_string())];
+        let mut out = Vec::new();
+        emit_subline_link_segments(
+            0,
+            &visual_glyphs,
+            px(0.0),
+            px(76.0),
+            px(10.0),
+            px(20.0),
+            Bounds {
+                origin: point(px(100.0), px(10.0)),
+                size: size(px(300.0), px(20.0)),
+            },
+            TextAlign::Left,
+            &link_runs,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, "https://example.com/rtl");
+        assert_eq!(out[0].0.origin, point(px(125.0), px(10.0)));
+        assert_eq!(out[0].0.size, size(px(27.0), px(20.0)));
+
+        // Order-independent check: logical-order RTL glyphs (decreasing x) produce identical bounds.
+        let mut logical_glyphs = visual_glyphs;
+        logical_glyphs.reverse();
+        let mut logical_out = Vec::new();
+        emit_subline_link_segments(
+            0,
+            &logical_glyphs,
+            px(0.0),
+            px(76.0),
+            px(10.0),
+            px(20.0),
+            Bounds {
+                origin: point(px(100.0), px(10.0)),
+                size: size(px(300.0), px(20.0)),
+            },
+            TextAlign::Left,
+            &link_runs,
+            &mut logical_out,
+        );
+        assert_eq!(logical_out, out);
+
+        // Disjoint visual runs for a single bidi link emit two rects without bridging non-link text.
+        let split_glyphs = [
+            (0usize, px(0.0)),
+            (2, px(10.0)),
+            (10, px(20.0)), // non-link middle visually
+            (4, px(30.0)),
+            (6, px(40.0)),
+        ];
+        let split_runs = vec![(0..8, "https://example.com/bidi".to_string())];
+        let mut split_out = Vec::new();
+        emit_subline_link_segments(
+            0,
+            &split_glyphs,
+            px(0.0),
+            px(50.0),
+            px(0.0),
+            px(18.0),
+            Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(200.0), px(18.0)),
+            },
+            TextAlign::Left,
+            &split_runs,
+            &mut split_out,
+        );
+        assert_eq!(split_out.len(), 2);
+        assert_eq!(split_out[0].0.origin.x, px(0.0));
+        assert_eq!(split_out[0].0.size.width, px(20.0));
+        assert_eq!(split_out[1].0.origin.x, px(30.0));
+        assert_eq!(split_out[1].0.size.width, px(20.0));
     }
 }

@@ -602,6 +602,8 @@ impl SuperappShell {
                     self.active_form_field = None;
                     self.editing_panel = None;
                     self.animate_camera_to_focus();
+                } else if self.deferred_camera_pan {
+                    self.animate_camera_to_focus();
                 }
             }
             BlockEvent::ClickAttachment {

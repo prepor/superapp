@@ -1328,7 +1328,7 @@ where
     if !spans_has_inline_image(spans) {
         let mut full_text = String::new();
         let mut style_runs = Vec::new();
-        let mut link_runs = Vec::new();
+        let mut link_runs: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         for span in spans {
             match span {
                 InlineSpan::LineBreak => full_text.push('\n'),
@@ -1381,7 +1381,14 @@ where
                         ));
                     }
                     if let Some(href) = link {
-                        link_runs.push((start..end, href.clone()));
+                        if let Some((prev_range, prev_href)) = link_runs.last_mut()
+                            && prev_range.end == start
+                            && prev_href == href
+                        {
+                            prev_range.end = end;
+                        } else {
+                            link_runs.push((start..end, href.clone()));
+                        }
                     }
                 }
                 InlineSpan::InlineImage { .. } => {}

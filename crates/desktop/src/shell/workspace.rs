@@ -724,6 +724,26 @@ impl SuperappShell {
                                     if this.state.focused_panel_id() != Some(panel_id) {
                                         this.editing_panel = None;
                                         this.state.focus_panel(panel_id);
+                                        // Clear any stale pressed_link from another/unmounted block
+                                        // so non-link clicks on this panel pan immediately, while a
+                                        // live link press inside this panel defers camera motion.
+                                        let pressing_link_here = {
+                                            let sel = this.selection.borrow();
+                                            let prefix = format!("p{}-", panel_id.0);
+                                            sel.dragging
+                                                && sel.pressed_link.is_some()
+                                                && sel
+                                                    .active_block
+                                                    .as_deref()
+                                                    .is_some_and(|b| b.starts_with(&prefix))
+                                        };
+                                        if !pressing_link_here {
+                                            let mut sel = this.selection.borrow_mut();
+                                            if sel.pressed_link.is_some() {
+                                                sel.dragging = false;
+                                                sel.pressed_link = None;
+                                            }
+                                        }
                                         this.animate_camera_to_focus();
                                         this.notify_state_changed(cx);
                                     }

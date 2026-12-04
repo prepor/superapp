@@ -864,9 +864,20 @@ impl VisualTestContext {
         self.background_executor.run_until_parked();
     }
 
+    /// Pumps a GPUI frame only if the window has been marked dirty (matching a real display-link tick).
+    pub fn simulate_frame_if_dirty(&mut self) {
+        self.test_window(self.window).simulate_frame_if_dirty();
+        self.background_executor.run_until_parked();
+    }
+
     /// Returns all polychrome image sprites recorded by the last `simulate_frame()` presentation.
     pub fn painted_image_sprites(&self) -> Vec<PaintedImageSprite> {
         self.test_window(self.window).last_scene_images()
+    }
+
+    /// Returns the most recent `CursorStyle` sent to the test platform.
+    pub fn active_cursor_style(&self) -> crate::CursorStyle {
+        self.test_platform.active_cursor_style()
     }
 
     /// Simulates the user closing the window.
