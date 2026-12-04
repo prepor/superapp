@@ -134,6 +134,7 @@ data class PanelViewDto(
     val widthUnits: Int,
     val supportsLocalUndo: Boolean,
     val isEditable: Boolean,
+    val customPanelGeneration: Long = 0L,
     val bricks: List<BrickDto>,
 )
 
@@ -216,7 +217,205 @@ sealed interface BrickDto {
     data class Composer(
         val composer: ComposerViewDto,
     ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("custom")
+    data class Custom(
+        val node: CustomUiNodeDto,
+    ) : BrickDto
 }
+
+@Immutable
+@Serializable
+data class CustomStyleDto(
+    val surface: String = "transparent",
+    val ink: String = "default",
+    val tone: String = "neutral",
+    val fontSize: String = "md",
+    val fontWeight: String = "regular",
+    val mono: Boolean = false,
+    val truncate: Boolean = false,
+    val gapPx: Int = 0,
+    val padXPx: Int = 0,
+    val padYPx: Int = 0,
+    val border: Boolean = false,
+    val radiusPx: Int = 0,
+    val flexWeight: Int? = null,
+    val fillWidth: Boolean = false,
+    val align: String = "start",
+    val justify: String = "start",
+)
+
+@Immutable
+@Serializable
+data class CustomBarItemDto(
+    val label: String,
+    val value: Long,
+    val detail: String? = null,
+    val tone: String = "neutral",
+)
+
+@Immutable
+@Serializable
+data class CustomTabItemDto(
+    val id: String,
+    val label: String,
+)
+
+@Immutable
+@Serializable
+sealed interface CustomNodeKindDto {
+    @Immutable
+    @Serializable
+    @SerialName("column")
+    data object Column : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("row")
+    data object Row : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("wrap")
+    data object Wrap : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("card")
+    data class Card(
+        val onClick: Long? = null,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("scroll")
+    data class Scroll(
+        val maxHeightPx: Int? = null,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("divider")
+    data object Divider : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("spacer")
+    data class Spacer(
+        val sizePx: Int,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("text")
+    data class Text(
+        val text: String,
+        val selectable: Boolean = true,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("metric")
+    data class Metric(
+        val label: String,
+        val value: String,
+        val detail: String? = null,
+        val tone: String = "neutral",
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("badge")
+    data class Badge(
+        val label: String,
+        val tone: String = "neutral",
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("progress")
+    data class Progress(
+        val valuePermille: Int,
+        val label: String? = null,
+        val tone: String = "neutral",
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("barChart")
+    data class BarChart(
+        val items: List<CustomBarItemDto>,
+        val maxValue: Long? = null,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("sparkline")
+    data class Sparkline(
+        val values: List<Long>,
+        val label: String? = null,
+        val tone: String = "neutral",
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("spinner")
+    data class Spinner(
+        val label: String? = null,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("button")
+    data class Button(
+        val label: String,
+        val tone: String = "neutral",
+        val disabled: Boolean = false,
+        val onClick: Long,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("toggle")
+    data class Toggle(
+        val label: String,
+        val checked: Boolean,
+        val disabled: Boolean = false,
+        val onChange: Long,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("tabs")
+    data class Tabs(
+        val items: List<CustomTabItemDto>,
+        val activeId: String,
+        val onSelect: Long,
+    ) : CustomNodeKindDto
+
+    @Immutable
+    @Serializable
+    @SerialName("input")
+    data class Input(
+        val inputId: String,
+        val value: String,
+        val placeholder: String = "",
+        val multiline: Boolean = false,
+        val onChange: Long? = null,
+        val onSubmit: Long? = null,
+    ) : CustomNodeKindDto
+}
+
+@Immutable
+@Serializable
+data class CustomUiNodeDto(
+    val id: String? = null,
+    val kind: CustomNodeKindDto,
+    val style: CustomStyleDto = CustomStyleDto(),
+    val children: List<CustomUiNodeDto> = emptyList(),
+)
 
 @Immutable
 @Serializable
@@ -740,35 +939,74 @@ data class EffectDto(
 internal sealed interface CoreCommand {
     @Serializable
     @SerialName("tapListRow")
-    data class TapListRow(val panelId: Long, val rowKey: String, val openFocused: Boolean) : CoreCommand
+    data class TapListRow(
+        val panelId: Long,
+        val rowKey: String,
+        val openFocused: Boolean,
+        val listId: String? = null,
+        val generation: Long? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("toggleListMark")
-    data class ToggleListMark(val panelId: Long, val rowKey: String) : CoreCommand
+    data class ToggleListMark(
+        val panelId: Long,
+        val rowKey: String,
+        val listId: String? = null,
+        val generation: Long? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("setListFilter")
-    data class SetListFilter(val panelId: Long, val text: String) : CoreCommand
+    data class SetListFilter(
+        val panelId: Long,
+        val text: String,
+        val listId: String? = null,
+        val generation: Long? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("focusListFilter")
-    data class FocusListFilter(val panelId: Long, val focused: Boolean) : CoreCommand
+    data class FocusListFilter(
+        val panelId: Long,
+        val focused: Boolean,
+        val listId: String? = null,
+        val generation: Long? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("clearListFilter")
-    data class ClearListFilter(val panelId: Long) : CoreCommand
+    data class ClearListFilter(
+        val panelId: Long,
+        val listId: String? = null,
+        val generation: Long? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("insertListTag")
-    data class InsertListTag(val panelId: Long, val tag: String) : CoreCommand
+    data class InsertListTag(
+        val panelId: Long,
+        val tag: String,
+        val listId: String? = null,
+        val generation: Long? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("applyAutocomplete")
-    data class ApplyAutocomplete(val panelId: Long, val index: Int) : CoreCommand
+    data class ApplyAutocomplete(
+        val panelId: Long,
+        val index: Int,
+        val listId: String? = null,
+        val generation: Long? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("clearListMarks")
-    data class ClearListMarks(val panelId: Long) : CoreCommand
+    data class ClearListMarks(
+        val panelId: Long,
+        val listId: String? = null,
+        val generation: Long? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("runPanelAction")
@@ -978,7 +1216,7 @@ internal sealed interface CoreCommand {
 
     @Serializable
     @SerialName("openExternalUrl")
-    data class OpenExternalUrl(val url: String) : CoreCommand
+    data class OpenExternalUrl(val url: String, val panelId: Long? = null) : CoreCommand
 
     @Serializable
     @SerialName("clickAttachment")
@@ -1082,6 +1320,39 @@ internal sealed interface CoreCommand {
     @Serializable
     @SerialName("copyInspectedContext")
     data object CopyInspectedContext : CoreCommand
+
+    @Serializable
+    @SerialName("customPanelEvent")
+    data class CustomPanelEvent(
+        val panelId: Long,
+        val generation: Long = 0L,
+        val callbackId: Long,
+        val payloadJson: String,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("setCustomPanelInput")
+    data class SetCustomPanelInput(
+        val panelId: Long,
+        val generation: Long = 0L,
+        val inputId: String,
+        val value: String,
+        val onChange: Long? = null,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("submitCustomPanelInput")
+    data class SubmitCustomPanelInput(
+        val panelId: Long,
+        val generation: Long = 0L,
+        val inputId: String,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("setViewportPosture")
+    data class SetViewportPosture(
+        val posture: String,
+    ) : CoreCommand
 }
 
 // =============================================================================
@@ -1231,29 +1502,54 @@ class CoreStore(
         commitSnapshot(next)
     }
 
-    fun tapListRow(panelId: Long, rowKey: String, openFocused: Boolean) =
-        dispatch(CoreCommand.TapListRow(panelId, rowKey, openFocused))
+    fun tapListRow(
+        panelId: Long,
+        rowKey: String,
+        openFocused: Boolean,
+        listId: String? = null,
+        generation: Long? = null,
+    ) = dispatch(CoreCommand.TapListRow(panelId, rowKey, openFocused, listId, generation))
 
-    fun toggleListMark(panelId: Long, rowKey: String) =
-        dispatch(CoreCommand.ToggleListMark(panelId, rowKey))
+    fun toggleListMark(
+        panelId: Long,
+        rowKey: String,
+        listId: String? = null,
+        generation: Long? = null,
+    ) = dispatch(CoreCommand.ToggleListMark(panelId, rowKey, listId, generation))
 
-    fun setListFilter(panelId: Long, text: String) =
-        dispatch(CoreCommand.SetListFilter(panelId, text))
+    fun setListFilter(
+        panelId: Long,
+        text: String,
+        listId: String? = null,
+        generation: Long? = null,
+    ) = dispatch(CoreCommand.SetListFilter(panelId, text, listId, generation))
 
-    fun focusListFilter(panelId: Long, focused: Boolean) =
-        dispatch(CoreCommand.FocusListFilter(panelId, focused))
+    fun focusListFilter(
+        panelId: Long,
+        focused: Boolean,
+        listId: String? = null,
+        generation: Long? = null,
+    ) = dispatch(CoreCommand.FocusListFilter(panelId, focused, listId, generation))
 
-    fun clearListFilter(panelId: Long) =
-        dispatch(CoreCommand.ClearListFilter(panelId))
+    fun clearListFilter(panelId: Long, listId: String? = null, generation: Long? = null) =
+        dispatch(CoreCommand.ClearListFilter(panelId, listId, generation))
 
-    fun insertListTag(panelId: Long, tag: String) =
-        dispatch(CoreCommand.InsertListTag(panelId, tag))
+    fun insertListTag(
+        panelId: Long,
+        tag: String,
+        listId: String? = null,
+        generation: Long? = null,
+    ) = dispatch(CoreCommand.InsertListTag(panelId, tag, listId, generation))
 
-    fun applyAutocomplete(panelId: Long, index: Int) =
-        dispatch(CoreCommand.ApplyAutocomplete(panelId, index))
+    fun applyAutocomplete(
+        panelId: Long,
+        index: Int,
+        listId: String? = null,
+        generation: Long? = null,
+    ) = dispatch(CoreCommand.ApplyAutocomplete(panelId, index, listId, generation))
 
-    fun clearListMarks(panelId: Long) =
-        dispatch(CoreCommand.ClearListMarks(panelId))
+    fun clearListMarks(panelId: Long, listId: String? = null, generation: Long? = null) =
+        dispatch(CoreCommand.ClearListMarks(panelId, listId, generation))
 
     fun runPanelAction(panelId: Long, actionId: String) =
         dispatch(CoreCommand.RunPanelAction(panelId, actionId))
@@ -1344,8 +1640,8 @@ class CoreStore(
     fun toggleRichQuote(panelId: Long, quoteKey: String) =
         dispatch(CoreCommand.ToggleRichQuote(panelId, quoteKey))
 
-    fun openExternalUrl(url: String) =
-        dispatch(CoreCommand.OpenExternalUrl(url))
+    fun openExternalUrl(url: String, panelId: Long? = null) =
+        dispatch(CoreCommand.OpenExternalUrl(url, panelId))
 
     fun clickAttachment(panelId: Long, messageId: String, attachmentId: String) =
         dispatch(CoreCommand.ClickAttachment(panelId, messageId, attachmentId))
@@ -1402,6 +1698,27 @@ class CoreStore(
     fun dismissGlobalAlert(alertId: Long) = dispatch(CoreCommand.DismissGlobalAlert(alertId))
     fun openEffects(inSidebar: Boolean) = dispatch(CoreCommand.OpenEffects(inSidebar))
     fun simulateSyncError() = dispatch(CoreCommand.SimulateSyncError)
+
+    fun customPanelEvent(
+        panelId: Long,
+        generation: Long,
+        callbackId: Long,
+        payloadJson: String = "{}",
+    ) = dispatch(CoreCommand.CustomPanelEvent(panelId, generation, callbackId, payloadJson))
+
+    fun setCustomPanelInput(
+        panelId: Long,
+        generation: Long,
+        inputId: String,
+        value: String,
+        onChange: Long? = null,
+    ) = dispatch(CoreCommand.SetCustomPanelInput(panelId, generation, inputId, value, onChange))
+
+    fun submitCustomPanelInput(panelId: Long, generation: Long, inputId: String) =
+        dispatch(CoreCommand.SubmitCustomPanelInput(panelId, generation, inputId))
+
+    fun setViewportPosture(posture: String) =
+        dispatch(CoreCommand.SetViewportPosture(posture))
 
     private companion object {
         const val TAG = "SuperappCoreStore"

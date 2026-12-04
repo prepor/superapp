@@ -560,22 +560,41 @@ where
                                 .text_color(theme.ink_muted)
                                 .child(k.clone()),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(FONT_MONO)
-                                .text_size(px(11.5))
-                                .line_height(relative(1.4))
-                                .text_color(theme.ink)
-                                .child(text_node(
-                                    format!("{cid}-ap-f{fi}"),
-                                    v.clone(),
-                                    interactive,
-                                    selection,
-                                    theme,
-                                )),
-                        )
+                        .child({
+                            let is_long_code = v.len() > 240 || v.contains('\n');
+                            let val_node = text_node(
+                                format!("{cid}-ap-f{fi}"),
+                                v.clone(),
+                                interactive,
+                                selection,
+                                theme,
+                            );
+                            if is_long_code && interactive {
+                                div()
+                                    .id(SharedString::from(format!("{cid}-ap-f{fi}-scroll")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_h(px(280.0))
+                                    .overflow_y_scroll()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(theme.ink)
+                                    .child(val_node)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .when(is_long_code, |d| d.max_h(px(280.0)).overflow_hidden())
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(theme.ink)
+                                    .child(val_node)
+                                    .into_any_element()
+                            }
+                        })
                 }))
                 .into_any_element()
         } else {

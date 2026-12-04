@@ -33,6 +33,9 @@ impl SuperappShell {
                 "api_key" => Some(api_key_input.clone()),
                 _ => None,
             },
+            PanelState::CustomPanel { .. } => {
+                Some(self.state.custom_panel_input_value(panel_id, field_id))
+            }
             _ => None,
         }
     }
@@ -43,7 +46,12 @@ impl SuperappShell {
                 Effect::CopyToClipboard { text, .. } => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
-                Effect::QuitApp => cx.quit(),
+                Effect::QuitApp => {
+                    if let Some(ref engine) = self.custom_panel_engine {
+                        engine.shutdown();
+                    }
+                    cx.quit();
+                }
                 Effect::OpenUrl { url } => {
                     if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) {
                         if let Some(payload) = superapp_mail::parse_mailto_uri(&url) {
@@ -135,7 +143,19 @@ impl SuperappShell {
                         cx,
                     );
                 }
-                Effect::SendMail { .. }
+                Effect::CustomPanelEvent { .. }
+                | Effect::CustomPanelAction { .. }
+                | Effect::CustomPanelReload { .. }
+                | Effect::CustomPanelSetEnabled { .. }
+                | Effect::CustomPanelRollback { .. }
+                | Effect::CustomPanelDelete { .. }
+                | Effect::CustomPanelCoreActionResult { .. } => {
+                    if let Some(ref engine) = self.custom_panel_engine {
+                        engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
+                Effect::CustomPanelAudit { .. }
+                | Effect::SendMail { .. }
                 | Effect::ArchiveThreads { .. }
                 | Effect::SyncWorkspace { .. } => {}
             }
@@ -186,7 +206,18 @@ impl SuperappShell {
         window.focus(&self.focus_handle);
         match event {
             BlockEvent::List(lv) => match lv {
-                ListWidgetEvent::FocusFilter { panel_id } => {
+                ListWidgetEvent::FocusFilter {
+                    panel_id,
+                    list_id,
+                    generation,
+                } => {
+                    if !self.state.activate_custom_panel_list(
+                        panel_id,
+                        &list_id,
+                        (generation > 0).then_some(generation),
+                    ) {
+                        return;
+                    }
                     self.editing_panel = None;
                     self.selection.borrow_mut().clear();
                     self.state.focus_list_filter(panel_id);
@@ -202,7 +233,18 @@ impl SuperappShell {
                     }
                     self.animate_camera_to_focus();
                 }
-                ListWidgetEvent::FocusFilterAtCaret { panel_id } => {
+                ListWidgetEvent::FocusFilterAtCaret {
+                    panel_id,
+                    list_id,
+                    generation,
+                } => {
+                    if !self.state.activate_custom_panel_list(
+                        panel_id,
+                        &list_id,
+                        (generation > 0).then_some(generation),
+                    ) {
+                        return;
+                    }
                     self.editing_panel = None;
                     self.selection.borrow_mut().clear();
                     self.state.focus_list_filter(panel_id);
@@ -218,13 +260,36 @@ impl SuperappShell {
                     }
                     self.animate_camera_to_focus();
                 }
-                ListWidgetEvent::ClearFilter { panel_id } => {
+                ListWidgetEvent::ClearFilter {
+                    panel_id,
+                    list_id,
+                    generation,
+                } => {
+                    if !self.state.activate_custom_panel_list(
+                        panel_id,
+                        &list_id,
+                        (generation > 0).then_some(generation),
+                    ) {
+                        return;
+                    }
                     self.state.list_filter_clear(panel_id);
                     self.filter_cursor.borrow_mut().move_to_end("");
                     self.reset_list_scroll(panel_id);
                     self.refresh_mail_fts(panel_id);
                 }
-                ListWidgetEvent::InsertTag { panel_id, tag } => {
+                ListWidgetEvent::InsertTag {
+                    panel_id,
+                    list_id,
+                    generation,
+                    tag,
+                } => {
+                    if !self.state.activate_custom_panel_list(
+                        panel_id,
+                        &list_id,
+                        (generation > 0).then_some(generation),
+                    ) {
+                        return;
+                    }
                     self.editing_panel = None;
                     self.selection.borrow_mut().clear();
                     self.state.list_filter_insert_tag(panel_id, &tag);
@@ -242,7 +307,19 @@ impl SuperappShell {
                     }
                     self.animate_camera_to_focus();
                 }
-                ListWidgetEvent::AcceptAutocomplete { panel_id, index } => {
+                ListWidgetEvent::AcceptAutocomplete {
+                    panel_id,
+                    list_id,
+                    generation,
+                    index,
+                } => {
+                    if !self.state.activate_custom_panel_list(
+                        panel_id,
+                        &list_id,
+                        (generation > 0).then_some(generation),
+                    ) {
+                        return;
+                    }
                     self.state.list_autocomplete_accept(panel_id, Some(index));
                     self.reset_list_scroll(panel_id);
                     if let Some(ft) = self
@@ -257,6 +334,8 @@ impl SuperappShell {
                 }
                 ListWidgetEvent::ClickRow {
                     panel_id,
+                    list_id,
+                    generation,
                     row_key,
                     shift_range,
                     cmd_toggle,
@@ -264,8 +343,10 @@ impl SuperappShell {
                 } => {
                     self.editing_panel = None;
                     self.state.blur_focused_list_filter();
-                    self.state.click_listview_row(
+                    self.state.click_listview_row_in_list(
                         panel_id,
+                        Some(&list_id),
+                        (generation > 0).then_some(generation),
                         &row_key,
                         shift_range,
                         cmd_toggle,
@@ -273,11 +354,34 @@ impl SuperappShell {
                     );
                     self.animate_camera_to_focus();
                 }
-                ListWidgetEvent::ToggleMark { panel_id, row_key } => {
+                ListWidgetEvent::ToggleMark {
+                    panel_id,
+                    list_id,
+                    generation,
+                    row_key,
+                } => {
+                    if !self.state.activate_custom_panel_list(
+                        panel_id,
+                        &list_id,
+                        (generation > 0).then_some(generation),
+                    ) {
+                        return;
+                    }
                     self.editing_panel = None;
                     self.state.toggle_listview_mark_key(panel_id, &row_key);
                 }
-                ListWidgetEvent::ClearMarks { panel_id } => {
+                ListWidgetEvent::ClearMarks {
+                    panel_id,
+                    list_id,
+                    generation,
+                } => {
+                    if !self.state.activate_custom_panel_list(
+                        panel_id,
+                        &list_id,
+                        (generation > 0).then_some(generation),
+                    ) {
+                        return;
+                    }
                     self.state.focus_panel(panel_id);
                     self.state.clear_marks_in_focused_list();
                 }
@@ -332,22 +436,32 @@ impl SuperappShell {
                 }
                 self.animate_camera_to_focus();
             }
-            BlockEvent::FocusFormField { panel_id, field_id } => {
+            BlockEvent::FocusFormField {
+                panel_id,
+                field_id,
+                custom_generation,
+            } => {
                 self.editing_panel = None;
                 self.selection.borrow_mut().clear();
                 self.state.focus_panel(panel_id);
                 if let Some(val) = self.form_field_value(panel_id, &field_id) {
                     self.active_form_field = Some((panel_id, field_id));
+                    self.active_custom_input_gen = (custom_generation > 0).then_some(custom_generation);
                     self.form_cursor.borrow_mut().move_to_end(&val);
                 }
                 self.animate_camera_to_focus();
             }
-            BlockEvent::FocusFormFieldAtCaret { panel_id, field_id } => {
+            BlockEvent::FocusFormFieldAtCaret {
+                panel_id,
+                field_id,
+                custom_generation,
+            } => {
                 self.editing_panel = None;
                 self.selection.borrow_mut().clear();
                 self.state.focus_panel(panel_id);
                 if let Some(val) = self.form_field_value(panel_id, &field_id) {
                     self.active_form_field = Some((panel_id, field_id));
+                    self.active_custom_input_gen = (custom_generation > 0).then_some(custom_generation);
                     self.form_cursor.borrow_mut().clamp(&val);
                 }
                 self.animate_camera_to_focus();
@@ -413,8 +527,12 @@ impl SuperappShell {
                 self.state.focus_panel(panel_id);
                 self.state.toggle_thread_quote(panel_id, &quote_key);
             }
-            BlockEvent::OpenExternalUrl { url } => {
-                self.state.open_external_url(url);
+            BlockEvent::OpenExternalUrl { panel_id, url } => {
+                if self.state.open_link_from_panel(Some(panel_id), url) {
+                    self.active_form_field = None;
+                    self.editing_panel = None;
+                    self.animate_camera_to_focus();
+                }
             }
             BlockEvent::ClickAttachment {
                 panel_id,
@@ -518,6 +636,23 @@ impl SuperappShell {
             } => {
                 self.state
                     .resolve_agent_approval(chat_id, run_id, call_id, allow);
+            }
+            BlockEvent::CustomPanelCallback {
+                panel_id,
+                generation,
+                callback_id,
+                payload_json,
+            } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.active_custom_input_gen = None;
+                self.state.focus_panel(panel_id);
+                self.state.dispatch_custom_panel_event(
+                    panel_id,
+                    generation,
+                    callback_id,
+                    payload_json,
+                );
             }
         }
         self.flush_effects(cx);
@@ -653,12 +788,13 @@ impl SuperappShell {
     }
 
     pub(super) fn confirm_launcher(&mut self, cmd: bool, shift: bool, alt: bool) {
-        let results = self.state.launcher_results();
+        let rows = self.cached_launcher_rows();
         let sel = self
             .state
             .launcher_selected
-            .min(results.len().saturating_sub(1));
-        if let Some(item) = results.get(sel) {
+            .min(rows.len().saturating_sub(1));
+        if let Some(row) = rows.get(sel) {
+            let item = &row.item;
             if let Some(ex) = &item.existing {
                 if cmd {
                     self.state.launcher_move_existing_to_sidebar(ex.panel_id);

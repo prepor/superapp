@@ -162,6 +162,9 @@ run_fast_gate() {
   run_step "Layer 1: superapp-mail unit tests (HTML/SSRF/DB/MIME)" \
     run_cargo_test_nonempty "superapp-mail --lib" -p superapp-mail --lib
 
+  run_step "Layer 1/2: superapp-custom-panels QuickJS-NG runtime, DB, check & hot-reload suite" \
+    run_cargo_test_nonempty "superapp-custom-panels" -p superapp-custom-panels
+
   run_step "Layer 1/2: superapp-agents unit & Mock Anthropic Claude 5.5 SSE E2E suite" \
     run_cargo_test_nonempty "superapp-agents" -p superapp-agents
 
@@ -184,12 +187,13 @@ run_fast_gate() {
     run_cargo_test_nonempty "superapp-desktop --test suite" -p superapp-desktop --test suite --features test-harness
 
   run_step "Static gate: cargo clippy (production non-test-harness default)" \
-    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-mail -p superapp-agents -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
+    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-mail -p superapp-custom-panels -p superapp-agents -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
 
   run_step "Static gate: cargo clippy (all targets + test-harness + mail-test-support)" \
     bash -c '
       set -euo pipefail
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-agents -p mail-test-support --all-targets --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-custom-panels --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-mail --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-desktop --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-android-jni --all-targets --features test-harness --offline --locked -- -D warnings
@@ -240,9 +244,13 @@ run_android_gate() {
     return 1
   fi
 
+  local ndk_toolchain
+  ndk_toolchain="$(dirname "$(dirname "$ndk_cc")")"
   run_step "Android release JNI build: libsuperapp_android.so (aarch64-linux-android)" \
     env CC_aarch64_linux_android="$ndk_cc" AR_aarch64_linux_android="$ndk_ar" \
       CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_cc" \
+      LIBCLANG_PATH="$ndk_toolchain/lib" \
+      BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$ndk_toolchain/sysroot -target aarch64-linux-android31" \
       "$CARGO" "$CARGO_TOOLCHAIN" build --release -p superapp-android-jni --target aarch64-linux-android --offline --locked
 
   run_step "Android jniLibs install & APK build: copy arm64 .so + assembleDebug" \

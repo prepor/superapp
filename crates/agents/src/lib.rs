@@ -8,6 +8,7 @@
 pub mod anthropic;
 pub mod attachments;
 pub mod credentials;
+pub mod custom_panel_tools;
 pub mod db;
 pub mod engine;
 pub mod prompt;

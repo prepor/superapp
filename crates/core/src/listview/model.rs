@@ -4,6 +4,35 @@ use std::collections::HashMap;
 
 use crate::ui::{NavTarget, Tone};
 
+/// Normalizes text destined for single-line `ListView` slots (`title`, `subtitle`, `meta`,
+/// `badge`, `cells`) by collapsing line breaks, tabs, and control characters into single ASCII
+/// spaces. GPUI's `.truncate()` splits unconditionally on hard `\n` breaks even with
+/// `whitespace_nowrap()`, which would otherwise expand a fixed-height list row vertically and
+/// clip its title row off the top edge.
+pub fn sanitize_single_line(s: &str) -> String {
+    if !s.chars().any(|c| {
+        matches!(c, '\n' | '\r' | '\t' | '\u{0085}' | '\u{2028}' | '\u{2029}') || c.is_control()
+    }) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TagKind {

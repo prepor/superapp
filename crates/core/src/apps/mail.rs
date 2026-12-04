@@ -1867,6 +1867,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     }],
                     supports_local_undo: false,
                     is_editable: false,
+                    custom_panel_generation: 0,
                 };
             }
 
@@ -1962,6 +1963,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 }],
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         PanelState::MailThread {
@@ -2379,6 +2381,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     ],
                     supports_local_undo: false,
                     is_editable: false,
+                    custom_panel_generation: 0,
                 };
             }
 
@@ -2473,6 +2476,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 ],
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         PanelState::MailDraft {
@@ -2749,6 +2753,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 }],
                 supports_local_undo: !*sent,
                 is_editable: !*sent,
+                custom_panel_generation: 0,
             }
         }
         PanelState::MailAccounts { list } => {
@@ -2810,6 +2815,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 }],
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         PanelState::MailAccountSetup {
@@ -2917,6 +2923,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 sql_queries: Vec::new(),
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         _ => empty_panel_view(panel, "Mail panel"),

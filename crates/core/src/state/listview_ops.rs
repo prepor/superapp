@@ -11,11 +11,7 @@ impl ShellState {
     pub fn blur_all_list_filters(&mut self, except: Option<PanelId>) -> bool {
         let mut blurred = false;
         for (&pid, panel) in &mut self.panels {
-            if Some(pid) != except
-                && let Some(ls) = panel.list_state_mut()
-                && ls.filter_focused
-            {
-                ls.blur_filter();
+            if Some(pid) != except && panel.blur_all_filters() {
                 blurred = true;
             }
         }
@@ -23,14 +19,9 @@ impl ShellState {
     }
 
     pub fn blur_list_filter(&mut self, panel_id: PanelId) -> bool {
-        if let Some(p) = self.panels.get_mut(&panel_id)
-            && let Some(ls) = p.list_state_mut()
-            && ls.filter_focused
-        {
-            ls.blur_filter();
-            return true;
-        }
-        false
+        self.panels
+            .get_mut(&panel_id)
+            .is_some_and(|p| p.blur_all_filters())
     }
 
     pub fn is_focused_filter_active(&self) -> bool {
@@ -183,6 +174,12 @@ impl ShellState {
                 self.mark_thread_read(tid);
             }
         }
+        if matches!(
+            self.panels.get(&pid).map(|p| &p.state),
+            Some(PanelState::CustomPanel { .. })
+        ) {
+            self.emit_custom_panel_list_select(pid);
+        }
     }
 
     pub fn click_listview_row(
@@ -193,6 +190,50 @@ impl ShellState {
         cmd_toggle: bool,
         open_focused: bool,
     ) {
+        self.click_listview_row_in_list(
+            panel_id,
+            None,
+            None,
+            row_key,
+            shift_range,
+            cmd_toggle,
+            open_focused,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn click_listview_row_in_list(
+        &mut self,
+        panel_id: PanelId,
+        list_id: Option<&str>,
+        expected_generation: Option<u64>,
+        row_key: &str,
+        shift_range: bool,
+        cmd_toggle: bool,
+        open_focused: bool,
+    ) {
+        let is_custom = matches!(
+            self.panels.get(&panel_id).map(|p| &p.state),
+            Some(PanelState::CustomPanel { .. })
+        );
+        if is_custom {
+            if let Some(exp_gen) = expected_generation {
+                let live_gen = self
+                    .store
+                    .custom_snapshots
+                    .get(&panel_id.0)
+                    .map(|s| s.generation)
+                    .unwrap_or(0);
+                if exp_gen == 0 || live_gen != exp_gen {
+                    return;
+                }
+            }
+            if let Some(lid) = list_id
+                && !self.activate_custom_panel_list(panel_id, lid, expected_generation)
+            {
+                return;
+            }
+        }
         self.blur_all_list_filters(None);
         self.focus_panel(panel_id);
         let in_sidebar = self.is_focus_in_sidebar();
@@ -222,15 +263,40 @@ impl ShellState {
             {
                 self.mark_thread_read(tid);
             }
-        } else if open_focused {
-            let is_history = matches!(
-                self.panels.get(&panel_id).map(|p| &p.state),
-                Some(PanelState::NavHistoryLog { .. })
-            );
-            if is_history {
-                self.run_panel_action(panel_id, "history.jump");
-            } else {
-                self.run_panel_action(panel_id, "milestone.toggle_task");
+        } else {
+            let panel_state = self.panels.get(&panel_id).map(|p| &p.state);
+            let is_custom = matches!(panel_state, Some(PanelState::CustomPanel { .. }));
+            let is_history = matches!(panel_state, Some(PanelState::NavHistoryLog { .. }));
+            if is_custom {
+                // Verify the clicked `row_key` actually exists in the active list's current
+                // visible projection and became the resolved cursor (rejecting queued clicks on
+                // rows removed from the snapshot even if raw `cursor_key` still held that key).
+                let valid_visible_click = self.panels.get(&panel_id).is_some_and(|p| {
+                    let Some(ls) = p.list_state() else {
+                        return false;
+                    };
+                    let Some((rows, tags)) = p.list_source(&self.store, &self.effects, &self.history)
+                    else {
+                        return false;
+                    };
+                    let view = ls.project(&rows, &tags);
+                    view.rows
+                        .iter()
+                        .any(|r| r.key == row_key && r.is_cursor)
+                });
+                if !valid_visible_click {
+                    return;
+                }
+                self.emit_custom_panel_list_select(panel_id);
+            }
+            if open_focused {
+                if is_custom {
+                    self.run_panel_action(panel_id, "list.open");
+                } else if is_history {
+                    self.run_panel_action(panel_id, "history.jump");
+                } else {
+                    self.run_panel_action(panel_id, "milestone.toggle_task");
+                }
             }
         }
     }
@@ -334,9 +400,20 @@ impl ShellState {
             self.open_child_from(pid, target, false);
         } else if matches!(
             self.panels.get(&pid).map(|p| &p.state),
+            Some(PanelState::CustomPanel { .. })
+        ) {
+            self.run_panel_action(pid, "list.open");
+        } else if matches!(
+            self.panels.get(&pid).map(|p| &p.state),
+            Some(PanelState::CustomPanelDetail { .. })
+        ) {
+            self.run_panel_action(pid, "custom_panel.open_live");
+        } else if matches!(
+            self.panels.get(&pid).map(|p| &p.state),
             Some(PanelState::NavHistoryLog { .. })
         ) {
             self.run_panel_action(pid, "history.jump");
+        } else if !is_list_panel && self.run_focused_shortcut("⏎", false) {
         } else {
             // Checkable task list: Enter toggles completion.
             self.run_panel_action(pid, "milestone.toggle_task");
@@ -361,6 +438,22 @@ impl ShellState {
         if (action_id == "width.narrow" || action_id == "width.widen")
             && self.active_fullscreen_panel() == Some(panel_id)
         {
+            return;
+        }
+
+        // If `Run Panel` is triggered from `custom.panel_detail` that was opened via `Code`
+        // directly from the already-open live `custom.<slug>` parent, focus that parent cleanly
+        // instead of spawning a duplicate live instance beside it.
+        if action_id == "custom_panel.open_live"
+            && let Some(PanelState::CustomPanelDetail { slug }) =
+                self.panels.get(&panel_id).map(|p| &p.state)
+            && let Some(parent) = self.parent_panel_of(panel_id)
+            && let Some(parent_inst) = self.panels.get(&parent)
+            && parent_inst.key.kind == crate::custom_panel_model::custom_panel_kind(slug)
+            && parent_inst.key.arg.is_empty()
+        {
+            self.fullscreen_panel = None;
+            self.focus_panel(parent);
             return;
         }
 

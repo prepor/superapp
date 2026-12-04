@@ -673,7 +673,10 @@ where
                         })
                         .on_click(move |_, window, cx| {
                             on_event(
-                                BlockEvent::OpenExternalUrl { url: url.clone() },
+                                BlockEvent::OpenExternalUrl {
+                                    panel_id,
+                                    url: url.clone(),
+                                },
                                 window,
                                 cx,
                             );
@@ -899,7 +902,10 @@ where
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     on_event(
-                        BlockEvent::OpenExternalUrl { url: href.clone() },
+                        BlockEvent::OpenExternalUrl {
+                            panel_id,
+                            url: href.clone(),
+                        },
                         window,
                         cx,
                     );
@@ -1398,7 +1404,7 @@ where
                 let on_link = if !link_runs.is_empty() {
                     let on_ev = on_event.clone();
                     Some(Rc::new(move |url: String, window: &mut gpui::Window, cx: &mut gpui::App| {
-                        on_ev(BlockEvent::OpenExternalUrl { url }, window, cx);
+                        on_ev(BlockEvent::OpenExternalUrl { panel_id, url }, window, cx);
                     }) as crate::selectable::LinkClickCallback)
                 } else {
                     None
@@ -1503,7 +1509,14 @@ where
                             .id(SharedString::from(format!("{bid}-iimg{idx}")))
                             .cursor_pointer()
                             .on_click(move |_, window, cx| {
-                                on_ev(BlockEvent::OpenExternalUrl { url: href.clone() }, window, cx);
+                                on_ev(
+                                    BlockEvent::OpenExternalUrl {
+                                        panel_id,
+                                        url: href.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
                             })
                             .child(el),
                     );
@@ -1553,7 +1566,10 @@ where
                                     .when(allow_hover, |d| d.hover(|s| s.opacity(0.68)))
                                     .on_click(move |_, window, cx| {
                                         on_ev(
-                                            BlockEvent::OpenExternalUrl { url: href.clone() },
+                                            BlockEvent::OpenExternalUrl {
+                                                panel_id,
+                                                url: href.clone(),
+                                            },
                                             window,
                                             cx,
                                         );
@@ -1796,6 +1812,7 @@ where
                                                 BlockEvent::FocusFormField {
                                                     panel_id,
                                                     field_id: fid_down.clone(),
+                                                    custom_generation: 0,
                                                 },
                                                 window,
                                                 cx,
@@ -1820,6 +1837,7 @@ where
                                             BlockEvent::FocusFormFieldAtCaret {
                                                 panel_id,
                                                 field_id: fid_caret.clone(),
+                                                custom_generation: 0,
                                             },
                                             window,
                                             cx,

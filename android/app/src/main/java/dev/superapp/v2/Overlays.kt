@@ -535,6 +535,12 @@ private fun SystemHelpSheet(
                     onSidebar = { store.launchTemplate("agent.sessions", "all", "Sidebar") },
                     onNewLocus = { store.launchTemplate("agent.sessions", "all", "NewLocus") },
                 )
+                SystemPanelRow(
+                    title = "Custom Panels",
+                    subtitle = "Agent-authored live QuickJS panels (macOS & Fold 8)",
+                    onSidebar = { store.launchTemplate("custom.panels", "all", "Sidebar") },
+                    onNewLocus = { store.launchTemplate("custom.panels", "all", "NewLocus") },
+                )
 
                 // Demo error trigger (to inspect global actionable alerts)
                 Row(

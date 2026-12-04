@@ -161,6 +161,9 @@ where
     let open_sql_nl = on_action.clone();
     let open_agents_sb = on_action.clone();
     let open_agents_nl = on_action.clone();
+    let open_custom_sb = on_action.clone();
+    let open_custom_nl = on_action.clone();
+    let custom_count = state.store.custom_panels.panels.len();
     let open_ctx = on_action.clone();
     let open_hist = on_action.clone();
     let open_hist_sb = on_action.clone();
@@ -269,6 +272,42 @@ where
                 mono_pill("hp-ag-nl".into(), "New Locus", false, theme, move |w, cx| {
                     open_agents_nl(
                         OverlayAction::LaunchNewLocus(PanelKey::new("agent.sessions", "all")),
+                        w,
+                        cx,
+                    );
+                }),
+            ],
+        ));
+    }
+    if matches_help_query(
+        &tokens,
+        &[
+            "SYSTEM PANELS",
+            "Custom Panels",
+            "Agent-authored custom panels QuickJS plugins scripts hot reload",
+        ],
+    ) {
+        panel_cards.push(system_panel_card(
+            "sys-custom-panels",
+            "Custom Panels",
+            "Agent-authored live custom panels (QuickJS-NG, hot-reloaded across macOS & Fold 8).",
+            &format!("{} installed", custom_count),
+            false,
+            theme,
+            vec![
+                mono_pill("hp-cp-sb".into(), "Sidebar", false, theme, move |w, cx| {
+                    open_custom_sb(
+                        OverlayAction::LaunchSidebar {
+                            key: PanelKey::new("custom.panels", "all"),
+                            focus_sidebar: true,
+                        },
+                        w,
+                        cx,
+                    );
+                }),
+                mono_pill("hp-cp-nl".into(), "New Locus", false, theme, move |w, cx| {
+                    open_custom_nl(
+                        OverlayAction::LaunchNewLocus(PanelKey::new("custom.panels", "all")),
                         w,
                         cx,
                     );

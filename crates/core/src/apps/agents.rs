@@ -438,6 +438,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 }],
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         PanelState::AgentSettings {
@@ -550,6 +551,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 sql_queries: Vec::new(),
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         PanelState::AgentConversation {
@@ -609,6 +611,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     }],
                     supports_local_undo: false,
                     is_editable: false,
+                    custom_panel_generation: 0,
                 };
             }
 
@@ -821,6 +824,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 sql_queries,
                 supports_local_undo: true,
                 is_editable: true,
+                custom_panel_generation: 0,
             }
         }
         _ => empty_panel_view(panel, "Agents panel"),

@@ -389,6 +389,139 @@ pub struct PanelView {
     pub sql_queries: Vec<SqlQuery>,
     pub supports_local_undo: bool,
     pub is_editable: bool,
+    /// Rendered QuickJS VM generation for `PanelState::CustomPanel` (`0` for non-custom or loading).
+    /// Captured end-to-end by desktop & Android widgets so stale clicks/edits after a hot-reload
+    /// are dropped instead of being re-stamped with the new VM generation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub custom_panel_generation: u64,
+}
+
+fn percent_decode_url_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_valid_panel_link_kind(kind: &str) -> bool {
+    if matches!(
+        kind,
+        "mail.inbox"
+            | "mail.thread"
+            | "mail.draft"
+            | "mail.accounts"
+            | "sql.tables"
+            | "sql.query"
+            | "sql.row"
+            | "agent.sessions"
+            | "agent.session"
+            | "agent.settings"
+            | "system.effects"
+            | "system.history"
+            | "custom.panels"
+            | "custom.panel_detail"
+    ) {
+        return true;
+    }
+    if let Some(slug) = crate::custom_panel_model::transient_custom_panel_slug_from_kind(kind) {
+        return crate::custom_panel_model::validate_custom_panel_slug(slug).is_ok();
+    }
+    if let Some(slug) = crate::custom_panel_model::custom_panel_slug_from_kind(kind) {
+        return crate::custom_panel_model::validate_custom_panel_slug(slug).is_ok();
+    }
+    false
+}
+
+/// Parses an internal Superapp panel link emitted in agent replies or custom panel markdown:
+/// - `superapp://panel/<kind>`
+/// - `superapp://panel/<kind>/<arg>`
+/// - `superapp://panel/<kind>?arg=<arg>`
+/// - `panel://<kind>` / `panel://<kind>/<arg>` / `panel://<kind>?arg=<arg>`
+///
+/// Returns a validated `(kind, normalized_arg)` pair ready to construct [`PanelKey`].
+pub fn parse_superapp_panel_link(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    let rest = if trimmed
+        .get(..17)
+        .is_some_and(|p| p.eq_ignore_ascii_case("superapp://panel/"))
+    {
+        &trimmed[17..]
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("panel://"))
+    {
+        &trimmed[8..]
+    } else {
+        return None;
+    };
+    let rest = rest.trim_start_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (raw_kind, raw_arg) = if let Some(slash) = rest.find('/') {
+        (&rest[..slash], Some(&rest[slash + 1..]))
+    } else if let Some(qmark) = rest.find('?') {
+        let query = &rest[qmark + 1..];
+        let arg_val = query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "arg").then_some(v)
+        });
+        (&rest[..qmark], arg_val)
+    } else {
+        (rest, None)
+    };
+
+    let kind = raw_kind.trim().to_ascii_lowercase();
+    if kind.is_empty() || kind.len() > 80 || !is_valid_panel_link_kind(&kind) {
+        return None;
+    }
+
+    let mut arg = raw_arg
+        .map(percent_decode_url_component)
+        .unwrap_or_default();
+
+    // Normalize empty args for built-in panels with canonical default args so links like
+    // `superapp://panel/mail.inbox` focus an already-open `mail.inbox(primary)` panel.
+    if arg.is_empty() {
+        if let Some(spec) = crate::registry::default_registry()
+            .panel_kinds()
+            .into_iter()
+            .find(|s| s.kind == kind)
+            && !spec.default_arg.is_empty()
+        {
+            arg = spec.default_arg.to_string();
+        }
+    } else if kind == "agent.session" && arg.bytes().all(|b| b.is_ascii_digit()) {
+        // Normalize numeric chat IDs (`superapp://panel/agent.session/5`) to `chat:5`.
+        arg = format!("chat:{arg}");
+    }
+
+    Some((kind, arg))
 }
 
 #[cfg(test)]
@@ -467,6 +600,51 @@ mod tests {
             "first line\nsuperapp-panel: mail.inbox \"primary\"",
         ] {
             assert_eq!(parse_panel_context_header(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn superapp_panel_link_parsing_normalizes_and_validates() {
+        assert_eq!(
+            parse_superapp_panel_link("superapp://panel/mail.inbox"),
+            Some(("mail.inbox".into(), "primary".into()))
+        );
+        assert_eq!(
+            parse_superapp_panel_link("superapp://panel/mail.thread/fm:ceo@prepor.ru:t:T123"),
+            Some(("mail.thread".into(), "fm:ceo@prepor.ru:t:T123".into()))
+        );
+        assert_eq!(
+            parse_superapp_panel_link("superapp://panel/custom.inbox-dashboard"),
+            Some(("custom.inbox-dashboard".into(), "".into()))
+        );
+        assert_eq!(
+            parse_superapp_panel_link("superapp://panel/custom.transient.spend-1"),
+            Some(("custom.transient.spend-1".into(), "".into()))
+        );
+        assert_eq!(
+            parse_superapp_panel_link("superapp://panel/agent.session/42"),
+            Some(("agent.session".into(), "chat:42".into()))
+        );
+        assert_eq!(
+            parse_superapp_panel_link("panel://sql.query/threads"),
+            Some(("sql.query".into(), "threads".into()))
+        );
+        assert_eq!(
+            parse_superapp_panel_link("superapp://panel/sql.query?arg=my%20table"),
+            Some(("sql.query".into(), "my table".into()))
+        );
+
+        for bad in [
+            "",
+            "https://example.com",
+            "javascript:alert(1)",
+            "superapp://panel/",
+            "superapp://panel/unknown.kind/foo",
+            "superapp://panel/custom.bad!slug",
+            "superapp://panel/custom.-leading",
+            "superapp://panel/mail.inbox\n/primary",
+        ] {
+            assert_eq!(parse_superapp_panel_link(bad), None, "{bad:?}");
         }
     }
 }

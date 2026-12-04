@@ -6,12 +6,15 @@
 
 pub(crate) mod agents;
 mod catalog;
+pub(crate) mod custom_panels;
 pub(crate) mod mail;
 mod sql;
 mod store;
 mod system;
 
-pub use catalog::{LaunchTemplate, launch_catalog, launch_catalog_for_search};
+pub use catalog::{
+    LaunchTemplate, launch_catalog, launch_catalog_for_search, launch_catalog_non_threads,
+};
 pub use sql::{SqlTableLayout, SqlTablesSort};
 pub use store::{
     AgentSessionData, DemoStore, MailMessage, MailThreadData, SqlColumnInfo, SqlDesiredQuery,
@@ -29,6 +32,17 @@ use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::mail_model::{MailDraftRecord, MailFolder, MailProviderKind};
 use crate::panel::{LocalUndoStack, PanelAction, PanelId, PanelKey, PanelView, PanelWidth};
 use crate::ui::{AttachmentChip, Brick, NavTarget, UiDocument};
+
+/// Optimistic local draft state for a Tier-2 custom panel `Input` with a bounded FIFO of
+/// pending `onChange` values so delayed JS echoes never overwrite newer user keystrokes while
+/// explicit JS resets/transforms still take effect cleanly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomInputDraft {
+    pub generation: u64,
+    pub value: String,
+    pub base: String,
+    pub pending_echoes: std::collections::VecDeque<String>,
+}
 
 #[derive(Clone, Debug)]
 pub enum PanelState {
@@ -102,6 +116,16 @@ pub enum PanelState {
     EffectsLog { list: ListState },
     EffectDetail { effect_id: u64 },
     NavHistoryLog { list: ListState },
+    CustomPanelList { list: ListState },
+    CustomPanelDetail { slug: String },
+    CustomPanel {
+        slug: String,
+        transient: bool,
+        arg: String,
+        list_states: HashMap<String, ListState>,
+        active_list_id: Option<String>,
+        input_drafts: HashMap<String, CustomInputDraft>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +238,7 @@ pub(crate) fn empty_panel_view(panel: &PanelInstance, title: &str) -> PanelView 
         sql_queries: Vec::new(),
         supports_local_undo: false,
         is_editable: false,
+        custom_panel_generation: 0,
     }
 }
 
@@ -228,6 +253,7 @@ impl PanelInstance {
             "sql.tables" | "sql.query" | "sql.row" => sql::from_key(&key, store),
             "agent.sessions" | "agent.session" | "agent.settings" => agents::from_key(&key, store),
             "system.effects" | "system.effect_detail" | "system.history" => system::from_key(&key),
+            k if k.starts_with("custom.") => custom_panels::from_key(&key, store),
             _ => (
                 PanelWidth::new(5),
                 PanelState::SqlQueryView {
@@ -286,6 +312,9 @@ impl PanelInstance {
                     "Effect not found".into()
                 }
             }
+            PanelState::CustomPanelList { .. }
+            | PanelState::CustomPanelDetail { .. }
+            | PanelState::CustomPanel { .. } => custom_panels::panel_title(self, store),
         }
     }
 
@@ -300,10 +329,18 @@ impl PanelInstance {
             | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
-            | PanelState::NavHistoryLog { list } => Some(list),
+            | PanelState::NavHistoryLog { list }
+            | PanelState::CustomPanelList { list } => Some(list),
             PanelState::SqlQueryView {
                 list, show_schema, ..
             } if !*show_schema => Some(list),
+            PanelState::CustomPanel {
+                list_states,
+                active_list_id,
+                ..
+            } => active_list_id
+                .as_ref()
+                .and_then(|id| list_states.get(id)),
             _ => None,
         }
     }
@@ -315,12 +352,68 @@ impl PanelInstance {
             | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
-            | PanelState::NavHistoryLog { list } => Some(list),
+            | PanelState::NavHistoryLog { list }
+            | PanelState::CustomPanelList { list } => Some(list),
             PanelState::SqlQueryView {
                 list, show_schema, ..
             } if !*show_schema => Some(list),
+            PanelState::CustomPanel {
+                list_states,
+                active_list_id,
+                ..
+            } => active_list_id
+                .as_ref()
+                .and_then(|id| list_states.get_mut(id)),
             _ => None,
         }
+    }
+
+    /// Switches the active `ListView` inside a multi-list `PanelState::CustomPanel`, blurring
+    /// any previously focused filter in another list on the same panel. Returns `false` if the
+    /// requested `list_id` does not exist in this custom panel (preventing misfires onto list A).
+    pub fn activate_custom_list(&mut self, list_id: &str) -> bool {
+        let PanelState::CustomPanel {
+            list_states,
+            active_list_id,
+            ..
+        } = &mut self.state
+        else {
+            return true;
+        };
+        if !list_states.contains_key(list_id) {
+            return false;
+        }
+        if active_list_id.as_deref() != Some(list_id) {
+            for (id, ls) in list_states.iter_mut() {
+                if id != list_id && ls.filter_focused {
+                    ls.blur_filter();
+                }
+            }
+            *active_list_id = Some(list_id.to_string());
+        }
+        true
+    }
+
+    /// Blurs all focused `ListView` filter bars on this panel (including every list in a multi-list
+    /// custom panel).
+    pub fn blur_all_filters(&mut self) -> bool {
+        if let PanelState::CustomPanel { list_states, .. } = &mut self.state {
+            let mut blurred = false;
+            for ls in list_states.values_mut() {
+                if ls.filter_focused {
+                    ls.blur_filter();
+                    blurred = true;
+                }
+            }
+            return blurred;
+        }
+        if let Some(ls) = self.list_state_mut()
+            && ls.filter_focused
+        {
+            ls.blur_filter();
+            return true;
+        }
+        false
     }
 
     pub fn list_source(
@@ -358,6 +451,10 @@ impl PanelInstance {
             PanelState::AgentSessions { .. } => Some(agents::sessions_list_source(store)),
             PanelState::EffectsLog { .. } => Some(system::effects_list_source(effects)),
             PanelState::NavHistoryLog { .. } => Some(system::history_list_source(history)),
+            PanelState::CustomPanelList { .. } => Some(custom_panels::panels_list_source(store)),
+            PanelState::CustomPanel { active_list_id, .. } => {
+                custom_panels::custom_panel_list_source(self.id.0, active_list_id.as_deref(), store)
+            }
             _ => None,
         }
     }
@@ -750,6 +847,9 @@ impl PanelInstance {
                 if let Some(target) = self.current_selection_target(store, effects, history) {
                     return ActionOutcome::open_child(target, false);
                 }
+                if matches!(self.state, PanelState::CustomPanel { .. }) {
+                    return custom_panels::execute_action(self, action_id, store);
+                }
                 return ActionOutcome::none();
             }
             "draft.undo" => {
@@ -781,6 +881,11 @@ impl PanelInstance {
             | PanelState::SqlQueryView { .. }
             | PanelState::SqlRowInspector { .. } => {
                 sql::execute_action(self, action_id, store, effective_width_units)
+            }
+            PanelState::CustomPanelList { .. }
+            | PanelState::CustomPanelDetail { .. }
+            | PanelState::CustomPanel { .. } => {
+                custom_panels::execute_action(self, action_id, store)
             }
         }
     }
@@ -818,15 +923,26 @@ impl PanelInstance {
             PanelState::EffectsLog { .. }
             | PanelState::EffectDetail { .. }
             | PanelState::NavHistoryLog { .. } => system::render_view(self, effects, history),
+            PanelState::CustomPanelList { .. }
+            | PanelState::CustomPanelDetail { .. }
+            | PanelState::CustomPanel { .. } => custom_panels::render_view(self, store),
         };
 
-        // Ensure every ListView panel exposes `Clear (N)` (`Esc`) whenever live rows are marked.
-        if let Some(marked) = view.document.bricks.iter().find_map(|b| match b {
-            Brick::ListView(vm) => Some(vm.marked_count),
-            _ => None,
-        }) && marked > 0
-            && !view.actions.iter().any(|a| a.id == "list.clear_marks")
-        {
+        // Ensure every ListView panel exposes `Clear (N)` (`Esc`) whenever live rows are marked
+        // in its active list.
+        let active_list_id = self.list_state().map(|l| l.id.as_str());
+        let marked = view
+            .document
+            .bricks
+            .iter()
+            .find_map(|b| match b {
+                Brick::ListView(vm) if active_list_id.is_none_or(|id| vm.id == id) => {
+                    Some(vm.marked_count)
+                }
+                _ => None,
+            })
+            .unwrap_or(0);
+        if marked > 0 && !view.actions.iter().any(|a| a.id == "list.clear_marks") {
             view.actions.push(
                 PanelAction::new("list.clear_marks", format!("Clear ({})", marked)).shortcut("Esc"),
             );

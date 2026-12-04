@@ -95,6 +95,20 @@ pub enum AgentEvent {
         action_name: String,
         input_json: String,
     },
+    /// Emitted when an agent tool creates, updates, rolls back, toggles, or deletes a custom panel.
+    CustomPanelsChanged {
+        chat_id: i64,
+        reload_slug: Option<String>,
+        closed_slug: Option<String>,
+        /// Optional `panels.open` JSON payload to open a newly created custom panel beside chat.
+        open_panel_input_json: Option<String>,
+    },
+    /// Emitted when `custom_panels.open_transient` opens or updates an ephemeral in-memory panel.
+    OpenTransientCustomPanel {
+        chat_id: i64,
+        spec: superapp_core::TransientCustomPanelSpec,
+        open_panel_input_json: String,
+    },
     EffectOutcome {
         effect_id: Option<u64>,
         ok: bool,
@@ -1426,10 +1440,16 @@ async fn drive_run_with_cancel(
                 for (tool_use_id, wire_name, raw_input) in client_tool_uses {
                     let (canonical_name, effective_input) =
                         unwrap_meta_call(&wire_name, raw_input);
-                    let gate = registry
+                    let default_gate = registry
                         .action(&canonical_name)
                         .map(|a| a.gate)
                         .unwrap_or(ActionGate::AutoRun);
+                    let gate = crate::custom_panel_tools::resolve_effective_action_gate(
+                        &shared.db_path,
+                        &canonical_name,
+                        &effective_input,
+                        default_gate,
+                    );
                     let summary = format_initial_call_label(&canonical_name, &effective_input);
                     let input_json = serde_json::to_string(&effective_input)
                         .unwrap_or_else(|_| "{}".into());
@@ -1594,20 +1614,46 @@ async fn run_call_with_gate(
         }
     }
 
+    // Re-resolve effective gate right before execution against live DB state!
+    // Prevents same-batch TOCTOU bypasses (e.g. `[create x with exec, update x without caps]`):
+    // when call 1 creates `x` with `exec`, call 2 dynamically elevates to `AskApproval` here!
+    let mut effective_call = call.clone();
+    if effective_call.action_name != "actions.describe" {
+        let parsed: Value =
+            serde_json::from_str(&effective_call.input_json).unwrap_or_else(|_| json!({}));
+        let default_gate = registry
+            .action(&effective_call.action_name)
+            .map(|a| a.gate)
+            .unwrap_or(ActionGate::AutoRun);
+        let live_gate = crate::custom_panel_tools::resolve_effective_action_gate(
+            &shared.db_path,
+            &effective_call.action_name,
+            &parsed,
+            default_gate,
+        );
+        if live_gate == ActionGate::AskApproval && effective_call.gate != ActionGate::AskApproval {
+            effective_call.gate = ActionGate::AskApproval;
+            if let Ok(db) = AgentDb::open(&shared.db_path) {
+                let _ = db.update_call_gate(effective_call.id, ActionGate::AskApproval);
+            }
+        }
+    }
+
     // Approval Gate: resolve human-readable preview + content fingerprint from unified `superapp.db`,
     // then pause run until the user clicks Allow or Refuse (or stops/deletes the run).
-    if call.gate == ActionGate::AskApproval {
+    if effective_call.gate == ActionGate::AskApproval {
         let (tx, rx) = oneshot::channel::<bool>();
         shared
             .approval_waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(call.id, tx);
+            .insert(effective_call.id, tx);
         if let Ok(db) = AgentDb::open(&shared.db_path) {
-            let meta = db.build_approval_meta(&call.action_name, &call.input_json);
-            let _ = db.set_call_approval_meta(call.id, &meta);
+            let meta = db.build_approval_meta(&effective_call.action_name, &effective_call.input_json);
+            effective_call.approval_meta_json = serde_json::to_string(&meta).ok();
+            let _ = db.set_call_approval_meta(effective_call.id, &meta);
             let _ = db.update_call(
-                call.id,
+                effective_call.id,
                 AgentCallStatus::AwaitingApproval,
                 None,
                 None,
@@ -1627,7 +1673,7 @@ async fn run_call_with_gate(
         let mut cancel_watch = cancel_rx.clone();
         let decision = tokio::select! {
             _ = cancel_watch.changed() => {
-                shared.approval_waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.id);
+                shared.approval_waiters.lock().unwrap_or_else(|e| e.into_inner()).remove(&effective_call.id);
                 return false;
             }
             res = rx => res.unwrap_or(false)
@@ -1639,7 +1685,7 @@ async fn run_call_with_gate(
         if !decision {
             if let Ok(db) = AgentDb::open(&shared.db_path) {
                 let _ = db.update_call(
-                    call.id,
+                    effective_call.id,
                     AgentCallStatus::Refused,
                     Some("Refused by user"),
                     None,
@@ -1656,7 +1702,7 @@ async fn run_call_with_gate(
         }
     }
 
-    execute_single_call(shared, chat_id, run_id, call, cancel_rx).await;
+    execute_single_call(shared, chat_id, run_id, &effective_call, cancel_rx).await;
     true
 }
 
@@ -1814,6 +1860,79 @@ async fn execute_single_call(
                     }
                     Err(e) => {
                         record_call_outcome(shared, chat_id, call.id, false, &e, None, &[]);
+                    }
+                }
+            }
+            name if name.starts_with("custom_panels.") => {
+                let db_path = shared.db_path.clone();
+                let action_name = name.to_string();
+                let input_owned = input.clone();
+                let auth = if call.gate == ActionGate::AskApproval {
+                    let meta_json = call.approval_meta_json.clone().or_else(|| {
+                        AgentDb::open(&shared.db_path)
+                            .ok()
+                            .and_then(|db| db.get_call(call.id).ok().flatten())
+                            .and_then(|c| c.approval_meta_json)
+                    });
+                    let expected_fingerprint = meta_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<ApprovalMeta>(s).ok())
+                        .and_then(|m| m.draft_fingerprint);
+                    crate::custom_panel_tools::CustomPanelExecAuth::Approved {
+                        expected_fingerprint,
+                    }
+                } else {
+                    crate::custom_panel_tools::CustomPanelExecAuth::AutoRun
+                };
+                let outcome = tokio::task::spawn_blocking(move || {
+                    crate::custom_panel_tools::execute_custom_panel_tool(
+                        &db_path,
+                        &action_name,
+                        &input_owned,
+                        &auth,
+                    )
+                })
+                .await;
+                match outcome {
+                    Ok(res) => {
+                        if let Some((spec, open_input)) = res.transient_panel {
+                            shared.push(AgentEvent::OpenTransientCustomPanel {
+                                chat_id,
+                                spec,
+                                open_panel_input_json: open_input.to_string(),
+                            });
+                        }
+                        if let Some((reload_slug, closed_slug)) = res.notify_db {
+                            shared.push(AgentEvent::CustomPanelsChanged {
+                                chat_id,
+                                reload_slug,
+                                closed_slug,
+                                open_panel_input_json: res
+                                    .open_panel_input
+                                    .as_ref()
+                                    .map(|v| v.to_string()),
+                            });
+                        }
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            call.id,
+                            res.ok,
+                            &res.output_json,
+                            Some(&res.summary_label),
+                            &[],
+                        );
+                    }
+                    Err(e) => {
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            call.id,
+                            false,
+                            &format!("Custom panel worker error: {e}"),
+                            None,
+                            &[],
+                        );
                     }
                 }
             }
@@ -2169,6 +2288,41 @@ fn format_initial_call_label(canonical_name: &str, input: &Value) -> String {
         "mail.send_draft" => "Send email draft".into(),
         "mail.permanent_delete" => "Permanently delete mail".into(),
         "mail.read_attachment" => "Read mail attachment".into(),
+        "custom_panels.guide" => "Read custom panels guide".into(),
+        "custom_panels.list" => "List custom panels".into(),
+        "custom_panels.get" => {
+            let slug = input.get("slug").and_then(Value::as_str).unwrap_or("");
+            format!("Read custom.{slug}")
+        }
+        "custom_panels.check" => "Check custom panel".into(),
+        "custom_panels.open_transient" => {
+            let title = input.get("title").and_then(Value::as_str).unwrap_or("");
+            if title.is_empty() {
+                "Open transient panel".into()
+            } else {
+                format!("Open transient · {title}")
+            }
+        }
+        "custom_panels.create" => {
+            let slug = input.get("slug").and_then(Value::as_str).unwrap_or("");
+            format!("Create custom.{slug}")
+        }
+        "custom_panels.update" => {
+            let slug = input.get("slug").and_then(Value::as_str).unwrap_or("");
+            format!("Update custom.{slug}")
+        }
+        "custom_panels.rollback" => {
+            let slug = input.get("slug").and_then(Value::as_str).unwrap_or("");
+            format!("Rollback custom.{slug}")
+        }
+        "custom_panels.set_enabled" => {
+            let slug = input.get("slug").and_then(Value::as_str).unwrap_or("");
+            format!("Toggle custom.{slug}")
+        }
+        "custom_panels.delete" => {
+            let slug = input.get("slug").and_then(Value::as_str).unwrap_or("");
+            format!("Delete custom.{slug}")
+        }
         other => other.to_string(),
     }
 }

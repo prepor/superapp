@@ -1,5 +1,6 @@
 //! Launcher catalog templates generated from `DemoStore`.
 
+use crate::custom_panel_model::custom_panel_kind;
 use crate::panel::{PanelKey, PanelWidth};
 
 use super::store::DemoStore;
@@ -14,16 +15,26 @@ pub struct LaunchTemplate {
     pub default_width: PanelWidth,
 }
 
-pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
-    build_launch_catalog(store, Some(40))
-}
-
 /// Full launcher catalog for active search queries (searches all hydrated live mail threads).
 pub fn launch_catalog_for_search(store: &DemoStore) -> Vec<LaunchTemplate> {
-    build_launch_catalog(store, None)
+    build_launch_catalog(store, None, true)
 }
 
-fn build_launch_catalog(store: &DemoStore, live_thread_limit: Option<usize>) -> Vec<LaunchTemplate> {
+/// Non-thread launcher catalog (static apps, enabled custom panels, SQL tables) so search can
+/// stream directly over thousands of live mail threads without allocating non-matching templates.
+pub fn launch_catalog_non_threads(store: &DemoStore) -> Vec<LaunchTemplate> {
+    build_launch_catalog(store, Some(0), false)
+}
+
+pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
+    build_launch_catalog(store, Some(40), true)
+}
+
+fn build_launch_catalog(
+    store: &DemoStore,
+    live_thread_limit: Option<usize>,
+    include_threads: bool,
+) -> Vec<LaunchTemplate> {
     let mut items = vec![
         LaunchTemplate {
             key: PanelKey::new("mail.inbox", "primary"),
@@ -123,33 +134,66 @@ fn build_launch_catalog(store: &DemoStore, live_thread_limit: Option<usize>) -> 
             subtitle: "Timeline of opened, closed, and focused panels · @current @past @locus:".into(),
             default_width: PanelWidth::new(5),
         },
+        LaunchTemplate {
+            key: PanelKey::new("custom.panels", "all"),
+            title: "Custom Panels".into(),
+            kind_label: "Custom".into(),
+            subtitle: "Agent-authored JS panels · @enabled @disabled @error @cap:".into(),
+            default_width: PanelWidth::new(4),
+        },
     ];
 
-    if store.mail_live_mode {
-        let iter = store.mail.threads.iter();
-        let threads: Vec<_> = match live_thread_limit {
-            Some(lim) => iter.take(lim).collect(),
-            None => iter.collect(),
-        };
-        for t in threads {
+    // Surface all enabled launcher-visible agent-authored custom panels dynamically in ⌘K!
+    for cp in &store.custom_panels.panels {
+        if cp.enabled && cp.launcher_visible {
+            let subtitle = if !cp.subtitle.is_empty() {
+                cp.subtitle.clone()
+            } else if !cp.description.is_empty() {
+                cp.description.clone()
+            } else {
+                format!("Custom panel · custom.{} (v{})", cp.slug, cp.version)
+            };
             items.push(LaunchTemplate {
-                key: PanelKey::new("mail.thread", &t.id),
-                title: t.subject.clone(),
-                kind_label: "Thread".into(),
-                subtitle: format!("{} · {} · {}", t.from_name, t.folder.title(), t.time_label),
-                default_width: PanelWidth::new(6),
+                key: PanelKey::new(custom_panel_kind(&cp.slug), ""),
+                title: cp.title.clone(),
+                kind_label: if cp.kind_label.is_empty() {
+                    "Custom".into()
+                } else {
+                    cp.kind_label.clone()
+                },
+                subtitle,
+                default_width: PanelWidth::new(cp.default_width),
             });
         }
-    } else {
-        for t in &store.threads {
-            if !t.archived {
+    }
+
+    if include_threads {
+        if store.mail_live_mode {
+            let iter = store.mail.threads.iter();
+            let threads: Vec<_> = match live_thread_limit {
+                Some(lim) => iter.take(lim).collect(),
+                None => iter.collect(),
+            };
+            for t in threads {
                 items.push(LaunchTemplate {
                     key: PanelKey::new("mail.thread", &t.id),
                     title: t.subject.clone(),
                     kind_label: "Thread".into(),
-                    subtitle: format!("{} · {}", t.from_name, t.time),
+                    subtitle: format!("{} · {} · {}", t.from_name, t.folder.title(), t.time_label),
                     default_width: PanelWidth::new(6),
                 });
+            }
+        } else {
+            for t in &store.threads {
+                if !t.archived {
+                    items.push(LaunchTemplate {
+                        key: PanelKey::new("mail.thread", &t.id),
+                        title: t.subject.clone(),
+                        kind_label: "Thread".into(),
+                        subtitle: format!("{} · {}", t.from_name, t.time),
+                        default_width: PanelWidth::new(6),
+                    });
+                }
             }
         }
     }

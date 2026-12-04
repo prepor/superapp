@@ -251,6 +251,7 @@ private fun RenderDocBlock(
                 else -> 13.5.sp
             }
             RenderInlineSpans(
+                panelId = panelId,
                 spans = block.spans,
                 fontSize = size,
                 lineHeight = size * 1.3f,
@@ -263,6 +264,7 @@ private fun RenderDocBlock(
         }
         is DocBlockDto.Paragraph -> {
             RenderInlineSpans(
+                panelId = panelId,
                 spans = block.spans,
                 fontSize = 14.sp,
                 lineHeight = 21.sp,
@@ -409,7 +411,7 @@ private fun RenderDocBlock(
                 horizontalAlignment = horizontalAlignFor(block.align),
             ) {
                 val clickMod = if (interactive && !block.link.isNullOrBlank()) {
-                    Modifier.clickable { store.openExternalUrl(block.link) }
+                    Modifier.clickable { store.openExternalUrl(block.link, panelId = panelId) }
                 } else {
                     Modifier
                 }
@@ -502,6 +504,7 @@ private fun RenderDocBlock(
                         for (cell in block.headers) {
                             Box(modifier = Modifier.weight(1f)) {
                                 RenderInlineSpans(
+                                    panelId = panelId,
                                     spans = cell,
                                     fontSize = 12.sp,
                                     lineHeight = 16.sp,
@@ -533,6 +536,7 @@ private fun RenderDocBlock(
                         for (cell in row) {
                             Box(modifier = Modifier.weight(1f)) {
                                 RenderInlineSpans(
+                                    panelId = panelId,
                                     spans = cell,
                                     fontSize = 12.5.sp,
                                     lineHeight = 17.sp,
@@ -750,7 +754,7 @@ private fun RenderDocBlock(
                         )
                         .then(
                             if (interactive) {
-                                Modifier.clickable { store.openExternalUrl(block.href) }
+                                Modifier.clickable { store.openExternalUrl(block.href, panelId = panelId) }
                             } else {
                                 Modifier
                             }
@@ -775,6 +779,7 @@ private fun RenderDocBlock(
 
 @Composable
 private fun RenderInlineSpans(
+    panelId: Long,
     spans: List<InlineSpanDto>,
     fontSize: androidx.compose.ui.unit.TextUnit,
     lineHeight: androidx.compose.ui.unit.TextUnit,
@@ -784,7 +789,7 @@ private fun RenderInlineSpans(
     interactive: Boolean,
     store: CoreStore,
 ) {
-    val inlineContents = remember(spans, interactive) {
+    val inlineContents = remember(panelId, spans, interactive) {
         val map = mutableMapOf<String, InlineTextContent>()
         spans.forEachIndexed { idx, span ->
             if (span is InlineSpanDto.InlineImage && !span.localPath.isNullOrBlank()) {
@@ -800,7 +805,7 @@ private fun RenderInlineSpans(
                 ) {
                     val bmp = rememberLocalImage(span.localPath)
                     val clickMod = if (interactive && !span.link.isNullOrBlank()) {
-                        Modifier.clickable { store.openExternalUrl(span.link) }
+                        Modifier.clickable { store.openExternalUrl(span.link, panelId = panelId) }
                     } else {
                         Modifier
                     }
@@ -827,7 +832,7 @@ private fun RenderInlineSpans(
         map
     }
 
-    val annotated = remember(spans, baseColor, baseWeight, interactive) {
+    val annotated = remember(panelId, spans, baseColor, baseWeight, interactive) {
         buildAnnotatedString {
             spans.forEachIndexed { idx, span ->
                 when (span) {
@@ -868,7 +873,7 @@ private fun RenderInlineSpans(
                                     tag = "url",
                                     styles = TextLinkStyles(style = style),
                                     linkInteractionListener = {
-                                        store.openExternalUrl(href)
+                                        store.openExternalUrl(href, panelId = panelId)
                                     },
                                 ),
                             )

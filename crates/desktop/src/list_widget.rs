@@ -12,7 +12,9 @@ use gpui::{
     AnyElement, FontWeight, ListSizingBehavior, MouseButton, SharedString, UniformListScrollHandle,
     Window, div, prelude::*, px, uniform_list,
 };
-use superapp_core::{Brick, ListViewModel, PanelId, PanelView, ProjectedRow, Tone};
+use superapp_core::{
+    Brick, ListViewModel, PanelId, PanelView, ProjectedRow, Tone, sanitize_single_line,
+};
 
 use crate::text_input::{EditableText, SharedCursor};
 use crate::theme::{FONT_MONO, FONT_SANS, Theme};
@@ -21,23 +23,35 @@ use crate::theme::{FONT_MONO, FONT_SANS, Theme};
 pub enum ListWidgetEvent {
     FocusFilter {
         panel_id: PanelId,
+        list_id: String,
+        generation: u64,
     },
     FocusFilterAtCaret {
         panel_id: PanelId,
+        list_id: String,
+        generation: u64,
     },
     ClearFilter {
         panel_id: PanelId,
+        list_id: String,
+        generation: u64,
     },
     InsertTag {
         panel_id: PanelId,
+        list_id: String,
+        generation: u64,
         tag: String,
     },
     AcceptAutocomplete {
         panel_id: PanelId,
+        list_id: String,
+        generation: u64,
         index: usize,
     },
     ClickRow {
         panel_id: PanelId,
+        list_id: String,
+        generation: u64,
         row_key: String,
         shift_range: bool,
         cmd_toggle: bool,
@@ -45,10 +59,14 @@ pub enum ListWidgetEvent {
     },
     ToggleMark {
         panel_id: PanelId,
+        list_id: String,
+        generation: u64,
         row_key: String,
     },
     ClearMarks {
         panel_id: PanelId,
+        list_id: String,
+        generation: u64,
     },
 }
 
@@ -71,10 +89,16 @@ where
     F: Fn(ListWidgetEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let bid = format!("lv-p{}-{}", panel_id.0, vm.id);
+    let list_id = vm.id.clone();
+    let generation = view.custom_panel_generation;
     let focus_cb = on_event.clone();
+    let focus_list_id = list_id.clone();
     let focus_caret_cb = on_event.clone();
+    let focus_caret_list_id = list_id.clone();
     let clear_cb = on_event.clone();
+    let clear_list_id = list_id.clone();
     let clear_marks_cb = on_event.clone();
+    let clear_marks_list_id = list_id.clone();
     let is_tabular = !vm.columns.is_empty();
     let is_filter_active = vm.filter_focused && is_panel_focused;
     let uniform_two_line = !is_tabular
@@ -137,7 +161,11 @@ where
                                         move |_, window, cx| {
                                             cx.stop_propagation();
                                             focus_cb(
-                                                ListWidgetEvent::FocusFilter { panel_id },
+                                                ListWidgetEvent::FocusFilter {
+                                                    panel_id,
+                                                    list_id: focus_list_id.clone(),
+                                                    generation,
+                                                },
                                                 window,
                                                 cx,
                                             );
@@ -187,6 +215,8 @@ where
                                                 focus_caret_cb(
                                                     ListWidgetEvent::FocusFilterAtCaret {
                                                         panel_id,
+                                                        list_id: focus_caret_list_id.clone(),
+                                                        generation,
                                                     },
                                                     window,
                                                     cx,
@@ -222,7 +252,11 @@ where
                                                 d.cursor_pointer().on_click(move |_, window, cx| {
                                                     cx.stop_propagation();
                                                     clear_marks_cb(
-                                                        ListWidgetEvent::ClearMarks { panel_id },
+                                                        ListWidgetEvent::ClearMarks {
+                                                            panel_id,
+                                                            list_id: clear_marks_list_id.clone(),
+                                                            generation,
+                                                        },
                                                         window,
                                                         cx,
                                                     );
@@ -250,7 +284,11 @@ where
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 clear_cb(
-                                                    ListWidgetEvent::ClearFilter { panel_id },
+                                                    ListWidgetEvent::ClearFilter {
+                                                        panel_id,
+                                                        list_id: clear_list_id.clone(),
+                                                        generation,
+                                                    },
                                                     window,
                                                     cx,
                                                 );
@@ -285,6 +323,7 @@ where
                                         .map(|(ti, tag)| {
                                             let cb = on_event.clone();
                                             let tag_clone = tag.clone();
+                                            let tag_list_id = list_id.clone();
                                             div()
                                                 .id(SharedString::from(format!(
                                                     "{}-qt-{}",
@@ -305,6 +344,8 @@ where
                                                     cb(
                                                         ListWidgetEvent::InsertTag {
                                                             panel_id,
+                                                            list_id: tag_list_id.clone(),
+                                                            generation,
                                                             tag: tag_clone.clone(),
                                                         },
                                                         window,
@@ -347,6 +388,7 @@ where
                             .children(vm.autocomplete.iter().enumerate().map(|(ai, item)| {
                                 let is_sel = ai == vm.autocomplete_selected;
                                 let cb = on_event.clone();
+                                let ac_list_id = list_id.clone();
                                 div()
                                     .id(SharedString::from(format!("{}-ac-{}", bid, ai)))
                                     .px(px(8.0))
@@ -363,6 +405,8 @@ where
                                         cb(
                                             ListWidgetEvent::AcceptAutocomplete {
                                                 panel_id,
+                                                list_id: ac_list_id.clone(),
+                                                generation,
                                                 index: ai,
                                             },
                                             window,
@@ -381,7 +425,7 @@ where
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.ink)
-                                            .child(item.display.clone()),
+                                            .child(sanitize_single_line(&item.display)),
                                     )
                                     .child(
                                         div()
@@ -390,7 +434,7 @@ where
                                             .text_size(px(11.0))
                                             .text_color(theme.ink_muted)
                                             .truncate()
-                                            .child(item.detail.clone()),
+                                            .child(sanitize_single_line(&item.detail)),
                                     )
                             })),
                     )
@@ -460,9 +504,10 @@ where
                                             .truncate()
                                             .text_size(px(12.0))
                                             .text_color(theme.ink)
-                                            .child(row.title.clone()),
+                                            .child(sanitize_single_line(&row.title)),
                                     )
                                     .when(interactive, |d| {
+                                        let tm_list_id = list_id.clone();
                                         d.child(
                                             div()
                                                 .id(SharedString::from(format!(
@@ -477,6 +522,8 @@ where
                                                     cb(
                                                         ListWidgetEvent::ToggleMark {
                                                             panel_id,
+                                                            list_id: tm_list_id.clone(),
+                                                            generation,
                                                             row_key: rk.clone(),
                                                         },
                                                         window,
@@ -529,7 +576,7 @@ where
                             .text_size(px(9.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted)
-                            .child(col.to_uppercase());
+                            .child(sanitize_single_line(&col.to_uppercase()));
                         cell.style().flex_grow = Some(weight);
                         cell.style().flex_shrink = Some(1.0);
                         cell.style().flex_basis = Some(px(0.0).into());
@@ -552,6 +599,7 @@ where
         } else if interactive && let Some(scroll_handle) = list_scroll {
             let view_rc = Rc::clone(view);
             let bid_c = bid.clone();
+            let list_id_c = list_id.clone();
             let theme_c = *theme;
             let on_event_c = on_event.clone();
             let row_count = vm.rows.len();
@@ -568,6 +616,8 @@ where
                             let inner = if is_tabular {
                                 render_tabular_row(
                                     panel_id,
+                                    &list_id_c,
+                                    generation,
                                     &bid_c,
                                     &vm.column_weights,
                                     row,
@@ -580,6 +630,8 @@ where
                             } else {
                                 render_standard_row(
                                     panel_id,
+                                    &list_id_c,
+                                    generation,
                                     &bid_c,
                                     row,
                                     is_panel_focused,
@@ -650,6 +702,8 @@ where
                     if is_tabular {
                         render_tabular_row(
                             panel_id,
+                            &list_id,
+                            generation,
                             &bid,
                             &vm.column_weights,
                             row,
@@ -662,6 +716,8 @@ where
                     } else {
                         render_standard_row(
                             panel_id,
+                            &list_id,
+                            generation,
                             &bid,
                             row,
                             is_panel_focused,
@@ -682,6 +738,8 @@ where
 #[allow(clippy::too_many_arguments)]
 fn render_standard_row<F>(
     panel_id: PanelId,
+    list_id: &str,
+    generation: u64,
     bid: &str,
     row: &ProjectedRow,
     is_panel_focused: bool,
@@ -696,6 +754,7 @@ where
     F: Fn(ListWidgetEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let row_key = row.key.clone();
+    let list_id_owned = list_id.to_string();
     let row_bg = if row.is_marked {
         theme.marked_bg
     } else if row.is_cursor && is_panel_focused {
@@ -739,6 +798,8 @@ where
                 on_event(
                     ListWidgetEvent::ClickRow {
                         panel_id,
+                        list_id: list_id_owned.clone(),
+                        generation,
                         row_key: row_key.clone(),
                         shift_range: shift,
                         cmd_toggle: cmd,
@@ -765,14 +826,14 @@ where
                 }),
         )
         // Row content
-        .child(
-            div()
+        .child({
+            let content = div()
                 .flex_1()
                 .w_full()
                 .min_w_0()
                 .overflow_hidden()
                 .pr(px(8.0))
-                .py(px(8.5))
+                .py(px(6.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.5))
@@ -836,7 +897,7 @@ where
                                             theme.ink
                                         })
                                         .when(row.checked == Some(true), |t| t.line_through())
-                                        .child(row.title.clone()),
+                                        .child(sanitize_single_line(&row.title)),
                                 ),
                         )
                         .child(
@@ -868,7 +929,7 @@ where
                                         .truncate()
                                         .text_size(px(11.0))
                                         .text_color(theme.ink_muted)
-                                        .child(row.meta.clone()),
+                                        .child(sanitize_single_line(&row.meta)),
                                 ),
                         ),
                 )
@@ -889,7 +950,7 @@ where
                                     .truncate()
                                     .text_size(px(12.0))
                                     .text_color(theme.ink_secondary)
-                                    .child(row.subtitle.clone()),
+                                    .child(sanitize_single_line(&row.subtitle)),
                             )
                             .when_some(row.badge.clone(), |r, (label, tone)| {
                                 let (bg, fg) = if tone == Tone::Alert {
@@ -907,18 +968,31 @@ where
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(fg)
-                                        .child(label),
+                                        .child(sanitize_single_line(&label)),
                                 )
                             }),
                     )
-                }),
-        )
+                })
+                .into_any_element();
+            #[cfg(feature = "test-harness")]
+            let content = {
+                let rk = row.key.clone();
+                crate::test_probe::probe_layout(content, move |bounds, _clip, _window, cx| {
+                    if let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>() {
+                        probe.record_list_row_content(panel_id, rk.clone(), bounds);
+                    }
+                })
+            };
+            content
+        })
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_tabular_row<F>(
     panel_id: PanelId,
+    list_id: &str,
+    generation: u64,
     bid: &str,
     column_weights: &[u16],
     row: &ProjectedRow,
@@ -932,6 +1006,7 @@ where
     F: Fn(ListWidgetEvent, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let row_key = row.key.clone();
+    let list_id_owned = list_id.to_string();
     let row_bg = if row.is_marked {
         theme.marked_bg
     } else if row.is_cursor && is_panel_focused {
@@ -973,6 +1048,8 @@ where
                 on_event(
                     ListWidgetEvent::ClickRow {
                         panel_id,
+                        list_id: list_id_owned.clone(),
+                        generation,
                         row_key: row_key.clone(),
                         shift_range: shift,
                         cmd_toggle: cmd,
@@ -1032,7 +1109,7 @@ where
                         } else {
                             theme.ink_secondary
                         })
-                        .child(cell.clone());
+                        .child(sanitize_single_line(cell));
                     el.style().flex_grow = Some(weight);
                     el.style().flex_shrink = Some(1.0);
                     el.style().flex_basis = Some(px(0.0).into());

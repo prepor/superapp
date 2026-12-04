@@ -190,7 +190,7 @@ impl SuperappShell {
             .iter()
             .any(|b| matches!(b, Brick::ListView(_)));
         let panel_scroll = self.panel_scroll_handle(panel_id);
-        let list_scroll = has_list_view.then(|| self.list_scroll_handle(panel_id));
+        let list_scrolls = has_list_view.then(|| self.list_scroll_handles_for_view(panel_id, &view));
         let entity = cx.entity().clone();
         let doc_elements = render_document(
             panel_id,
@@ -208,7 +208,7 @@ impl SuperappShell {
             &self.editor_cursor,
             &self.filter_cursor,
             &self.form_cursor,
-            list_scroll.as_ref(),
+            list_scrolls.as_ref(),
             move |ev, window, cx| {
                 entity.update(cx, |shell, cx| {
                     shell.handle_block_event(ev, window, cx);
@@ -472,8 +472,8 @@ impl SuperappShell {
                     .iter()
                     .any(|b| matches!(b, Brick::ListView(_)));
                 let panel_scroll = self.panel_scroll_handle(panel_id);
-                let list_scroll = (panel_interactive && has_list_view)
-                    .then(|| self.list_scroll_handle(panel_id));
+                let list_scrolls = (panel_interactive && has_list_view)
+                    .then(|| self.list_scroll_handles_for_view(panel_id, &view));
 
                 let entity_for_blocks = entity.clone();
                 let doc_elements = render_document(
@@ -492,7 +492,7 @@ impl SuperappShell {
                     &self.editor_cursor,
                     &self.filter_cursor,
                     &self.form_cursor,
-                    list_scroll.as_ref(),
+                    list_scrolls.as_ref(),
                     move |ev, window, cx| {
                         entity_for_blocks.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);

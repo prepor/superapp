@@ -16,32 +16,138 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             panel_id,
             row_key,
             open_focused,
+            list_id,
+            generation,
         } => {
-            state.click_listview_row(PanelId(panel_id), &row_key, false, false, open_focused);
+            state.click_listview_row_in_list(
+                PanelId(panel_id),
+                list_id.as_deref(),
+                generation.filter(|&g| g > 0),
+                &row_key,
+                false,
+                false,
+                open_focused,
+            );
         }
-        CoreCommand::ToggleListMark { panel_id, row_key } => {
+        CoreCommand::ToggleListMark {
+            panel_id,
+            row_key,
+            list_id,
+            generation,
+        } => {
+            if let Some(lid) = list_id.as_deref()
+                && !state.activate_custom_panel_list(
+                    PanelId(panel_id),
+                    lid,
+                    generation.filter(|&g| g > 0),
+                )
+            {
+                return;
+            }
             state.toggle_listview_mark_key(PanelId(panel_id), &row_key);
         }
-        CoreCommand::SetListFilter { panel_id, text } => {
+        CoreCommand::SetListFilter {
+            panel_id,
+            text,
+            list_id,
+            generation,
+        } => {
+            if let Some(lid) = list_id.as_deref()
+                && !state.activate_custom_panel_list(
+                    PanelId(panel_id),
+                    lid,
+                    generation.filter(|&g| g > 0),
+                )
+            {
+                return;
+            }
             state.set_list_filter_text(PanelId(panel_id), text);
         }
-        CoreCommand::FocusListFilter { panel_id, focused } => {
+        CoreCommand::FocusListFilter {
+            panel_id,
+            focused,
+            list_id,
+            generation,
+        } => {
             if focused {
+                if let Some(lid) = list_id.as_deref()
+                    && !state.activate_custom_panel_list(
+                        PanelId(panel_id),
+                        lid,
+                        generation.filter(|&g| g > 0),
+                    )
+                {
+                    return;
+                }
                 state.focus_list_filter(PanelId(panel_id));
             } else {
                 state.blur_list_filter(PanelId(panel_id));
             }
         }
-        CoreCommand::ClearListFilter { panel_id } => {
+        CoreCommand::ClearListFilter {
+            panel_id,
+            list_id,
+            generation,
+        } => {
+            if let Some(lid) = list_id.as_deref()
+                && !state.activate_custom_panel_list(
+                    PanelId(panel_id),
+                    lid,
+                    generation.filter(|&g| g > 0),
+                )
+            {
+                return;
+            }
             state.list_filter_clear(PanelId(panel_id));
         }
-        CoreCommand::InsertListTag { panel_id, tag } => {
+        CoreCommand::InsertListTag {
+            panel_id,
+            tag,
+            list_id,
+            generation,
+        } => {
+            if let Some(lid) = list_id.as_deref()
+                && !state.activate_custom_panel_list(
+                    PanelId(panel_id),
+                    lid,
+                    generation.filter(|&g| g > 0),
+                )
+            {
+                return;
+            }
             state.list_filter_insert_tag(PanelId(panel_id), &tag);
         }
-        CoreCommand::ApplyAutocomplete { panel_id, index } => {
+        CoreCommand::ApplyAutocomplete {
+            panel_id,
+            index,
+            list_id,
+            generation,
+        } => {
+            if let Some(lid) = list_id.as_deref()
+                && !state.activate_custom_panel_list(
+                    PanelId(panel_id),
+                    lid,
+                    generation.filter(|&g| g > 0),
+                )
+            {
+                return;
+            }
             state.list_autocomplete_accept(PanelId(panel_id), Some(index));
         }
-        CoreCommand::ClearListMarks { panel_id } => {
+        CoreCommand::ClearListMarks {
+            panel_id,
+            list_id,
+            generation,
+        } => {
+            if let Some(lid) = list_id.as_deref()
+                && !state.activate_custom_panel_list(
+                    PanelId(panel_id),
+                    lid,
+                    generation.filter(|&g| g > 0),
+                )
+            {
+                return;
+            }
             state.clear_marks_in_list(PanelId(panel_id));
         }
         CoreCommand::RunPanelAction {
@@ -359,8 +465,8 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
         } => {
             state.toggle_thread_quote(PanelId(panel_id), &quote_key);
         }
-        CoreCommand::OpenExternalUrl { url } => {
-            state.open_external_url(url);
+        CoreCommand::OpenExternalUrl { url, panel_id } => {
+            state.open_link_from_panel(panel_id.map(PanelId), url);
         }
         CoreCommand::ClickAttachment {
             panel_id,
@@ -464,6 +570,44 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             } else {
                 state.copy_focused_context_effect();
             }
+        }
+        CoreCommand::CustomPanelEvent {
+            panel_id,
+            generation,
+            callback_id,
+            payload_json,
+        } => {
+            state.dispatch_custom_panel_event(
+                PanelId(panel_id),
+                generation,
+                callback_id,
+                payload_json,
+            );
+        }
+        CoreCommand::SetCustomPanelInput {
+            panel_id,
+            generation,
+            input_id,
+            value,
+            on_change,
+        } => {
+            state.set_custom_panel_input(
+                PanelId(panel_id),
+                generation,
+                &input_id,
+                value,
+                on_change,
+            );
+        }
+        CoreCommand::SubmitCustomPanelInput {
+            panel_id,
+            generation,
+            input_id,
+        } => {
+            state.submit_custom_panel_input(PanelId(panel_id), generation, &input_id);
+        }
+        CoreCommand::SetViewportPosture { .. } => {
+            // Handled directly by `BridgeRuntime` to update `CustomPanelEngine` mounts.
         }
     }
 }

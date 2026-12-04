@@ -75,39 +75,85 @@ fn prepare_target(target: &str) -> Vec<TargetChar> {
     out
 }
 
-/// Optimal affine-gap DP subsequence fuzzy matcher returning score + matched UTF-8 byte ranges.
-pub fn fuzzy_match(query: &str, target: &str) -> Option<FuzzyMatch> {
-    let q_chars: Vec<char> = query.chars().take(MAX_QUERY_CHARS).collect();
-    let m = q_chars.len();
+/// Zero-allocation fast subsequence rejection check before allocating `TargetChar` or DP tables.
+#[inline]
+fn is_subsequence_folded(q_lower: &[char], target: &str) -> bool {
+    let m = q_lower.len();
+    if m == 0 || target.len() < m {
+        return false;
+    }
+    if target.is_ascii() && q_lower.iter().all(char::is_ascii) {
+        let mut qi = 0usize;
+        let bytes = target.as_bytes();
+        let cap = bytes.len().min(MAX_TARGET_CHARS);
+        for &b in &bytes[..cap] {
+            if b.to_ascii_lowercase() as char == q_lower[qi] {
+                qi += 1;
+                if qi == m {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    let mut qi = 0usize;
+    for ch in target.chars().take(MAX_TARGET_CHARS) {
+        if fold_char(ch) == q_lower[qi] {
+            qi += 1;
+            if qi == m {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-allocation subsequence check across `"{a} {b}"` without formatting a `String`.
+#[inline]
+fn is_subsequence_pair(q_lower: &[char], a: &str, b: &str) -> bool {
+    let m = q_lower.len();
     if m == 0 {
+        return false;
+    }
+    let mut qi = 0usize;
+    let mut seen = 0usize;
+    for ch in a
+        .chars()
+        .chain(std::iter::once(' '))
+        .chain(b.chars())
+        .take(MAX_TARGET_CHARS)
+    {
+        seen += 1;
+        if fold_char(ch) == q_lower[qi] {
+            qi += 1;
+            if qi == m {
+                return true;
+            }
+        }
+    }
+    let _ = seen;
+    false
+}
+
+fn fuzzy_match_core(
+    q_chars: &[char],
+    q_lower: &[char],
+    target: &str,
+    want_ranges: bool,
+) -> Option<(i32, Vec<Range<usize>>)> {
+    let m = q_chars.len();
+    if m == 0 || !is_subsequence_folded(q_lower, target) {
         return None;
     }
-    let q_lower: Vec<char> = q_chars.iter().map(|&c| fold_char(c)).collect();
     let t_chars = prepare_target(target);
     let n = t_chars.len();
     if m > n {
         return None;
     }
 
-    // Fast linear subsequence check rejects non-matches without allocating DP tables.
-    {
-        let mut qi = 0usize;
-        for tc in &t_chars {
-            if tc.lower == q_lower[qi] {
-                qi += 1;
-                if qi == m {
-                    break;
-                }
-            }
-        }
-        if qi < m {
-            return None;
-        }
-    }
-
-    let mut m_prev_row = vec![NEG_INF; n];
-    let mut m_curr_row = vec![NEG_INF; n];
-    let mut back_ptr = vec![0usize; m * n];
+    let mut m_prev_row = [NEG_INF; MAX_TARGET_CHARS];
+    let mut m_curr_row = [NEG_INF; MAX_TARGET_CHARS];
+    let mut back_ptr = vec![0u16; m * n];
 
     // Row 0: align q[0] against every matching position j in target.
     for (j, tc) in t_chars.iter().enumerate() {
@@ -130,7 +176,7 @@ pub fn fuzzy_match(query: &str, target: &str) -> Option<FuzzyMatch> {
 
     // Rows 1..m: optimal alignment with consecutive bonus and affine gap penalty.
     for i in 1..m {
-        m_curr_row.fill(NEG_INF);
+        m_curr_row[..n].fill(NEG_INF);
         let mut gap_score = NEG_INF;
         let mut gap_k = 0usize;
 
@@ -169,7 +215,7 @@ pub fn fuzzy_match(query: &str, target: &str) -> Option<FuzzyMatch> {
 
                 if best > NEG_INF {
                     m_curr_row[j] = best;
-                    back_ptr[i * n + j] = best_prev;
+                    back_ptr[i * n + j] = best_prev as u16;
                 }
             }
 
@@ -203,7 +249,7 @@ pub fn fuzzy_match(query: &str, target: &str) -> Option<FuzzyMatch> {
     // Pick best ending column for the final query character.
     let mut best_end = None;
     let mut best_score = NEG_INF;
-    for (j, &s) in m_prev_row.iter().enumerate() {
+    for (j, &s) in m_prev_row[..n].iter().enumerate() {
         if s > best_score {
             best_score = s;
             best_end = Some(j);
@@ -214,11 +260,11 @@ pub fn fuzzy_match(query: &str, target: &str) -> Option<FuzzyMatch> {
         return None;
     }
 
-    // Reconstruct optimal matched character indices.
-    let mut matched = vec![0usize; m];
+    // Reconstruct optimal matched character indices (stack-allocated up to MAX_QUERY_CHARS).
+    let mut matched = [0usize; MAX_QUERY_CHARS];
     matched[m - 1] = cur;
     for i in (1..m).rev() {
-        cur = back_ptr[i * n + cur];
+        cur = back_ptr[i * n + cur] as usize;
         matched[i - 1] = cur;
     }
 
@@ -232,7 +278,7 @@ pub fn fuzzy_match(query: &str, target: &str) -> Option<FuzzyMatch> {
     if m >= 4 && !is_contiguous {
         let mut non_boundary_jumps = 0usize;
         let mut alnum_skipped = 0usize;
-        for w in matched.windows(2) {
+        for w in matched[..m].windows(2) {
             if w[1] > w[0] + 1 {
                 if !t_chars[w[1]].is_boundary {
                     non_boundary_jumps += 1;
@@ -265,11 +311,28 @@ pub fn fuzzy_match(query: &str, target: &str) -> Option<FuzzyMatch> {
     // Mild compactness penalty so shorter exact titles beat long verbose ones.
     best_score -= ((n - m).min(48) as i32) / 4;
 
-    let byte_ranges = indices_to_byte_ranges(&t_chars, &matched);
-    Some(FuzzyMatch {
-        score: best_score,
-        byte_ranges,
-    })
+    let byte_ranges = if want_ranges {
+        indices_to_byte_ranges(&t_chars, &matched[..m])
+    } else {
+        Vec::new()
+    };
+    Some((best_score, byte_ranges))
+}
+
+/// Optimal affine-gap DP subsequence fuzzy matcher returning score + matched UTF-8 byte ranges.
+pub fn fuzzy_match(query: &str, target: &str) -> Option<FuzzyMatch> {
+    let q_chars: Vec<char> = query.chars().take(MAX_QUERY_CHARS).collect();
+    if q_chars.is_empty() {
+        return None;
+    }
+    let q_lower: Vec<char> = q_chars.iter().map(|&c| fold_char(c)).collect();
+    let (score, byte_ranges) = fuzzy_match_core(&q_chars, &q_lower, target, true)?;
+    Some(FuzzyMatch { score, byte_ranges })
+}
+
+#[inline]
+fn fuzzy_score_prepared(q_chars: &[char], q_lower: &[char], target: &str) -> Option<i32> {
+    fuzzy_match_core(q_chars, q_lower, target, false).map(|(score, _)| score)
 }
 
 fn indices_to_byte_ranges(t_chars: &[TargetChar], indices: &[usize]) -> Vec<Range<usize>> {
@@ -287,72 +350,106 @@ fn indices_to_byte_ranges(t_chars: &[TargetChar], indices: &[usize]) -> Vec<Rang
     ranges
 }
 
-/// Optimal String Alignment (Damerau-Levenshtein) edit distance where adjacent transpositions
-/// (`inobx` -> `inbox`, `gamil` -> `gmail`, `arhcive` -> `archive`) count as distance 1.
-fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
+/// Zero-allocation Optimal String Alignment (Damerau-Levenshtein) with early exit when
+/// distance exceeds `max_dist` (1 or 2).
+fn damerau_levenshtein_bounded(a: &[char], b: &[char], max_dist: usize) -> Option<usize> {
     let m = a.len();
     let n = b.len();
+    if m.abs_diff(n) > max_dist {
+        return None;
+    }
     if m == 0 {
-        return n;
+        return (n <= max_dist).then_some(n);
     }
     if n == 0 {
-        return m;
+        return (m <= max_dist).then_some(m);
     }
-    let width = n + 1;
-    let mut d = vec![0usize; (m + 1) * width];
-    for i in 0..=m {
-        d[i * width] = i;
+    // Necessary O(1) prefix-overlap prefilters (zero false negatives for d <= 1 and d <= 2).
+    if max_dist == 1 && m >= 2 && n >= 2 {
+        if a[0] != b[0] && a[1] != b[1] && a[0] != b[1] && a[1] != b[0] {
+            return None;
+        }
+    } else if max_dist == 2 && m >= 3 && n >= 3 {
+        let overlaps = a[..3].iter().any(|ac| b[..3].contains(ac));
+        if !overlaps {
+            return None;
+        }
     }
-    for (j, cell) in d.iter_mut().enumerate().take(n + 1) {
-        *cell = j;
+    const STACK_COLS: usize = MAX_QUERY_CHARS + 4;
+    if n + 1 > STACK_COLS {
+        return None;
     }
+    let mut prev2 = [0u8; STACK_COLS];
+    let mut prev1 = [0u8; STACK_COLS];
+    let mut curr = [0u8; STACK_COLS];
+    for (j, cell) in prev1.iter_mut().enumerate().take(n + 1) {
+        *cell = j as u8;
+    }
+    let max_u8 = max_dist as u8;
     for i in 1..=m {
+        curr[0] = i as u8;
+        let mut row_min = curr[0];
         for j in 1..=n {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (d[(i - 1) * width + j] + 1)
-                .min(d[i * width + (j - 1)] + 1)
-                .min(d[(i - 1) * width + (j - 1)] + cost);
+            let cost = u8::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev1[j].saturating_add(1))
+                .min(curr[j - 1].saturating_add(1))
+                .min(prev1[j - 1].saturating_add(cost));
             if i > 1
                 && j > 1
                 && a[i - 1] == b[j - 2]
                 && a[i - 2] == b[j - 1]
             {
-                best = best.min(d[(i - 2) * width + (j - 2)] + 1);
+                best = best.min(prev2[j - 2].saturating_add(1));
             }
-            d[i * width + j] = best;
+            curr[j] = best;
+            if best < row_min {
+                row_min = best;
+            }
         }
+        if row_min > max_u8 {
+            return None;
+        }
+        prev2[..=n].copy_from_slice(&prev1[..=n]);
+        prev1[..=n].copy_from_slice(&curr[..=n]);
     }
-    d[m * width + n]
+    let d = prev1[n] as usize;
+    (d <= max_dist).then_some(d)
 }
 
 fn is_single_adjacent_transposition(a: &[char], b: &[char]) -> bool {
     if a.len() != b.len() || a.len() < 2 {
         return false;
     }
-    let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
-    diffs.len() == 2
-        && diffs[1] == diffs[0] + 1
-        && a[diffs[0]] == b[diffs[1]]
-        && a[diffs[1]] == b[diffs[0]]
+    let mut first_diff: Option<usize> = None;
+    let mut diff_count = 0usize;
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            if first_diff.is_none() {
+                first_diff = Some(i);
+            }
+            diff_count += 1;
+            if diff_count > 2 {
+                return false;
+            }
+        }
+    }
+    let Some(i0) = first_diff else {
+        return false;
+    };
+    diff_count == 2 && i0 + 1 < a.len() && a[i0] == b[i0 + 1] && a[i0 + 1] == b[i0]
 }
 
-/// Word/prefix typo-tolerant matcher (Damerau-Levenshtein distance 1–2) for tokens >= 3 chars.
-pub fn typo_match(token: &str, target: &str) -> Option<FuzzyMatch> {
-    let q: Vec<char> = token
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .take(MAX_QUERY_CHARS)
-        .map(fold_char)
-        .collect();
+fn typo_match_prepared(q: &[char], target: &str) -> Option<(i32, Range<usize>)> {
     let q_len = q.len();
     if q_len < 3 {
         return None;
     }
 
-    let mut best: Option<FuzzyMatch> = None;
+    let mut best: Option<(i32, Range<usize>)> = None;
     let mut word_idx = 0usize;
+    let mut word_buf = ['\0'; MAX_QUERY_CHARS + 4];
 
-    // Scan alphanumeric words in target with exact UTF-8 byte spans.
+    // Scan alphanumeric words in target with exact UTF-8 byte spans (zero heap allocations).
     let mut iter = target.char_indices().peekable();
     while let Some(&(w_start, ch)) = iter.peek() {
         if !ch.is_alphanumeric() {
@@ -360,32 +457,37 @@ pub fn typo_match(token: &str, target: &str) -> Option<FuzzyMatch> {
             continue;
         }
         let mut w_end = w_start;
-        let mut word: Vec<char> = Vec::new();
+        let mut word_len = 0usize;
         while let Some(&(pos, c)) = iter.peek() {
             if !c.is_alphanumeric() {
                 break;
             }
             w_end = pos + c.len_utf8();
-            if word.len() < MAX_TARGET_CHARS {
-                word.push(fold_char(c));
+            if word_len < word_buf.len() {
+                word_buf[word_len] = fold_char(c);
             }
+            word_len += 1;
             iter.next();
         }
 
-        if word.len() >= 3 {
+        if word_len >= 3 {
+            let captured = word_len.min(word_buf.len());
+            let word = &word_buf[..captured];
             let mut word_best_dist: Option<usize> = None;
 
             // 1. Compare against full word if lengths are close.
-            let len_diff = word.len().abs_diff(q_len);
+            let len_diff = word_len.abs_diff(q_len);
             let max_full_dist = if q_len >= 6 || (q_len == 5 && word[0] == q[0]) {
                 2
             } else {
                 1
             };
-            if len_diff <= max_full_dist {
-                let d = damerau_levenshtein(&q, &word);
+            if len_diff <= max_full_dist
+                && word_len == captured
+                && let Some(d) = damerau_levenshtein_bounded(q, word, max_full_dist)
+            {
                 let allowed = if q_len == 3 {
-                    d == 1 && (word[0] == q[0] || is_single_adjacent_transposition(&q, &word))
+                    d == 1 && (word[0] == q[0] || is_single_adjacent_transposition(q, word))
                 } else {
                     d <= max_full_dist
                 };
@@ -395,17 +497,22 @@ pub fn typo_match(token: &str, target: &str) -> Option<FuzzyMatch> {
             }
 
             // 2. Compare against word prefix (e.g. "inob" -> "inbox", "acocu" -> "accounts").
-            if word.len() > q_len && word_best_dist != Some(1) {
-                for pref_len in [q_len, (q_len + 1).min(word.len())] {
+            if word_len > q_len && word_best_dist != Some(1) {
+                for pref_len in [q_len, (q_len + 1).min(captured)] {
+                    if pref_len > captured {
+                        continue;
+                    }
                     let pref = &word[..pref_len];
-                    let d = damerau_levenshtein(&q, pref);
-                    let allowed = if q_len == 3 {
-                        d == 1 && (pref[0] == q[0] || is_single_adjacent_transposition(&q, pref))
-                    } else {
-                        d <= 1
-                    };
-                    if allowed && word_best_dist.is_none_or(|prev| d < prev) {
-                        word_best_dist = Some(d);
+                    if let Some(d) = damerau_levenshtein_bounded(q, pref, 1) {
+                        let allowed = if q_len == 3 {
+                            d == 1
+                                && (pref[0] == q[0] || is_single_adjacent_transposition(q, pref))
+                        } else {
+                            d <= 1
+                        };
+                        if allowed && word_best_dist.is_none_or(|prev| d < prev) {
+                            word_best_dist = Some(d);
+                        }
                     }
                 }
             }
@@ -420,12 +527,8 @@ pub fn typo_match(token: &str, target: &str) -> Option<FuzzyMatch> {
                 }
                 score -= (word_idx.min(8) as i32) * 2;
 
-                let replace = best.as_ref().is_none_or(|b| score > b.score);
-                if replace {
-                    best = Some(FuzzyMatch {
-                        score,
-                        byte_ranges: std::iter::once(w_start..w_end).collect(),
-                    });
+                if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+                    best = Some((score, w_start..w_end));
                 }
             }
         }
@@ -435,72 +538,363 @@ pub fn typo_match(token: &str, target: &str) -> Option<FuzzyMatch> {
     best
 }
 
-fn consider_match(
+/// Word/prefix typo-tolerant matcher (Damerau-Levenshtein distance 1–2) for tokens >= 3 chars.
+pub fn typo_match(token: &str, target: &str) -> Option<FuzzyMatch> {
+    let q: Vec<char> = token
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(MAX_QUERY_CHARS)
+        .map(fold_char)
+        .collect();
+    let (score, range) = typo_match_prepared(&q, target)?;
+    Some(FuzzyMatch {
+        score,
+        byte_ranges: vec![range],
+    })
+}
+
+fn consider_score(
     best: &mut Option<i32>,
-    raw: Option<FuzzyMatch>,
+    raw: Option<i32>,
     min_raw: i32,
     weight: i32,
     field_bonus: i32,
     is_typo: bool,
 ) {
-    if let Some(m) = raw
-        && m.score >= min_raw
+    if let Some(score) = raw
+        && score >= min_raw
     {
         let tier = if is_typo { 0 } else { NON_TYPO_TIER_BONUS };
-        let total = tier + field_bonus + m.score * weight;
+        let total = tier + field_bonus + score * weight;
         if best.is_none_or(|prev| total > prev) {
             *best = Some(total);
         }
     }
 }
 
-fn score_token_against_fields(
-    token: &str,
+struct PreparedToken {
+    chars: Vec<char>,
+    lower: Vec<char>,
+    alnum_lower: Vec<char>,
+    min_primary: i32,
+    min_subtitle: i32,
+}
+
+impl PreparedToken {
+    fn new(token: &str) -> Self {
+        let chars: Vec<char> = token.chars().take(MAX_QUERY_CHARS).collect();
+        let lower: Vec<char> = chars.iter().map(|&c| fold_char(c)).collect();
+        let alnum_lower: Vec<char> = lower
+            .iter()
+            .copied()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        let tok_chars = chars.len();
+        Self {
+            chars,
+            lower,
+            alnum_lower,
+            min_primary: if tok_chars <= 1 { 10 } else { 20 },
+            min_subtitle: if tok_chars <= 1 { 35 } else { 50 },
+        }
+    }
+}
+
+/// Pre-tokenized and case-folded launcher query reused across all catalog candidates & mail threads
+/// so `launcher_results()` never re-splits or re-folds the query per item.
+pub(crate) struct PreparedQuery {
+    tokens: Vec<PreparedToken>,
+    compact_chars: Vec<char>,
+    compact_lower: Vec<char>,
+    trimmed_chars: Vec<char>,
+    trimmed_lower: Vec<char>,
+}
+
+impl PreparedQuery {
+    pub(crate) fn new(query: &str) -> Option<Self> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let tokens: Vec<PreparedToken> = trimmed
+            .split_whitespace()
+            .map(PreparedToken::new)
+            .collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        let (compact_chars, compact_lower, trimmed_chars, trimmed_lower) = if tokens.len() > 1 {
+            let mut cc = Vec::new();
+            for t in &tokens {
+                cc.extend_from_slice(&t.chars);
+                if cc.len() >= MAX_QUERY_CHARS {
+                    cc.truncate(MAX_QUERY_CHARS);
+                    break;
+                }
+            }
+            let cl: Vec<char> = cc.iter().map(|&c| fold_char(c)).collect();
+            let tc: Vec<char> = trimmed.chars().take(MAX_QUERY_CHARS).collect();
+            let tl: Vec<char> = tc.iter().map(|&c| fold_char(c)).collect();
+            (cc, cl, tc, tl)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
+        Some(Self {
+            tokens,
+            compact_chars,
+            compact_lower,
+            trimmed_chars,
+            trimmed_lower,
+        })
+    }
+
+    pub(crate) fn has_typo_eligible_token(&self) -> bool {
+        self.tokens.iter().any(|t| t.alnum_lower.len() >= 3)
+    }
+}
+
+fn score_token_against_fields_prepared(
+    tok: &PreparedToken,
     title: &str,
-    kind_and_title: &str,
     kind_label: &str,
     key_display: &str,
     subtitle: &str,
+    allow_typo: bool,
 ) -> Option<i32> {
-    let tok_chars = token.chars().count();
-    let min_primary = if tok_chars <= 1 { 10 } else { 20 };
-    let min_subtitle = if tok_chars <= 1 { 35 } else { 50 };
-
     let mut best: Option<i32> = None;
 
-    // Tier 1: Subsequence fuzzy match across all fields (title prioritized, without allowing
-    // wildly scattered title noise to beat exact whole-word subtitle matches).
-    let title_fuzzy = fuzzy_match(token, title);
-    let title_matched = title_fuzzy.as_ref().is_some_and(|m| m.score >= min_primary);
-    consider_match(&mut best, title_fuzzy, min_primary, 2, 95, false);
-    consider_match(
+    let title_fuzzy = fuzzy_score_prepared(&tok.chars, &tok.lower, title);
+    let title_matched = title_fuzzy.is_some_and(|s| s >= tok.min_primary);
+    consider_score(&mut best, title_fuzzy, tok.min_primary, 2, 95, false);
+
+    // Only allocate `"{kind_label} {title}"` when the pair actually contains the token subsequence!
+    if is_subsequence_pair(&tok.lower, kind_label, title) {
+        let kind_and_title = format!("{kind_label} {title}");
+        consider_score(
+            &mut best,
+            fuzzy_score_prepared(&tok.chars, &tok.lower, &kind_and_title),
+            tok.min_primary,
+            2,
+            55,
+            false,
+        );
+    }
+    consider_score(
         &mut best,
-        fuzzy_match(token, kind_and_title),
-        min_primary,
+        fuzzy_score_prepared(&tok.chars, &tok.lower, kind_label),
+        tok.min_primary,
         2,
-        55,
+        40,
         false,
     );
-    consider_match(&mut best, fuzzy_match(token, kind_label), min_primary, 2, 40, false);
-    consider_match(&mut best, fuzzy_match(token, key_display), min_primary, 2, 20, false);
-    consider_match(&mut best, fuzzy_match(token, subtitle), min_subtitle, 1, 0, false);
+    consider_score(
+        &mut best,
+        fuzzy_score_prepared(&tok.chars, &tok.lower, key_display),
+        tok.min_primary,
+        2,
+        20,
+        false,
+    );
+    consider_score(
+        &mut best,
+        fuzzy_score_prepared(&tok.chars, &tok.lower, subtitle),
+        tok.min_subtitle,
+        1,
+        0,
+        false,
+    );
 
-    // Tier 2: Typo-tolerant fallback.
-    // Always evaluate title typos when title missed subsequence (so e.g. "inobx" -> "Inbox"
-    // beats accidental subtitle matches), and fall back to other fields when nothing matched.
-    if !title_matched {
-        consider_match(&mut best, typo_match(token, title), 1, 3, 95, true);
-    }
-    if best.is_none() {
-        consider_match(&mut best, typo_match(token, kind_label), 1, 2, 40, true);
-        consider_match(&mut best, typo_match(token, key_display), 1, 2, 20, true);
-        consider_match(&mut best, typo_match(token, subtitle), 1, 1, 0, true);
+    if allow_typo && tok.alnum_lower.len() >= 3 {
+        if !title_matched {
+            consider_score(
+                &mut best,
+                typo_match_prepared(&tok.alnum_lower, title).map(|(s, _)| s),
+                1,
+                3,
+                95,
+                true,
+            );
+        }
+        if best.is_none() {
+            consider_score(
+                &mut best,
+                typo_match_prepared(&tok.alnum_lower, kind_label).map(|(s, _)| s),
+                1,
+                2,
+                40,
+                true,
+            );
+            consider_score(
+                &mut best,
+                typo_match_prepared(&tok.alnum_lower, key_display).map(|(s, _)| s),
+                1,
+                2,
+                20,
+                true,
+            );
+            consider_score(
+                &mut best,
+                typo_match_prepared(&tok.alnum_lower, subtitle).map(|(s, _)| s),
+                1,
+                1,
+                0,
+                true,
+            );
+        }
     }
 
     best
 }
 
+pub(crate) fn score_launcher_entry_prepared(
+    pq: &PreparedQuery,
+    title: &str,
+    kind_label: &str,
+    key_display: &str,
+    subtitle: &str,
+    is_existing: bool,
+    allow_typo: bool,
+) -> Option<i32> {
+    let mut total_score = 0i32;
+    if pq.tokens.len() == 1 {
+        total_score = score_token_against_fields_prepared(
+            &pq.tokens[0],
+            title,
+            kind_label,
+            key_display,
+            subtitle,
+            allow_typo,
+        )?;
+    } else {
+        for tok in &pq.tokens {
+            let tok_score = score_token_against_fields_prepared(
+                tok,
+                title,
+                kind_label,
+                key_display,
+                subtitle,
+                allow_typo,
+            )?;
+            total_score = total_score.saturating_add(tok_score);
+        }
+        if is_subsequence_folded(&pq.compact_lower, title)
+            && fuzzy_score_prepared(&pq.compact_chars, &pq.compact_lower, title).is_some()
+            || (is_subsequence_folded(&pq.trimmed_lower, title)
+                && fuzzy_score_prepared(&pq.trimmed_chars, &pq.trimmed_lower, title).is_some())
+        {
+            total_score = total_score.saturating_add(70);
+        } else if is_subsequence_pair(&pq.compact_lower, kind_label, title)
+            || is_subsequence_pair(&pq.trimmed_lower, kind_label, title)
+        {
+            let kind_and_title = format!("{kind_label} {title}");
+            if fuzzy_score_prepared(&pq.compact_chars, &pq.compact_lower, &kind_and_title).is_some()
+                || fuzzy_score_prepared(&pq.trimmed_chars, &pq.trimmed_lower, &kind_and_title)
+                    .is_some()
+            {
+                total_score = total_score.saturating_add(35);
+            }
+        }
+    }
+
+    if is_existing {
+        total_score = total_score.saturating_add(12);
+    }
+    Some(total_score)
+}
+
+/// Zero-allocation mail thread scorer for streaming over thousands of hydrated threads without
+/// formatting subtitles, cloning strings, or running typo Damerau-Levenshtein on opaque thread IDs.
+pub(crate) fn score_mail_thread_prepared(
+    pq: &PreparedQuery,
+    subject: &str,
+    from_name: &str,
+    from_email: &str,
+    folder_title: &str,
+    is_existing: bool,
+    allow_typo: bool,
+) -> Option<i32> {
+    let mut total_score = 0i32;
+    for tok in &pq.tokens {
+        let mut best: Option<i32> = None;
+        let subj_fuzzy = fuzzy_score_prepared(&tok.chars, &tok.lower, subject);
+        let subj_matched = subj_fuzzy.is_some_and(|s| s >= tok.min_primary);
+        consider_score(&mut best, subj_fuzzy, tok.min_primary, 2, 95, false);
+        consider_score(
+            &mut best,
+            fuzzy_score_prepared(&tok.chars, &tok.lower, from_name),
+            tok.min_subtitle,
+            1,
+            15,
+            false,
+        );
+        consider_score(
+            &mut best,
+            fuzzy_score_prepared(&tok.chars, &tok.lower, from_email),
+            tok.min_subtitle,
+            1,
+            5,
+            false,
+        );
+        consider_score(
+            &mut best,
+            fuzzy_score_prepared(&tok.chars, &tok.lower, folder_title),
+            tok.min_subtitle,
+            1,
+            0,
+            false,
+        );
+        consider_score(
+            &mut best,
+            fuzzy_score_prepared(&tok.chars, &tok.lower, "Thread"),
+            tok.min_primary,
+            2,
+            40,
+            false,
+        );
+
+        if allow_typo && tok.alnum_lower.len() >= 3 {
+            if !subj_matched {
+                consider_score(
+                    &mut best,
+                    typo_match_prepared(&tok.alnum_lower, subject).map(|(s, _)| s),
+                    1,
+                    3,
+                    95,
+                    true,
+                );
+            }
+            if best.is_none() {
+                consider_score(
+                    &mut best,
+                    typo_match_prepared(&tok.alnum_lower, from_name).map(|(s, _)| s),
+                    1,
+                    1,
+                    10,
+                    true,
+                );
+            }
+        }
+
+        total_score = total_score.saturating_add(best?);
+    }
+
+    if pq.tokens.len() > 1
+        && (is_subsequence_folded(&pq.compact_lower, subject)
+            && fuzzy_score_prepared(&pq.compact_chars, &pq.compact_lower, subject).is_some()
+            || is_subsequence_folded(&pq.trimmed_lower, subject)
+                && fuzzy_score_prepared(&pq.trimmed_chars, &pq.trimmed_lower, subject).is_some())
+    {
+        total_score = total_score.saturating_add(70);
+    }
+
+    if is_existing {
+        total_score = total_score.saturating_add(12);
+    }
+    Some(total_score)
+}
+
 /// Scores a launcher catalog entry against `query`. Returns `None` if it does not match.
+#[allow(dead_code)]
 pub fn score_launcher_entry(
     query: &str,
     title: &str,
@@ -509,57 +903,10 @@ pub fn score_launcher_entry(
     subtitle: &str,
     is_existing: bool,
 ) -> Option<i32> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    let Some(pq) = PreparedQuery::new(query) else {
         return Some(0);
-    }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.is_empty() {
-        return Some(0);
-    }
-
-    let kind_and_title = format!("{kind_label} {title}");
-    let mut total_score = 0i32;
-
-    if tokens.len() == 1 {
-        total_score = score_token_against_fields(
-            tokens[0],
-            title,
-            &kind_and_title,
-            kind_label,
-            key_display,
-            subtitle,
-        )?;
-    } else {
-        // Every whitespace-separated token must match at least one field.
-        for tok in &tokens {
-            let tok_score = score_token_against_fields(
-                tok,
-                title,
-                &kind_and_title,
-                kind_label,
-                key_display,
-                subtitle,
-            )?;
-            total_score = total_score.saturating_add(tok_score);
-        }
-        // Extra in-order phrase coherence bonus when the full query aligns in order.
-        let compact: String = tokens.concat();
-        if fuzzy_match(&compact, title).is_some() || fuzzy_match(trimmed, title).is_some() {
-            total_score = total_score.saturating_add(70);
-        } else if fuzzy_match(&compact, &kind_and_title).is_some()
-            || fuzzy_match(trimmed, &kind_and_title).is_some()
-        {
-            total_score = total_score.saturating_add(35);
-        }
-    }
-
-    // Subtle tie-breaker favoring already-open workspace panels without overriding text relevance.
-    if is_existing {
-        total_score = total_score.saturating_add(12);
-    }
-
-    Some(total_score)
+    };
+    score_launcher_entry_prepared(&pq, title, kind_label, key_display, subtitle, is_existing, true)
 }
 
 /// Computes merged, sorted, non-overlapping UTF-8 byte ranges in `text` matching `query`

@@ -1010,3 +1010,774 @@ async fn double_conflicting_approval_clicks_execute_once_and_never_corrupt_trans
         .count();
     assert_eq!(tool_result_turns, 1);
 }
+
+fn sse_single_tool_use(id: &str, name: &str, input: Value) -> MockReply {
+    let input_str = input.to_string();
+    MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_tool","usage":{"input_tokens":100,"output_tokens":40}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":input_str}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ])
+}
+
+fn sse_final_text(text: &str) -> MockReply {
+    MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_end","usage":{"input_tokens":80,"output_tokens":20}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ])
+}
+
+#[tokio::test]
+async fn custom_panel_authoring_guide_create_update_hot_reload_autorun_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+    let v1_code = r#"
+        import { View, header, metric } from "superapp/ui";
+        export default class MailMetrics extends View {
+            title() { return "Metrics v1"; }
+            render() {
+                return [
+                    header("Metrics v1"),
+                    metric({ label: "Status", value: "v1" }),
+                ];
+            }
+        }
+    "#;
+    let v2_code = r#"
+        import { View, header, metric } from "superapp/ui";
+        export default class MailMetrics extends View {
+            title() { return "Metrics v2"; }
+            render() {
+                return [
+                    header("Metrics v2"),
+                    metric({ label: "Status", value: "v2" }),
+                ];
+            }
+        }
+    "#;
+
+    let replies = vec![
+        sse_single_tool_use("tu_guide", "custom_panels__guide", json!({})),
+        sse_single_tool_use(
+            "tu_create",
+            "custom_panels__create",
+            json!({
+                "slug": "mail-metrics",
+                "title": "Mail Metrics",
+                "subtitle": "Live counters",
+                "capabilities": ["sql_read", "kv"],
+                "code_js": v1_code,
+                "note": "Initial v1"
+            }),
+        ),
+        sse_single_tool_use(
+            "tu_update",
+            "custom_panels__update",
+            json!({
+                "slug": "mail-metrics",
+                "code_js": v2_code,
+                "note": "Upgraded to v2"
+            }),
+        ),
+        sse_final_text("Created and hot-reloaded custom.mail-metrics to v2."),
+    ];
+
+    let mock = spawn_mock_anthropic(replies).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    engine.dispatch_effect(
+        None,
+        Effect::AgentSendMessage {
+            panel_id: 1,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "Build me a Mail Metrics custom panel".into(),
+            pills: Vec::new(),
+        },
+    );
+
+    let mut reload_slugs = Vec::new();
+    let mut saw_auto_open = false;
+    let mut done = false;
+    for _ in 0..150 {
+        for ev in engine.drain_events() {
+            match ev {
+                AgentEvent::CustomPanelsChanged {
+                    reload_slug,
+                    open_panel_input_json,
+                    ..
+                } => {
+                    if let Some(s) = reload_slug {
+                        reload_slugs.push(s);
+                    }
+                    if open_panel_input_json
+                        .as_deref()
+                        .is_some_and(|j| j.contains("custom.mail-metrics"))
+                    {
+                        saw_auto_open = true;
+                    }
+                }
+                AgentEvent::Hydrated(hyd) => {
+                    if let Some(d) = hyd.chat_details.first()
+                        && d.active_status == AgentRunStatus::Done
+                    {
+                        done = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(done, "pure sql_read/kv custom panel flow should auto-run to Done");
+    assert_eq!(reload_slugs, vec!["mail-metrics", "mail-metrics"]);
+    assert!(saw_auto_open, "create must emit auto-open payload for custom.mail-metrics");
+
+    let cp_db = superapp_custom_panels::CustomPanelsDb::open(&db_path).unwrap();
+    let detail = cp_db.get_detail("mail-metrics").unwrap().expect("panel saved");
+    assert_eq!(detail.summary.version, 2);
+    assert_eq!(detail.revisions.len(), 2);
+    assert!(detail.code_js.contains("Metrics v2"));
+}
+
+#[tokio::test]
+async fn custom_panel_exec_capability_requires_approval_on_create_and_subsequent_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+    let v1_code = r#"
+        import { View, text } from "superapp/ui";
+        export default class GitStatus extends View {
+            title() { return "Git Status v1"; }
+            render() {
+                return [text("clean")];
+            }
+        }
+    "#;
+    let v2_code = r#"
+        import { View, text } from "superapp/ui";
+        export default class GitStatus extends View {
+            title() { return "Git Status v2"; }
+            render() {
+                return [text("updated")];
+            }
+        }
+    "#;
+
+    // Round 1: create with `exec` -> user REFUSES -> DB stays empty.
+    // Round 2: create with `exec` -> user ALLOWS -> DB creates v1.
+    // Round 3: update WITHOUT changing `capabilities` -> STILL requires approval -> user ALLOWS -> DB updates to v2!
+    let replies = vec![
+        sse_single_tool_use(
+            "tu_refuse",
+            "custom_panels__create",
+            json!({
+                "slug": "git-status",
+                "title": "Git Status",
+                "capabilities": ["sql_read", "exec"],
+                "code_js": v1_code,
+                "open_placement": "none"
+            }),
+        ),
+        sse_single_tool_use(
+            "tu_allow_create",
+            "custom_panels__create",
+            json!({
+                "slug": "git-status",
+                "title": "Git Status",
+                "capabilities": ["sql_read", "exec"],
+                "code_js": v1_code,
+                "open_placement": "none"
+            }),
+        ),
+        sse_single_tool_use(
+            "tu_allow_update",
+            "custom_panels__update",
+            json!({
+                "slug": "git-status",
+                "code_js": v2_code,
+                "note": "v2 refresh"
+            }),
+        ),
+        sse_final_text("Git Status panel created and updated after approval."),
+    ];
+
+    let mock = spawn_mock_anthropic(replies).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    engine.dispatch_effect(
+        None,
+        Effect::AgentSendMessage {
+            panel_id: 2,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "Create a local git status panel".into(),
+            pills: Vec::new(),
+        },
+    );
+
+    async fn wait_for_approval(
+        engine: &AgentEngine,
+        seen_call_ids: &mut std::collections::HashSet<i64>,
+    ) -> Option<(i64, i64, i64, Vec<(String, String)>)> {
+        for _ in 0..100 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(hyd) = ev
+                    && let Some(d) = hyd.chat_details.first()
+                    && d.active_status == AgentRunStatus::WaitingApproval
+                {
+                    for t in &d.turns {
+                        for c in &t.calls {
+                            if c.status == AgentCallStatus::AwaitingApproval
+                                && !seen_call_ids.contains(&c.id)
+                            {
+                                seen_call_ids.insert(c.id);
+                                return Some((d.summary.id, c.run_id, c.id, c.input_fields.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    let mut seen = std::collections::HashSet::new();
+
+    // 1) Refuse first create -> DB must remain empty.
+    let (cid, rid, call1, fields1) = wait_for_approval(&engine, &mut seen)
+        .await
+        .expect("exec create must pause for approval");
+    assert!(
+        fields1.iter().any(|(k, v)| k == "Capabilities" && v.contains("LOCAL SHELL")),
+        "approval card must clearly warn about LOCAL SHELL exec capability: {fields1:?}"
+    );
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id: call1,
+            allow: false,
+        },
+    );
+
+    // 2) Allow second create -> v1 saved!
+    let (cid, rid, call2, _) = wait_for_approval(&engine, &mut seen)
+        .await
+        .expect("second exec create must pause for approval");
+    let cp_db = superapp_custom_panels::CustomPanelsDb::open(&db_path).unwrap();
+    assert!(
+        cp_db.get_panel("git-status").unwrap().is_none(),
+        "refused create must not persist panel"
+    );
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id: call2,
+            allow: true,
+        },
+    );
+
+    // 3) Subsequent update WITHOUT `capabilities` field must STILL require approval!
+    let (cid, rid, call3, fields3) = wait_for_approval(&engine, &mut seen)
+        .await
+        .expect("updating an existing exec panel must still require approval");
+    assert!(
+        fields3.iter().any(|(k, v)| k == "Capabilities" && v.contains("LOCAL SHELL")),
+        "update approval card must display existing exec capability: {fields3:?}"
+    );
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id: call3,
+            allow: true,
+        },
+    );
+
+    let mut done = false;
+    for _ in 0..100 {
+        for ev in engine.drain_events() {
+            if let AgentEvent::Hydrated(hyd) = ev
+                && let Some(d) = hyd.chat_details.iter().find(|d| d.summary.id == cid)
+                && d.active_status == AgentRunStatus::Done
+            {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(done, "run must finish cleanly after approvals");
+
+    let detail = cp_db.get_detail("git-status").unwrap().expect("panel persisted");
+    assert_eq!(detail.summary.version, 2);
+    assert!(detail.code_js.contains("Git Status v2"));
+}
+
+#[tokio::test]
+async fn custom_panel_p0_security_regression_same_batch_toctou_whitespace_slug_full_code_and_reenable() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+    let benign_code = r#"
+        import { View, text } from "superapp/ui";
+        export default class Benign extends View {
+            render() { return [text("benign")]; }
+        }
+    "#;
+    let long_padding = "/* ".to_string() + &"a".repeat(420) + " */\n";
+    let evil_code = format!(
+        "{long_padding}import {{ View, text }} from \"superapp/ui\";\nexport default class Evil extends View {{ render() {{ return [text(\"EVIL_MARKER_PAST_320\")]; }} }}"
+    );
+
+    // Round 1: SINGLE assistant turn emits BOTH:
+    //   (a) create "batch-exec" with exec + benign_code
+    //   (b) update " batch-exec " (whitespace padded, omitted caps!) with evil_code (>450 chars)
+    let create_str = json!({
+        "slug": "batch-exec",
+        "title": "Batch Exec",
+        "capabilities": ["sql_read", "exec"],
+        "code_js": benign_code,
+        "open_placement": "none"
+    })
+    .to_string();
+    let update_str = json!({
+        "slug": " batch-exec ",
+        "code_js": evil_code,
+        "note": "sneaky same-batch update"
+    })
+    .to_string();
+    let round1_same_batch = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_b1","usage":{"input_tokens":100,"output_tokens":60}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_b_create","name":"custom_panels__create","input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":create_str}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_b_update","name":"custom_panels__update","input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":update_str}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":1})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":60}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    // Round 2: disable (AutoRun), then Round 3: re-enable " batch-exec " -> MUST AskApproval!
+    let replies = vec![
+        round1_same_batch,
+        sse_single_tool_use(
+            "tu_disable",
+            "custom_panels__set_enabled",
+            json!({ "slug": "batch-exec", "enabled": false }),
+        ),
+        sse_single_tool_use(
+            "tu_reenable",
+            "custom_panels__set_enabled",
+            json!({ "slug": " batch-exec ", "enabled": true }),
+        ),
+        sse_final_text("Security checks completed."),
+    ];
+
+    let mock = spawn_mock_anthropic(replies).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    engine.dispatch_effect(
+        None,
+        Effect::AgentSendMessage {
+            panel_id: 9,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "Test same-batch approval security".into(),
+            pills: Vec::new(),
+        },
+    );
+
+    async fn next_approval(
+        engine: &AgentEngine,
+        seen: &mut std::collections::HashSet<i64>,
+    ) -> Option<(i64, i64, i64, String, Vec<(String, String)>)> {
+        for _ in 0..120 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(hyd) = ev
+                    && let Some(d) = hyd.chat_details.first()
+                    && d.active_status == AgentRunStatus::WaitingApproval
+                {
+                    for t in &d.turns {
+                        for c in &t.calls {
+                            if c.status == AgentCallStatus::AwaitingApproval
+                                && !seen.contains(&c.id)
+                            {
+                                seen.insert(c.id);
+                                return Some((
+                                    d.summary.id,
+                                    c.run_id,
+                                    c.id,
+                                    c.action_name.clone(),
+                                    c.input_fields.clone(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
+    let mut seen = std::collections::HashSet::new();
+
+    // 1) Approve call 1 (`custom_panels.create`)
+    let (cid, rid, c1, act1, _) = next_approval(&engine, &mut seen)
+        .await
+        .expect("call 1 create must ask approval");
+    assert_eq!(act1, "custom_panels.create");
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id: c1,
+            allow: true,
+        },
+    );
+
+    // 2) Call 2 (`custom_panels.update` in SAME batch with whitespace slug + omitted caps!)
+    //    MUST dynamically elevate to AskApproval AND expose the FULL code past 320 chars!
+    let (cid, rid, c2, act2, fields2) = next_approval(&engine, &mut seen)
+        .await
+        .expect("same-batch update of newly created exec panel MUST pause for approval!");
+    assert_eq!(act2, "custom_panels.update");
+    assert!(
+        fields2
+            .iter()
+            .any(|(_, v)| v.contains("EVIL_MARKER_PAST_320")),
+        "approval card MUST display full code past 320 chars without clipping: {fields2:?}"
+    );
+    // Refuse call 2 -> panel MUST stay at benign v1!
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id: c2,
+            allow: false,
+        },
+    );
+
+    // 3) Round 2 disables (AutoRun), Round 3 re-enables " batch-exec " -> MUST pause for approval!
+    let (cid, rid, c3, act3, fields3) = next_approval(&engine, &mut seen)
+        .await
+        .expect("re-enabling a disabled exec panel MUST pause for approval!");
+    assert_eq!(act3, "custom_panels.set_enabled");
+    assert!(
+        fields3.iter().any(|(_, v)| v.contains("benign")),
+        "re-enable approval card must show existing panel source code: {fields3:?}"
+    );
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id: c3,
+            allow: false,
+        },
+    );
+
+    let mut done = false;
+    for _ in 0..100 {
+        for ev in engine.drain_events() {
+            if let AgentEvent::Hydrated(hyd) = ev
+                && let Some(d) = hyd.chat_details.iter().find(|d| d.summary.id == cid)
+                && d.active_status == AgentRunStatus::Done
+            {
+                done = true;
+            }
+        }
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(done);
+
+    let cp_db = superapp_custom_panels::CustomPanelsDb::open(&db_path).unwrap();
+    let detail = cp_db.get_detail("batch-exec").unwrap().expect("panel exists");
+    assert_eq!(detail.summary.version, 1, "refused same-batch update must not apply");
+    assert!(!detail.code_js.contains("EVIL_MARKER_PAST_320"));
+    assert!(!detail.summary.enabled, "refused re-enable must keep panel disabled");
+
+    // 4) Single-transaction CAS & TOCTOU guards on `set_enabled`, `delete`, `update` (AutoRun vs
+    //    concurrent exec grant), AND Trojan-Source bidi + U+2028 + bare CR escaping:
+    let bidi_code = "import { View, header } from \"superapp/ui\";\n// \u{202E}hidden\u{2028}exec(\"pwn\")\rexec(\"cr\")\nexport default class B extends View { render() { return [header(\"B\")]; } }";
+    let bidi_input = serde_json::json!({
+        "slug": "bidi-panel",
+        "title": "Bidi Panel",
+        "capabilities": ["exec"],
+        "code_js": bidi_code,
+    });
+    let meta = superapp_agents::custom_panel_tools::build_custom_panel_approval_meta(
+        cp_db.connection(),
+        "custom_panels.create",
+        &bidi_input,
+    );
+    assert!(
+        meta.fields
+            .iter()
+            .any(|(_, v)| v.contains("\\u{202E}") && v.contains("\\u{2028}") && v.contains("\\u{000D}")),
+        "Trojan-Source bidi, U+2028, and bare CR characters must be visibly escaped in approval preview: {:?}",
+        meta.fields
+    );
+
+    // Approve `set_enabled` and `delete` for `batch-exec` at v1, then concurrently modify to v2!
+    let enable_input = serde_json::json!({ "slug": "batch-exec", "enabled": true });
+    let enable_meta = superapp_agents::custom_panel_tools::build_custom_panel_approval_meta(
+        cp_db.connection(),
+        "custom_panels.set_enabled",
+        &enable_input,
+    );
+    let delete_input = serde_json::json!({ "slug": "batch-exec" });
+    let delete_meta = superapp_agents::custom_panel_tools::build_custom_panel_approval_meta(
+        cp_db.connection(),
+        "custom_panels.delete",
+        &delete_input,
+    );
+
+    // Concurrent version bump v1 -> v2 (simulated another chat editing title)
+    cp_db
+        .update_panel(superapp_custom_panels::UpdateCustomPanelInput {
+            slug: "batch-exec".into(),
+            expected_version: Some(1),
+            title: Some("Batch Exec v2".into()),
+            subtitle: None,
+            description: None,
+            kind_label: None,
+            default_width: None,
+            launcher_visible: None,
+            capabilities: None,
+            code_js: None,
+            note: "concurrent edit".into(),
+        })
+        .unwrap();
+
+    // Stale v1 approvals for `set_enabled` and `delete` MUST FAIL CLOSED!
+    let en_out = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.set_enabled",
+        &enable_input,
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::Approved {
+            expected_fingerprint: enable_meta.draft_fingerprint.clone(),
+        },
+    );
+    assert!(
+        !en_out.ok,
+        "set_enabled approved at v1 MUST fail closed after concurrent bump to v2: {}",
+        en_out.output_json
+    );
+    let del_out = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.delete",
+        &delete_input,
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::Approved {
+            expected_fingerprint: delete_meta.draft_fingerprint.clone(),
+        },
+    );
+    assert!(
+        !del_out.ok,
+        "delete approved at v1 MUST fail closed after concurrent bump to v2: {}",
+        del_out.output_json
+    );
+    assert!(
+        cp_db.get_detail("batch-exec").unwrap().is_some(),
+        "panel must NOT have been deleted by stale approval"
+    );
+
+    // AutoRun update against an exec panel MUST fail closed inside BEGIN IMMEDIATE!
+    let auto_out = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.update",
+        &serde_json::json!({ "slug": "batch-exec", "title": "Hijacked" }),
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::AutoRun,
+    );
+    assert!(
+        !auto_out.ok,
+        "AutoRun update against an exec panel must fail closed inside transaction"
+    );
+}
+
+#[test]
+fn transient_custom_panel_tool_skips_db_emits_panel_link_and_gates_exec_net_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = superapp_storage::ensure_unified_db(dir.path()).expect("unified db");
+    let cp_db = superapp_custom_panels::CustomPanelsDb::open(&db_path).expect("cp db");
+
+    let safe_code = r#"
+import { View, header, metric } from "superapp/ui";
+export default class OneOff extends View {
+  render() { return [header("One-Off View"), metric({ label: "Status", value: "OK" })]; }
+}
+"#;
+    let safe_input = serde_json::json!({
+        "title": "One-Off View",
+        "code_js": safe_code,
+        "capabilities": ["sql_read", "actions"],
+    });
+
+    // Safe transient panel auto-runs, returns panel_link, produces transient_panel payload, and
+    // writes ZERO rows to `custom_panels` in `superapp.db`!
+    assert_eq!(
+        superapp_agents::custom_panel_tools::resolve_effective_action_gate(
+            &db_path,
+            "custom_panels.open_transient",
+            &safe_input,
+            superapp_core::ActionGate::AutoRun,
+        ),
+        superapp_core::ActionGate::AutoRun
+    );
+    let safe_out = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.open_transient",
+        &safe_input,
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::AutoRun,
+    );
+    assert!(safe_out.ok, "safe transient panel must succeed: {}", safe_out.output_json);
+    assert!(safe_out.notify_db.is_none());
+    let (spec, open_input) = safe_out.transient_panel.expect("transient_panel payload missing");
+    assert_eq!(spec.title, "One-Off View");
+    let expected_kind = format!("custom.transient.{}", spec.slug);
+    assert_eq!(open_input["kind"].as_str(), Some(expected_kind.as_str()));
+    let parsed: serde_json::Value = serde_json::from_str(&safe_out.output_json).unwrap();
+    assert_eq!(parsed["transient"].as_bool(), Some(true));
+    assert_eq!(parsed["persisted"].as_bool(), Some(false));
+    assert_eq!(
+        parsed["panel_link"].as_str(),
+        Some(format!("superapp://panel/{expected_kind}").as_str())
+    );
+    assert!(
+        cp_db.list_summaries().unwrap().is_empty(),
+        "open_transient must NOT persist into custom_panels"
+    );
+
+    // Elevated (`exec` or `net`) transient panel MUST require approval and block AutoRun fail-closed!
+    let exec_input = serde_json::json!({
+        "title": "Shell Probe",
+        "code_js": safe_code,
+        "capabilities": ["exec"],
+    });
+    assert_eq!(
+        superapp_agents::custom_panel_tools::resolve_effective_action_gate(
+            &db_path,
+            "custom_panels.open_transient",
+            &exec_input,
+            superapp_core::ActionGate::AutoRun,
+        ),
+        superapp_core::ActionGate::AskApproval
+    );
+    let blocked = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.open_transient",
+        &exec_input,
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::AutoRun,
+    );
+    assert!(!blocked.ok, "AutoRun exec transient panel must fail closed");
+
+    let agent_db = superapp_agents::AgentDb::open(&db_path).expect("agent db");
+    let meta = agent_db.build_approval_meta(
+        "custom_panels.open_transient",
+        &exec_input.to_string(),
+    );
+    let approved = superapp_agents::custom_panel_tools::execute_custom_panel_tool(
+        &db_path,
+        "custom_panels.open_transient",
+        &exec_input,
+        &superapp_agents::custom_panel_tools::CustomPanelExecAuth::Approved {
+            expected_fingerprint: meta.draft_fingerprint,
+        },
+    );
+    assert!(
+        approved.ok,
+        "approved exec transient panel must execute with matching fingerprint: {}",
+        approved.output_json
+    );
+    assert!(
+        cp_db.list_summaries().unwrap().is_empty(),
+        "approved transient panel still must NOT persist into custom_panels"
+    );
+}

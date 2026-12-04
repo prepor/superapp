@@ -17,5 +17,8 @@ mod model;
 mod query;
 mod state;
 
-pub use model::{AutocompleteItem, FilterTagDef, ListRow, ListViewModel, ProjectedRow, TagKind};
+pub use model::{
+    AutocompleteItem, FilterTagDef, ListRow, ListViewModel, ProjectedRow, TagKind,
+    sanitize_single_line,
+};
 pub use state::ListState;

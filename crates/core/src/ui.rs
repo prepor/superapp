@@ -14,15 +14,17 @@
 use crate::agent_model::{
     AgentCallStatus, AgentStreamTail, ContextPillRef, FrozenContextPill, PanelPickerOption,
 };
+use crate::custom_panel_model::CustomUiNode;
 use crate::listview::ListViewModel;
 use crate::registry::ActionGate;
 
 /// Semantic priority tone. True monochrome is used everywhere by default;
 /// `Alert` and `Signal` are reserved strictly for genuinely important markers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Tone {
     /// Pure neutral monochrome (default for 95%+ of the UI).
+    #[default]
     Neutral,
     /// Emphasized monochrome ink (stronger contrast, still monochrome).
     Strong,
@@ -517,6 +519,8 @@ pub enum Brick {
     Conversation(ConversationView),
     /// 10. Pinned chat composer with context pills, inline panel picker, and model selector.
     Composer(ComposerView),
+    /// 11. Agent-authored custom panel curated monochrome UI tree (native GPUI & Compose).
+    Custom(CustomUiNode),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

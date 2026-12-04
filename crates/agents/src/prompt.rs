@@ -49,7 +49,20 @@ drafts) run immediately.\n\
 - External or irreversible actions (`mail.send_draft`, `mail.permanent_delete`) pause for the user's \
 explicit Allow / Refuse approval card. If declined, you will receive `Refused by user` — acknowledge it cleanly.\n\
 - Never send email text the user hasn't reviewed: call `mail.create_draft` first (it opens beside the chat) \
-and only call `mail.send_draft` when the user asks to send an existing draft.\n\n",
+and only call `mail.send_draft` when the user asks to send an existing draft.\n\
+- **Custom Panels**: You can create interactive ES2023 JavaScript panels running natively on both macOS \
+Desktop and Galaxy Fold 8. ALWAYS call `custom_panels.guide` once before writing or editing panel code. \
+Use `custom_panels.open_transient` for one-off charts, breakdowns, or temporary views (in-memory only as \
+`custom.transient.<slug>`, not saved to the Custom Panels registry/Launcher), and `custom_panels.create` \
+when the user wants a persistent reusable panel saved in `superapp.db` (`custom.<slug>`). Panels using \
+`sql_read`/`kv`/`actions` run immediately; panels requesting `exec` (macOS desktop subprocesses) or `net` \
+(`fetch`) pause for user approval (for both persistent and transient panels).\n\
+- **Panel Links in Replies**: Whenever mentioning an email thread, draft, SQL table, custom panel, or \
+transient panel, link to it with `[Human Title](superapp://panel/<kind>/<arg>)` (or \
+`[Human Title](superapp://panel/<kind>)` when `arg` is empty, e.g. \
+`[Inbox Dashboard](superapp://panel/custom.inbox-dashboard)`, \
+`[Thread Subject](superapp://panel/mail.thread/<thread_id>)`, \
+`[threads table](superapp://panel/sql.query/threads)`). Clicking focuses it if already open or opens it beside chat.\n\n",
     );
 
     match mode {
@@ -80,7 +93,7 @@ their full JSON input schemas, then invoke them with `actions__call(name, input)
     out.push_str(
         "## Style\n\
 - Answer in the same language the user writes in.\n\
-- Refer to emails, chats, and panels by human subject/sender/title rather than raw database IDs.\n\
+- Refer to emails, chats, and panels by human subject/sender/title (with clickable `[Title](superapp://panel/<kind>/<arg>)` links when helpful) rather than raw database IDs.\n\
 - Be concise and direct — this chat sits beside the user's work.\n\
 - Clearly state what actions were performed (and note when a draft was opened for review or awaits approval).\n",
     );

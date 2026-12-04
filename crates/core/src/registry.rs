@@ -410,7 +410,13 @@ pub fn default_registry() -> &'static AppRegistry {
     static REG: OnceLock<AppRegistry> = OnceLock::new();
     REG.get_or_init(|| {
         let mut reg = AppRegistry::new();
-        for desc in [&SHELL_APP, &MAIL_APP, &AGENTS_APP, &SQL_APP] {
+        for desc in [
+            &SHELL_APP,
+            &MAIL_APP,
+            &AGENTS_APP,
+            &SQL_APP,
+            &CUSTOM_PANELS_APP,
+        ] {
             reg.register(desc)
                 .expect("built-in AppDescriptor registration must never collide");
         }
@@ -1206,6 +1212,337 @@ pub static SQL_APP: AppDescriptor = AppDescriptor {
     panel_kinds: SQL_PANELS,
     tables: &[],
     actions: &[],
+};
+
+// =============================================================================
+// 5. Custom Panels App Descriptor
+// =============================================================================
+
+pub static CUSTOM_PANELS_TABLES: &[TableSchemaDoc] = &[
+    TableSchemaDoc {
+        name: "custom_panels",
+        app_id: "custom_panels",
+        summary: "Agent-authored custom panels (slug, JS source, capabilities, version, status)",
+        description: "Stores every agent-authored custom panel's metadata, ES2023 JavaScript module source (`code_js`), declared capabilities (`sql_read`, `kv`, `actions`, `net`, `exec`), version, enabled flag, and latest runtime/reload error.",
+        columns: &[
+            ColumnDoc {
+                name: "slug",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Primary key (`^[a-z0-9][a-z0-9_-]{0,47}$`). Canonical panel kind is `custom.<slug>`.",
+            },
+            ColumnDoc {
+                name: "title",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Human display title shown in Launcher and panel header.",
+            },
+            ColumnDoc {
+                name: "subtitle",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Short Launcher subtitle describing what the panel shows.",
+            },
+            ColumnDoc {
+                name: "description",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Longer panel description surfaced in Panel Context and custom.panel_detail.",
+            },
+            ColumnDoc {
+                name: "kind_label",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Short app label shown in Launcher/menu bar (defaults to 'Custom').",
+            },
+            ColumnDoc {
+                name: "default_width",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Default max width in 12-unit screen space (`4..=12`).",
+            },
+            ColumnDoc {
+                name: "launcher_visible",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "1 if listed in ⌘K Launcher when enabled; 0 for child-only panels.",
+            },
+            ColumnDoc {
+                name: "capabilities_json",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "JSON array of granted capabilities: `sql_read`, `kv`, `actions`, `net`, `exec`.",
+            },
+            ColumnDoc {
+                name: "code_js",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "ES2023 JavaScript module exporting `default class ... extends View`.",
+            },
+            ColumnDoc {
+                name: "version",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Monotonic revision counter incremented on every update/rollback.",
+            },
+            ColumnDoc {
+                name: "enabled",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "1 if enabled, 0 if disabled.",
+            },
+            ColumnDoc {
+                name: "last_error",
+                sql_type: "TEXT",
+                nullable: true,
+                description: "Latest load/render error string (NULL when healthy).",
+            },
+            ColumnDoc {
+                name: "created_ms",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Unix creation timestamp in milliseconds.",
+            },
+            ColumnDoc {
+                name: "updated_ms",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Unix last-update timestamp in milliseconds.",
+            },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS custom_panels (\n    slug TEXT PRIMARY KEY,\n    title TEXT NOT NULL,\n    subtitle TEXT NOT NULL DEFAULT '',\n    description TEXT NOT NULL DEFAULT '',\n    kind_label TEXT NOT NULL DEFAULT 'Custom',\n    default_width INTEGER NOT NULL DEFAULT 6,\n    launcher_visible INTEGER NOT NULL DEFAULT 1,\n    capabilities_json TEXT NOT NULL DEFAULT '[\"sql_read\",\"kv\",\"actions\"]',\n    code_js TEXT NOT NULL,\n    version INTEGER NOT NULL DEFAULT 1,\n    enabled INTEGER NOT NULL DEFAULT 1,\n    last_error TEXT,\n    created_ms INTEGER NOT NULL,\n    updated_ms INTEGER NOT NULL\n);",
+        read_notes: "Query `slug, title, version, enabled, capabilities_json, last_error` for quick inventory; use `custom_panels.get` or select `code_js` for a single slug when editing.",
+        write_policy: "Never mutate directly via SQL; always use `custom_panels.create`, `custom_panels.update`, `custom_panels.rollback`, `custom_panels.set_enabled`, or `custom_panels.delete`.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "custom_panel_revisions",
+        app_id: "custom_panels",
+        summary: "Immutable version history (last 20 edits) for each custom panel",
+        description: "Snapshots previous versions of `custom_panels` so broken or unwanted edits can be rolled back cleanly.",
+        columns: &[
+            ColumnDoc {
+                name: "id",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Auto-incrementing revision row ID.",
+            },
+            ColumnDoc {
+                name: "slug",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Foreign key to `custom_panels.slug` (`ON DELETE CASCADE`).",
+            },
+            ColumnDoc {
+                name: "version",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Panel version number recorded by this revision.",
+            },
+            ColumnDoc {
+                name: "title",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Panel title at this version.",
+            },
+            ColumnDoc {
+                name: "capabilities_json",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "JSON array of granted capabilities at this version.",
+            },
+            ColumnDoc {
+                name: "code_js",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Full ES2023 JS source at this version.",
+            },
+            ColumnDoc {
+                name: "note",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Optional human/agent summary of what changed.",
+            },
+            ColumnDoc {
+                name: "created_ms",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Unix timestamp in milliseconds when this revision was stored.",
+            },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS custom_panel_revisions (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    slug TEXT NOT NULL REFERENCES custom_panels(slug) ON DELETE CASCADE,\n    version INTEGER NOT NULL,\n    title TEXT NOT NULL,\n    capabilities_json TEXT NOT NULL,\n    code_js TEXT NOT NULL,\n    note TEXT NOT NULL DEFAULT '',\n    created_ms INTEGER NOT NULL\n);",
+        read_notes: "Filter by `WHERE slug = ? ORDER BY version DESC`.",
+        write_policy: "Managed automatically by `custom_panels.create`, `custom_panels.update`, and `custom_panels.rollback`.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "custom_panel_kv",
+        app_id: "custom_panels",
+        summary: "Per-panel durable JSON key-value storage (`kv.get`/`kv.set`)",
+        description: "Scoped durable JSON state owned by each custom panel via the `kv` host module.",
+        columns: &[
+            ColumnDoc {
+                name: "slug",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Owning custom panel slug (`ON DELETE CASCADE`).",
+            },
+            ColumnDoc {
+                name: "key",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Key name within the panel's namespace.",
+            },
+            ColumnDoc {
+                name: "value_json",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Serialized JSON value (capped at 64 KiB per key).",
+            },
+            ColumnDoc {
+                name: "updated_ms",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Unix timestamp in milliseconds of the last write.",
+            },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS custom_panel_kv (\n    slug TEXT NOT NULL REFERENCES custom_panels(slug) ON DELETE CASCADE,\n    key TEXT NOT NULL,\n    value_json TEXT NOT NULL,\n    updated_ms INTEGER NOT NULL,\n    PRIMARY KEY (slug, key)\n);",
+        read_notes: "Query `WHERE slug = ?` to inspect a custom panel's saved state.",
+        write_policy: "Written by the panel itself through `kv.set`/`kv.delete`.",
+        hidden_from_agent: false,
+    },
+];
+
+pub static CUSTOM_PANELS_PANELS: &[PanelKindSpec] = &[PanelKindSpec {
+    kind: "custom.panels",
+    default_arg: "all",
+    title: "Custom Panels",
+    kind_label: "Custom",
+    subtitle: "Agent-authored JS panels · @enabled @disabled @error @cap:exec @cap:net",
+    default_width_units: 4,
+    launcher_visible: true,
+}];
+
+pub static CUSTOM_PANELS_ACTIONS: &[AppActionSpec] = &[
+    AppActionSpec {
+        name: "custom_panels.guide",
+        app_id: "custom_panels",
+        summary: "Read the exact TypeScript API (.d.ts), monochrome UI primitives, capabilities, and worked examples for custom panels",
+        description: "Returns the version-matched authoring guide (`superapp` and `superapp/ui` modules, `View` lifecycle, Tier-1 Bricks + Tier-2 curated primitives, Fold 8 responsive rules, `exec`/`fetch` capability notes, and worked examples). ALWAYS call this once before writing or editing custom panel JavaScript.",
+        input_schema_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.list",
+        app_id: "custom_panels",
+        summary: "List all installed custom panels with slug, title, version, capabilities, enabled state, and last error",
+        description: "Lists every custom panel stored in `superapp.db` (`custom_panels` table).",
+        input_schema_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.get",
+        app_id: "custom_panels",
+        summary: "Read a custom panel's JS source code, capabilities, last error, and revision history",
+        description: "Returns the full definition, ES2023 `code_js`, declared capabilities, latest error, and recent revisions for a custom panel `slug`.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1}},"required":["slug"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.check",
+        app_id: "custom_panels",
+        summary: "Compile and dry-run a custom panel's init/render/actions/context headlessly in QuickJS before saving",
+        description: "Compiles ES2023 `code_js` in QuickJS-NG with `checking() === true`, runs `init`, `render`, `actions`, and `context`, validates the returned Brick/CustomUiNode tree against node/depth limits, and returns structured diagnostics and debug tree without saving.",
+        input_schema_json: r#"{"type":"object","properties":{"code_js":{"type":"string","minLength":1},"slug":{"type":"string"},"arg":{"type":"string"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}}},"required":["code_js"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.open_transient",
+        app_id: "custom_panels",
+        summary: "Validate and open an ephemeral in-memory JS panel beside chat without saving it to the Custom Panels registry (asks approval if `exec` or `net` requested)",
+        description: "Runs `custom_panels.check` automatically and opens a live interactive JS panel strictly in memory (`custom.transient.<slug>`) without writing to `custom_panels` in `superapp.db` or adding it to the Custom Panels registry / Launcher catalog. Ideal for one-off dashboards, charts, comparisons, or temporary analysis views. Pass the same `slug` again to hot-reload it in place. Auto-runs for `sql_read`/`kv`/`actions`; pauses for explicit Allow/Refuse approval whenever `exec` or `net` is requested.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1,"maxLength":48,"description":"Optional lowercase slug (auto-generated from title if omitted; pass the same slug again to update an open transient panel)."},"title":{"type":"string","minLength":1},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}},"code_js":{"type":"string","minLength":1},"placement":{"type":"string","enum":["preview","child","sidebar","new_locus"]},"arg":{"type":"string"}},"required":["title","code_js"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.create",
+        app_id: "custom_panels",
+        summary: "Validate and create a new custom panel in superapp.db (asks approval if `exec` or `net` requested)",
+        description: "Runs `custom_panels.check` automatically before saving. Persists the new panel into `superapp.db` (`custom_panels` + revision v1) and optionally opens it immediately via `open_placement`. Auto-runs for `sql_read`/`kv`/`actions`; pauses for explicit Allow/Refuse approval whenever `exec` or `net` is requested.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1,"maxLength":48},"title":{"type":"string","minLength":1},"subtitle":{"type":"string"},"description":{"type":"string"},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"launcher_visible":{"type":"boolean"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}},"code_js":{"type":"string","minLength":1},"note":{"type":"string"},"open_placement":{"type":"string","enum":["none","preview","child","sidebar","new_locus"]},"open_arg":{"type":"string"}},"required":["slug","title","code_js"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.update",
+        app_id: "custom_panels",
+        summary: "Validate, save a new revision, and hot-reload a custom panel live (asks approval if panel uses `exec` or `net`)",
+        description: "Runs `custom_panels.check` automatically before saving. Increments `version`, records a revision in `custom_panel_revisions`, and hot-reloads every mounted instance live (retaining the last good snapshot if runtime init/render fails). Pauses for explicit Allow/Refuse approval whenever the panel currently has or requests `exec` or `net`.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1},"title":{"type":"string"},"subtitle":{"type":"string"},"description":{"type":"string"},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"launcher_visible":{"type":"boolean"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}},"code_js":{"type":"string","minLength":1},"note":{"type":"string"}},"required":["slug"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.rollback",
+        app_id: "custom_panels",
+        summary: "Restore a previous revision of a custom panel and hot-reload live",
+        description: "Restores `code_js`, `title`, and `capabilities` from a stored revision version in `custom_panel_revisions` as a new version and hot-reloads mounted instances. Pauses for approval if restoring `exec` or `net`.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1},"version":{"type":"integer","minimum":1}},"required":["slug","version"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.set_enabled",
+        app_id: "custom_panels",
+        summary: "Enable or disable a custom panel",
+        description: "Toggles `enabled` on a custom panel in `superapp.db` (disabling unmounts running instances and hides it from Launcher).",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1},"enabled":{"type":"boolean"}},"required":["slug","enabled"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "custom_panels.delete",
+        app_id: "custom_panels",
+        summary: "Permanently delete a custom panel (and its revisions/KV) from superapp.db",
+        description: "Deletes a custom panel, its revision history, and its `custom_panel_kv` entries from `superapp.db`, and unmounts any open instances. Always requires user approval.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1}},"required":["slug"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+];
+
+pub static CUSTOM_PANELS_APP: AppDescriptor = AppDescriptor {
+    id: "custom_panels",
+    display_name: "Custom Panels",
+    agent_overview: "Agent-authored ES2023 JavaScript panels stored in `superapp.db` (`custom_panels`, `custom_panel_revisions`, `custom_panel_kv`) and rendered natively on macOS (GPUI) and Galaxy Fold 8 (Compose). Always call `custom_panels.guide` before writing panel code.",
+    panel_kinds: CUSTOM_PANELS_PANELS,
+    tables: CUSTOM_PANELS_TABLES,
+    actions: CUSTOM_PANELS_ACTIONS,
 };
 
 #[cfg(test)]

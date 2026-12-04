@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -364,12 +365,35 @@ private fun ToolCallCardCompose(
             ) {
                 if (call.inputFields.isNotEmpty()) {
                     for (field in call.inputFields) {
-                        Text(
-                            text = "${field.key}: ${field.value}",
-                            fontFamily = SuperappColors.Mono,
-                            fontSize = 11.5.sp,
-                            color = SuperappColors.Ink,
-                        )
+                        val isLongCode = field.value.length > 240 || field.value.contains('\n')
+                        if (isLongCode) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 280.dp)
+                                    .then(
+                                        if (interactive) {
+                                            Modifier.verticalScroll(rememberScrollState())
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                            ) {
+                                Text(
+                                    text = "${field.key}:\n${field.value}",
+                                    fontFamily = SuperappColors.Mono,
+                                    fontSize = 11.5.sp,
+                                    color = SuperappColors.Ink,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "${field.key}: ${field.value}",
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 11.5.sp,
+                                color = SuperappColors.Ink,
+                            )
+                        }
                     }
                 } else {
                     Text(

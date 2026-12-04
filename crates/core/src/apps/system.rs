@@ -158,6 +158,7 @@ pub(super) fn effects_list_source(effects: &EffectLog) -> (Vec<ListRow>, Vec<Fil
         FilterTagDef::boolean("applied", "Applied effects"),
         FilterTagDef::boolean("mail", "Mail effects"),
         FilterTagDef::boolean("agent", "Agent effects"),
+        FilterTagDef::boolean("custom_panel", "Custom panel effects & audits"),
         FilterTagDef::boolean("clipboard", "Clipboard effects"),
         FilterTagDef::boolean("system", "System effects"),
         FilterTagDef::valued(
@@ -311,6 +312,7 @@ pub(super) fn render_view(
                 }],
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         PanelState::EffectDetail { effect_id } => {
@@ -402,6 +404,7 @@ pub(super) fn render_view(
                 }],
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         PanelState::NavHistoryLog { list } => {
@@ -461,6 +464,7 @@ pub(super) fn render_view(
                 }],
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         _ => empty_panel_view(panel, "System panel"),

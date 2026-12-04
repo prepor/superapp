@@ -62,6 +62,7 @@ class SuperappContractTest {
             "overlay_launcher",
             "overview_open",
             "agent_chat",
+            "custom_panel",
         )
         assertEquals(expectedKeys, suite.keys)
 
@@ -90,6 +91,21 @@ class SuperappContractTest {
         assertTrue(allBricks.any { it is BrickDto.Form })
         assertTrue(allBricks.any { it is BrickDto.Conversation })
         assertTrue(allBricks.any { it is BrickDto.Composer })
+        assertTrue(allBricks.any { it is BrickDto.Custom })
+
+        val customKinds = mutableSetOf<String>()
+        fun collectCustomKinds(n: CustomUiNodeDto) {
+            customKinds.add(n.kind::class.simpleName ?: "")
+            for (c in n.children) collectCustomKinds(c)
+        }
+        for (cb in allBricks.filterIsInstance<BrickDto.Custom>()) {
+            collectCustomKinds(cb.node)
+        }
+        assertEquals(
+            "all 18 CustomNodeKindDto variants must decode strictly from golden_snapshots.json",
+            18,
+            customKinds.size,
+        )
 
         val formFields = allBricks.filterIsInstance<BrickDto.Form>().flatMap { it.fields }
         assertTrue(formFields.any { it is FormFieldDto.Select })
@@ -265,7 +281,29 @@ class SuperappContractTest {
         assertEquals("""{"type":"setWindowActive","active":false}""", focus)
 
         val tap = SnapshotCodec.encodeCommand(CoreCommand.TapListRow(panelId = 42L, rowKey = "t1", openFocused = true))
-        assertEquals("""{"type":"tapListRow","panelId":42,"rowKey":"t1","openFocused":true}""", tap)
+        assertTrue(tap.contains("\"type\":\"tapListRow\""))
+        assertTrue(tap.contains("\"panelId\":42"))
+        assertTrue(tap.contains("\"rowKey\":\"t1\""))
+        assertTrue(tap.contains("\"openFocused\":true"))
+
+        val tapCustom = SnapshotCodec.encodeCommand(
+            CoreCommand.TapListRow(
+                panelId = 42L,
+                rowKey = "b2",
+                openFocused = true,
+                listId = "second",
+                generation = 7L,
+            ),
+        )
+        assertTrue(tapCustom.contains("\"listId\":\"second\""))
+        assertTrue(tapCustom.contains("\"generation\":7"))
+
+        val cpEv = SnapshotCodec.encodeCommand(
+            CoreCommand.CustomPanelEvent(panelId = 55L, generation = 4L, callbackId = 9L, payloadJson = "{}"),
+        )
+        assertTrue(cpEv.contains("\"type\":\"customPanelEvent\""))
+        assertTrue(cpEv.contains("\"generation\":4"))
+        assertTrue(cpEv.contains("\"callbackId\":9"))
 
         val paste = SnapshotCodec.encodeCommand(
             CoreCommand.PastePanelContext(panelId = 9L, text = "superapp-panel: mail.thread \"t1\"", appendIfNotContext = false),

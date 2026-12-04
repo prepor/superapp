@@ -5,6 +5,7 @@ members = [
     "crates/storage",
     "crates/mail",
     "crates/agents",
+    "crates/custom-panels",
     "crates/desktop",
     "crates/android-jni",
     "crates/mail-test-support",
