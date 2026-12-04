@@ -6524,11 +6524,6 @@
                 "label": "shown",
                 "value": "3/5",
                 "tone": "neutral"
-              },
-              {
-                "label": "marked",
-                "value": "1",
-                "tone": "strong"
               }
             ]
           },

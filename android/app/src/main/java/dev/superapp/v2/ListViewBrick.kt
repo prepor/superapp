@@ -143,11 +143,29 @@ internal fun ListViewBrick(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (model.markedCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(SuperappColors.Ink)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "${model.markedCount} marked",
+                            color = SuperappColors.InkInverse,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
                 Text(
                     text = "${model.matchedCount}/${model.totalCount}",
                     fontFamily = SuperappColors.Mono,
                     fontSize = 11.sp,
                     color = SuperappColors.InkMuted,
+                    maxLines = 1,
                 )
             }
             Column(
@@ -351,11 +369,33 @@ internal fun ListViewBrick(
                     )
                 }
             }
+            if (model.markedCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(SuperappColors.Ink)
+                        .clickable {
+                            store.clearListMarks(panelId, listId = listId, generation = eventGen)
+                        }
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "${model.markedCount} marked ×",
+                        color = SuperappColors.InkInverse,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
             Text(
                 text = "${model.matchedCount}/${model.totalCount}",
                 fontFamily = SuperappColors.Mono,
                 fontSize = 11.sp,
                 color = SuperappColors.InkMuted,
+                maxLines = 1,
             )
         }
 
@@ -455,40 +495,6 @@ internal fun ListViewBrick(
                     color = SuperappColors.Alert,
                     fontSize = 11.5.sp,
                     fontFamily = SuperappColors.Mono,
-                )
-            }
-        }
-
-        // Selection banner (appears whenever rows are marked — zero checkboxes!)
-        if (model.markedCount > 0) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(SuperappColors.Ink)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "${model.markedCount} marked · tap rows to toggle",
-                    color = SuperappColors.InkInverse,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                )
-                Text(
-                    text = "Clear",
-                    color = SuperappColors.InkInverse,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(SuperappColors.InkInverse.copy(alpha = 0.18f))
-                        .clickable { store.clearListMarks(panelId, listId = listId, generation = eventGen) }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
         }

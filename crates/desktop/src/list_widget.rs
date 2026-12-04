@@ -262,6 +262,8 @@ where
                                     this.child(
                                         div()
                                             .id(SharedString::from(format!("{}-mk-cnt", bid)))
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .px(px(6.0))
                                             .py(px(1.0))
                                             .rounded(px(4.0))
@@ -288,6 +290,8 @@ where
                                 })
                                 .child(
                                     div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .text_size(px(10.5))
                                         .font_family(FONT_MONO)
                                         .text_color(theme.ink_muted)

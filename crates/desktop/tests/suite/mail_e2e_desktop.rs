@@ -1076,3 +1076,141 @@ fn email_inline_links_register_pointer_cursor_hitboxes_and_open_on_click(cx: &mu
         "drag-selecting across a link must NOT trigger link navigation"
     );
 }
+
+#[gpui::test]
+fn desktop_multiselect_preserves_header_and_list_layout(cx: &mut TestAppContext) {
+    let (h, shell, vcx) = DesktopMailHarness::setup(cx, 12, None, false);
+    h.connect_and_settle(&shell, vcx);
+
+    let inbox_pid = shell.read_with(vcx, |s, _| {
+        s.state()
+            .focused_panel_id()
+            .expect("focused mail inbox panel")
+    });
+
+    // Test at BOTH default width (5u) AND minimum width (4u), where adding any extra Header stat
+    // would immediately wrap onto a 2nd line and shift the filter bar + list viewport downward.
+    for (label, narrow_steps) in [("default-5u", 0usize), ("narrow-4u", 1usize)] {
+        for _ in 0..narrow_steps {
+            shell.update(vcx, |s, cx| {
+                s.state_mut().run_panel_action(inbox_pid, "width.narrow");
+                s.notify_state_changed_now(cx);
+            });
+            vcx.simulate_frame();
+        }
+        vcx.simulate_frame();
+
+        let snap0 = h.probe.snapshot();
+        let hdr0 = *snap0
+            .header_bounds
+            .get(&inbox_pid)
+            .unwrap_or_else(|| panic!("[{label}] missing header bounds before mark"));
+        let vp0 = *snap0
+            .list_viewports
+            .get(&inbox_pid)
+            .unwrap_or_else(|| panic!("[{label}] missing list viewport before mark"));
+        let rows0 = snap0
+            .list_rows
+            .get(&inbox_pid)
+            .unwrap_or_else(|| panic!("[{label}] missing list rows before mark"));
+        assert!(rows0.len() >= 2, "[{label}] expected at least 2 visible rows");
+        let row0_key = rows0[0].key.clone();
+        let row0_bounds0 = rows0[0].bounds;
+        let row0_content0 = *snap0
+            .list_row_content_bounds
+            .get(&(inbox_pid, row0_key.clone()))
+            .expect("row0 content bounds");
+
+        // 1. Mark 1 row (`Space` equivalent)
+        shell.update(vcx, |s, cx| {
+            s.state_mut().trigger_space_action();
+            s.notify_state_changed_now(cx);
+        });
+        vcx.simulate_frame();
+        assert_eq!(
+            shell.read_with(vcx, |s, _| {
+                s.state().panels[&inbox_pid].list_state().unwrap().marked_count()
+            }),
+            1,
+            "[{label}] expected 1 marked row after toggle"
+        );
+
+        let check_layout = |phase: &str, snap: &superapp_desktop::FrameProbeSnapshot| {
+            let hdr = *snap
+                .header_bounds
+                .get(&inbox_pid)
+                .unwrap_or_else(|| panic!("[{label}/{phase}] missing header bounds"));
+            let vp = *snap
+                .list_viewports
+                .get(&inbox_pid)
+                .unwrap_or_else(|| panic!("[{label}/{phase}] missing list viewport"));
+            let rows = snap
+                .list_rows
+                .get(&inbox_pid)
+                .unwrap_or_else(|| panic!("[{label}/{phase}] missing list rows"));
+            let row0 = rows
+                .iter()
+                .find(|r| r.key == row0_key)
+                .unwrap_or_else(|| panic!("[{label}/{phase}] missing row0"));
+            let row0_content = *snap
+                .list_row_content_bounds
+                .get(&(inbox_pid, row0_key.clone()))
+                .unwrap_or_else(|| panic!("[{label}/{phase}] missing row0 content bounds"));
+
+            let approx = |a: gpui::Pixels, b: gpui::Pixels| (f32::from(a) - f32::from(b)).abs() < 0.5;
+            assert!(
+                approx(hdr.origin.y, hdr0.origin.y) && approx(hdr.size.height, hdr0.size.height),
+                "[{label}/{phase}] Header bounds changed on multiselect: before={hdr0:?}, after={hdr:?}"
+            );
+            assert!(
+                approx(vp.origin.y, vp0.origin.y) && approx(vp.size.height, vp0.size.height),
+                "[{label}/{phase}] List viewport shifted on multiselect: before={vp0:?}, after={vp:?}"
+            );
+            assert!(
+                approx(row0.bounds.origin.y, row0_bounds0.origin.y)
+                    && approx(row0.bounds.size.height, row0_bounds0.size.height),
+                "[{label}/{phase}] First row shifted on multiselect: before={row0_bounds0:?}, after={:?}",
+                row0.bounds
+            );
+            assert!(
+                approx(row0_content.origin.x, row0_content0.origin.x)
+                    && approx(row0_content.origin.y, row0_content0.origin.y)
+                    && approx(row0_content.size.width, row0_content0.size.width)
+                    && approx(row0_content.size.height, row0_content0.size.height),
+                "[{label}/{phase}] First row content shifted on multiselect: before={row0_content0:?}, after={row0_content:?}"
+            );
+        };
+
+        check_layout("1-marked", &h.probe.snapshot());
+
+        // 2. Extend range selection to 2 rows (`Shift+Down` equivalent)
+        shell.update(vcx, |s, cx| {
+            s.state_mut().move_focused_selection(1, true);
+            s.notify_state_changed_now(cx);
+        });
+        vcx.simulate_frame();
+        assert_eq!(
+            shell.read_with(vcx, |s, _| {
+                s.state().panels[&inbox_pid].list_state().unwrap().marked_count()
+            }),
+            2,
+            "[{label}] expected 2 marked rows after Shift+Down"
+        );
+        check_layout("2-marked", &h.probe.snapshot());
+
+        // 3. Clear marks (`Esc` equivalent)
+        shell.update(vcx, |s, cx| {
+            assert!(s.state_mut().clear_marks_in_focused_list());
+            s.notify_state_changed_now(cx);
+        });
+        vcx.simulate_frame();
+        assert_eq!(
+            shell.read_with(vcx, |s, _| {
+                s.state().panels[&inbox_pid].list_state().unwrap().marked_count()
+            }),
+            0,
+            "[{label}] expected 0 marked rows after clear"
+        );
+        check_layout("cleared", &h.probe.snapshot());
+    }
+}
