@@ -5286,6 +5286,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "superapp-agents"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "image",
+ "reqwest",
+ "rusqlite",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "superapp-core",
+ "superapp-mail",
+ "superapp-storage",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "superapp-android-jni"
 version = "0.1.0"
 dependencies = [
@@ -5293,8 +5313,10 @@ dependencies = [
  "mail-test-support",
  "serde",
  "serde_json",
+ "superapp-agents",
  "superapp-core",
  "superapp-mail",
+ "superapp-storage",
  "tempfile",
 ]
 
@@ -5303,6 +5325,7 @@ name = "superapp-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5316,9 +5339,11 @@ dependencies = [
  "mail-test-support",
  "objc",
  "smol",
+ "superapp-agents",
  "superapp-core",
  "superapp-desktop",
  "superapp-mail",
+ "superapp-storage",
  "tempfile",
 ]
 
@@ -5342,11 +5367,25 @@ dependencies = [
  "sha2 0.10.9",
  "superapp-core",
  "superapp-mail",
+ "superapp-storage",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "superapp-storage"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "superapp-core",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

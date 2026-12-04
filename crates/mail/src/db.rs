@@ -129,6 +129,10 @@ impl MailDb {
         Ok(db)
     }
 
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     fn init_pragmas_and_schema(&self) -> DbResult<()> {
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -300,11 +304,15 @@ impl MailDb {
                 body_plain
             );",
         )?;
-        // Gate one-time schema migrations behind PRAGMA user_version so normal opens stay read-only.
-        let user_version: i64 = self
+        // Gate one-time schema migrations via per-app `app_migrations` (unified superapp.db)
+        // with legacy `PRAGMA user_version` fallback so migrated mail.db files stay seamless.
+        let _ = superapp_storage::init_meta_tables(&self.conn);
+        let pragma_ver: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
+        let app_ver: i64 = superapp_storage::app_migration_version(&self.conn, "mail").unwrap_or(0);
+        let user_version = pragma_ver.max(app_ver);
         if user_version < 2 {
             let _ = self.conn.execute(
                 "ALTER TABLE messages ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
@@ -483,6 +491,9 @@ impl MailDb {
                 Ok(())
             })?;
             let _ = self.conn.execute("PRAGMA user_version = 7", []);
+            let _ = superapp_storage::set_app_migration_version(&self.conn, "mail", 7);
+        } else if app_ver < user_version {
+            let _ = superapp_storage::set_app_migration_version(&self.conn, "mail", user_version);
         }
         Ok(())
     }
@@ -4609,5 +4620,17 @@ mod tests {
             extract_clean_snippet(multi),
             "This week on MultiBuild Community · November 26 - December 3, 2026"
         );
+    }
+
+    #[test]
+    fn mail_sqlite_schema_matches_declarative_registry_100_percent() {
+        let db = MailDb::open_in_memory().unwrap();
+        let reg = superapp_core::default_registry();
+        if let Err(errs) = superapp_storage::verify_schema_parity(db.conn(), reg, "mail") {
+            panic!(
+                "Mail SQLite schema drifted from declarative MAIL_TABLES in crates/core/src/registry.rs:\n{}",
+                errs.join("\n")
+            );
+        }
     }
 }

@@ -207,6 +207,10 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             } else {
                 state.launcher_query.clear();
                 state.launcher_selected = 0;
+                state.inspected_context = None;
+            }
+            if next == OverlayMode::ContextInspector {
+                state.inspected_context = None;
             }
             if next == OverlayMode::Launcher {
                 state.launcher_selected = 0;
@@ -366,6 +370,91 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
         | CoreCommand::SetWindowActive { .. }
         | CoreCommand::Tick { .. } => {
             // Handled directly by `BridgeRuntime` where `MailEngine` and monotonic clock live.
+        }
+        CoreCommand::StartAgentChatWithFocusedPanel => {
+            state.start_agent_chat_with_focused_panel();
+        }
+        CoreCommand::StartAgentChatWithPanel { panel_id } => {
+            state.focus_panel(PanelId(panel_id));
+            state.start_agent_chat_with_focused_panel();
+        }
+        CoreCommand::PastePanelContext {
+            panel_id,
+            text,
+            append_if_not_context,
+        } => {
+            let pid = PanelId(panel_id);
+            if !state.try_paste_panel_context(pid, &text) && append_if_not_context {
+                let mut existing = state
+                    .panels
+                    .get(&pid)
+                    .and_then(|p| p.editor_text())
+                    .map(String::from)
+                    .unwrap_or_default();
+                existing.push_str(&text);
+                state.edit_panel_text(pid, existing);
+            }
+        }
+        CoreCommand::RemoveComposerPill { panel_id, index } => {
+            state.remove_composer_pill(PanelId(panel_id), index);
+        }
+        CoreCommand::ToggleComposerPicker { panel_id, open } => {
+            state.toggle_composer_picker(PanelId(panel_id), open);
+        }
+        CoreCommand::SetComposerPickerQuery { panel_id, query } => {
+            state.set_composer_picker_query(PanelId(panel_id), query);
+        }
+        CoreCommand::ConfirmComposerPicker { panel_id, index } => {
+            state.confirm_composer_picker(PanelId(panel_id), index);
+        }
+        CoreCommand::SelectAgentModel { panel_id, model_id } => {
+            state.set_agent_chat_model(PanelId(panel_id), model_id);
+        }
+        CoreCommand::SendAgentComposer { panel_id } => {
+            state.send_agent_composer(PanelId(panel_id));
+        }
+        CoreCommand::ToggleAgentThinking { panel_id, turn_id } => {
+            state.toggle_agent_thinking(PanelId(panel_id), turn_id);
+        }
+        CoreCommand::ToggleAgentCall { panel_id, call_id } => {
+            state.toggle_agent_call_card(PanelId(panel_id), call_id);
+        }
+        CoreCommand::ResolveAgentApproval {
+            chat_id,
+            run_id,
+            call_id,
+            allow,
+        } => {
+            state.resolve_agent_approval(chat_id, run_id, call_id, allow);
+        }
+        CoreCommand::InspectLivePill { kind, arg } => {
+            state.inspect_live_pill_context(&PanelKey::new(kind, arg));
+        }
+        CoreCommand::InspectFrozenPill {
+            kind,
+            arg,
+            title,
+            about,
+            rendered_markdown,
+        } => {
+            state.inspect_frozen_pill_context(superapp_core::FrozenContextPill {
+                id: 0,
+                key: PanelKey::new(kind, arg),
+                title,
+                about,
+                rendered_markdown,
+                sql_queries: Vec::new(),
+            });
+        }
+        CoreCommand::JumpToInspectedPanel => {
+            state.jump_to_inspected_panel();
+        }
+        CoreCommand::CopyInspectedContext => {
+            if let Some(inspected) = state.active_inspected_context() {
+                state.emit_copy_text(inspected.rendered_markdown);
+            } else {
+                state.copy_focused_context_effect();
+            }
         }
     }
 }

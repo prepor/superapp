@@ -153,9 +153,95 @@ pub struct PanelContext {
     pub available_actions: Vec<PanelAction>,
 }
 
+pub const PANEL_CONTEXT_HEADER_PREFIX: &str = "superapp-panel: ";
+
+/// Formats the machine-readable first line embedded in copied Panel Context Markdown so pasting
+/// it into an Agent chat composer turns it automatically into a panel context pill.
+pub fn format_panel_context_header(key: &PanelKey) -> String {
+    format!(
+        "{}{} {}",
+        PANEL_CONTEXT_HEADER_PREFIX,
+        key.kind,
+        escape_json_string(&key.arg)
+    )
+}
+
+/// Parses a `superapp-panel: <kind> "<escaped-arg>"` header from the **first line** of pasted text.
+/// Returns `None` for any ordinary prose or malformed header so normal pastes stay text.
+pub fn parse_panel_context_header(text: &str) -> Option<PanelKey> {
+    let first_line = text.lines().next()?.trim_end_matches('\r');
+    let rest = first_line.strip_prefix(PANEL_CONTEXT_HEADER_PREFIX)?;
+    let (kind, arg_raw) = rest.split_once(' ')?;
+    let kind = kind.trim();
+    if kind.is_empty()
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let arg = unescape_json_string(arg_raw.trim())?;
+    Some(PanelKey::new(kind, arg))
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn unescape_json_string(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            if (ch as u32) < 0x20 {
+                return None;
+            }
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let mut hex = String::with_capacity(4);
+                for _ in 0..4 {
+                    hex.push(chars.next()?);
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 impl PanelContext {
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
+        out.push_str(&format_panel_context_header(&self.key));
+        out.push_str("\n\n");
         out.push_str(&format!("# Panel Context: {}\n\n", self.title));
         out.push_str(&format!("- **Identity**: `{}` (id #{})\n", self.key.display(), self.panel_id.0));
         out.push_str(&format!("- **Kind**: {}\n", self.kind_label));
@@ -352,8 +438,35 @@ mod tests {
             ],
         };
         let md = ctx.to_markdown();
+        assert!(md.starts_with("superapp-panel: mail.thread \"thr-101\"\n\n"));
+        assert_eq!(parse_panel_context_header(&md), Some(ctx.key.clone()));
         assert!(md.contains("- **Archive** [`e` / preview `⇧E`]\n"));
         assert!(!md.contains("Archive`]:"));
         assert!(md.contains("- **Reply** [`r`]: Compose reply\n"));
+    }
+
+    #[test]
+    fn panel_context_header_roundtrips_and_rejects_plain_text() {
+        for key in [
+            PanelKey::new("mail.inbox", "primary"),
+            PanelKey::new("mail.thread", "fm:ceo@prepor.ru:t:AyCjfDQ4uiPJ"),
+            PanelKey::new("files.dir", "~/a \"quoted\" \\path"),
+            PanelKey::new("sql.tables", ""),
+        ] {
+            let hdr = format_panel_context_header(&key);
+            assert_eq!(parse_panel_context_header(&hdr), Some(key.clone()));
+            let doc = format!("{hdr}\n\n# Panel Context: test\n");
+            assert_eq!(parse_panel_context_header(&doc), Some(key));
+        }
+        for bad in [
+            "",
+            "hello world",
+            "superapp-panel: mail.thread",
+            "superapp-panel: mail.thread unquoted",
+            "superapp-panel:  \"x\"",
+            "first line\nsuperapp-panel: mail.inbox \"primary\"",
+        ] {
+            assert_eq!(parse_panel_context_header(bad), None, "{bad:?}");
+        }
     }
 }

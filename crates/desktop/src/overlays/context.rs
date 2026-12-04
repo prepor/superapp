@@ -1,4 +1,5 @@
-//! `⇧⌘I` Panel Context inspector overlay with selectable SQL queries and Markdown copy.
+//! `⇧⌘I` / Context Pill inspector overlay with selectable SQL queries, rendered Markdown snapshot,
+//! `Go to Panel` jump button, and Markdown copy (`⌘I`).
 
 use gpui::{AnyElement, FontWeight, ScrollHandle, Window, div, prelude::*, px, relative};
 use superapp_core::{ShellState, Tone};
@@ -20,7 +21,23 @@ where
 {
     let close_cb = on_action.clone();
     let copy_cb = on_action.clone();
-    let ctx = state.focused_context();
+    let jump_cb = on_action.clone();
+    let inspected = state.active_inspected_context();
+    let live_focused_ctx = if state.inspected_context.is_none() {
+        state.focused_context()
+    } else {
+        None
+    };
+
+    let source_label = inspected
+        .as_ref()
+        .map(|c| c.source_label.clone())
+        .unwrap_or_else(|| "PANEL CONTEXT".into());
+    let title = inspected
+        .as_ref()
+        .map(|c| c.title.clone())
+        .unwrap_or_else(|| "none".into());
+    let can_jump = inspected.as_ref().is_some_and(|c| c.can_jump_to_panel);
 
     div()
         .id("ctx-scrim")
@@ -37,9 +54,9 @@ where
         .child(
             div()
                 .id("ctx-sheet")
-                .w(px(720.0))
+                .w(px(740.0))
                 .max_w_full()
-                .h(px(640.0))
+                .h(px(660.0))
                 .max_h_full()
                 .rounded(px(14.0))
                 .bg(theme.overlay_bg)
@@ -74,7 +91,7 @@ where
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.ink_muted)
-                                        .child("PANEL CONTEXT"),
+                                        .child(source_label),
                                 )
                                 .child(
                                     div()
@@ -83,11 +100,7 @@ where
                                         .text_size(px(24.0))
                                         .font_weight(FontWeight::LIGHT)
                                         .text_color(theme.ink)
-                                        .child(
-                                            ctx.as_ref()
-                                                .map(|c| c.title.clone())
-                                                .unwrap_or_else(|| "none".into()),
-                                        ),
+                                        .child(title),
                                 ),
                         )
                         .child(
@@ -97,10 +110,21 @@ where
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
+                                .when(can_jump, |d| {
+                                    d.child(mono_pill(
+                                        "ctx-jump".into(),
+                                        "Go to Panel",
+                                        true,
+                                        theme,
+                                        move |w, cx| {
+                                            jump_cb(OverlayAction::JumpToInspectedPanel, w, cx)
+                                        },
+                                    ))
+                                })
                                 .child(mono_pill(
                                     "ctx-copy".into(),
                                     "Copy Markdown ⌘I",
-                                    true,
+                                    !can_jump,
                                     theme,
                                     move |w, cx| copy_cb(OverlayAction::CopyContextMarkdown, w, cx),
                                 ))
@@ -112,7 +136,7 @@ where
                                 }),
                         ),
                 )
-                .when_some(ctx, |this, c| {
+                .when_some(inspected, |this, c| {
                     this.child({
                         let mut scroll_div = div()
                             .id("ctx-scroll")
@@ -125,51 +149,102 @@ where
                             .flex_col()
                             .gap(px(14.0));
                         scroll_div.style().restrict_scroll_to_axis = Some(true);
-                        scroll_div
-                            .child(
+
+                        let mut meta_box = div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(theme.inset_bg)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(ctx_row("IDENTITY", c.key.display(), true, theme, selection))
+                            .child(ctx_row("KIND", c.kind_label.clone(), false, theme, selection))
+                            .child(ctx_row("ABOUT", c.about.clone(), false, theme, selection));
+
+                        if let Some(ref fc) = live_focused_ctx {
+                            meta_box = meta_box
+                                .child(ctx_row(
+                                    "WIDTH",
+                                    format!("{}/12u", fc.width_units),
+                                    true,
+                                    theme,
+                                    selection,
+                                ))
+                                .child(ctx_row(
+                                    "PARENT",
+                                    fc.parent
+                                        .as_ref()
+                                        .map(|p| format!("{} ({})", p.title, p.key.display()))
+                                        .unwrap_or_else(|| "none".into()),
+                                    false,
+                                    theme,
+                                    selection,
+                                ))
+                                .child(ctx_row(
+                                    "CHILD",
+                                    fc.child
+                                        .as_ref()
+                                        .map(|ch| {
+                                            format!(
+                                                "{} ({}){}",
+                                                ch.title,
+                                                ch.key.display(),
+                                                if ch.is_preview { " [preview]" } else { "" }
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "none".into()),
+                                    false,
+                                    theme,
+                                    selection,
+                                ));
+                        }
+
+                        scroll_div = scroll_div.child(meta_box);
+
+                        if !c.rendered_markdown.trim().is_empty() {
+                            scroll_div = scroll_div.child(
                                 div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .p(px(12.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.inset_bg)
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.0))
-                                    .child(ctx_row("IDENTITY", c.key.display(), true, theme, selection))
-                                    .child(ctx_row("KIND", c.kind_label.clone(), false, theme, selection))
-                                    .child(ctx_row("ABOUT", c.about.clone(), false, theme, selection))
-                                    .child(ctx_row("WIDTH", format!("{}/12u", c.width_units), true, theme, selection))
-                                    .child(ctx_row(
-                                        "PARENT",
-                                        c.parent
-                                            .as_ref()
-                                            .map(|p| format!("{} ({})", p.title, p.key.display()))
-                                            .unwrap_or_else(|| "none".into()),
-                                        false,
-                                        theme,
-                                        selection,
-                                    ))
-                                    .child(ctx_row(
-                                        "CHILD",
-                                        c.child
-                                            .as_ref()
-                                            .map(|ch| {
-                                                format!(
-                                                    "{} ({}){}",
-                                                    ch.title,
-                                                    ch.key.display(),
-                                                    if ch.is_preview { " [preview]" } else { "" }
-                                                )
-                                            })
-                                            .unwrap_or_else(|| "none".into()),
-                                        false,
-                                        theme,
-                                        selection,
-                                    )),
-                            )
-                            .child(
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink_muted)
+                                            .child(if c.is_frozen {
+                                                "EXACT CONTEXT SENT TO AGENT (FROZEN SNAPSHOT)"
+                                            } else {
+                                                "CONTEXT PAYLOAD (PREVIEW)"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .rounded(px(8.0))
+                                            .bg(theme.inset_bg)
+                                            .p(px(12.0))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.5))
+                                            .line_height(relative(1.5))
+                                            .text_color(theme.ink)
+                                            .child(SelectableText::new(
+                                                "ctx-rendered-md".to_string(),
+                                                c.rendered_markdown.clone(),
+                                                selection.clone(),
+                                                theme.text_selection_bg,
+                                            )),
+                                    ),
+                            );
+                        }
+
+                        if !c.sql_queries.is_empty() {
+                            scroll_div = scroll_div.child(
                                 div()
                                     .flex()
                                     .flex_col()
@@ -195,13 +270,21 @@ where
                                             .text_color(theme.ink)
                                             .child(SelectableText::new(
                                                 format!("ctx-sql-{}", i),
-                                                format!("-- {} ({} rows)\n{}", q.name, q.rows_returned, q.sql),
+                                                format!(
+                                                    "-- {} ({} rows)\n{}",
+                                                    q.name, q.rows_returned, q.sql
+                                                ),
                                                 selection.clone(),
                                                 theme.text_selection_bg,
                                             ))
                                     })),
-                            )
-                            .child(
+                            );
+                        }
+
+                        if let Some(ref fc) = live_focused_ctx
+                            && !fc.available_actions.is_empty()
+                        {
+                            scroll_div = scroll_div.child(
                                 div()
                                     .flex()
                                     .flex_col()
@@ -211,9 +294,12 @@ where
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.ink_muted)
-                                            .child(format!("ACTIONS ({})", c.available_actions.len())),
+                                            .child(format!(
+                                                "ACTIONS ({})",
+                                                fc.available_actions.len()
+                                            )),
                                     )
-                                    .children(c.available_actions.iter().map(|a| {
+                                    .children(fc.available_actions.iter().map(|a| {
                                         div()
                                             .w_full()
                                             .min_w_0()
@@ -251,7 +337,10 @@ where
                                                 )
                                             })
                                     })),
-                            )
+                            );
+                        }
+
+                        scroll_div
                     })
                 }),
         )

@@ -74,10 +74,8 @@ impl SuperappShell {
                                 window.focus(&this.focus_handle);
                                 if let Some(pid) = focused_id {
                                     this.state.run_panel_action(pid, &aid);
-                                    if matches!(
-                                        aid.as_str(),
-                                        "draft.append_bullet" | "note.append_thought"
-                                    ) && this.editing_panel == Some(pid)
+                                    if aid == "draft.append_bullet"
+                                        && this.editing_panel == Some(pid)
                                         && let Some(text) = this
                                             .state
                                             .panels
@@ -431,14 +429,14 @@ fn render_footer_alert_pill(
                 .child(
                     div()
                         .min_w_0()
-                        .max_w(px(240.0))
+                        .max_w(px(220.0))
                         .h(px(16.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .line_clamp(1)
                         .text_size(px(11.5))
-                        .leading(px(16.0))
+                        .line_height(px(16.0))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(theme.ink)
                         .child(msg_single),
@@ -454,7 +452,7 @@ fn render_footer_alert_pill(
                 .flex()
                 .items_center()
                 .text_size(px(11.0))
-                .leading(px(14.0))
+                .line_height(px(14.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if is_err { theme.alert } else { theme.ink })
                 .cursor_pointer()
@@ -480,7 +478,7 @@ fn render_footer_alert_pill(
                 .items_center()
                 .justify_center()
                 .text_size(px(12.0))
-                .leading(px(12.0))
+                .line_height(px(12.0))
                 .text_color(theme.ink_muted)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg).text_color(theme.ink))

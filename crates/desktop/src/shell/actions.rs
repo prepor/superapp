@@ -29,6 +29,10 @@ impl SuperappShell {
                 "display_name" => Some(display_name.clone()),
                 _ => None,
             },
+            PanelState::AgentSettings { api_key_input, .. } => match field_id {
+                "api_key" => Some(api_key_input.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -75,10 +79,23 @@ impl SuperappShell {
                         engine.dispatch_effect(Some(eid), eff);
                     }
                 }
+                Effect::AgentSendMessage { .. }
+                | Effect::AgentStopRun { .. }
+                | Effect::AgentRetryRun { .. }
+                | Effect::AgentContinueRun { .. }
+                | Effect::AgentResolveApproval { .. }
+                | Effect::AgentSetChatModel { .. }
+                | Effect::AgentDeleteChats { .. }
+                | Effect::AgentLoadChat { .. }
+                | Effect::AgentSaveSettings { .. }
+                | Effect::AgentClearApiKey
+                | Effect::AgentCoreActionResult { .. } => {
+                    if let Some(ref engine) = self.agent_engine {
+                        engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
                 Effect::SendMail { .. }
-                | Effect::SaveNote { .. }
                 | Effect::ArchiveThreads { .. }
-                | Effect::DeleteFiles { .. }
                 | Effect::SyncWorkspace { .. } => {}
             }
         }
@@ -377,6 +394,90 @@ impl SuperappShell {
                 self.state.run_panel_action(panel_id, &action_id);
                 self.animate_camera_to_focus();
             }
+            BlockEvent::InspectLivePill { key } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                Self::scroll_handle_to_top(&self.context_scroll);
+                self.state.inspect_live_pill_context(&key);
+                // Evaluate the exact `<panel>` SQL preview OFF the UI thread with a generation
+                // guard so slow queries never block input and late results never overwrite another inspector!
+                self.inspect_preview_gen = self.inspect_preview_gen.wrapping_add(1);
+                let expected_gen = self.inspect_preview_gen;
+                if let Some(ref eng) = self.agent_engine {
+                    let db_path = eng.db_path().to_path_buf();
+                    let send_pill = self.state.capture_send_pill(&key);
+                    let expected_key = key.clone();
+                    let bg = cx.background_executor().spawn(async move {
+                        superapp_agents::freeze_context_pill(&db_path, &send_pill)
+                            .rendered_markdown
+                    });
+                    self._inspect_preview_task = Some(cx.spawn(async move |this, cx| {
+                        let md = bg.await;
+                        let _ = this.update(cx, |shell, cx| {
+                            if shell.inspect_preview_gen == expected_gen
+                                && shell.state.overlay == OverlayMode::ContextInspector
+                                && shell
+                                    .state
+                                    .inspected_context
+                                    .as_ref()
+                                    .is_some_and(|c| !c.is_frozen && c.key == expected_key)
+                            {
+                                shell.state.set_inspected_context_markdown(md);
+                                shell.notify_ui_only_changed(cx);
+                            }
+                        });
+                    }));
+                }
+            }
+            BlockEvent::InspectFrozenPill { pill } => {
+                self.inspect_preview_gen = self.inspect_preview_gen.wrapping_add(1);
+                self.editing_panel = None;
+                self.active_form_field = None;
+                Self::scroll_handle_to_top(&self.context_scroll);
+                self.state.inspect_frozen_pill_context(pill);
+            }
+            BlockEvent::RemoveComposerPill { panel_id, index } => {
+                self.state.focus_panel(panel_id);
+                self.state.remove_composer_pill(panel_id, index);
+            }
+            BlockEvent::ToggleComposerPicker { panel_id } => {
+                self.state.focus_panel(panel_id);
+                self.state.toggle_composer_picker(panel_id, None);
+            }
+            BlockEvent::SelectComposerPicker { panel_id, index } => {
+                self.state.focus_panel(panel_id);
+                if self.state.confirm_composer_picker(panel_id, Some(index)) {
+                    self.editing_panel = Some(panel_id);
+                }
+            }
+            BlockEvent::SelectAgentModel { panel_id, model_id } => {
+                self.state.focus_panel(panel_id);
+                self.state.set_agent_chat_model(panel_id, model_id);
+            }
+            BlockEvent::SendAgentComposer { panel_id } => {
+                self.state.focus_panel(panel_id);
+                if self.state.send_agent_composer(panel_id) {
+                    self.editor_cursor.borrow_mut().move_to_end("");
+                    self.scroll_focused_panel_edge(true);
+                }
+            }
+            BlockEvent::ToggleAgentThinking { panel_id, turn_id } => {
+                self.state.focus_panel(panel_id);
+                self.state.toggle_agent_thinking(panel_id, turn_id);
+            }
+            BlockEvent::ToggleAgentCall { panel_id, call_id } => {
+                self.state.focus_panel(panel_id);
+                self.state.toggle_agent_call_card(panel_id, call_id);
+            }
+            BlockEvent::ResolveAgentApproval {
+                chat_id,
+                run_id,
+                call_id,
+                allow,
+            } => {
+                self.state
+                    .resolve_agent_approval(chat_id, run_id, call_id, allow);
+            }
         }
         self.flush_effects(cx);
         self.notify_state_changed(cx);
@@ -392,7 +493,7 @@ impl SuperappShell {
         let mut ui_only = false;
         match action {
             OverlayAction::Close => {
-                self.state.overlay = OverlayMode::None;
+                self.state.close_overlay();
                 self.state.launcher_query.clear();
                 self.help_query.clear();
                 ui_only = true;
@@ -429,7 +530,19 @@ impl SuperappShell {
                 self.snap_camera_to_active_locus();
             }
             OverlayAction::CopyContextMarkdown => {
-                self.state.copy_focused_context_effect();
+                if let Some(inspected) = self.state.active_inspected_context() {
+                    self.state.emit_copy_text(inspected.rendered_markdown);
+                } else {
+                    self.state.copy_focused_context_effect();
+                }
+            }
+            OverlayAction::JumpToInspectedPanel => {
+                if self.state.jump_to_inspected_panel() {
+                    self.editing_panel = None;
+                    self.snap_camera_to_active_locus();
+                } else {
+                    ui_only = true;
+                }
             }
             OverlayAction::JumpHistory(idx) => {
                 self.state.nav_jump_to(idx);
@@ -463,6 +576,7 @@ impl SuperappShell {
                 self.state.overview_open = false;
                 self.overview_spring.set_target(0.0);
                 Self::scroll_handle_to_top(&self.context_scroll);
+                self.state.inspected_context = None;
                 self.state.overlay = OverlayMode::ContextInspector;
                 ui_only = !self.state.blur_all_list_filters(None);
             }

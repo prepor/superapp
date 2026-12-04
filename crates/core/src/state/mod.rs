@@ -9,6 +9,8 @@
 //! - Isolated Effects log (zero direct OS side effects in core)
 //! - Dedicated Navigational History & Panel-Local Undo dispatch
 
+mod agent_ops;
+mod fuzzy;
 mod history_ops;
 mod launcher;
 mod listview_ops;
@@ -19,6 +21,7 @@ mod relocate;
 mod types;
 mod views;
 
+pub use fuzzy::fuzzy_match_ranges;
 pub use types::{
     DropDestination, ExistingMatch, FooterSnapshot, GlobalAlert, GlobalAlertAction, LauncherItem,
     LocusSummary, LocusSwitcherState, OverlayMode, PanelLocation, SidebarHierarchyTab,
@@ -48,6 +51,8 @@ pub struct ShellState {
     /// Zoom-out Overview mode (rendered via smooth spring zoom, NOT a popup modal).
     pub overview_open: bool,
     pub overlay: OverlayMode,
+    /// Custom Context Inspector override (e.g., clicking a live composer pill or a frozen sent pill).
+    pub inspected_context: Option<crate::agent_model::InspectedContext>,
     pub launcher_query: String,
     pub launcher_selected: usize,
     /// Global errors & actionable global notifications ONLY (never ephemeral text toasts).
@@ -77,6 +82,10 @@ pub struct ShellState {
     pub(super) optimistic_folder: HashMap<String, (crate::mail_model::MailFolder, u64)>,
     pub(super) optimistic_deleted: HashMap<String, u64>,
     pub(super) optimistic_discarded_drafts: HashMap<String, (Option<String>, u64)>,
+    /// Optimistic UI deduplication guards preventing double-sends (`panel_id -> effect_id`)
+    /// and duplicate/conflicting approval resolutions (`call_id -> allow`) before hydration lands.
+    pub(super) pending_agent_sends: HashMap<PanelId, u64>,
+    pub(super) pending_approval_calls: HashMap<i64, bool>,
 }
 
 impl Default for ShellState {
@@ -97,6 +106,7 @@ impl ShellState {
             history: NavHistory::new(),
             overview_open: false,
             overlay: OverlayMode::None,
+            inspected_context: None,
             launcher_query: String::new(),
             launcher_selected: 0,
             global_alerts: Vec::new(),
@@ -116,70 +126,62 @@ impl ShellState {
             optimistic_folder: HashMap::new(),
             optimistic_deleted: HashMap::new(),
             optimistic_discarded_drafts: HashMap::new(),
+            pending_agent_sends: HashMap::new(),
+            pending_approval_calls: HashMap::new(),
         };
 
-        // --- Locus 1: comms ---
+        // --- Locus 1: Mail ---
         // Main: Inbox (5u) -> Thread (6u, preview)
-        // Sidebar: [Contacts -> Elena (shows left/right indicator), Draft]
+        // Sidebar: [Agents -> Layout Audit (shows left/right indicator), Draft]
         let p_inbox = s.spawn_panel(PanelKey::new("mail.inbox", "primary"));
         let p_thr1 = s.spawn_panel(PanelKey::new("mail.thread", "thr-101"));
         let mut h_inbox = Hierarchy::new(s.alloc_hierarchy_id(), p_inbox);
         h_inbox.open_child(p_inbox, p_thr1, true);
-
-        let p_contacts = s.spawn_panel(PanelKey::new("contacts.list", "all"));
-        let p_elena = s.spawn_panel(PanelKey::new("contacts.card", "ct-elena"));
-        let mut h_contacts = Hierarchy::new(s.alloc_hierarchy_id(), p_contacts);
-        h_contacts.open_child(p_contacts, p_elena, false);
-
-        let p_draft = s.spawn_panel(PanelKey::new("mail.draft", "thr-101"));
-        let h_draft = Hierarchy::new(s.alloc_hierarchy_id(), p_draft);
-
-        let mut l_comms = Locus::new(s.alloc_locus_id(), h_inbox);
-        l_comms.push_sidebar_hierarchy(h_contacts, true);
-        l_comms.push_sidebar_hierarchy(h_draft, false);
-        l_comms.sidebar_open = false;
-
-        // --- Locus 2 ---
-        // Main: Notes Index (4u) -> Manifesto Editor (7u) -> Backlinks (4u, preview)
-        // Sidebar: [Roadmap -> Milestone]
-        let p_notes = s.spawn_panel(PanelKey::new("notes.index", "all"));
-        let p_manifesto = s.spawn_panel(PanelKey::new("notes.doc", "note-manifesto"));
-        let p_backlinks = s.spawn_panel(PanelKey::new("notes.backlinks", "note-manifesto"));
-        let mut h_notes = Hierarchy::new(s.alloc_hierarchy_id(), p_notes);
-        h_notes.open_child(p_notes, p_manifesto, false);
-        h_notes.open_child(p_manifesto, p_backlinks, true);
-
-        let p_roadmap = s.spawn_panel(PanelKey::new("tasks.roadmap", "v2"));
-        let p_ms = s.spawn_panel(PanelKey::new("tasks.milestone", "ms-proto"));
-        let mut h_roadmap = Hierarchy::new(s.alloc_hierarchy_id(), p_roadmap);
-        h_roadmap.open_child(p_roadmap, p_ms, false);
-
-        let mut l_notes = Locus::new(s.alloc_locus_id(), h_notes);
-        l_notes.push_sidebar_hierarchy(h_roadmap, true);
-
-        // --- Locus 3 ---
-        // Main: Files (/superapp) (5u) -> crates/ (5u, preview)
-        // Sidebar: [SQL Tables -> mail_threads, Agents -> Layout Audit]
-        let p_files = s.spawn_panel(PanelKey::new("files.dir", "/superapp"));
-        let p_crates = s.spawn_panel(PanelKey::new("files.dir", "/superapp/crates"));
-        let mut h_files = Hierarchy::new(s.alloc_hierarchy_id(), p_files);
-        h_files.open_child(p_files, p_crates, true);
-
-        let p_tables = s.spawn_panel(PanelKey::new("sql.tables", "local"));
-        let p_query = s.spawn_panel(PanelKey::new("sql.query", "mail_threads"));
-        let mut h_sql = Hierarchy::new(s.alloc_hierarchy_id(), p_tables);
-        h_sql.open_child(p_tables, p_query, false);
 
         let p_agents = s.spawn_panel(PanelKey::new("agent.sessions", "all"));
         let p_ag1 = s.spawn_panel(PanelKey::new("agent.session", "ag-layout"));
         let mut h_agents = Hierarchy::new(s.alloc_hierarchy_id(), p_agents);
         h_agents.open_child(p_agents, p_ag1, false);
 
-        let mut l_data = Locus::new(s.alloc_locus_id(), h_files);
-        l_data.push_sidebar_hierarchy(h_sql, true);
-        l_data.push_sidebar_hierarchy(h_agents, false);
+        let p_draft = s.spawn_panel(PanelKey::new("mail.draft", "thr-101"));
+        let h_draft = Hierarchy::new(s.alloc_hierarchy_id(), p_draft);
 
-        s.loci = vec![l_comms, l_notes, l_data];
+        let mut l_mail = Locus::new(s.alloc_locus_id(), h_inbox);
+        l_mail.push_sidebar_hierarchy(h_agents, true);
+        l_mail.push_sidebar_hierarchy(h_draft, false);
+        l_mail.sidebar_open = false;
+
+        // --- Locus 2: Data / SQL Explorer ---
+        // Main: SQL Tables (4u) -> mail_threads query (7u) -> row #1 (5u, preview)
+        // Sidebar: [Mail Accounts]
+        let p_tables = s.spawn_panel(PanelKey::new("sql.tables", "local"));
+        let p_query = s.spawn_panel(PanelKey::new("sql.query", "mail_threads"));
+        let p_row = s.spawn_panel(PanelKey::new("sql.row", "mail_threads:0"));
+        let mut h_sql = Hierarchy::new(s.alloc_hierarchy_id(), p_tables);
+        h_sql.open_child(p_tables, p_query, false);
+        h_sql.open_child(p_query, p_row, true);
+
+        let p_accounts = s.spawn_panel(PanelKey::new("mail.accounts", "all"));
+        let h_accounts = Hierarchy::new(s.alloc_hierarchy_id(), p_accounts);
+
+        let mut l_data = Locus::new(s.alloc_locus_id(), h_sql);
+        l_data.push_sidebar_hierarchy(h_accounts, true);
+
+        // --- Locus 3: System ---
+        // Main: Effects (5u) -> Navigation History (5u, preview)
+        // Sidebar: [Agent Settings]
+        let p_effects = s.spawn_panel(PanelKey::new("system.effects", "all"));
+        let p_history = s.spawn_panel(PanelKey::new("system.history", "all"));
+        let mut h_system = Hierarchy::new(s.alloc_hierarchy_id(), p_effects);
+        h_system.open_child(p_effects, p_history, true);
+
+        let p_agent_settings = s.spawn_panel(PanelKey::new("agent.settings", "anthropic"));
+        let h_agent_settings = Hierarchy::new(s.alloc_hierarchy_id(), p_agent_settings);
+
+        let mut l_system = Locus::new(s.alloc_locus_id(), h_system);
+        l_system.push_sidebar_hierarchy(h_agent_settings, true);
+
+        s.loci = vec![l_mail, l_data, l_system];
         s.active_locus = 0;
         s.locus_mru = s.loci.iter().map(|l| l.id).collect();
 
@@ -298,6 +300,7 @@ impl ShellState {
     /// a specific `EffectDetail` child inside it.
     pub fn open_effects_panel(&mut self, focus_effect_id: Option<u64>, in_sidebar: bool) {
         self.overlay = OverlayMode::None;
+        self.inspected_context = None;
         self.overview_open = false;
         self.blur_all_list_filters(None);
         let key = PanelKey::new("system.effects", "all");
@@ -391,10 +394,35 @@ impl ShellState {
         }
     }
 
+    /// Closes any active overlay and clears any pill-specific Context Inspector override.
+    pub fn close_overlay(&mut self) {
+        self.overlay = OverlayMode::None;
+        self.inspected_context = None;
+    }
+
+    /// Toggles the focused panel's Context Inspector (`⇧⌘I`), clearing any previous pill override.
+    pub fn toggle_focused_context_inspector(&mut self) {
+        if self.overlay == OverlayMode::ContextInspector && self.inspected_context.is_none() {
+            self.overlay = OverlayMode::None;
+        } else {
+            self.inspected_context = None;
+            self.overlay = OverlayMode::ContextInspector;
+        }
+    }
+
     pub fn panel_view(&self, id: PanelId) -> Option<PanelView> {
-        self.panels
-            .get(&id)
-            .map(|p| p.render_view(&self.store, &self.effects, &self.history))
+        self.panels.get(&id).map(|p| {
+            let mut view = p.render_view(&self.store, &self.effects, &self.history);
+            for brick in &mut view.document.bricks {
+                if let crate::ui::Brick::Composer(c) = brick
+                    && c.picker_open
+                {
+                    c.picker_options =
+                        self.open_panel_picker_options(id, &c.pills, &c.picker_query);
+                }
+            }
+            view
+        })
     }
 
     pub fn panel_title(&self, id: PanelId) -> String {
@@ -428,10 +456,6 @@ impl ShellState {
         };
         match p.key.kind.as_str() {
             k if k.starts_with("mail.") => "Mail".into(),
-            k if k.starts_with("files.") => "Files".into(),
-            k if k.starts_with("contacts.") => "People".into(),
-            k if k.starts_with("notes.") => "Notes".into(),
-            k if k.starts_with("tasks.") => "Tasks".into(),
             k if k.starts_with("sql.") => "Data".into(),
             k if k.starts_with("agent.") => "Agents".into(),
             k if k.starts_with("system.") => "System".into(),
@@ -480,6 +504,56 @@ impl ShellState {
     pub fn child_panel_of(&self, panel_id: PanelId) -> Option<(PanelId, bool)> {
         let (l_idx, side, _) = self.locate_panel(panel_id)?;
         self.hierarchy_at(l_idx, side)?.child_of(panel_id)
+    }
+
+    /// Replaces `store.sql_tables` with live metadata & preview rows from unified `superapp.db`,
+    /// refreshing column headers on any open `SqlQueryView` panels cleanly.
+    pub fn apply_sql_explorer_snapshot(&mut self, tables: Vec<crate::apps::SqlTableData>) {
+        if tables.is_empty() {
+            return;
+        }
+        self.store.sql_tables = tables;
+        let fallback_table = self
+            .store
+            .sql_tables
+            .iter()
+            .find(|t| t.name == "threads")
+            .or_else(|| self.store.sql_tables.first())
+            .map(|t| (t.name.clone(), t.columns.clone()));
+        for panel in self.panels.values_mut() {
+            match &mut panel.state {
+                crate::apps::PanelState::SqlQueryView { table_name, list } => {
+                    if let Some(tbl) = self
+                        .store
+                        .sql_tables
+                        .iter()
+                        .find(|t| t.name == *table_name)
+                    {
+                        list.columns = tbl.columns.clone();
+                    } else if *table_name == "mail_threads"
+                        && let Some((ref name, ref cols)) = fallback_table
+                    {
+                        *table_name = name.clone();
+                        list.columns = cols.clone();
+                        panel.key = PanelKey::new("sql.query", name.clone());
+                    }
+                }
+                crate::apps::PanelState::SqlRowInspector {
+                    table_name,
+                    row_index,
+                } => {
+                    if *table_name == "mail_threads"
+                        && !self.store.sql_tables.iter().any(|t| t.name == *table_name)
+                        && let Some((ref name, _)) = fallback_table
+                    {
+                        *table_name = name.clone();
+                        *row_index = 0;
+                        panel.key = PanelKey::new("sql.row", format!("{name}:0"));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -654,7 +728,7 @@ mod tests {
         let nav_len_before = state.history.entries().len();
 
         // Park a new panel in Sidebar without switching focus
-        state.launch_into_sidebar(PanelKey::new("contacts.list", "all"), false);
+        state.launch_into_sidebar(PanelKey::new("mail.accounts", "all"), false);
         assert_eq!(state.focused_panel_id(), Some(focused_sb_before));
         assert_eq!(state.current_locus().active_sidebar, active_sb_idx_before);
         assert_eq!(state.history.entries().len(), nav_len_before);
@@ -679,5 +753,168 @@ mod tests {
         assert_eq!(state.focused_panel_id(), Some(inbox));
         assert!(state.preview_panel_id().is_some());
         assert_global_invariants(&state);
+    }
+
+    #[test]
+    fn gmail_setup_form_supports_client_secret_json_paste_and_redacts_secret_in_effect_payload() {
+        let mut state = ShellState::demo();
+        let pid = state.launch_into_sidebar_id(PanelKey::new("mail.account_setup", "gmail"), true);
+        let view = state.panel_view(pid).expect("gmail setup view");
+        let field_ids: Vec<&str> = view
+            .document
+            .bricks
+            .iter()
+            .filter_map(|b| match b {
+                crate::Brick::Form(fields) => Some(fields),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|f| match f {
+                crate::FormField::TextLine { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(field_ids, vec!["client_id", "client_secret"]);
+
+        // Pasting Google Cloud Console's downloaded Desktop OAuth JSON fills both fields!
+        let pasted = r#"{"installed":{"client_id":"12345.apps.googleusercontent.com","project_id":"demo","client_secret":"GOCSPX-super-secret-value","redirect_uris":["http://localhost"]}}"#;
+        assert!(state.set_panel_form_field(pid, "client_id", pasted.into()));
+
+        state.run_panel_action(pid, "setup.start_gmail_oauth");
+        let rec = state
+            .effects
+            .records()
+            .last()
+            .expect("MailStartGmailOAuth effect recorded");
+        match &rec.effect {
+            Effect::MailStartGmailOAuth {
+                client_id,
+                client_secret,
+            } => {
+                assert_eq!(
+                    client_id.as_deref(),
+                    Some("12345.apps.googleusercontent.com")
+                );
+                assert_eq!(client_secret.as_deref(), Some("GOCSPX-super-secret-value"));
+            }
+            other => panic!("expected MailStartGmailOAuth, got {:?}", other),
+        }
+        let payload = rec.effect.payload_text();
+        assert!(payload.contains("client_secret: [redacted]"));
+        assert!(
+            !payload.contains("GOCSPX-super-secret-value"),
+            "client_secret must never appear in EffectLog payload_text!"
+        );
+    }
+
+    #[test]
+    fn global_alerts_collapse_multiline_errors_into_clean_single_line() {
+        let mut state = ShellState::demo();
+        let eid = state.effects.push(Effect::MailStartGmailOAuth {
+            client_id: Some("cid".into()),
+            client_secret: None,
+        });
+        let raw_err = "Google token exchange HTTP 400: {\n  \"error\": \"invalid_request\",\n  \"error_description\": \"client_secret is missing.\"\n}";
+        state.apply_mail_effect_outcome(Some(eid), false, raw_err.into());
+
+        let snap = state.footer_snapshot();
+        assert_eq!(snap.global_alerts.len(), 1);
+        let msg = &snap.global_alerts[0].message;
+        assert!(
+            !msg.contains('\n') && !msg.contains('\r'),
+            "footer alert must never contain newlines: {msg:?}"
+        );
+        assert!(msg.ends_with('…'), "long error should truncate cleanly with ellipsis: {msg:?}");
+        assert!(
+            !msg.contains("  "),
+            "footer alert should collapse repeated whitespace: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn launcher_fuzzy_search_ranks_acronyms_multiword_field_priority_typos_and_open_panels() {
+        let mut state = ShellState::demo();
+
+        let top_title = |state: &mut ShellState, q: &str| -> Option<String> {
+            state.launcher_query = q.into();
+            state
+                .launcher_results()
+                .first()
+                .map(|item| item.template.title.clone())
+        };
+
+        // Title matches must beat incidental subtitle matches (`@account:`, `@agent`, `@mail`).
+        assert_eq!(top_title(&mut state, "account").as_deref(), Some("Mail Accounts"));
+        assert_eq!(top_title(&mut state, "gmail").as_deref(), Some("Mail Accounts"));
+        assert_eq!(top_title(&mut state, "agents").as_deref(), Some("Agents"));
+        assert_eq!(top_title(&mut state, "effects").as_deref(), Some("Effects"));
+
+        // Acronyms & subsequences across word boundaries.
+        assert_eq!(top_title(&mut state, "ms").as_deref(), Some("Mail · Sent"));
+        assert_eq!(top_title(&mut state, "md").as_deref(), Some("Mail · Drafts"));
+        assert_eq!(top_title(&mut state, "nac").as_deref(), Some("New Agent Chat"));
+        assert_eq!(top_title(&mut state, "ned").as_deref(), Some("New Email Draft"));
+        assert_eq!(
+            top_title(&mut state, "nh").as_deref(),
+            Some("Navigation History")
+        );
+        assert_eq!(top_title(&mut state, "sqle").as_deref(), Some("SQL Explorer"));
+
+        // Multi-word & out-of-order queries across `·` separators and fields.
+        assert_eq!(
+            top_title(&mut state, "mail sent").as_deref(),
+            Some("Mail · Sent")
+        );
+        assert_eq!(
+            top_title(&mut state, "sent mail").as_deref(),
+            Some("Mail · Sent")
+        );
+        assert_eq!(
+            top_title(&mut state, "agent set").as_deref(),
+            Some("Agent Settings")
+        );
+        assert_eq!(
+            top_title(&mut state, "connect gmail").as_deref(),
+            Some("Mail Accounts")
+        );
+
+        // Typo tolerance (transpositions & dropped letters) without noisy false positives.
+        assert_eq!(top_title(&mut state, "inobx").as_deref(), Some("Inbox"));
+        assert_eq!(top_title(&mut state, "inbx").as_deref(), Some("Inbox"));
+        assert_eq!(
+            top_title(&mut state, "arhcive").as_deref(),
+            Some("Mail · Archive")
+        );
+        assert_eq!(top_title(&mut state, "agets").as_deref(), Some("Agents"));
+        assert_eq!(
+            top_title(&mut state, "settigns").as_deref(),
+            Some("Agent Settings")
+        );
+        assert_eq!(top_title(&mut state, "effcts").as_deref(), Some("Effects"));
+        assert_eq!(top_title(&mut state, "gamil").as_deref(), Some("Mail Accounts"));
+        assert_eq!(top_title(&mut state, "zzzzqqqq"), None);
+
+        // Prototype panels must be completely absent from Launcher results.
+        assert!(
+            !state
+                .launcher_results()
+                .iter()
+                .any(|item| matches!(
+                    item.template.key.kind.as_str(),
+                    "contacts.list" | "contacts.card" | "files.dir" | "files.card" | "notes.index" | "notes.doc" | "tasks.roadmap" | "tasks.milestone"
+                ))
+        );
+
+        // Open non-catalog panels (like Connect Gmail setup) become searchable via Launcher.
+        state.launch_into_sidebar(PanelKey::new("mail.account_setup", "gmail"), true);
+        state.launcher_query = "connect gmail".into();
+        let results = state.launcher_results();
+        assert!(
+            results.iter().any(|item| {
+                item.template.key == PanelKey::new("mail.account_setup", "gmail")
+                    && item.existing.is_some()
+            }),
+            "open non-catalog panels should appear in fuzzy launcher search results"
+        );
     }
 }

@@ -1,0 +1,25 @@
+[package]
+name = "superapp-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+superapp-core = { path = "../core", features = ["serde"] }
+superapp-storage = { path = "../storage" }
+superapp-mail = { path = "../mail" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "gzip", "charset", "http2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+thiserror = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3"

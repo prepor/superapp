@@ -72,6 +72,8 @@ struct GmailInner {
     recorded_calls: Vec<(String, String)>,
     barriers: Vec<(String, String, RequestBarrier)>,
     oauth_refreshes: usize,
+    required_client_secret: Option<String>,
+    last_oauth_token_body: Option<String>,
     next_seq: u64,
 }
 
@@ -183,6 +185,8 @@ impl MockGmailServer {
             recorded_calls: Vec::new(),
             barriers: Vec::new(),
             oauth_refreshes: 0,
+            required_client_secret: None,
+            last_oauth_token_body: None,
             next_seq: 5000,
         }));
         let inner_srv = Arc::clone(&inner);
@@ -482,6 +486,14 @@ impl MockGmailServer {
     pub fn oauth_refreshes(&self) -> usize {
         self.inner.lock().unwrap().oauth_refreshes
     }
+
+    pub fn set_required_client_secret(&self, secret: Option<&str>) {
+        self.inner.lock().unwrap().required_client_secret = secret.map(str::to_string);
+    }
+
+    pub fn last_oauth_token_body(&self) -> Option<String> {
+        self.inner.lock().unwrap().last_oauth_token_body.clone()
+    }
 }
 
 fn handle_gmail_http(inner: &Arc<Mutex<GmailInner>>, req: HttpRequest) -> HttpResponse {
@@ -502,15 +514,45 @@ fn handle_gmail_http(inner: &Arc<Mutex<GmailInner>>, req: HttpRequest) -> HttpRe
         .push((req.method.clone(), req.path.clone()));
 
     if req.method == "POST" && req.path == "/oauth2/token" {
+        let body_str = String::from_utf8_lossy(&req.body).into_owned();
+        g.last_oauth_token_body = Some(body_str.clone());
+        let params: HashMap<String, String> = url::form_urlencoded::parse(body_str.as_bytes())
+            .into_owned()
+            .collect();
+        if let Some(ref expected) = g.required_client_secret {
+            match params.get("client_secret") {
+                None => {
+                    return HttpResponse::json(
+                        400,
+                        &json!({
+                            "error": "invalid_request",
+                            "error_description": "client_secret is missing."
+                        }),
+                    );
+                }
+                Some(got) if got != expected => {
+                    return HttpResponse::json(
+                        401,
+                        &json!({
+                            "error": "invalid_client",
+                            "error_description": "Unauthorized"
+                        }),
+                    );
+                }
+                Some(_) => {}
+            }
+        }
         g.oauth_refreshes += 1;
-        return HttpResponse::json(
-            200,
-            &json!({
-                "access_token": format!("fresh-token-{}", g.oauth_refreshes),
-                "expires_in": 3600,
-                "token_type": "Bearer",
-            }),
-        );
+        let is_auth_code = params.get("grant_type").map(String::as_str) == Some("authorization_code");
+        let mut resp = json!({
+            "access_token": format!("fresh-token-{}", g.oauth_refreshes),
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        });
+        if is_auth_code {
+            resp["refresh_token"] = json!(format!("fresh-refresh-{}", g.oauth_refreshes));
+        }
+        return HttpResponse::json(200, &resp);
     }
 
     let prefix = "/gmail/v1/users/me";

@@ -74,6 +74,9 @@ impl SuperappShell {
 
         self.mail_engine = Some(engine);
 
+        // Populate live SQL Explorer snapshot off the UI thread from unified `superapp.db`.
+        self.refresh_sql_explorer_snapshot_async(cx);
+
         // Drain initial synchronous hydration + any cold-start `mailto:` args immediately.
         self.poll_mail_runtime(cx);
 

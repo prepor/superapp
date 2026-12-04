@@ -407,7 +407,7 @@ fn gmail_partial_thread_prune_sending_put_race_and_prod_endpoint_guards_work() {
         .id
         .clone();
     assert_eq!(
-        MailDb::open(&dir.path().join("data/mail.db"))
+        MailDb::open(&dir.path().join("data/superapp.db"))
             .unwrap()
             .load_thread_with_messages(&t0_id)
             .unwrap()
@@ -423,7 +423,7 @@ fn gmail_partial_thread_prune_sending_put_race_and_prod_endpoint_guards_work() {
     engine.trigger_sync();
     engine.wait_idle(Duration::from_secs(15)).unwrap();
     let _ = engine.drain_events();
-    let after = MailDb::open(&dir.path().join("data/mail.db"))
+    let after = MailDb::open(&dir.path().join("data/superapp.db"))
         .unwrap()
         .load_thread_with_messages(&t0_id)
         .unwrap()
@@ -468,7 +468,7 @@ fn gmail_partial_thread_prune_sending_put_race_and_prod_endpoint_guards_work() {
         },
     );
     engine.wait_idle(Duration::from_secs(10)).unwrap();
-    let remote_did = MailDb::open(&dir.path().join("data/mail.db"))
+    let remote_did = MailDb::open(&dir.path().join("data/superapp.db"))
         .unwrap()
         .get_draft_by_id("gmail-draft-race")
         .unwrap()
@@ -597,4 +597,122 @@ fn gmail_trashed_draft_never_stalls_backfill_or_delta_sync() {
     // Verify `drafts.list` requested `includeSpamTrash=true` when drafts are fetched.
     engine.shutdown_checked(Duration::from_secs(5)).unwrap();
     drop(dir);
+}
+
+#[test]
+fn gmail_oauth_client_secret_exchange_refresh_and_error_formatting() {
+    let gmail = MockGmailServer::start();
+    gmail.set_required_client_secret(Some("GOCSPX-test-secret"));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // 1. Missing client_secret against Desktop OAuth enforcement yields clean single-line actionable error.
+        let err = superapp_mail::gmail::exchange_oauth_code_at(
+            "desktop-client.apps.googleusercontent.com",
+            None,
+            "http://127.0.0.1:41234/callback",
+            "auth-code-1",
+            "pkce-verifier-1",
+            &gmail.token_url(),
+        )
+        .await
+        .expect_err("missing client_secret must fail against Desktop OAuth server");
+        assert!(
+            !err.contains('\n') && !err.contains('{'),
+            "OAuth error must be a clean single-line human message, got: {err:?}"
+        );
+        assert!(
+            err.contains("Client Secret"),
+            "OAuth error must guide the user to enter Client Secret, got: {err:?}"
+        );
+
+        // 2. Providing client_secret succeeds and persists client_secret inside StoredSecret::GmailOAuth!
+        let secret = superapp_mail::gmail::exchange_oauth_code_at(
+            "desktop-client.apps.googleusercontent.com",
+            Some("GOCSPX-test-secret"),
+            "http://127.0.0.1:41234/callback",
+            "auth-code-2",
+            "pkce-verifier-2",
+            &gmail.token_url(),
+        )
+        .await
+        .expect("token exchange with client_secret must succeed");
+
+        let StoredSecret::GmailOAuth {
+            client_id,
+            client_secret,
+            refresh_token,
+            ..
+        } = &secret
+        else {
+            panic!("expected GmailOAuth secret");
+        };
+        assert_eq!(client_id, "desktop-client.apps.googleusercontent.com");
+        assert_eq!(client_secret.as_deref(), Some("GOCSPX-test-secret"));
+        assert!(refresh_token.starts_with("fresh-refresh-"));
+
+        // 3. Round-trip through Keychain JSON and refresh after expiry using persisted client_secret (no env var!).
+        let mut expired: StoredSecret =
+            serde_json::from_str(&serde_json::to_string(&secret).unwrap()).unwrap();
+        if let StoredSecret::GmailOAuth { expires_at_ms, .. } = &mut expired {
+            *expires_at_ms = 1_000;
+        }
+        let (fresh_tok, updated) =
+            superapp_mail::gmail::ensure_fresh_access_token_at(&expired, &gmail.token_url())
+                .await
+                .expect("refresh must send persisted client_secret and succeed");
+        assert!(fresh_tok.starts_with("fresh-token-"));
+        let updated = updated.expect("refresh should return updated StoredSecret");
+        match updated {
+            StoredSecret::GmailOAuth { client_secret, .. } => {
+                assert_eq!(
+                    client_secret.as_deref(),
+                    Some("GOCSPX-test-secret"),
+                    "refreshed StoredSecret must preserve client_secret"
+                );
+            }
+            _ => panic!("expected GmailOAuth"),
+        }
+
+        // 4. Legacy StoredSecret JSON without `client_secret` field still deserializes cleanly.
+        let legacy_json = r#"{"GmailOAuth":{"client_id":"legacy","access_token":"a","refresh_token":"r","expires_at_ms":1000}}"#;
+        let legacy: StoredSecret = serde_json::from_str(legacy_json).unwrap();
+        match legacy {
+            StoredSecret::GmailOAuth { client_secret, .. } => assert!(client_secret.is_none()),
+            _ => panic!("expected GmailOAuth"),
+        }
+
+        // 5. Loopback listener ignores stray `/favicon.ico` probe and completes on `/callback`.
+        let (listener, redirect_uri) = superapp_mail::gmail::bind_loopback_listener()
+            .await
+            .expect("bind loopback");
+        let parsed = url::Url::parse(&redirect_uri).unwrap();
+        let port = parsed.port().unwrap();
+        let client_task = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let fav = client
+                .get(format!("http://127.0.0.1:{port}/favicon.ico"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(fav.status().as_u16(), 404);
+            let cb = client
+                .get(format!(
+                    "http://127.0.0.1:{port}/callback?code=real-code&state=expected-state"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb.status().as_u16(), 200);
+        });
+        let code = superapp_mail::gmail::await_loopback_code(listener, "expected-state")
+            .await
+            .expect("await loopback code after favicon probe");
+        client_task.await.unwrap();
+        assert_eq!(code, "real-code");
+    });
 }

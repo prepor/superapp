@@ -1347,4 +1347,16 @@ mod tests {
         let out = apply_macos_text_key(&mut multi, &mut mcur, &mut kill, ksa);
         assert!(!out.handled);
     }
+
+    #[test]
+    fn masked_editable_text_maps_raw_and_bullet_byte_offsets_losslessly() {
+        let raw = "GOCSPX-café-42";
+        for (byte_idx, _) in raw.char_indices() {
+            let disp = raw_to_display_byte(raw, byte_idx, true);
+            assert_eq!(display_to_raw_byte(raw, disp, true), byte_idx);
+        }
+        let disp_end = raw_to_display_byte(raw, raw.len(), true);
+        assert_eq!(disp_end, raw.chars().count() * MASK_BULLET.len());
+        assert_eq!(display_to_raw_byte(raw, disp_end, true), raw.len());
+    }
 }

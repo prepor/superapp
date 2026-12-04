@@ -1,28 +1,22 @@
-//! Prototype domain applications built from Superapp v2's semantic Universal UI bricks.
+//! Domain applications built from Superapp v2's semantic Universal UI bricks:
+//! Mail, Agents, SQL Explorer, and System introspection (`effects`, `history`).
 //!
-//! Every collection (Mail, Files, Contacts, Notes, Backlinks, Roadmap, Milestones,
-//! SQL Tables, SQL Query Results, Agents, Effects) reuses the single universal `ListView`.
+//! Every collection reuses the single universal `ListView`.
 //! All side effects are returned as pure `Effect` values for isolated testability.
 
-mod agents;
+pub(crate) mod agents;
 mod catalog;
-mod contacts;
-mod files;
 pub(crate) mod mail;
-mod notes;
 mod sql;
 mod store;
 mod system;
-mod tasks;
 
-pub use catalog::{LaunchTemplate, launch_catalog};
-pub use store::{
-    AgentSessionData, ContactData, DemoStore, FileEntryData, MailMessage, MailThreadData,
-    MilestoneData, NoteMeta, SqlTableData, TaskEntry,
-};
+pub use catalog::{LaunchTemplate, launch_catalog, launch_catalog_for_search};
+pub use store::{AgentSessionData, DemoStore, MailMessage, MailThreadData, SqlTableData};
 
 use std::collections::{HashMap, HashSet};
 
+use crate::agent_model::ContextPillRef;
 use crate::effects::{Effect, EffectLog};
 use crate::history::NavHistory;
 use crate::listview::{FilterTagDef, ListRow, ListState};
@@ -59,29 +53,26 @@ pub enum PanelState {
         display_name: String,
         submitted: bool,
     },
-    FilesDir { dir_path: String, list: ListState },
-    FileCard { file_path: String },
-    ContactsList { list: ListState },
-    ContactCard { contact_id: String },
-    NotesIndex { list: ListState },
-    NoteEditor {
-        note_id: String,
-        title: String,
-        body: LocalUndoStack<String>,
-        saved_body: String,
-    },
-    NoteBacklinks { note_id: String, list: ListState },
-    RoadmapIndex { list: ListState },
-    MilestoneDetail {
-        milestone_id: String,
-        list: ListState,
-        tasks: LocalUndoStack<Vec<TaskEntry>>,
-    },
     SqlTables { list: ListState },
     SqlQueryView { table_name: String, list: ListState },
     SqlRowInspector { table_name: String, row_index: usize },
     AgentSessions { list: ListState },
-    AgentConversation { session_id: String },
+    AgentConversation {
+        session_id: String,
+        draft_input: LocalUndoStack<String>,
+        model: String,
+        pills: Vec<ContextPillRef>,
+        picker_open: bool,
+        picker_query: String,
+        picker_selected: usize,
+        expanded_thinking: HashSet<i64>,
+        expanded_calls: HashSet<i64>,
+    },
+    AgentSettings {
+        api_key_input: String,
+        default_model: String,
+        submitted: bool,
+    },
     EffectsLog { list: ListState },
     EffectDetail { effect_id: u64 },
     NavHistoryLog { list: ListState },
@@ -208,20 +199,14 @@ impl PanelInstance {
             | "mail.draft"
             | "mail.accounts"
             | "mail.account_setup" => mail::from_key(&key, store),
-            "files.dir" | "files.card" => files::from_key(&key),
-            "contacts.list" | "contacts.card" => contacts::from_key(&key),
-            "notes.index" | "notes.doc" | "notes.backlinks" => notes::from_key(&key, store),
-            "tasks.roadmap" | "tasks.milestone" => tasks::from_key(&key, store),
             "sql.tables" | "sql.query" | "sql.row" => sql::from_key(&key, store),
-            "agent.sessions" | "agent.session" => agents::from_key(&key),
+            "agent.sessions" | "agent.session" | "agent.settings" => agents::from_key(&key, store),
             "system.effects" | "system.effect_detail" | "system.history" => system::from_key(&key),
             _ => (
                 PanelWidth::new(5),
-                PanelState::NoteEditor {
-                    note_id: "custom".into(),
-                    title: key.display(),
-                    body: LocalUndoStack::new(String::new()),
-                    saved_body: String::new(),
+                PanelState::SqlQueryView {
+                    table_name: key.display(),
+                    list: ListState::new("unknown", "Filter"),
                 },
             ),
         };
@@ -242,30 +227,6 @@ impl PanelInstance {
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
             | PanelState::MailAccountSetup { .. } => mail::panel_title(&self.state, store),
-            PanelState::FilesDir { dir_path, .. } => files::dir_title(dir_path),
-            PanelState::FileCard { file_path } => store
-                .files
-                .iter()
-                .find(|f| f.path == *file_path)
-                .map(|f| f.name.clone())
-                .unwrap_or_else(|| "File not found".into()),
-            PanelState::ContactsList { .. } => "contacts".into(),
-            PanelState::ContactCard { contact_id } => store
-                .contacts
-                .iter()
-                .find(|c| c.id == *contact_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| "Unknown contact".into()),
-            PanelState::NotesIndex { .. } => "notes".into(),
-            PanelState::NoteEditor { title, .. } => title.clone(),
-            PanelState::NoteBacklinks { .. } => "backlinks".into(),
-            PanelState::RoadmapIndex { .. } => "roadmap".into(),
-            PanelState::MilestoneDetail { milestone_id, .. } => store
-                .milestones
-                .iter()
-                .find(|m| m.id == *milestone_id)
-                .map(|m| m.title.clone())
-                .unwrap_or_else(|| "Milestone".into()),
             PanelState::SqlTables { .. } => "tables".into(),
             PanelState::SqlQueryView { table_name, .. } => {
                 if store.sql_tables.iter().any(|t| t.name == *table_name) {
@@ -290,13 +251,9 @@ impl PanelInstance {
                     "Row not found".into()
                 }
             }
-            PanelState::AgentSessions { .. } => "agents".into(),
-            PanelState::AgentConversation { session_id } => store
-                .agent_sessions
-                .iter()
-                .find(|s| s.id == *session_id)
-                .map(|s| s.title.clone())
-                .unwrap_or_else(|| "Session not found".into()),
+            PanelState::AgentSessions { .. }
+            | PanelState::AgentConversation { .. }
+            | PanelState::AgentSettings { .. } => agents::panel_title(&self.state, store),
             PanelState::EffectsLog { .. } => "effects".into(),
             PanelState::NavHistoryLog { .. } => "navigation history".into(),
             PanelState::EffectDetail { effect_id } => {
@@ -317,12 +274,6 @@ impl PanelInstance {
         match &self.state {
             PanelState::MailInbox { list, .. }
             | PanelState::MailAccounts { list }
-            | PanelState::FilesDir { list, .. }
-            | PanelState::ContactsList { list }
-            | PanelState::NotesIndex { list }
-            | PanelState::NoteBacklinks { list, .. }
-            | PanelState::RoadmapIndex { list }
-            | PanelState::MilestoneDetail { list, .. }
             | PanelState::SqlTables { list }
             | PanelState::SqlQueryView { list, .. }
             | PanelState::AgentSessions { list }
@@ -336,12 +287,6 @@ impl PanelInstance {
         match &mut self.state {
             PanelState::MailInbox { list, .. }
             | PanelState::MailAccounts { list }
-            | PanelState::FilesDir { list, .. }
-            | PanelState::ContactsList { list }
-            | PanelState::NotesIndex { list }
-            | PanelState::NoteBacklinks { list, .. }
-            | PanelState::RoadmapIndex { list }
-            | PanelState::MilestoneDetail { list, .. }
             | PanelState::SqlTables { list }
             | PanelState::SqlQueryView { list, .. }
             | PanelState::AgentSessions { list }
@@ -362,16 +307,6 @@ impl PanelInstance {
                 Some(mail::inbox_list_source(*folder, &list.filter_text, store))
             }
             PanelState::MailAccounts { .. } => Some(mail::accounts_list_source(store)),
-            PanelState::FilesDir { dir_path, .. } => Some(files::dir_list_source(dir_path, store)),
-            PanelState::ContactsList { .. } => Some(contacts::contacts_list_source(store)),
-            PanelState::NotesIndex { .. } => Some(notes::notes_list_source(store)),
-            PanelState::NoteBacklinks { note_id, .. } => {
-                Some(notes::backlinks_list_source(note_id, store))
-            }
-            PanelState::RoadmapIndex { .. } => Some(tasks::roadmap_list_source(store)),
-            PanelState::MilestoneDetail { tasks, .. } => {
-                Some(tasks::milestone_list_source(tasks.current()))
-            }
             PanelState::SqlTables { .. } => Some(sql::tables_list_source(store)),
             PanelState::SqlQueryView { table_name, .. } => {
                 Some(sql::query_list_source(table_name, store))
@@ -390,33 +325,27 @@ impl PanelInstance {
     pub fn is_editable(&self) -> bool {
         matches!(
             self.state,
-            PanelState::NoteEditor { .. } | PanelState::MailDraft { sent: false, .. }
+            PanelState::MailDraft { sent: false, .. } | PanelState::AgentConversation { .. }
         )
     }
 
     pub fn supports_local_undo(&self) -> bool {
         matches!(
             self.state,
-            PanelState::NoteEditor { .. }
-                | PanelState::MailDraft { sent: false, .. }
-                | PanelState::MilestoneDetail { .. }
+            PanelState::MailDraft { sent: false, .. } | PanelState::AgentConversation { .. }
         )
     }
 
     pub fn editor_text(&self) -> Option<&str> {
         match &self.state {
-            PanelState::NoteEditor { body, .. } => Some(body.current().as_str()),
             PanelState::MailDraft { body, .. } => Some(body.current().as_str()),
+            PanelState::AgentConversation { draft_input, .. } => Some(draft_input.current().as_str()),
             _ => None,
         }
     }
 
     pub fn set_editor_text(&mut self, next: String) -> bool {
         match &mut self.state {
-            PanelState::NoteEditor { body, .. } => {
-                body.commit(next);
-                true
-            }
             PanelState::MailDraft {
                 draft,
                 body,
@@ -427,6 +356,10 @@ impl PanelInstance {
                 body.commit(next);
                 draft.body_plain = body.current().clone();
                 *dirty = true;
+                true
+            }
+            PanelState::AgentConversation { draft_input, .. } => {
+                draft_input.commit(next);
                 true
             }
             _ => false,
@@ -497,6 +430,18 @@ impl PanelInstance {
                 }
                 _ => false,
             },
+            PanelState::AgentSettings {
+                api_key_input,
+                submitted,
+                ..
+            } => match field_id {
+                "api_key" => {
+                    *api_key_input = value;
+                    *submitted = false;
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -507,6 +452,17 @@ impl PanelInstance {
         value: &str,
         store: &DemoStore,
     ) -> (bool, Option<Effect>) {
+        if let PanelState::AgentSettings {
+            default_model,
+            submitted,
+            ..
+        } = &mut self.state
+            && field_id == "default_model"
+        {
+            *default_model = value.to_string();
+            *submitted = false;
+            return (true, None);
+        }
         if field_id != "from" {
             return (false, None);
         }
@@ -619,7 +575,6 @@ impl PanelInstance {
 
     pub fn local_undo(&mut self) -> bool {
         match &mut self.state {
-            PanelState::NoteEditor { body, .. } => body.undo(),
             PanelState::MailDraft {
                 draft,
                 body,
@@ -635,14 +590,13 @@ impl PanelInstance {
                     false
                 }
             }
-            PanelState::MilestoneDetail { tasks, .. } => tasks.undo(),
+            PanelState::AgentConversation { draft_input, .. } => draft_input.undo(),
             _ => false,
         }
     }
 
     pub fn local_redo(&mut self) -> bool {
         match &mut self.state {
-            PanelState::NoteEditor { body, .. } => body.redo(),
             PanelState::MailDraft {
                 draft,
                 body,
@@ -658,7 +612,7 @@ impl PanelInstance {
                     false
                 }
             }
-            PanelState::MilestoneDetail { tasks, .. } => tasks.redo(),
+            PanelState::AgentConversation { draft_input, .. } => draft_input.redo(),
             _ => false,
         }
     }
@@ -742,11 +696,11 @@ impl PanelInstance {
                 }
                 return ActionOutcome::none();
             }
-            "draft.undo" | "note.undo" | "milestone.undo" => {
+            "draft.undo" => {
                 self.local_undo();
                 return ActionOutcome::none();
             }
-            "draft.redo" | "note.redo" | "milestone.redo" => {
+            "draft.redo" => {
                 self.local_redo();
                 return ActionOutcome::none();
             }
@@ -759,21 +713,9 @@ impl PanelInstance {
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
             | PanelState::MailAccountSetup { .. } => mail::execute_action(self, action_id, store),
-            PanelState::FilesDir { .. } | PanelState::FileCard { .. } => {
-                files::execute_action(self, action_id, store)
-            }
-            PanelState::ContactsList { .. } | PanelState::ContactCard { .. } => {
-                contacts::execute_action(self, action_id, store)
-            }
-            PanelState::NotesIndex { .. }
-            | PanelState::NoteEditor { .. }
-            | PanelState::NoteBacklinks { .. } => notes::execute_action(self, action_id, store),
-            PanelState::RoadmapIndex { .. } | PanelState::MilestoneDetail { .. } => {
-                tasks::execute_action(self, action_id)
-            }
-            PanelState::AgentSessions { .. } | PanelState::AgentConversation { .. } => {
-                agents::execute_action(self, action_id, store)
-            }
+            PanelState::AgentSessions { .. }
+            | PanelState::AgentConversation { .. }
+            | PanelState::AgentSettings { .. } => agents::execute_action(self, action_id, store),
             PanelState::EffectsLog { .. }
             | PanelState::EffectDetail { .. }
             | PanelState::NavHistoryLog { .. } => {
@@ -797,24 +739,12 @@ impl PanelInstance {
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
             | PanelState::MailAccountSetup { .. } => mail::render_view(self, store),
-            PanelState::FilesDir { .. } | PanelState::FileCard { .. } => {
-                files::render_view(self, store)
-            }
-            PanelState::ContactsList { .. } | PanelState::ContactCard { .. } => {
-                contacts::render_view(self, store)
-            }
-            PanelState::NotesIndex { .. }
-            | PanelState::NoteEditor { .. }
-            | PanelState::NoteBacklinks { .. } => notes::render_view(self, store),
-            PanelState::RoadmapIndex { .. } | PanelState::MilestoneDetail { .. } => {
-                tasks::render_view(self, store)
-            }
             PanelState::SqlTables { .. }
             | PanelState::SqlQueryView { .. }
             | PanelState::SqlRowInspector { .. } => sql::render_view(self, store),
-            PanelState::AgentSessions { .. } | PanelState::AgentConversation { .. } => {
-                agents::render_view(self, store)
-            }
+            PanelState::AgentSessions { .. }
+            | PanelState::AgentConversation { .. }
+            | PanelState::AgentSettings { .. } => agents::render_view(self, store),
             PanelState::EffectsLog { .. }
             | PanelState::EffectDetail { .. }
             | PanelState::NavHistoryLog { .. } => system::render_view(self, effects, history),
@@ -874,30 +804,6 @@ mod tests {
     }
 
     #[test]
-    fn contact_compose_targets_selected_contact_email() {
-        let mut store = DemoStore::seeded();
-        let effects = EffectLog::default();
-        let history = NavHistory::new();
-        let mut card = PanelInstance::from_key(
-            PanelId(2),
-            PanelKey::new("contacts.card", "ct-marcus"),
-            &store,
-        );
-        let outcome = card.execute_action("contact.compose", &mut store, &effects, &history);
-        let target = match outcome.effect_action {
-            ActionEffect::OpenChild { target, .. } => target,
-            other => panic!("Expected OpenChild, got {:?}", other),
-        };
-        let draft = PanelInstance::from_key(
-            PanelId(3),
-            PanelKey::new(target.kind, target.arg),
-            &store,
-        );
-        let view = draft.render_view(&store, &effects, &history);
-        assert!(view.about.contains("mchen@systems.dev"));
-    }
-
-    #[test]
     fn unknown_keys_and_extreme_sql_row_indices_never_panic_or_silently_fallback() {
         let store = DemoStore::seeded();
         let effects = EffectLog::default();
@@ -919,19 +825,13 @@ mod tests {
         let q_view = bad_query.render_view(&store, &effects, &history);
         assert_eq!(q_view.title, "Table not found");
 
-        let bad_note = PanelInstance::from_key(
+        let unknown = PanelInstance::from_key(
             PanelId(12),
-            PanelKey::new("notes.doc", "missing-note"),
+            PanelKey::new("unknown.kind", "missing"),
             &store,
         );
-        assert_eq!(bad_note.title(&store, &effects), "Untitled");
-
-        let root_dir = PanelInstance::from_key(PanelId(13), PanelKey::new("files.dir", "/"), &store);
-        assert_eq!(root_dir.title(&store, &effects), "/");
-
-        let trail_dir =
-            PanelInstance::from_key(PanelId(14), PanelKey::new("files.dir", "/superapp/"), &store);
-        assert_eq!(trail_dir.title(&store, &effects), "superapp/");
+        let u_view = unknown.render_view(&store, &effects, &history);
+        assert_eq!(u_view.title, "Table not found");
     }
 
     #[test]

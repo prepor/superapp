@@ -243,10 +243,18 @@ fn build_initial_draft(arg: &str, store: &DemoStore) -> MailDraftRecord {
         )
     } else if let Some(recipient) = arg.strip_prefix("to:") {
         let first_name = store
-            .contacts
+            .mail
+            .threads
             .iter()
-            .find(|c| c.email.eq_ignore_ascii_case(recipient))
-            .and_then(|c| c.name.split_whitespace().next())
+            .find(|t| t.from_email.eq_ignore_ascii_case(recipient))
+            .and_then(|t| t.from_name.split_whitespace().next())
+            .or_else(|| {
+                store
+                    .threads
+                    .iter()
+                    .find(|t| t.from_email.eq_ignore_ascii_case(recipient))
+                    .and_then(|t| t.from_name.split_whitespace().next())
+            })
             .unwrap_or("there");
         (
             recipient.to_string(),
@@ -1447,17 +1455,6 @@ pub(super) fn execute_action(
                     NavTarget::new("mail.draft", &tid, "Reply Draft"),
                     false,
                 ),
-                "thread.contact" => store
-                    .threads
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .map(|t| {
-                        ActionOutcome::open_child(
-                            NavTarget::new("contacts.card", &t.from_contact_id, &t.from_name),
-                            false,
-                        )
-                    })
-                    .unwrap_or_else(ActionOutcome::none),
                 "thread.toggle_read" => {
                     if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
                         t.unread = !t.unread;
@@ -2432,11 +2429,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                         MetaEntry {
                             key: "FROM".into(),
                             value: format!("{} <{}>", t.from_name, t.from_email),
-                            link: Some(NavTarget::new(
-                                "contacts.card",
-                                &t.from_contact_id,
-                                &t.from_name,
-                            )),
+                            link: None,
                         },
                         MetaEntry {
                             key: "STATUS".into(),
@@ -2457,9 +2450,6 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     )
                     .shortcut("m")
                     .preview_shortcut("m"),
-                    PanelAction::new("thread.contact", "Sender")
-                        .shortcut("p")
-                        .preview_shortcut("p"),
                     PanelAction::new("thread.archive", "Archive")
                         .shortcut("e")
                         .preview_shortcut("e")
@@ -2564,9 +2554,14 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
             }
 
             let mut suggestions = store.mail.known_contacts.clone();
-            for c in &store.contacts {
-                if !suggestions.iter().any(|s| s.eq_ignore_ascii_case(&c.email)) {
-                    suggestions.push(c.email.clone());
+            if !store.mail_live_mode {
+                for t in &store.threads {
+                    if !suggestions
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&t.from_email))
+                    {
+                        suggestions.push(t.from_email.clone());
+                    }
                 }
             }
 

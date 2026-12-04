@@ -73,6 +73,16 @@ where
             ],
         ),
         (
+            "AGENTS",
+            &[
+                ("⇧⌘A", "Ask Claude about focused panel (attaches context pill)"),
+                ("⌘I → ⌘V", "Copy any panel's context and paste as pill into chat"),
+                ("⌘P", "Attach open panel context from inline picker across all Loci"),
+                ("⏎ / ⇧⏎", "Send chat message / insert newline in composer"),
+                ("⌘.", "Stop active streaming agent run"),
+            ],
+        ),
+        (
             "RIGHT 1/3 SIDEBAR",
             &[
                 ("⌘\\ / ⌘B", "Toggle right 1/3 sidebar"),
@@ -127,7 +137,11 @@ where
     let total_effects = state.effects.records().len();
     let failed_effects = state.effects.failed_count();
     let sql_count = state.store.sql_tables.len();
-    let agent_count = state.store.agent_sessions.len();
+    let agent_count = if state.store.agents_live_mode {
+        state.store.agents.chats.len()
+    } else {
+        state.store.agent_sessions.len()
+    };
     let history_count = state.history.entries().len();
     let focused_title = state
         .focused_panel_id()

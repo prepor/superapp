@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use superapp_agents::AgentEngine;
 use superapp_core::ShellState;
 use superapp_mail::MailEngine;
 
@@ -32,6 +33,19 @@ pub enum MailRuntimeMode {
         poll_interval: Option<Duration>,
     },
     /// Do not start or attach any `MailEngine` (pure UI / scroll tests).
+    Disabled,
+}
+
+/// How `SuperappShell` acquires its `AgentEngine` runtime.
+pub enum AgentRuntimeMode {
+    /// Start the real user `AgentEngine` against unified `superapp.db` & macOS Keychain.
+    Production,
+    /// Use a caller-constructed `AgentEngine` (e.g. temp dir + mock Anthropic SSE server).
+    Injected {
+        engine: Arc<AgentEngine>,
+        wake_rx: Option<smol::channel::Receiver<()>>,
+    },
+    /// Do not start or attach any `AgentEngine` (pure UI / scroll / mail-only tests).
     Disabled,
 }
 
@@ -136,6 +150,7 @@ impl OsHooks for RecordingOsHooks {
 pub struct ShellDeps {
     pub initial_state: ShellState,
     pub mail_mode: MailRuntimeMode,
+    pub agent_mode: AgentRuntimeMode,
     pub os_hooks: Arc<dyn OsHooks>,
     pub anim_mode: AnimMode,
     pub bench_overview: bool,
@@ -152,6 +167,11 @@ impl ShellDeps {
             } else {
                 MailRuntimeMode::Production
             },
+            agent_mode: if bench_overview || bench_sidebar {
+                AgentRuntimeMode::Disabled
+            } else {
+                AgentRuntimeMode::Production
+            },
             os_hooks: Arc::new(ProductionOsHooks),
             anim_mode: AnimMode::Smooth,
             bench_overview,
@@ -165,11 +185,18 @@ impl ShellDeps {
         Self {
             initial_state,
             mail_mode,
+            agent_mode: AgentRuntimeMode::Disabled,
             os_hooks: RecordingOsHooks::new(),
             anim_mode: AnimMode::Instant,
             bench_overview: false,
             bench_sidebar: false,
             perf_log: false,
         }
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_agent_mode(mut self, agent_mode: AgentRuntimeMode) -> Self {
+        self.agent_mode = agent_mode;
+        self
     }
 }

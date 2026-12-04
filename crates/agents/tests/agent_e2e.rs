@@ -1,0 +1,1012 @@
+//! End-to-end Mock Anthropic Messages API SSE integration tests for `superapp-agents`.
+//!
+//! Tests:
+//! 1. Native `claude-opus-5-5` + `tool_search_tool_regex` + `defer_loading: true` + `output_config.effort`
+//!    (strictly zero deprecated `temperature`/`budget_tokens`), frozen `<panel>` context pill SQL execution,
+//!    thinking signature replay, `sql.query`, and `mail.send_draft` Allow/Refuse approval gate!
+//! 2. Automatic 4-tool fallback (`actions__describe` + `actions__call`) + `CoreShell` action round-trip.
+//! 3. Native PDF `document` & PNG `image` attachment reading via `mail.read_attachment` (zero base64 in SQLite).
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use superapp_agents::{
+    AgentDb, AgentEngine, AgentEngineConfig, AgentEvent, MemoryAgentCredentialStore,
+};
+use superapp_core::{
+    AgentCallStatus, AgentRunStatus, AgentSendPill, DEFAULT_AGENT_MODEL, Effect, PanelKey,
+    SqlQuery,
+};
+use superapp_mail::MailDb;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[derive(Clone)]
+struct RecordedReq {
+    path: String,
+    beta_header: Option<String>,
+    body: Value,
+}
+
+struct MockAnthropicServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<RecordedReq>>>,
+    _shutdown: tokio::sync::oneshot::Sender<()>,
+}
+
+enum MockReply {
+    Sse(Vec<(&'static str, Value)>),
+    /// Sends arbitrary raw byte chunks with tiny flushes between them (tests split multibyte UTF-8 & truncated EOF).
+    RawChunks(Vec<Vec<u8>>),
+    ErrorJson(u16, Value),
+}
+
+async fn spawn_mock_anthropic(replies: Vec<MockReply>) -> MockAnthropicServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+
+    let reqs_c = Arc::clone(&requests);
+    let queue_c = Arc::clone(&queue);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break; };
+                    let reqs = Arc::clone(&reqs_c);
+                    let q = Arc::clone(&queue_c);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            let n = match sock.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr_str.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(he) = header_end
+                                && buf.len() >= he + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let Some(he) = header_end else { return; };
+                        let hdr_str = String::from_utf8_lossy(&buf[..he - 4]).into_owned();
+                        let path = hdr_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_string();
+                        let beta_header = hdr_str.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("anthropic-beta")
+                                .then(|| v.trim().to_string())
+                        });
+                        let body_bytes = &buf[he..(he + content_len).min(buf.len())];
+                        let body: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                        reqs.lock().unwrap().push(RecordedReq {
+                            path,
+                            beta_header,
+                            body,
+                        });
+
+                        let reply = q.lock().unwrap().pop_front().unwrap_or_else(|| {
+                            MockReply::ErrorJson(
+                                500,
+                                json!({"error": {"type": "test_error", "message": "unexpected extra request"}}),
+                            )
+                        });
+                        match reply {
+                            MockReply::ErrorJson(code, val) => {
+                                let payload = val.to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            }
+                            MockReply::Sse(events) => {
+                                let mut payload = String::new();
+                                for (ev, data) in events {
+                                    payload.push_str(&format!("event: {ev}\ndata: {data}\n\n"));
+                                }
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            }
+                            MockReply::RawChunks(chunks) => {
+                                let total_len: usize = chunks.iter().map(Vec::len).sum();
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.flush().await;
+                                for ch in chunks {
+                                    let _ = sock.write_all(&ch).await;
+                                    let _ = sock.flush().await;
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                            }
+                        }
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    MockAnthropicServer {
+        base_url: format!("http://127.0.0.1:{}", addr.port()),
+        requests,
+        _shutdown: tx,
+    }
+}
+
+#[tokio::test]
+async fn opus_5_5_deferred_tool_search_frozen_pill_sql_query_and_approval_gate_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Seed unified superapp.db with real Mail tables & one email thread + draft.
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+    {
+        let mail_db = MailDb::open(&db_path).unwrap();
+        mail_db
+            .conn()
+            .execute_batch(
+                "INSERT INTO accounts (id, provider, email, display_name) VALUES ('fm:u@test.com', 'fastmail', 'u@test.com', 'User');
+                 INSERT INTO threads (id, account_id, remote_thread_id, folder, subject, from_name, from_email, last_message_at, unread)
+                 VALUES ('fm:u@test.com:t:1', 'fm:u@test.com', 'T1', 'inbox', 'Invoice #42', 'Billing', 'billing@acme.com', 1700000000000, 1);
+                 INSERT INTO messages (id, thread_id, account_id, remote_message_id, from_name, from_email, date_ms, subject, body_plain)
+                 VALUES ('fm:u@test.com:m:1', 'fm:u@test.com:t:1', 'fm:u@test.com', 'M1', 'Billing', 'billing@acme.com', 1700000000000, 'Invoice #42', 'Total due is 420 EUR.');
+                 INSERT INTO drafts (id, account_id, from_address, from_name, to_addrs, cc_addrs, subject, body_plain, attachments_json, lifecycle, updated_at)
+                 VALUES ('draft-42', 'fm:u@test.com', 'u@test.com', 'User', 'billing@acme.com', 'finance@acme.com', 'Payment for Invoice #42', 'Paid 420 EUR today.', '[]', 'editing', 1700000000000);",
+            )
+            .unwrap();
+    }
+
+    // Round 1: thinking + signature + server_tool_use + tool_search_tool_result + sql__query + mail__send_draft (AskApproval!)
+    let round1 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":500,"cache_read_input_tokens":1800,"cache_creation_input_tokens":0,"output_tokens":10}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Checking invoice amount then requesting approval to send."}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_opaque_12345"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_01","name":"tool_search_tool_regex","input":{"query":"^mail__send_draft$"}}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":1})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_01","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"mail__send_draft"}]}}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":2})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_sql_1","name":"sql__query","input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"sql\":\"SELECT subject, body_plain FROM messages WHERE thread_id = ?\",\"params\":[\"fm:u@test.com:t:1\"]}"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":3})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"toolu_send_1","name":"mail__send_draft","input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"draft_id\":\"draft-42\"}"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":4})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":95}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    // Round 2 (after user refuses mail.send_draft): final text answer!
+    let round2 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":120,"cache_read_input_tokens":2200,"cache_creation_input_tokens":0,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Invoice #42 is for 420 EUR. I did not send the draft since you declined."}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    let mock = spawn_mock_anthropic(vec![round1, round2]).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    // Send user message with a live panel context pill!
+    let pill = AgentSendPill {
+        key: PanelKey::new("mail.thread", "fm:u@test.com:t:1"),
+        title: "Invoice #42".into(),
+        kind_label: "Mail Thread".into(),
+        about: "Email thread from Billing".into(),
+        locus_index: Some(0),
+        sql_queries: vec![SqlQuery {
+            name: "load_thread".into(),
+            sql: "SELECT id, from_name, subject, body_plain FROM messages WHERE thread_id = 'fm:u@test.com:t:1';".into(),
+            rows_returned: 1,
+        }],
+        recent_effects: vec!["Update flags · 1 thread(s) — applied".into()],
+        fallback_markdown: String::new(),
+    };
+    engine.dispatch_effect(
+        Some(1),
+        Effect::AgentSendMessage {
+            panel_id: 99,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "Check the invoice amount and send draft-42".into(),
+            pills: vec![pill],
+        },
+    );
+
+    // Wait for run to execute sql.query automatically and pause in WaitingApproval on mail.send_draft!
+    let mut chat_id = None;
+    let mut waiting_call = None;
+    let mut approval_fields: Vec<(String, String)> = Vec::new();
+    for _ in 0..80 {
+        for ev in engine.drain_events() {
+            match ev {
+                AgentEvent::ChatCreated { chat_id: cid, .. } => chat_id = Some(cid),
+                AgentEvent::Hydrated(hyd) => {
+                    if let Some(d) = hyd.chat_details.first()
+                        && d.active_status == AgentRunStatus::WaitingApproval
+                    {
+                        for t in &d.turns {
+                            for c in &t.calls {
+                                if c.status == AgentCallStatus::AwaitingApproval {
+                                    waiting_call = Some((d.summary.id, c.run_id, c.id));
+                                    approval_fields = c.input_fields.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if waiting_call.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (cid, rid, call_id) = waiting_call.expect("run must pause in WaitingApproval on mail.send_draft");
+    assert_eq!(chat_id, Some(cid));
+    // Verify approval card exposes human-readable draft metadata (never blind draft_id only!).
+    assert!(
+        approval_fields.iter().any(|(k, v)| k == "To" && v.contains("billing@acme.com")),
+        "approval card must show recipient To; got {approval_fields:?}"
+    );
+    assert!(
+        approval_fields.iter().any(|(k, v)| k == "Subject" && v.contains("Invoice #42")),
+        "approval card must show Subject; got {approval_fields:?}"
+    );
+    assert!(
+        approval_fields.iter().any(|(k, v)| k == "Body" && v.contains("420 EUR")),
+        "approval card must show Body preview; got {approval_fields:?}"
+    );
+
+    // User clicks Refuse!
+    engine.dispatch_effect(
+        Some(2),
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id,
+            allow: false,
+        },
+    );
+
+    // Wait for Round 2 to finish with AgentRunStatus::Done!
+    let mut final_detail = None;
+    for _ in 0..80 {
+        for ev in engine.drain_events() {
+            if let AgentEvent::Hydrated(hyd) = ev
+                && let Some(d) = hyd.chat_details.iter().find(|d| d.summary.id == cid)
+                && d.active_status == AgentRunStatus::Done
+            {
+                final_detail = Some(d.clone());
+            }
+        }
+        if final_detail.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let detail = final_detail.expect("run must complete cleanly after Refuse");
+    assert!(
+        detail.turns.last().unwrap().text.contains("420 EUR"),
+        "final reply must include invoice amount from sql.query"
+    );
+    assert!(
+        detail.turns[0].contexts.len() == 1
+            && detail.turns[0].contexts[0]
+                .rendered_markdown
+                .contains("Total due is 420 EUR."),
+        "frozen context pill snapshot must contain real SQLite row data"
+    );
+
+    // Inspect recorded HTTP requests sent to Anthropic API!
+    let reqs = mock.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+
+    // Request 1 assertions: Claude Opus 5.5, native tool_search, zero deprecated params!
+    let r1 = &reqs[0];
+    assert_eq!(r1.path, "/v1/messages");
+    assert_eq!(
+        r1.beta_header.as_deref(),
+        Some("advanced-tool-use-2025-11-20")
+    );
+    assert_eq!(r1.body["model"], "claude-opus-5-5");
+    assert_eq!(r1.body["output_config"]["effort"], "medium");
+    assert_eq!(r1.body["thinking"]["type"], "adaptive");
+    assert_eq!(r1.body["thinking"]["display"], "summarized");
+    assert!(r1.body["thinking"].get("budget_tokens").is_none());
+    assert!(r1.body.get("temperature").is_none());
+    assert!(r1.body.get("top_p").is_none());
+    let tools = r1.body["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["type"], "tool_search_tool_regex_20251119");
+    let sql_tool = tools.iter().find(|t| t["name"] == "sql__query").unwrap();
+    assert!(sql_tool.get("defer_loading").is_none());
+    let send_tool = tools.iter().find(|t| t["name"] == "mail__send_draft").unwrap();
+    assert_eq!(send_tool["defer_loading"], true);
+
+    // Request 2 assertions: thinking signature + server_tool_use + sql result + refused tool_result replayed verbatim!
+    let r2_msgs = reqs[1].body["messages"].as_array().unwrap();
+    assert_eq!(r2_msgs.len(), 3);
+    let asst_blocks = r2_msgs[1]["content"].as_array().unwrap();
+    assert!(asst_blocks.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig_opaque_12345"));
+    assert!(asst_blocks.iter().any(|b| b["type"] == "server_tool_use" && b["id"] == "srvtoolu_01"));
+    assert!(asst_blocks.iter().any(|b| b["type"] == "tool_search_tool_result"));
+    let res_blocks = r2_msgs[2]["content"].as_array().unwrap();
+    assert!(res_blocks[0]["content"].as_str().unwrap().contains("420 EUR"));
+    assert_eq!(res_blocks[1]["is_error"], true);
+    assert_eq!(res_blocks[1]["content"], "Refused by user");
+}
+
+#[tokio::test]
+async fn automatic_4_tool_fallback_and_core_shell_action_and_native_pdf_attachment_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Seed unified DB with a cached PDF attachment!
+    let pdf_path = cache_dir.join("invoice.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4\n%fake-pdf-body\n%%EOF").unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+    {
+        let mail_db = MailDb::open(&db_path).unwrap();
+        mail_db
+            .conn()
+            .execute_batch(&format!(
+                "INSERT INTO accounts (id, provider, email, display_name) VALUES ('fm:u@test.com', 'fastmail', 'u@test.com', 'User');
+                 INSERT INTO threads (id, account_id, remote_thread_id, folder, subject, from_name, from_email, last_message_at)
+                 VALUES ('t1', 'fm:u@test.com', 'T1', 'inbox', 'PDF Receipt', 'Shop', 'shop@ex.com', 1000);
+                 INSERT INTO messages (id, thread_id, account_id, remote_message_id, from_name, from_email, date_ms, subject, body_plain)
+                 VALUES ('m1', 't1', 'fm:u@test.com', 'M1', 'Shop', 'shop@ex.com', 1000, 'PDF Receipt', 'See attached');
+                 INSERT INTO attachments (id, message_id, part_id, filename, mime_type, size_bytes, is_inline, local_path)
+                 VALUES ('att1', 'm1', 'p1', 'invoice.pdf', 'application/pdf', 29, 0, '{}');",
+                pdf_path.display()
+            ))
+            .unwrap();
+    }
+
+    // Reply 1: simulate model rejecting `tool_search` with HTTP 400 -> triggers seamless 4-tool fallback!
+    let err_400 = MockReply::ErrorJson(
+        400,
+        json!({"error": {"type": "invalid_request_error", "message": "This model does not support tool_search / defer_loading"}}),
+    );
+    // Reply 2 (fallback mode): calls `actions__call` for `mail.read_attachment` AND `panels.open`!
+    let fallback_round1 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"m_fb1","usage":{"input_tokens":300,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_pdf","name":"actions__call","input":{"name":"mail.read_attachment","input":{"message_id":"m1","attachment_id":"att1"}}}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_open","name":"actions__call","input":{"name":"panels.open","input":{"kind":"mail.thread","arg":"t1"}}}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":1})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":50}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let fallback_round2 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"m_fb2","usage":{"input_tokens":400,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Opened thread t1 and inspected invoice.pdf."}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    let mock = spawn_mock_anthropic(vec![err_400, fallback_round1, fallback_round2]).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    engine.dispatch_effect(
+        Some(1),
+        Effect::AgentSendMessage {
+            panel_id: 7,
+            chat_id: None,
+            model: "claude-haiku-5-5".into(),
+            text: "Read invoice.pdf and open thread t1".into(),
+            pills: Vec::new(),
+        },
+    );
+
+    let mut done = false;
+    for _ in 0..100 {
+        for ev in engine.drain_events() {
+            match ev {
+                AgentEvent::ExecuteCoreAction {
+                    call_id,
+                    action_name,
+                    ..
+                } => {
+                    assert_eq!(action_name, "panels.open");
+                    engine.dispatch_effect(
+                        None,
+                        Effect::AgentCoreActionResult {
+                            call_id,
+                            ok: true,
+                            output_json: json!({"opened": true, "panel_id": 42}).to_string(),
+                            summary_label: "Opened mail.thread(t1)".into(),
+                        },
+                    );
+                }
+                AgentEvent::Hydrated(hyd) => {
+                    if let Some(d) = hyd.chat_details.first()
+                        && d.active_status == AgentRunStatus::Done
+                    {
+                        done = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(done, "fallback + CoreShell + PDF attachment round must finish cleanly");
+
+    let reqs = mock.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    // Request 2 switched to 4-tool fallback with NO beta header!
+    assert!(reqs[1].beta_header.is_none());
+    let fb_tools: Vec<&str> = reqs[1].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        fb_tools,
+        vec!["sql__query", "sql__schema", "actions__describe", "actions__call"]
+    );
+
+    // Request 3 tool_result carries native Anthropic PDF `document` block!
+    let tool_res_content = &reqs[2].body["messages"][2]["content"][0]["content"];
+    let parts = tool_res_content.as_array().expect("PDF tool_result must have array content blocks");
+    assert!(
+        parts.iter().any(|p| p["type"] == "document" && p["source"]["media_type"] == "application/pdf"),
+        "PDF attachment must be sent as native Anthropic document block"
+    );
+
+    // Verify raw base64 was NEVER stored in SQLite `agent_turns`!
+    let db = AgentDb::open(&db_path).unwrap();
+    let turns = db.turns_for_chat(1).unwrap();
+    assert!(turns.iter().all(|t| !t.content_json.contains("JVBERi0")));
+}
+
+#[tokio::test]
+async fn sse_split_utf8_chunks_premature_eof_max_tokens_and_pause_turn_regression() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1) Split a multibyte Cyrillic + emoji SSE payload mid-codepoint across tiny 3-byte chunks!
+    let sse_text = format!(
+        "event: message_start\ndata: {}\n\n\
+         event: content_block_start\ndata: {}\n\n\
+         event: content_block_delta\ndata: {}\n\n\
+         event: content_block_stop\ndata: {}\n\n\
+         event: message_delta\ndata: {}\n\n\
+         event: message_stop\ndata: {}\n\n",
+        json!({"type":"message_start","message":{"id":"m_utf8","usage":{"input_tokens":50,"output_tokens":5}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Привет мир! 🚀 Проверка UTF-8"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}),
+        json!({"type":"message_stop"}),
+    );
+    let split_chunks: Vec<Vec<u8>> = sse_text.as_bytes().chunks(3).map(|c| c.to_vec()).collect();
+
+    // 2) Truncated SSE stream EOF WITHOUT `message_stop` -> must FAIL, never commit partial success!
+    let truncated_sse = format!(
+        "event: message_start\ndata: {}\n\n\
+         event: content_block_start\ndata: {}\n\n\
+         event: content_block_delta\ndata: {}\n\n",
+        json!({"type":"message_start","message":{"id":"m_eof","usage":{"input_tokens":20,"output_tokens":5}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"halfway..."}}),
+    );
+
+    // 3) `max_tokens` with completed server_tool_use + tool_search_tool_result pair AND a
+    //    truncated client tool_use JSON -> must preserve the completed server pair (zero orphan!),
+    //    NEVER execute truncated client tool, and finish with stop_reason = max_tokens!
+    let max_tokens_reply = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"m_max","usage":{"input_tokens":40,"output_tokens":10}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_max_1","name":"tool_search_tool_regex","input":{"query":"panels"}}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_search_tool_result","tool_use_id":"srv_max_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"panels__open"}]}}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":1})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"Partial answer before cap."}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":2})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"tu_cut","name":"panels__open","input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"kind\":\"mail.thre"}}),
+        ),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":16384}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    // 4) `pause_turn` followed by final `end_turn` -> must loop automatically without stopping early!
+    let pause_reply = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"m_p1","usage":{"input_tokens":30,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_1","name":"tool_search_tool_regex","input":{"query":"mail"}}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":10}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let after_pause = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"m_p2","usage":{"input_tokens":35,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Resumed cleanly after pause_turn."}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    let mock = spawn_mock_anthropic(vec![
+        MockReply::RawChunks(split_chunks),
+        MockReply::RawChunks(vec![truncated_sse.into_bytes()]),
+        max_tokens_reply,
+        pause_reply,
+        after_pause,
+    ])
+    .await;
+
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    // Helper to wait for chat status.
+    async fn wait_status(
+        engine: &AgentEngine,
+        chat_id_hint: Option<i64>,
+        wanted: AgentRunStatus,
+    ) -> superapp_core::AgentChatDetail {
+        for _ in 0..100 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(hyd) = ev {
+                    for d in hyd.chat_details {
+                        if chat_id_hint.is_none_or(|c| c == d.summary.id)
+                            && d.active_status == wanted
+                        {
+                            return d;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for status {wanted:?}");
+    }
+
+    // Check 1: Split UTF-8 chunks -> exact Cyrillic + emoji, ZERO U+FFFD!
+    engine.dispatch_effect(
+        None,
+        Effect::AgentSendMessage {
+            panel_id: 1,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "utf8 test".into(),
+            pills: Vec::new(),
+        },
+    );
+    let d1 = wait_status(&engine, None, AgentRunStatus::Done).await;
+    let reply1 = &d1.turns.last().unwrap().text;
+    assert_eq!(reply1, "Привет мир! 🚀 Проверка UTF-8");
+    assert!(!reply1.contains('\u{FFFD}'));
+
+    // Check 2: Premature EOF -> MUST fail!
+    engine.dispatch_effect(
+        None,
+        Effect::AgentSendMessage {
+            panel_id: 2,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "eof test".into(),
+            pills: Vec::new(),
+        },
+    );
+    let d2 = wait_status(&engine, None, AgentRunStatus::Failed).await;
+    assert!(
+        d2.active_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("message_stop"),
+        "premature EOF must report missing message_stop; got {:?}",
+        d2.active_error
+    );
+
+    // Check 3: max_tokens with truncated tool_use -> no CoreShell execution, stop_reason = max_tokens!
+    engine.dispatch_effect(
+        None,
+        Effect::AgentSendMessage {
+            panel_id: 3,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "max tokens test".into(),
+            pills: Vec::new(),
+        },
+    );
+    let mut saw_core_action = false;
+    let mut d3 = None;
+    for _ in 0..100 {
+        for ev in engine.drain_events() {
+            match ev {
+                AgentEvent::ExecuteCoreAction { .. } => saw_core_action = true,
+                AgentEvent::Hydrated(hyd) => {
+                    if let Some(d) = hyd
+                        .chat_details
+                        .iter()
+                        .find(|d| d.summary.id == 3 && d.active_status == AgentRunStatus::Done)
+                    {
+                        d3 = Some(d.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if d3.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!saw_core_action, "max_tokens must NEVER execute truncated tool calls");
+    let d3 = d3.expect("max_tokens chat must reach Done");
+    assert_eq!(d3.active_stop_reason.as_deref(), Some("max_tokens"));
+    assert_eq!(d3.turns.last().unwrap().text, "Partial answer before cap.");
+    // Verify completed server_tool_use + tool_search_tool_result pair was preserved intact (zero orphan!).
+    let db_check = AgentDb::open(engine.db_path()).unwrap();
+    let d3_turns = db_check.turns_for_chat(3).unwrap();
+    let d3_asst = d3_turns.last().unwrap();
+    assert!(d3_asst.content_json.contains("\"server_tool_use\""));
+    assert!(d3_asst.content_json.contains("\"tool_search_tool_result\""));
+    assert!(!d3_asst.content_json.contains("\"tool_use\""));
+
+    // Check 4: pause_turn automatically loops and produces final answer!
+    engine.dispatch_effect(
+        None,
+        Effect::AgentSendMessage {
+            panel_id: 4,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "pause_turn test".into(),
+            pills: Vec::new(),
+        },
+    );
+    let d4 = wait_status(&engine, Some(4), AgentRunStatus::Done).await;
+    assert_eq!(
+        d4.turns.last().unwrap().text,
+        "Resumed cleanly after pause_turn."
+    );
+}
+
+#[tokio::test]
+async fn double_conflicting_approval_clicks_execute_once_and_never_corrupt_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+    {
+        let mail_db = MailDb::open(&db_path).unwrap();
+        mail_db
+            .conn()
+            .execute_batch(
+                "INSERT INTO accounts (id, provider, email, display_name) VALUES ('fm:u@test.com', 'fastmail', 'u@test.com', 'User');
+                 INSERT INTO drafts (id, account_id, from_address, from_name, to_addrs, cc_addrs, subject, body_plain, attachments_json, lifecycle, updated_at)
+                 VALUES ('draft-once', 'fm:u@test.com', 'u@test.com', 'User', 'a@b.com', '', 'Hello', 'Body text', '[]', 'editing', 1000);",
+            )
+            .unwrap();
+    }
+
+    let round1 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":50,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_send_once","name":"mail__send_draft","input":{"draft_id":"draft-once"}}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let round2 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"m2","usage":{"input_tokens":60,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Sent cleanly once."}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    let mock = spawn_mock_anthropic(vec![round1, round2]).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    engine.dispatch_effect(
+        None,
+        Effect::AgentSendMessage {
+            panel_id: 1,
+            chat_id: None,
+            model: DEFAULT_AGENT_MODEL.into(),
+            text: "send draft-once".into(),
+            pills: Vec::new(),
+        },
+    );
+
+    // Wait for WaitingApproval.
+    let mut target = None;
+    for _ in 0..80 {
+        for ev in engine.drain_events() {
+            if let AgentEvent::Hydrated(hyd) = ev
+                && let Some(d) = hyd.chat_details.first()
+                && d.active_status == AgentRunStatus::WaitingApproval
+            {
+                for t in &d.turns {
+                    for c in &t.calls {
+                        if c.status == AgentCallStatus::AwaitingApproval {
+                            target = Some((d.summary.id, c.run_id, c.id));
+                        }
+                    }
+                }
+            }
+        }
+        if target.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (cid, rid, call_id) = target.expect("must pause for approval");
+
+    // Fire rapid double-Allow AND conflicting Refuse simultaneously!
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id,
+            allow: true,
+        },
+    );
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id,
+            allow: true,
+        },
+    );
+    engine.dispatch_effect(
+        None,
+        Effect::AgentResolveApproval {
+            chat_id: cid,
+            run_id: rid,
+            call_id,
+            allow: false,
+        },
+    );
+
+    let mut core_exec_count = 0usize;
+    let mut saw_expected_fp = false;
+    let mut done = false;
+    for _ in 0..100 {
+        for ev in engine.drain_events() {
+            match ev {
+                AgentEvent::ExecuteCoreAction {
+                    run_id,
+                    call_id: exec_cid,
+                    action_name,
+                    input_json,
+                    ..
+                } => {
+                    assert!(engine.is_call_live(run_id, exec_cid));
+                    assert_eq!(action_name, "mail.send_draft");
+                    let parsed: Value = serde_json::from_str(&input_json).unwrap();
+                    if parsed
+                        .get("_expected_fingerprint")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.len() == 16)
+                    {
+                        saw_expected_fp = true;
+                    }
+                    core_exec_count += 1;
+                    engine.dispatch_effect(
+                        None,
+                        Effect::AgentCoreActionResult {
+                            call_id: exec_cid,
+                            ok: true,
+                            output_json: json!({"queued_send": true}).to_string(),
+                            summary_label: "Queued send".into(),
+                        },
+                    );
+                }
+                AgentEvent::Hydrated(hyd) => {
+                    if let Some(d) = hyd.chat_details.iter().find(|d| d.summary.id == cid)
+                        && d.active_status == AgentRunStatus::Done
+                    {
+                        done = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(done, "chat must complete cleanly");
+    assert_eq!(core_exec_count, 1, "approval action MUST execute strictly once");
+    assert!(saw_expected_fp, "mail.send_draft must inject TOCTOU _expected_fingerprint");
+
+    // Verify strictly ONE `tool_results` turn was persisted (zero duplicates!).
+    let db = AgentDb::open(&db_path).unwrap();
+    let tool_result_turns = db
+        .turns_for_chat(cid)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.role == "tool_results")
+        .count();
+    assert_eq!(tool_result_turns, 1);
+}

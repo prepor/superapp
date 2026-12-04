@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/core",
+    "crates/storage",
     "crates/mail",
+    "crates/agents",
     "crates/desktop",
     "crates/android-jni",
     "crates/mail-test-support",

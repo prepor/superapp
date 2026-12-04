@@ -7,6 +7,8 @@
 //!   verifying sync UI, 650ms virtual-clock dwell auto-read, non-collapse, real GPUI painted image
 //!   sprites (`painted_image_sprites()`), semantic `ImageViewState`, and deep lazy thread loading.
 
+#[path = "suite/agent_e2e_desktop.rs"]
+mod agent_e2e_desktop;
 #[path = "suite/mail_e2e_desktop.rs"]
 mod mail_e2e_desktop;
 #[path = "suite/scroll_matrix.rs"]

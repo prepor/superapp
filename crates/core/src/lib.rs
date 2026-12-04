@@ -1,6 +1,7 @@
 //! Pure platform- and UI-agnostic domain model, semantic Universal UI Language,
 //! isolated effects, and headless E2E verification harness for Superapp v2.
 
+pub mod agent_model;
 pub mod apps;
 pub mod effects;
 pub mod headless;
@@ -10,11 +11,19 @@ pub mod layout;
 pub mod listview;
 pub mod locus;
 pub mod mail_model;
+pub mod markdown;
 pub mod panel;
+pub mod registry;
 pub mod spring;
 pub mod state;
 pub mod ui;
 
+pub use agent_model::{
+    AGENT_MODELS, AgentCallStatus, AgentChatDetail, AgentChatSummary, AgentHydration,
+    AgentModelOption, AgentRunStatus, AgentSendPill, AgentStreamTail, AgentToolCallRecord,
+    AgentTurnRecord, ContextPillRef, DEFAULT_AGENT_MODEL, FrozenContextPill, InspectedContext,
+    PanelPickerOption, agent_model_label, agent_model_option, mail_draft_fingerprint,
+};
 pub use apps::{DemoStore, LaunchTemplate, PanelInstance, PanelState};
 pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeClock};
 pub use headless::{HeadlessSession, run_builtin_headless_suite};
@@ -33,19 +42,26 @@ pub use mail_model::{
     MailInlinePart, MailMessageRecord, MailProviderKind, MailThreadRecord, MailtoPayload,
     QuotedKind, QuotedRichContent,
 };
+pub use markdown::{parse_inline_markdown, parse_markdown_to_rich_doc};
 pub use panel::{
-    ChildRef, LocalUndoStack, PanelAction, PanelContext, PanelId, PanelKey, PanelRef, PanelView,
-    PanelWidth, SqlQuery,
+    ChildRef, LocalUndoStack, PANEL_CONTEXT_HEADER_PREFIX, PanelAction, PanelContext, PanelId,
+    PanelKey, PanelRef, PanelView, PanelWidth, SqlQuery, format_panel_context_header,
+    parse_panel_context_header,
+};
+pub use registry::{
+    ActionGate, ActionLane, AppActionSpec, AppDescriptor, AppRegistry, ColumnDoc, PanelKindSpec,
+    TableSchemaDoc, canonical_to_wire_name, default_registry, wire_to_canonical_name,
 };
 pub use spring::Spring;
 pub use state::{
     DropDestination, ExistingMatch, FooterSnapshot, GlobalAlert, GlobalAlertAction, LauncherItem,
     LocusSummary, LocusSwitcherState, OverlayMode, ShellState, SidebarHierarchyTab,
-    SidebarViewInfo,
+    SidebarViewInfo, fuzzy_match_ranges,
 };
 pub use ui::{
-    Align, AttachmentChip, Brick, DocBlock, DocMode, FeedEntry, FormField, InlineSpan, InlineStat,
-    MetaEntry, NavTarget, RichDoc, SelectOption, TextKind, TextRunBlock, Tone, UiDocument,
+    Align, AttachmentChip, Brick, ComposerView, ConversationTurnView, ConversationView, DocBlock,
+    DocMode, FeedEntry, FormField, InlineSpan, InlineStat, MetaEntry, NavTarget, RichDoc,
+    SelectOption, TextKind, TextRunBlock, Tone, ToolCallCardView, UiDocument,
 };
 
 #[cfg(test)]
@@ -61,24 +77,24 @@ mod tests {
     #[test]
     fn local_undo_and_navigational_history_remain_strictly_independent() {
         let mut state = ShellState::demo();
-        // Switch to Notes & Spec -> Manifesto Editor focused
-        state.switch_locus_index(1);
+        // Open a Mail Draft in a new Locus -> focused editable panel with local undo
+        state.launch_into_new_locus(PanelKey::new("mail.draft", "thr-101"));
         let fid = state.focused_panel_id().unwrap();
         let before = state.panels[&fid].editor_text().unwrap().to_string();
-        state.run_panel_action(fid, "note.append_thought");
+        state.run_panel_action(fid, "draft.append_bullet");
         state.dispatch_local_undo();
         assert_eq!(state.panels[&fid].editor_text().unwrap(), before);
 
-        // Save emits isolated SaveNote effect
-        state.run_panel_action(fid, "note.append_thought");
-        state.run_panel_action(fid, "note.save");
+        // Sending emits isolated SendMail effect
+        state.run_panel_action(fid, "draft.append_bullet");
+        state.run_panel_action(fid, "draft.send");
         assert!(state
             .effects
             .recorded()
             .iter()
-            .any(|e| matches!(e, Effect::SaveNote { .. })));
+            .any(|e| matches!(e, Effect::SendMail { .. })));
 
-        // Nav history jumps back to Locus 1 Inbox without altering note text
+        // Nav history jumps back to Locus 1 Inbox without altering draft text
         state.nav_back();
         assert_eq!(state.active_locus, 0);
     }

@@ -316,29 +316,29 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         );
 
         let target_locus = h.state.loci[0].id;
-        let manifesto_id = *h
+        let query_id = *h
             .state
             .loci
             .get(1)
             .and_then(|l| l.main.panels.get(1))
-            .ok_or("Missing manifesto panel")?;
+            .ok_or("Missing SQL query panel")?;
         check!(
             h.state
-                .relocate_panel(manifesto_id, DropDestination::LocusSidebar(target_locus)),
-            "Failed to relocate Manifesto into Locus 1 Sidebar"
+                .relocate_panel(query_id, DropDestination::LocusSidebar(target_locus)),
+            "Failed to relocate SQL query into Locus 1 Sidebar"
         );
         check!(
             h.state.loci[0]
                 .sidebar
                 .iter()
-                .any(|sh| sh.panels.len() == 2 && sh.panels[0] == manifesto_id),
-            "Relocated subtree did not carry Backlinks child"
+                .any(|sh| sh.panels.len() == 2 && sh.panels[0] == query_id),
+            "Relocated subtree did not carry SQL row child"
         );
 
         // Invalid destination must fail cleanly with zero panel leaks
         check!(
             !h.state
-                .relocate_panel(manifesto_id, DropDestination::LocusSidebar(LocusId(99_999))),
+                .relocate_panel(query_id, DropDestination::LocusSidebar(LocusId(99_999))),
             "Invalid locus relocation should return false"
         );
         h.assert_shell_invariants()?;
@@ -346,7 +346,7 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         // Moving root panel of a Locus with an empty Sidebar from Main -> Sidebar keeps Locus open
         let loci_before = h.state.loci.len();
         h.state
-            .launch_into_new_locus(PanelKey::new("notes.index", "all"));
+            .launch_into_new_locus(PanelKey::new("sql.tables", "local"));
         check!(
             h.state.loci.len() == loci_before + 1,
             "Expected new Locus count {}",
@@ -515,7 +515,7 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
                 "Cancel switcher should keep L1 active"
             );
             check!(
-                h2.state.locus_main_title(0) == "inbox" && h2.state.locus_main_title(1) == "notes",
+                h2.state.locus_main_title(0) == "inbox" && h2.state.locus_main_title(1) == "tables",
                 "Unexpected locus main titles"
             );
             h2.assert_shell_invariants()?;
@@ -603,12 +603,12 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
 
         // NavHistory Back/Forward preserves trail even after panel relocation
         h.state.switch_locus_index(1);
-        let note_pid = h.state.focused_panel_id().ok_or("Missing note")?;
+        let sql_pid = h.state.focused_panel_id().ok_or("Missing SQL panel")?;
         let l1_id = h.state.loci[0].id;
         check!(
             h.state
-                .relocate_panel(note_pid, DropDestination::LocusSidebar(l1_id)),
-            "Relocate note failed"
+                .relocate_panel(sql_pid, DropDestination::LocusSidebar(l1_id)),
+            "Relocate SQL panel failed"
         );
         h.state.switch_locus_index(2);
         let cur_before = h.state.history.cursor();

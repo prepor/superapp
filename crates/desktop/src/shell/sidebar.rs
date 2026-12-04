@@ -69,15 +69,25 @@ impl SuperappShell {
                 Some(superapp_core::Brick::Header { .. })
             )
         });
-        let mut doc_iter = doc_elements.into_iter();
-        let pinned_header = if starts_with_header {
-            doc_iter.next()
+        let ends_with_composer = view_opt.as_ref().is_some_and(|v| {
+            matches!(
+                v.document.bricks.last(),
+                Some(superapp_core::Brick::Composer(_))
+            )
+        });
+        let mut rest_elements = doc_elements;
+        let pinned_header = if starts_with_header && !rest_elements.is_empty() {
+            Some(rest_elements.remove(0))
         } else {
             None
         };
-        let rest_elements: Vec<AnyElement> = doc_iter.collect();
+        let pinned_composer = if ends_with_composer && !rest_elements.is_empty() {
+            rest_elements.pop()
+        } else {
+            None
+        };
 
-        let body_el: AnyElement = if let Some(hdr) = pinned_header {
+        let body_el: AnyElement = if pinned_header.is_some() || pinned_composer.is_some() {
             let content_area: AnyElement = if interactive && !has_list_view {
                 let mut sc = div()
                     .id(SharedString::from(format!(
@@ -132,17 +142,30 @@ impl SuperappShell {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(20.0))
-                        .pt(px(18.0))
-                        .pb(px(10.0))
-                        .child(hdr),
-                )
+                .when_some(pinned_header, |d, hdr| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(20.0))
+                            .pt(px(18.0))
+                            .pb(px(10.0))
+                            .child(hdr),
+                    )
+                })
                 .child(content_area)
+                .when_some(pinned_composer, |d, comp| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(20.0))
+                            .pb(px(14.0))
+                            .child(comp),
+                    )
+                })
                 .into_any_element()
         } else {
             div()

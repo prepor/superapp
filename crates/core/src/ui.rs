@@ -11,7 +11,11 @@
 //! 7. `RichDocument` — Native structured document (Reader / Original rich HTML, Markdown, RSS)
 //! 8. `Form`         — Structured editable fields (select pickers, text lines, attachments)
 
+use crate::agent_model::{
+    AgentCallStatus, AgentStreamTail, ContextPillRef, FrozenContextPill, PanelPickerOption,
+};
 use crate::listview::ListViewModel;
+use crate::registry::ActionGate;
 
 /// Semantic priority tone. True monochrome is used everywhere by default;
 /// `Alert` and `Signal` are reserved strictly for genuinely important markers.
@@ -408,6 +412,76 @@ impl FeedEntry {
     }
 }
 
+/// Tool call card displayed inside a `ConversationView` assistant turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ToolCallCardView {
+    pub call_id: i64,
+    pub run_id: i64,
+    pub action_name: String,
+    pub summary_label: String,
+    pub input_fields: Vec<(String, String)>,
+    pub input_json: String,
+    pub output_preview: Option<String>,
+    pub gate: ActionGate,
+    pub status: AgentCallStatus,
+    pub writes: bool,
+    pub expanded: bool,
+}
+
+/// One visible turn inside a `ConversationView`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ConversationTurnView {
+    pub id: i64,
+    pub is_user: bool,
+    pub text: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rich_body: Option<RichDoc>,
+    pub contexts: Vec<FrozenContextPill>,
+    pub thinking: Option<String>,
+    pub thinking_expanded: bool,
+    pub server_searches: Vec<String>,
+    pub calls: Vec<ToolCallCardView>,
+    pub usage_label: Option<String>,
+    pub stop_reason_label: Option<String>,
+    pub created_label: String,
+}
+
+/// Semantic reusable conversation transcript brick (chat messages, inspectable context pills,
+/// collapsible thinking/tool cards, inline Allow/Refuse approvals, live streaming tail).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ConversationView {
+    pub chat_id: Option<i64>,
+    pub turns: Vec<ConversationTurnView>,
+    pub stream_tail: Option<AgentStreamTail>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stream_rich_body: Option<RichDoc>,
+    pub error_banner: Option<String>,
+    pub api_key_missing: bool,
+    pub empty_hint: String,
+}
+
+/// Semantic reusable chat composer brick (inspectable live context pills, inline panel picker,
+/// multiline input, model selector).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ComposerView {
+    pub text: String,
+    pub placeholder: String,
+    pub pills: Vec<ContextPillRef>,
+    pub model_id: String,
+    pub model_label: String,
+    pub model_options: Vec<SelectOption>,
+    pub model_locked: bool,
+    pub picker_open: bool,
+    pub picker_query: String,
+    pub picker_selected: usize,
+    pub picker_options: Vec<PanelPickerOption>,
+    pub busy: bool,
+}
+
 /// Semantic, composable bricks of the Superapp v2 Universal UI Language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -439,6 +513,10 @@ pub enum Brick {
     RichDocument(RichDoc),
     /// 8. Structured editable form fields (pickers, text lines, attachment chips).
     Form(Vec<FormField>),
+    /// 9. Live chat transcript with inspectable context pills, tool cards, and approval gates.
+    Conversation(ConversationView),
+    /// 10. Pinned chat composer with context pills, inline panel picker, and model selector.
+    Composer(ComposerView),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

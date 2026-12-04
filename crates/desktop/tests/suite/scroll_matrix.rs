@@ -4,9 +4,7 @@ use gpui::{
     Entity, Keystroke, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
     VisualTestContext, point, px, size,
 };
-use superapp_core::apps::{
-    AgentSessionData, ContactData, FileEntryData, MilestoneData, NoteMeta, SqlTableData, TaskEntry,
-};
+use superapp_core::apps::{AgentSessionData, SqlTableData};
 use superapp_core::history::NavEventKind;
 use superapp_core::mail_model::{DraftLifecycle, MailSyncPhase, QuotedRichContent};
 use superapp_core::{
@@ -41,34 +39,24 @@ enum PanelScrollClass {
     ScrollableDocument,
 }
 
-const PANEL_STATE_VARIANT_SLOTS: [usize; 22] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-];
+const PANEL_STATE_VARIANT_SLOTS: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
 fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
     match state {
         PanelState::MailInbox { .. } => (PanelScrollClass::ListView, 0),
         PanelState::MailAccounts { .. } => (PanelScrollClass::ListView, 1),
-        PanelState::FilesDir { .. } => (PanelScrollClass::ListView, 2),
-        PanelState::ContactsList { .. } => (PanelScrollClass::ListView, 3),
-        PanelState::NotesIndex { .. } => (PanelScrollClass::ListView, 4),
-        PanelState::NoteBacklinks { .. } => (PanelScrollClass::ListView, 5),
-        PanelState::RoadmapIndex { .. } => (PanelScrollClass::ListView, 6),
-        PanelState::MilestoneDetail { .. } => (PanelScrollClass::ListView, 7),
-        PanelState::SqlTables { .. } => (PanelScrollClass::ListView, 8),
-        PanelState::SqlQueryView { .. } => (PanelScrollClass::ListView, 9),
-        PanelState::AgentSessions { .. } => (PanelScrollClass::ListView, 10),
-        PanelState::EffectsLog { .. } => (PanelScrollClass::ListView, 11),
-        PanelState::NavHistoryLog { .. } => (PanelScrollClass::ListView, 12),
-        PanelState::MailThread { .. } => (PanelScrollClass::ScrollableDocument, 13),
-        PanelState::MailDraft { .. } => (PanelScrollClass::ScrollableDocument, 14),
-        PanelState::MailAccountSetup { .. } => (PanelScrollClass::ScrollableDocument, 15),
-        PanelState::FileCard { .. } => (PanelScrollClass::ScrollableDocument, 16),
-        PanelState::ContactCard { .. } => (PanelScrollClass::ScrollableDocument, 17),
-        PanelState::NoteEditor { .. } => (PanelScrollClass::ScrollableDocument, 18),
-        PanelState::SqlRowInspector { .. } => (PanelScrollClass::ScrollableDocument, 19),
-        PanelState::AgentConversation { .. } => (PanelScrollClass::ScrollableDocument, 20),
-        PanelState::EffectDetail { .. } => (PanelScrollClass::ScrollableDocument, 21),
+        PanelState::SqlTables { .. } => (PanelScrollClass::ListView, 2),
+        PanelState::SqlQueryView { .. } => (PanelScrollClass::ListView, 3),
+        PanelState::AgentSessions { .. } => (PanelScrollClass::ListView, 4),
+        PanelState::EffectsLog { .. } => (PanelScrollClass::ListView, 5),
+        PanelState::NavHistoryLog { .. } => (PanelScrollClass::ListView, 6),
+        PanelState::MailThread { .. } => (PanelScrollClass::ScrollableDocument, 7),
+        PanelState::MailDraft { .. } => (PanelScrollClass::ScrollableDocument, 8),
+        PanelState::MailAccountSetup { .. } => (PanelScrollClass::ScrollableDocument, 9),
+        PanelState::SqlRowInspector { .. } => (PanelScrollClass::ScrollableDocument, 10),
+        PanelState::AgentConversation { .. } => (PanelScrollClass::ScrollableDocument, 11),
+        PanelState::EffectDetail { .. } => (PanelScrollClass::ScrollableDocument, 12),
+        PanelState::AgentSettings { .. } => (PanelScrollClass::ScrollableDocument, 13),
     }
 }
 
@@ -83,7 +71,7 @@ fn long_text(prefix: &str, lines: usize) -> String {
         .join("\n\n")
 }
 
-/// Builds a rich overflowing `ShellState` where EVERY ONE of the 13 `ListView` kinds and ALL 9
+/// Builds a rich overflowing `ShellState` where EVERY ONE of the 7 `ListView` kinds and ALL 7
 /// `ScrollableDocument` kinds has substantial overflowing content (`max_offset > 50px`).
 fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
     let mut state = ShellState::demo();
@@ -186,86 +174,6 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
     });
     state.apply_mail_hydration(hydration);
 
-    // 40 files in `/superapp` + long `preview_content` for `files.file`
-    state.store.files.clear();
-    for i in 0..40 {
-        state.store.files.push(FileEntryData {
-            path: format!("/superapp/file_{i:02}.rs"),
-            parent_dir: "/superapp".into(),
-            name: format!("file_{i:02}.rs"),
-            is_dir: false,
-            ext: Some("rs".into()),
-            size: "4.2 KB".into(),
-            modified: "Just now".into(),
-            modified_recently: true,
-            summary: format!("Module {i:02} source file"),
-            preview_content: long_text(&format!("Source file {i:02}"), 90),
-            deleted: false,
-        });
-    }
-
-    // 40 contacts + long `notes` for `contacts.card`
-    state.store.contacts.clear();
-    for i in 0..40 {
-        state.store.contacts.push(ContactData {
-            id: format!("ct-{i:02}"),
-            name: format!("Contact Person {i:02}"),
-            role: "Staff Engineer".into(),
-            email: format!("person{i:02}@example.com"),
-            location: "Zurich".into(),
-            notes: long_text(&format!("Contact dossier {i:02}"), 90),
-            primary_thread_id: None,
-        });
-    }
-
-    // 40 notes + 40 backlinks on `note-00` + long body for `notes.doc`
-    state.store.notes.clear();
-    let backlinks: Vec<(String, String, String)> = (0..40)
-        .map(|i| {
-            (
-                format!("Backlink Reference #{i:02}"),
-                "notes.doc".into(),
-                format!("note-{i:02}"),
-            )
-        })
-        .collect();
-    for i in 0..40 {
-        state.store.notes.push(NoteMeta {
-            id: format!("note-{i:02}"),
-            title: format!("Architecture Note #{i:02}"),
-            updated: "Today".into(),
-            tags: vec!["core".into(), "scroll".into()],
-            initial_body: long_text(&format!("Note document {i:02}"), 90),
-            backlinks: if i == 0 {
-                backlinks.clone()
-            } else {
-                Vec::new()
-            },
-        });
-    }
-
-    // 40 milestones + 40 tasks on `ms-00`
-    state.store.milestones.clear();
-    let tasks: Vec<TaskEntry> = (0..40)
-        .map(|i| TaskEntry {
-            id: format!("tk-{i:02}"),
-            label: format!("Deliverable Task #{i:02}"),
-            detail: format!("Detail for task #{i:02}"),
-            checked: i % 2 == 0,
-            area: "Core".into(),
-        })
-        .collect();
-    for i in 0..40 {
-        state.store.milestones.push(MilestoneData {
-            id: format!("ms-{i:02}"),
-            title: format!("Milestone Phase #{i:02}"),
-            phase: format!("Phase {i:02}"),
-            owner: "Team".into(),
-            summary: format!("Summary for milestone {i:02}"),
-            initial_tasks: if i == 0 { tasks.clone() } else { Vec::new() },
-        });
-    }
-
     // 40 SQL tables + 40 rows + 35 columns on `tbl_00` (so `sql.row` overflows cleanly!)
     state.store.sql_tables.clear();
     let cols: Vec<String> = (0..35).map(|c| format!("col_{c:02}")).collect();
@@ -340,7 +248,7 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
             0,
             HierarchyId(1),
             PanelId(100 + i as u64),
-            PanelKey::new("notes.doc", format!("note-{i:02}")),
+            PanelKey::new("sql.query", format!("tbl_{i:02}")),
             format!("History Entry #{i:02}"),
         );
     }
@@ -597,7 +505,7 @@ fn scroll_overlays_overview_and_sidebar_assert_live_offsets_and_unchanged_backgr
     // Add 22 more loci so Overview (25 loci total = 7 rows of 4 cols) overflows vertically at 1280x560
     // AND Launcher has >30 items!
     for i in 0..22 {
-        state.launch_into_new_locus(PanelKey::new("notes.index", format!("all-{i}")));
+        state.launch_into_new_locus(PanelKey::new("sql.tables", format!("local-{i}")));
     }
     state.switch_locus_index(0);
     let (shell, cx, probe) = mount_shell(cx, state);
@@ -773,12 +681,12 @@ fn scroll_overlays_overview_and_sidebar_assert_live_offsets_and_unchanged_backgr
     cx.simulate_frame();
     assert!(!shell.read_with(cx, |s, _| s.state().overview_open));
 
-    // 3. Sidebar ListView scrolling (40 contacts inside right sidebar, main stage untouched!)
+    // 3. Sidebar ListView scrolling (40 SQL tables inside right sidebar, main stage untouched!)
     shell.update(cx, |s, cx| {
         s.state_mut().switch_locus_index(0);
         s.state_mut().set_sidebar_open(true);
         s.state_mut()
-            .launch_into_sidebar(PanelKey::new("contacts.list", "all"), true);
+            .launch_into_sidebar(PanelKey::new("sql.tables", "all"), true);
         s.notify_state_changed_now(cx);
     });
     cx.simulate_frame();
@@ -817,35 +725,27 @@ fn scroll_overlays_overview_and_sidebar_assert_live_offsets_and_unchanged_backgr
 }
 
 #[gpui::test]
-fn scroll_runtime_coverage_for_all_22_panel_state_variants(cx: &mut TestAppContext) {
+fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppContext) {
     let (shell, cx, probe) = mount_shell(cx, build_overflowing_workspace_state(45));
 
-    // Seeded panel keys covering EVERY SINGLE ONE of the 22 PanelState variants!
+    // Seeded panel keys covering EVERY SINGLE ONE of the 14 real PanelState variants!
     let all_panels: Vec<(PanelKey, PanelScrollClass, f32)> = vec![
-        // 13 ListView variants
+        // 7 ListView variants
         (PanelKey::new("mail.inbox", "inbox"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("mail.accounts", "all"), PanelScrollClass::ListView, 640.0),
-        (PanelKey::new("files.dir", "/superapp"), PanelScrollClass::ListView, 640.0),
-        (PanelKey::new("contacts.list", "all"), PanelScrollClass::ListView, 640.0),
-        (PanelKey::new("notes.index", "all"), PanelScrollClass::ListView, 640.0),
-        (PanelKey::new("notes.backlinks", "note-00"), PanelScrollClass::ListView, 640.0),
-        (PanelKey::new("tasks.roadmap", "all"), PanelScrollClass::ListView, 640.0),
-        (PanelKey::new("tasks.milestone", "ms-00"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("sql.tables", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("sql.query", "tbl_00"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("agent.sessions", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("system.effects", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("system.history", "all"), PanelScrollClass::ListView, 640.0),
-        // 9 ScrollableDocument variants
+        // 7 ScrollableDocument variants
         (PanelKey::new("mail.thread", "fm:test:t:0000"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.draft", "draft:draft-scroll-00"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.account_setup", "fastmail"), PanelScrollClass::ScrollableDocument, 280.0),
-        (PanelKey::new("files.card", "/superapp/file_00.rs"), PanelScrollClass::ScrollableDocument, 640.0),
-        (PanelKey::new("contacts.card", "ct-00"), PanelScrollClass::ScrollableDocument, 640.0),
-        (PanelKey::new("notes.doc", "note-00"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("sql.row", "tbl_00:0"), PanelScrollClass::ScrollableDocument, 420.0),
         (PanelKey::new("agent.session", "ag-00"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("system.effect_detail", "1"), PanelScrollClass::ScrollableDocument, 640.0),
+        (PanelKey::new("agent.settings", "anthropic"), PanelScrollClass::ScrollableDocument, 280.0),
     ];
 
     let mut seen_slots = HashSet::new();
@@ -1429,4 +1329,108 @@ fn draft_discard_shortcuts_work_when_idle_while_typing_on_thread_and_in_drafts_f
         Some("draft:d-folder-2"),
         "discarding in Drafts folder must advance preview to the next draft"
     );
+}
+
+#[gpui::test]
+fn footer_global_error_pill_stays_single_line_24px_and_consolidates_multiple_errors(
+    cx: &mut TestAppContext,
+) {
+    let mut state = build_overflowing_workspace_state(12);
+    state.launch_into_new_locus(superapp_core::PanelKey::new("mail.account_setup", "gmail"));
+    let (shell, cx, probe) = mount_shell(cx, state);
+    cx.simulate_resize(size(px(1440.0), px(720.0)));
+    cx.simulate_frame();
+
+    // 1. Push two raw multiline JSON errors: they consolidate into ONE calm 24px pill and keep
+    //    the footer strictly single-line (~42px) with zero vertical overflow!
+    shell.update(cx, |s, cx| {
+        let eid1 = s.state_mut().effects.push(superapp_core::Effect::MailStartGmailOAuth {
+            client_id: Some("cid".into()),
+            client_secret: None,
+        });
+        s.state_mut().apply_mail_effect_outcome(
+            Some(eid1),
+            false,
+            "Google token exchange HTTP 400: {\n  \"error\": \"invalid_request\",\n  \"error_description\": \"client_secret is missing.\"\n}".into(),
+        );
+        let eid2 = s.state_mut().effects.push(superapp_core::Effect::MailStartGmailOAuth {
+            client_id: Some("cid".into()),
+            client_secret: None,
+        });
+        s.state_mut().apply_mail_effect_outcome(
+            Some(eid2),
+            false,
+            "Second multiline error:\nline 2\nline 3 with lots of extra details to trigger ellipsis truncation cleanly".into(),
+        );
+        s.notify_state_changed_now(cx);
+    });
+    cx.simulate_frame();
+
+    let snap = probe.snapshot();
+    let footer = snap
+        .footer_bounds
+        .expect("footer bounds should be probed with error alert visible");
+    let footer_top: f32 = footer.top().into();
+    let footer_bottom: f32 = footer.bottom().into();
+    let footer_h: f32 = footer.size.height.into();
+    assert_eq!(
+        snap.footer_alert_bounds.len(),
+        1,
+        "multiple errors must consolidate into one calm footer alert pill"
+    );
+    let err_pill = snap.footer_alert_bounds[0];
+    let err_w: f32 = err_pill.size.width.into();
+    let err_h: f32 = err_pill.size.height.into();
+    let err_top: f32 = err_pill.top().into();
+    let err_bottom: f32 = err_pill.bottom().into();
+    assert!(
+        (err_h - 24.0).abs() <= 0.5,
+        "footer error pill must stay strictly 24px tall (matching footer chips & ? button), got {err_h}px (w={err_w}px)"
+    );
+    assert!(
+        err_w <= 360.0,
+        "footer error pill with long message must cap width cleanly with ellipsis (<= 360px), got {err_w}px"
+    );
+    assert!(
+        err_top >= footer_top && err_bottom <= footer_bottom,
+        "footer error pill [{err_top}..{err_bottom}] must remain strictly inside footer [{footer_top}..{footer_bottom}]"
+    );
+    assert!(
+        footer_h <= 46.0,
+        "footer with consolidated multiline error alert at 1440px must stay single-line (~42px), got {footer_h}px (err_pill={err_w}x{err_h})"
+    );
+
+    // 2. Adding an active Undo-Send countdown keeps Undo-Send independently visible alongside
+    //    the consolidated error pill, with both pills strictly 24px tall inside the footer.
+    shell.update(cx, |s, cx| {
+        s.state_mut()
+            .apply_pending_send_tick("draft-1".into(), "alice@example.com".into(), 9);
+        s.notify_state_changed_now(cx);
+    });
+    cx.simulate_frame();
+
+    let snap2 = probe.snapshot();
+    let footer2 = snap2
+        .footer_bounds
+        .expect("footer bounds should be probed with error + undo-send visible");
+    let footer2_top: f32 = footer2.top().into();
+    let footer2_bottom: f32 = footer2.bottom().into();
+    assert_eq!(
+        snap2.footer_alert_bounds.len(),
+        2,
+        "active Undo-Send pill must stay visible alongside consolidated error pill"
+    );
+    for pill in &snap2.footer_alert_bounds {
+        let pill_h: f32 = pill.size.height.into();
+        let pill_top: f32 = pill.top().into();
+        let pill_bottom: f32 = pill.bottom().into();
+        assert!(
+            (pill_h - 24.0).abs() <= 0.5,
+            "every footer alert pill must stay strictly 24px tall, got {pill_h}px"
+        );
+        assert!(
+            pill_top >= footer2_top && pill_bottom <= footer2_bottom,
+            "footer alert pill [{pill_top}..{pill_bottom}] must remain strictly inside footer [{footer2_top}..{footer2_bottom}]"
+        );
+    }
 }

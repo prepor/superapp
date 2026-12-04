@@ -66,6 +66,8 @@ fun PanelCard(
     val borderWidth = if (isFocused) 1.5.dp else 1.dp
     val shape = RoundedCornerShape(SuperappDimens.CardCorner)
     val hasListView = interactive && panel.bricks.any { it is BrickDto.ListView }
+    val pinnedComposer = panel.bricks.lastOrNull() as? BrickDto.Composer
+    val bodyBricks = if (pinnedComposer != null) panel.bricks.dropLast(1) else panel.bricks
     val scrollState: ScrollState? = if (interactive && !hasListView) rememberScrollState() else null
     val listState: LazyListState? = if (hasListView) rememberLazyListState() else null
     val focusManager = if (interactive) LocalFocusManager.current else null
@@ -89,68 +91,101 @@ fun PanelCard(
                 }
             ),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (scrollState != null) Modifier.verticalScroll(scrollState) else Modifier)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            for (brick in panel.bricks) {
-                when (brick) {
-                    is BrickDto.Header -> HeaderBrick(brick, interactive = interactive)
-                    is BrickDto.ListView -> ListViewBrick(
+        Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .then(if (scrollState != null) Modifier.verticalScroll(scrollState) else Modifier)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                for (brick in bodyBricks) {
+                    when (brick) {
+                        is BrickDto.Header -> HeaderBrick(brick, interactive = interactive)
+                        is BrickDto.ListView -> ListViewBrick(
+                            panelId = panel.id,
+                            model = brick.model,
+                            isPanelFocused = isFocused,
+                            isCoverMode = isCoverMode,
+                            inSidebar = inSidebar,
+                            interactive = interactive,
+                            panelScrollState = scrollState,
+                            lazyListState = listState,
+                            store = store,
+                            modifier = if (hasListView) Modifier.weight(1f) else Modifier,
+                        )
+                        is BrickDto.Meta -> MetaBrick(
+                            panelId = panel.id,
+                            entries = brick.entries,
+                            isCoverMode = isCoverMode,
+                            inSidebar = inSidebar,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.Text -> TextBrick(brick.blocks, interactive = interactive)
+                        is BrickDto.Feed -> FeedBrick(
+                            panelId = panel.id,
+                            entries = brick.entries,
+                            isCompactWidth = isCoverMode || inSidebar,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.Editor -> EditorBrick(
+                            panelId = panel.id,
+                            editor = brick,
+                            isEditable = panel.isEditable,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.RichDocument -> RichDocumentBrick(
+                            panelId = panel.id,
+                            doc = brick.doc,
+                            isCompactWidth = isCoverMode || inSidebar,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.Form -> FormBrick(
+                            panelId = panel.id,
+                            fields = brick.fields,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.Conversation -> ConversationBrick(
+                            panelId = panel.id,
+                            conv = brick.conversation,
+                            isCompactWidth = isCoverMode || inSidebar,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.Composer -> ComposerBrick(
+                            panelId = panel.id,
+                            comp = brick.composer,
+                            interactive = interactive,
+                            autoFocus = interactive && isFocused && panel.kind == "agent.session" && panel.arg == "new",
+                            store = store,
+                        )
+                    }
+                }
+                if (!hasListView) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+            }
+
+            if (pinnedComposer != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                ) {
+                    ComposerBrick(
                         panelId = panel.id,
-                        model = brick.model,
-                        isPanelFocused = isFocused,
-                        isCoverMode = isCoverMode,
-                        inSidebar = inSidebar,
+                        comp = pinnedComposer.composer,
                         interactive = interactive,
-                        panelScrollState = scrollState,
-                        lazyListState = listState,
-                        store = store,
-                        modifier = if (hasListView) Modifier.weight(1f) else Modifier,
-                    )
-                    is BrickDto.Meta -> MetaBrick(
-                        panelId = panel.id,
-                        entries = brick.entries,
-                        isCoverMode = isCoverMode,
-                        inSidebar = inSidebar,
-                        interactive = interactive,
-                        store = store,
-                    )
-                    is BrickDto.Text -> TextBrick(brick.blocks, interactive = interactive)
-                    is BrickDto.Feed -> FeedBrick(
-                        panelId = panel.id,
-                        entries = brick.entries,
-                        isCompactWidth = isCoverMode || inSidebar,
-                        interactive = interactive,
-                        store = store,
-                    )
-                    is BrickDto.Editor -> EditorBrick(
-                        panelId = panel.id,
-                        editor = brick,
-                        isEditable = panel.isEditable,
-                        interactive = interactive,
-                        store = store,
-                    )
-                    is BrickDto.RichDocument -> RichDocumentBrick(
-                        panelId = panel.id,
-                        doc = brick.doc,
-                        isCompactWidth = isCoverMode || inSidebar,
-                        interactive = interactive,
-                        store = store,
-                    )
-                    is BrickDto.Form -> FormBrick(
-                        panelId = panel.id,
-                        fields = brick.fields,
-                        interactive = interactive,
+                        autoFocus = interactive && isFocused && panel.kind == "agent.session" && panel.arg == "new",
                         store = store,
                     )
                 }
-            }
-            if (!hasListView) {
-                Spacer(modifier = Modifier.height(8.dp))
             }
         }
 

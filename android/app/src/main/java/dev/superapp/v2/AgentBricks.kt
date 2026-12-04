@@ -1,0 +1,901 @@
+/**
+ * Galaxy Fold 8 Jetpack Compose bricks for the live Agents app (`BrickDto.Conversation` and
+ * `BrickDto.Composer`): inspectable live/frozen context pills, inline open-panel picker across
+ * all Loci, paste-to-pill auto-detection, collapsible Thinking & Tool Call cards, prominent
+ * Allow/Refuse approval cards, and 1-tap Claude 5.5 model selector. Zero Material3 dependency.
+ */
+package dev.superapp.v2
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+@Composable
+internal fun ConversationBrick(
+    panelId: Long,
+    conv: ConversationViewDto,
+    isCompactWidth: Boolean,
+    interactive: Boolean,
+    store: CoreStore,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (conv.apiKeyMissing) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SuperappColors.InsetBg)
+                    .border(1.dp, SuperappColors.Border, RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Anthropic API key not configured. Add your sk-ant-… key in Agent Settings.",
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    color = SuperappColors.InkSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (interactive) {
+                    AgentPillAction(
+                        label = "Settings",
+                        strong = true,
+                        onClick = {
+                            store.openNavTarget(
+                                panelId = panelId,
+                                target = NavTargetDto("agent.settings", "anthropic", "Agent Settings"),
+                                asPreview = false,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
+        if (conv.turns.isEmpty() && conv.streamTail == null) {
+            Text(
+                text = conv.emptyHint,
+                fontSize = 13.5.sp,
+                lineHeight = 20.sp,
+                color = SuperappColors.InkMuted,
+                modifier = Modifier.padding(vertical = 18.dp),
+            )
+        }
+
+        for (turn in conv.turns) {
+            if (turn.isUser) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SuperappColors.InsetBg)
+                        .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (turn.contexts.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (interactive) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            for (pill in turn.contexts) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(SuperappColors.Surface)
+                                        .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp))
+                                        .then(
+                                            if (interactive) {
+                                                Modifier.clickable { store.inspectFrozenPill(pill) }
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "CTX",
+                                        fontFamily = SuperappColors.Mono,
+                                        fontSize = 9.5.sp,
+                                        color = SuperappColors.InkMuted,
+                                    )
+                                    Text(
+                                        text = pill.title,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = SuperappColors.Ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (turn.text.isNotEmpty()) {
+                        SelectionContainer {
+                            Text(
+                                text = turn.text,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
+                                color = SuperappColors.Ink,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val thinking = turn.thinking
+                    if (!thinking.isNullOrBlank()) {
+                        val arrow = if (turn.thinkingExpanded) "▾" else "▸"
+                        Text(
+                            text = "$arrow Thinking (${thinking.length} chars)",
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 11.sp,
+                            color = SuperappColors.InkMuted,
+                            modifier = if (interactive) {
+                                Modifier.clickable { store.toggleAgentThinking(panelId, turn.id) }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        if (turn.thinkingExpanded) {
+                            SelectionContainer {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(SuperappColors.InsetBg)
+                                        .padding(10.dp),
+                                ) {
+                                    Text(
+                                        text = thinking,
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp,
+                                        color = SuperappColors.InkSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (turn.serverSearches.isNotEmpty()) {
+                        Text(
+                            text = "Tool search: ${turn.serverSearches.joinToString(" · ")}",
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 10.5.sp,
+                            color = SuperappColors.InkMuted,
+                        )
+                    }
+
+                    for (call in turn.calls) {
+                        ToolCallCardCompose(
+                            panelId = panelId,
+                            chatId = conv.chatId ?: 0L,
+                            call = call,
+                            interactive = interactive,
+                            store = store,
+                        )
+                    }
+
+                    val richBody = turn.richBody
+                    if (richBody != null && richBody.blocks.isNotEmpty()) {
+                        RichDocumentBrick(
+                            panelId = panelId,
+                            doc = richBody,
+                            isCompactWidth = isCompactWidth,
+                            interactive = interactive,
+                            store = store,
+                        )
+                    } else if (turn.text.isNotBlank()) {
+                        SelectionContainer {
+                            Text(
+                                text = turn.text,
+                                fontSize = 14.5.sp,
+                                lineHeight = 22.sp,
+                                color = SuperappColors.Ink,
+                            )
+                        }
+                    }
+
+                    val meta = listOfNotNull(turn.usageLabel, turn.stopReasonLabel)
+                    if (meta.isNotEmpty()) {
+                        Text(
+                            text = meta.joinToString(" · "),
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 10.sp,
+                            color = SuperappColors.InkMuted,
+                        )
+                    }
+                }
+            }
+        }
+
+        val tail = conv.streamTail
+        if (tail != null) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (tail.thinking.isNotBlank()) {
+                    Text(
+                        text = tail.thinking,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = SuperappColors.InkMuted,
+                    )
+                }
+                val streamRich = conv.streamRichBody
+                if (streamRich != null && streamRich.blocks.isNotEmpty()) {
+                    RichDocumentBrick(
+                        panelId = panelId,
+                        doc = streamRich,
+                        isCompactWidth = isCompactWidth,
+                        interactive = interactive,
+                        store = store,
+                    )
+                } else if (tail.text.isNotEmpty()) {
+                    SelectionContainer {
+                        Text(
+                            text = tail.text,
+                            fontSize = 14.5.sp,
+                            lineHeight = 22.sp,
+                            color = SuperappColors.Ink,
+                        )
+                    }
+                }
+                Text(
+                    text = "Claude is responding…",
+                    fontFamily = SuperappColors.Mono,
+                    fontSize = 11.sp,
+                    color = SuperappColors.InkMuted,
+                )
+            }
+        }
+
+        val err = conv.errorBanner
+        if (err != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(SuperappColors.AlertSoft)
+                    .border(1.dp, SuperappColors.Alert, RoundedCornerShape(9.dp))
+                    .padding(11.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = err,
+                    fontSize = 12.5.sp,
+                    lineHeight = 17.sp,
+                    color = SuperappColors.Alert,
+                    modifier = Modifier.weight(1f),
+                )
+                if (interactive) {
+                    AgentPillAction(
+                        label = "Retry",
+                        strong = false,
+                        alert = true,
+                        onClick = { store.runPanelAction(panelId, "agent.retry") },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolCallCardCompose(
+    panelId: Long,
+    chatId: Long,
+    call: ToolCallCardViewDto,
+    interactive: Boolean,
+    store: CoreStore,
+) {
+    if (call.status == "awaiting_approval") {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(SuperappColors.Surface)
+                .border(1.5.dp, SuperappColors.BorderFocused, RoundedCornerShape(10.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "APPROVAL REQUIRED · ${call.actionName}",
+                fontFamily = SuperappColors.Mono,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SuperappColors.Ink,
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(SuperappColors.InsetBg)
+                    .padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (call.inputFields.isNotEmpty()) {
+                    for (field in call.inputFields) {
+                        Text(
+                            text = "${field.key}: ${field.value}",
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 11.5.sp,
+                            color = SuperappColors.Ink,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = call.inputJson,
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 11.5.sp,
+                        color = SuperappColors.Ink,
+                    )
+                }
+            }
+            if (interactive) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AgentPillAction(
+                        label = "Allow",
+                        strong = true,
+                        onClick = {
+                            store.resolveAgentApproval(chatId, call.runId, call.callId, allow = true)
+                        },
+                    )
+                    AgentPillAction(
+                        label = "Refuse",
+                        strong = false,
+                        alert = true,
+                        onClick = {
+                            store.resolveAgentApproval(chatId, call.runId, call.callId, allow = false)
+                        },
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val isAlert = call.status == "failed" || call.status == "refused"
+    val glyph = when (call.status) {
+        "done" -> "✓"
+        "failed", "refused" -> "✕"
+        "cancelled" -> "–"
+        else -> "…"
+    }
+    val label = if (call.summaryLabel.isBlank()) {
+        call.actionName
+    } else {
+        "${call.actionName} · ${call.summaryLabel}"
+    }
+    val arrow = if (call.expanded) "▾" else "▸"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(SuperappColors.InsetBg)
+            .border(
+                1.dp,
+                if (isAlert) SuperappColors.Alert else SuperappColors.BorderSubtle,
+                RoundedCornerShape(8.dp),
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (interactive) {
+                        Modifier.clickable { store.toggleAgentCall(panelId, call.callId) }
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = glyph,
+                fontFamily = SuperappColors.Mono,
+                fontSize = 11.sp,
+                color = if (isAlert) SuperappColors.Alert else SuperappColors.InkMuted,
+            )
+            Text(
+                text = label,
+                fontFamily = SuperappColors.Mono,
+                fontSize = 11.sp,
+                color = SuperappColors.InkSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = arrow,
+                fontSize = 11.sp,
+                color = SuperappColors.InkMuted,
+            )
+        }
+        if (call.expanded) {
+            SelectionContainer {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 10.dp, end = 10.dp, bottom = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = "input: ${call.inputJson}",
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 11.sp,
+                        color = SuperappColors.InkSecondary,
+                    )
+                    if (!call.outputPreview.isNullOrBlank()) {
+                        Text(
+                            text = "output: ${call.outputPreview}",
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 11.sp,
+                            color = SuperappColors.Ink,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ComposerBrick(
+    panelId: Long,
+    comp: ComposerViewDto,
+    interactive: Boolean,
+    autoFocus: Boolean,
+    store: CoreStore,
+) {
+    var localText by remember(panelId) { mutableStateOf(comp.text) }
+    val focusRequester = remember(panelId) { FocusRequester() }
+    LaunchedEffect(comp.text) {
+        if (comp.text != localText) {
+            localText = comp.text
+        }
+    }
+    LaunchedEffect(panelId, autoFocus) {
+        if (autoFocus) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(SuperappColors.Surface)
+            .padding(top = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Inline `+ Context` open-panel picker across all Loci
+        if (comp.pickerOpen && interactive) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SuperappColors.OverlayBg)
+                    .border(1.dp, SuperappColors.BorderFocused, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(SuperappColors.InsetBg)
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                    ) {
+                        if (comp.pickerQuery.isEmpty()) {
+                            Text(
+                                text = "Filter open panels…",
+                                fontSize = 12.sp,
+                                color = SuperappColors.InkMuted,
+                            )
+                        }
+                        BasicTextField(
+                            value = comp.pickerQuery,
+                            onValueChange = { store.setComposerPickerQuery(panelId, it) },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = SuperappColors.Ink,
+                                fontSize = 12.sp,
+                                fontFamily = SuperappColors.Mono,
+                            ),
+                            cursorBrush = SolidColor(SuperappColors.Ink),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    AgentPillAction(
+                        label = "Close",
+                        strong = false,
+                        onClick = { store.toggleComposerPicker(panelId, open = false) },
+                    )
+                }
+                if (comp.pickerOptions.isEmpty()) {
+                    Text(
+                        text = "No matching open panels.",
+                        fontSize = 12.sp,
+                        color = SuperappColors.InkMuted,
+                    )
+                } else {
+                    for ((idx, opt) in comp.pickerOptions.take(6).withIndex()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(
+                                    if (idx == comp.pickerSelected) SuperappColors.CursorBg
+                                    else SuperappColors.OverlayBg,
+                                )
+                                .clickable { store.confirmComposerPicker(panelId, idx) }
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = opt.kindLabel,
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 10.sp,
+                                color = SuperappColors.InkMuted,
+                            )
+                            Text(
+                                text = opt.title,
+                                fontSize = 12.5.sp,
+                                color = SuperappColors.Ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = if (opt.alreadyAttached) "✓ ${opt.locationLabel}" else opt.locationLabel,
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 10.sp,
+                                color = SuperappColors.InkMuted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live Context Pills row (tap pill body -> inspect; tap × -> remove)
+        if (comp.pills.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (interactive) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                comp.pills.forEachIndexed { idx, pill ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(SuperappColors.InsetBg)
+                            .border(1.dp, SuperappColors.Border, RoundedCornerShape(7.dp)),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .then(
+                                    if (interactive) {
+                                        Modifier.clickable {
+                                            store.inspectLivePill(pill.kind, pill.arg)
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .padding(start = 8.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = pill.kindLabel,
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 9.5.sp,
+                                color = SuperappColors.InkMuted,
+                            )
+                            Text(
+                                text = pill.title,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = SuperappColors.Ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (interactive) {
+                            Box(
+                                modifier = Modifier
+                                    .clickable { store.removeComposerPill(panelId, idx) }
+                                    .padding(horizontal = 7.dp, vertical = 5.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "×",
+                                    fontSize = 12.sp,
+                                    color = SuperappColors.InkMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Multiline composer input (detects pasted `superapp-panel:` context automatically!)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp, max = 140.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(SuperappColors.InsetBg)
+                .border(1.dp, SuperappColors.Border, RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            if (localText.isEmpty()) {
+                Text(
+                    text = comp.placeholder,
+                    fontSize = 13.sp,
+                    color = SuperappColors.InkMuted,
+                )
+            }
+            if (interactive) {
+                BasicTextField(
+                    value = localText,
+                    onValueChange = { next ->
+                        val inserted = extractInsertedSubstring(localText, next)
+                        val insertedTrimmed = inserted.trimStart()
+                        if (isValidPanelContextHeader(insertedTrimmed)) {
+                            // Valid `superapp-panel: <kind> "<arg>"` header -> convert to pill while
+                            // preserving any text the user already typed!
+                            store.pastePanelContext(
+                                panelId,
+                                insertedTrimmed,
+                                appendIfNotContext = false,
+                            )
+                        } else {
+                            // Ordinary text edit (including non-header prose starting with
+                            // `superapp-panel:`): commit verbatim so zero text is ever lost.
+                            localText = next
+                            store.editPanelText(panelId, next)
+                        }
+                    },
+                    textStyle = TextStyle(
+                        color = SuperappColors.Ink,
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                        fontFamily = SuperappColors.Sans,
+                    ),
+                    cursorBrush = SolidColor(SuperappColors.Ink),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester),
+                )
+            } else if (localText.isNotEmpty()) {
+                Text(
+                    text = localText,
+                    fontSize = 13.5.sp,
+                    color = SuperappColors.Ink,
+                )
+            }
+        }
+
+        // Utility row: `+ Context`, Paste Context, Model selector, and Send / Stop
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .then(if (interactive) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (interactive) {
+                    AgentPillAction(
+                        label = "+ Context",
+                        strong = comp.pickerOpen,
+                        onClick = { store.toggleComposerPicker(panelId) },
+                    )
+                    AgentPillAction(
+                        label = "Paste",
+                        strong = false,
+                        onClick = {
+                            val clip = store.readClipboardText()
+                            if (!clip.isNullOrBlank()) {
+                                store.pastePanelContext(panelId, clip)
+                            }
+                        },
+                    )
+                }
+                for (opt in comp.modelOptions) {
+                    val active = opt.value == comp.modelId
+                    AgentPillAction(
+                        label = opt.label,
+                        strong = active,
+                        onClick = {
+                            if (interactive && !comp.modelLocked) {
+                                store.selectAgentModel(panelId, opt.value)
+                            }
+                        },
+                    )
+                }
+            }
+
+            if (interactive) {
+                if (comp.busy) {
+                    AgentPillAction(
+                        label = "Stop",
+                        strong = false,
+                        alert = true,
+                        onClick = { store.runPanelAction(panelId, "agent.stop") },
+                    )
+                } else {
+                    val canSend = localText.isNotBlank()
+                    AgentPillAction(
+                        label = "Send",
+                        strong = canSend,
+                        onClick = {
+                            if (canSend) {
+                                store.sendAgentComposer(panelId)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentPillAction(
+    label: String,
+    strong: Boolean,
+    alert: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        alert -> SuperappColors.AlertSoft
+        strong -> SuperappColors.Ink
+        else -> SuperappColors.InsetBg
+    }
+    val border = when {
+        alert -> SuperappColors.Alert
+        strong -> SuperappColors.Ink
+        else -> SuperappColors.Border
+    }
+    val fg = when {
+        alert -> SuperappColors.Alert
+        strong -> SuperappColors.InkInverse
+        else -> SuperappColors.InkSecondary
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(7.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = fg,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Computes the inserted substring between [previous] and [next] (longest common prefix/suffix diff),
+ * handling BOTH insertions AND replacements shorter than the selected text so pasting a valid
+ * `superapp-panel:` clipboard payload over a longer selection converts cleanly to a context pill.
+ */
+internal fun extractInsertedSubstring(previous: String, next: String): String {
+    if (next.isEmpty() || next == previous) return ""
+    var prefixLen = 0
+    val minLen = minOf(previous.length, next.length)
+    while (prefixLen < minLen && previous[prefixLen] == next[prefixLen]) {
+        prefixLen++
+    }
+    var suffixLen = 0
+    val maxSuffix = minLen - prefixLen
+    while (
+        suffixLen < maxSuffix &&
+        previous[previous.length - 1 - suffixLen] == next[next.length - 1 - suffixLen]
+    ) {
+        suffixLen++
+    }
+    val endIdx = next.length - suffixLen
+    return if (endIdx > prefixLen) next.substring(prefixLen, endIdx) else ""
+}
+
+/**
+ * Validates that [text]'s first non-empty line strictly matches Rust's `parse_panel_context_header`:
+ * `superapp-panel: <non-empty-kind> "<arg>"` (with escaped quotes/backslashes allowed inside arg).
+ * Anything else (e.g. prose like `"superapp-panel: this is not a header"`) returns `false` so
+ * normal text editing never drops user input.
+ */
+internal fun isValidPanelContextHeader(text: String): Boolean {
+    val firstLine = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: return false
+    val rest = firstLine.removePrefix("superapp-panel:")
+    if (rest.length == firstLine.length) return false
+    val trimmed = rest.trimStart()
+    val quoteStart = trimmed.indexOf('"')
+    if (quoteStart <= 0) return false
+    val kind = trimmed.substring(0, quoteStart).trim()
+    if (kind.isEmpty() || kind.any { it.isWhitespace() }) return false
+    val afterOpen = trimmed.substring(quoteStart + 1)
+    var i = 0
+    var escaped = false
+    while (i < afterOpen.length) {
+        val ch = afterOpen[i]
+        if (escaped) {
+            escaped = false
+        } else if (ch == '\\') {
+            escaped = true
+        } else if (ch == '"') {
+            return afterOpen.substring(i + 1).isBlank()
+        }
+        i++
+    }
+    return false
+}

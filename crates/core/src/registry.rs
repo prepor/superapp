@@ -1,0 +1,1267 @@
+//! Declarative App Extension Interface (`AppDescriptor`, `TableSchemaDoc`, `AppActionSpec`,
+//! `AppRegistry`) shared across `superapp-core`, `superapp-storage`, `superapp-mail`,
+//! `superapp-agents`, Desktop, and Android.
+//!
+//! Each domain app registers one static [`AppDescriptor`] describing:
+//! - its panel kinds / launcher roots,
+//! - its SQLite tables, columns, DDL, join notes, and write policy (single source of truth
+//!   verified by automated `PRAGMA table_info` schema-parity tests),
+//! - its agent-callable actions (compact 1-line summary for prompt index, full description +
+//!   strict JSON Schema loaded on demand via Anthropic `tool_search` or Haiku fallback, and
+//!   [`ActionGate`] approval policy).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+/// Declarative documentation for a single SQLite column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnDoc {
+    pub name: &'static str,
+    pub sql_type: &'static str,
+    pub nullable: bool,
+    pub description: &'static str,
+}
+
+/// Declarative documentation & DDL for a single SQLite table owned by an app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableSchemaDoc {
+    pub name: &'static str,
+    pub app_id: &'static str,
+    /// 1-line summary included in the cached agent system-prompt index.
+    pub summary: &'static str,
+    /// Detailed domain semantics returned on demand by `sql.schema`.
+    pub description: &'static str,
+    pub columns: &'static [ColumnDoc],
+    /// Canonical `CREATE TABLE` / `CREATE VIRTUAL TABLE` / `CREATE INDEX` DDL.
+    pub ddl: &'static str,
+    /// Practical querying & join notes for agents.
+    pub read_notes: &'static str,
+    /// Explains how mutations must happen (e.g. which typed app action to invoke).
+    pub write_policy: &'static str,
+    /// True for internal bookkeeping tables (`db_rev`, `app_migrations`, `external_body_parts`).
+    pub hidden_from_agent: bool,
+}
+
+/// Approval policy for an agent-callable action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ActionGate {
+    /// Executes immediately (read-only queries, layout operations, or reversible mutations).
+    AutoRun,
+    /// Pauses the agent run on an inline Allow / Refuse card displaying full arguments.
+    AskApproval,
+}
+
+/// Execution lane for an agent action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionLane {
+    /// Executed synchronously against `ShellState` on the UI/core thread.
+    CoreShell,
+    /// Executed asynchronously on the background worker (`sql.query`, `sql.schema`, attachments).
+    BackgroundWorker,
+}
+
+/// Declarative contract for one action an app exposes to agents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppActionSpec {
+    /// Stable canonical dotted name (`mail.archive`, `panels.open`, `sql.query`).
+    pub name: &'static str,
+    pub app_id: &'static str,
+    /// Ultra-concise 1-line summary placed in the cached agent prompt index.
+    pub summary: &'static str,
+    /// Detailed usage guidance and edge cases (loaded on demand by Anthropic `tool_search` or
+    /// `actions.describe`).
+    pub description: &'static str,
+    /// Strict JSON Schema (`additionalProperties: false`) for input validation and tool wiring.
+    pub input_schema_json: &'static str,
+    pub gate: ActionGate,
+    pub lane: ActionLane,
+    /// Distinguishes read vs write for card presentation and auditing.
+    pub writes: bool,
+    /// True only for core always-loaded tools (`sql.query`, `sql.schema`). All other actions
+    /// use `defer_loading: true` on Opus/Sonnet or `actions.describe`/`actions.call` on Haiku.
+    pub always_loaded: bool,
+}
+
+/// Declarative launcher / panel kind registration for an app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelKindSpec {
+    pub kind: &'static str,
+    pub default_arg: &'static str,
+    pub title: &'static str,
+    pub kind_label: &'static str,
+    pub subtitle: &'static str,
+    pub default_width_units: u8,
+    pub launcher_visible: bool,
+}
+
+/// Self-contained extension descriptor implemented by every domain app.
+#[derive(Clone, Copy, Debug)]
+pub struct AppDescriptor {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    /// 2–4 concise sentences explaining this app's domain model to agents.
+    pub agent_overview: &'static str,
+    pub panel_kinds: &'static [PanelKindSpec],
+    pub tables: &'static [TableSchemaDoc],
+    pub actions: &'static [AppActionSpec],
+}
+
+/// Converts canonical dotted action names (`mail.archive`) to Anthropic-safe wire names
+/// (`mail__archive`, matching `^[a-zA-Z0-9_-]{1,128}$`).
+pub fn canonical_to_wire_name(canonical: &str) -> String {
+    canonical.replace('.', "__")
+}
+
+/// Reverses [`canonical_to_wire_name`] back to canonical dotted form (`mail__archive` -> `mail.archive`).
+pub fn wire_to_canonical_name(wire: &str) -> String {
+    wire.replace("__", ".")
+}
+
+/// Central registry collecting all registered [`AppDescriptor`]s with fail-fast collision checks.
+#[derive(Debug, Default)]
+pub struct AppRegistry {
+    apps: Vec<&'static AppDescriptor>,
+    app_by_id: HashMap<&'static str, usize>,
+    table_by_name: HashMap<&'static str, &'static TableSchemaDoc>,
+    action_by_name: HashMap<&'static str, &'static AppActionSpec>,
+    action_by_wire: HashMap<String, &'static AppActionSpec>,
+}
+
+impl AppRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, desc: &'static AppDescriptor) -> Result<(), String> {
+        if desc.id.trim().is_empty() {
+            return Err("AppDescriptor.id cannot be empty".into());
+        }
+        if self.app_by_id.contains_key(desc.id) {
+            return Err(format!("duplicate app id registered: '{}'", desc.id));
+        }
+        for tbl in desc.tables {
+            if tbl.app_id != desc.id {
+                return Err(format!(
+                    "table '{}' declares app_id '{}' inside app '{}'",
+                    tbl.name, tbl.app_id, desc.id
+                ));
+            }
+            if let Some(existing) = self.table_by_name.get(tbl.name) {
+                return Err(format!(
+                    "duplicate table '{}' registered by '{}' and '{}'",
+                    tbl.name, existing.app_id, desc.id
+                ));
+            }
+        }
+        for act in desc.actions {
+            if act.app_id != desc.id {
+                return Err(format!(
+                    "action '{}' declares app_id '{}' inside app '{}'",
+                    act.name, act.app_id, desc.id
+                ));
+            }
+            if let Some(existing) = self.action_by_name.get(act.name) {
+                return Err(format!(
+                    "duplicate action '{}' registered by '{}' and '{}'",
+                    act.name, existing.app_id, desc.id
+                ));
+            }
+            let wire = canonical_to_wire_name(act.name);
+            if !is_valid_anthropic_tool_name(&wire) {
+                return Err(format!(
+                    "action '{}' produced invalid Anthropic wire name '{}'",
+                    act.name, wire
+                ));
+            }
+            if let Some(existing) = self.action_by_wire.get(&wire) {
+                return Err(format!(
+                    "wire name collision '{}' between '{}' and '{}'",
+                    wire, existing.name, act.name
+                ));
+            }
+        }
+
+        let idx = self.apps.len();
+        self.apps.push(desc);
+        self.app_by_id.insert(desc.id, idx);
+        for tbl in desc.tables {
+            self.table_by_name.insert(tbl.name, tbl);
+        }
+        for act in desc.actions {
+            self.action_by_name.insert(act.name, act);
+            self.action_by_wire
+                .insert(canonical_to_wire_name(act.name), act);
+        }
+        Ok(())
+    }
+
+    pub fn apps(&self) -> &[&'static AppDescriptor] {
+        &self.apps
+    }
+
+    pub fn app(&self, id: &str) -> Option<&'static AppDescriptor> {
+        self.app_by_id.get(id).map(|&idx| self.apps[idx])
+    }
+
+    pub fn all_tables(&self) -> Vec<&'static TableSchemaDoc> {
+        let mut out = Vec::new();
+        for app in &self.apps {
+            out.extend(app.tables.iter());
+        }
+        out
+    }
+
+    pub fn visible_tables(&self) -> Vec<&'static TableSchemaDoc> {
+        self.all_tables()
+            .into_iter()
+            .filter(|t| !t.hidden_from_agent)
+            .collect()
+    }
+
+    pub fn table(&self, name: &str) -> Option<&'static TableSchemaDoc> {
+        self.table_by_name.get(name).copied()
+    }
+
+    pub fn actions(&self) -> Vec<&'static AppActionSpec> {
+        let mut out = Vec::new();
+        for app in &self.apps {
+            out.extend(app.actions.iter());
+        }
+        out
+    }
+
+    pub fn action(&self, canonical_name: &str) -> Option<&'static AppActionSpec> {
+        self.action_by_name.get(canonical_name).copied()
+    }
+
+    pub fn action_by_wire_name(&self, wire_name: &str) -> Option<&'static AppActionSpec> {
+        self.action_by_wire
+            .get(wire_name)
+            .copied()
+            .or_else(|| self.action(wire_name))
+    }
+
+    pub fn panel_kinds(&self) -> Vec<&'static PanelKindSpec> {
+        let mut out = Vec::new();
+        for app in &self.apps {
+            out.extend(app.panel_kinds.iter());
+        }
+        out
+    }
+
+    /// Compact, cache-stable table index included in the agent system prompt (no full DDL dump).
+    pub fn render_prompt_schema_index(&self) -> String {
+        let mut out = String::new();
+        for app in &self.apps {
+            let vis: Vec<_> = app
+                .tables
+                .iter()
+                .filter(|t| !t.hidden_from_agent)
+                .collect();
+            if vis.is_empty() && app.agent_overview.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("### {} (`{}`)\n", app.display_name, app.id));
+            if !app.agent_overview.is_empty() {
+                out.push_str(app.agent_overview);
+                out.push('\n');
+            }
+            for tbl in vis {
+                out.push_str(&format!("- `{}` — {}\n", tbl.name, tbl.summary));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Compact, cache-stable 1-line-per-action index included in the agent system prompt so
+    /// Claude knows every exact action name before invoking `tool_search_tool_regex` (or
+    /// `actions.describe` on Haiku fallback).
+    pub fn render_prompt_action_index(&self) -> String {
+        let mut out = String::new();
+        for app in &self.apps {
+            let deferred: Vec<_> = app.actions.iter().filter(|a| !a.always_loaded).collect();
+            if deferred.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("### {} actions\n", app.display_name));
+            for act in deferred {
+                let wire = canonical_to_wire_name(act.name);
+                let gate_tag = match act.gate {
+                    ActionGate::AutoRun => "",
+                    ActionGate::AskApproval => " [asks approval]",
+                };
+                out.push_str(&format!(
+                    "- `{}` (tool `{}`){} — {}\n",
+                    act.name, wire, gate_tag, act.summary
+                ));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Detailed declarative schema documentation returned on demand by `sql.schema`.
+    pub fn describe_schema(&self, app_filter: Option<&str>, table_filter: Option<&[String]>) -> String {
+        let want_tables: Option<HashSet<String>> = table_filter
+            .filter(|t| !t.is_empty())
+            .map(|list| list.iter().map(|s| s.to_ascii_lowercase()).collect());
+        let app_filter_lc = app_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut out = String::new();
+        let mut matched = 0usize;
+
+        for app in &self.apps {
+            if let Some(ref want_app) = app_filter_lc
+                && app.id != want_app
+            {
+                continue;
+            }
+            let tables: Vec<_> = app
+                .tables
+                .iter()
+                .filter(|t| {
+                    if let Some(ref wt) = want_tables {
+                        wt.contains(&t.name.to_ascii_lowercase())
+                    } else {
+                        !t.hidden_from_agent
+                    }
+                })
+                .collect();
+            if tables.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("# App: {} (`{}`)\n{}\n\n", app.display_name, app.id, app.agent_overview));
+            for tbl in tables {
+                matched += 1;
+                out.push_str(&format!("## Table `{}`\n{}\n\n", tbl.name, tbl.description));
+                if !tbl.columns.is_empty() {
+                    out.push_str("### Columns\n");
+                    for col in tbl.columns {
+                        let null_s = if col.nullable { "NULL" } else { "NOT NULL" };
+                        out.push_str(&format!(
+                            "- `{}` ({}, {}): {}\n",
+                            col.name, col.sql_type, null_s, col.description
+                        ));
+                    }
+                    out.push('\n');
+                }
+                if !tbl.read_notes.is_empty() {
+                    out.push_str(&format!("**Read notes:** {}\n", tbl.read_notes));
+                }
+                if !tbl.write_policy.is_empty() {
+                    out.push_str(&format!("**Write policy:** {}\n", tbl.write_policy));
+                }
+                if !tbl.ddl.is_empty() {
+                    out.push_str(&format!("\n```sql\n{}\n```\n\n", tbl.ddl.trim()));
+                }
+            }
+        }
+
+        if matched == 0 {
+            let available: Vec<&str> = self.visible_tables().iter().map(|t| t.name).collect();
+            format!(
+                "No matching tables found. Available tables: {}",
+                available.join(", ")
+            )
+        } else {
+            out
+        }
+    }
+
+    /// Detailed action schemas returned by `actions.describe` (Haiku fallback).
+    pub fn describe_actions(&self, names: &[String]) -> String {
+        let mut out = String::new();
+        for raw in names {
+            let trimmed = raw.trim();
+            if let Some(act) = self.action(trimmed).or_else(|| self.action_by_wire_name(trimmed)) {
+                let gate = match act.gate {
+                    ActionGate::AutoRun => "auto_run",
+                    ActionGate::AskApproval => "asks_approval",
+                };
+                out.push_str(&format!(
+                    "## `{}` (app: `{}`, gate: `{}`)\n{}\n\nInput schema:\n```json\n{}\n```\n\n",
+                    act.name, act.app_id, gate, act.description, act.input_schema_json
+                ));
+            } else {
+                out.push_str(&format!("## `{trimmed}`\nUnknown action name.\n\n"));
+            }
+        }
+        if out.is_empty() {
+            "No action names specified. Check the action index in your system prompt.".into()
+        } else {
+            out
+        }
+    }
+}
+
+fn is_valid_anthropic_tool_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Process-wide built-in [`AppRegistry`] for Superapp v2 (Shell, Mail, Agents, SQL Explorer).
+pub fn default_registry() -> &'static AppRegistry {
+    static REG: OnceLock<AppRegistry> = OnceLock::new();
+    REG.get_or_init(|| {
+        let mut reg = AppRegistry::new();
+        for desc in [&SHELL_APP, &MAIL_APP, &AGENTS_APP, &SQL_APP] {
+            reg.register(desc)
+                .expect("built-in AppDescriptor registration must never collide");
+        }
+        reg
+    })
+}
+
+// =============================================================================
+// 1. Shell & Workspace App Descriptor
+// =============================================================================
+
+pub static SHELL_TABLES: &[TableSchemaDoc] = &[TableSchemaDoc {
+    name: "app_migrations",
+    app_id: "shell",
+    summary: "Per-app SQLite schema migration versions",
+    description: "Internal migration tracking table storing the current schema version per app_id.",
+    columns: &[
+        ColumnDoc {
+            name: "app_id",
+            sql_type: "TEXT",
+            nullable: false,
+            description: "Primary key identifying the app ('mail', 'agents', etc.).",
+        },
+        ColumnDoc {
+            name: "version",
+            sql_type: "INTEGER",
+            nullable: false,
+            description: "Current applied schema migration version.",
+        },
+        ColumnDoc {
+            name: "updated_at_ms",
+            sql_type: "INTEGER",
+            nullable: false,
+            description: "Unix timestamp in milliseconds of the last migration.",
+        },
+    ],
+    ddl: "CREATE TABLE IF NOT EXISTS app_migrations (\n    app_id TEXT PRIMARY KEY,\n    version INTEGER NOT NULL,\n    updated_at_ms INTEGER NOT NULL\n);",
+    read_notes: "Internal bookkeeping table.",
+    write_policy: "Managed automatically by superapp-storage at startup.",
+    hidden_from_agent: true,
+}];
+
+pub static SHELL_ACTIONS: &[AppActionSpec] = &[
+    AppActionSpec {
+        name: "sql.query",
+        app_id: "shell",
+        summary: "Execute a read-only SQLite query against superapp.db",
+        description: "Runs one read-only SQLite SELECT/WITH/EXPLAIN statement against unified superapp.db (PRAGMA query_only = ON, 2s timeout, max 200 rows, max 64 KiB JSON). Always check sql.schema when unsure of column names, enum values, or joins. Use positional `?` parameters via `params` when filtering by user strings.",
+        input_schema_json: r#"{"type":"object","properties":{"sql":{"type":"string","description":"Read-only SQL SELECT or WITH query."},"params":{"type":"array","items":{"type":["string","number","boolean","null"]},"description":"Optional positional bind parameters matching `?` placeholders."}},"required":["sql"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: true,
+    },
+    AppActionSpec {
+        name: "sql.schema",
+        app_id: "shell",
+        summary: "Inspect declarative table/column docs, joins, and DDL for superapp.db",
+        description: "Returns detailed declarative documentation (every column's type, nullability, enum values, join notes, write policy, and CREATE TABLE DDL) for the requested app(s) or table(s). Omit both filters to inspect all agent-visible tables.",
+        input_schema_json: r#"{"type":"object","properties":{"app":{"type":"string","description":"Optional app id filter (e.g. 'mail', 'agents')."},"tables":{"type":"array","items":{"type":"string"},"description":"Optional list of exact table names (e.g. ['threads', 'messages'])."}},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: true,
+    },
+    AppActionSpec {
+        name: "panels.list",
+        app_id: "shell",
+        summary: "List all open panels across every Locus (Main and Sidebar)",
+        description: "Returns every open panel across all Loci with panel_id, key (kind + arg), title, zone ('main' or 'sidebar'), locus_index, focused flag, and is_preview flag.",
+        input_schema_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "panels.context",
+        app_id: "shell",
+        summary: "Inspect live context (metadata, SQL queries, rows, actions) of an open panel",
+        description: "Renders the live context of any open panel identified by `panel_id` or (`kind` + `arg`), including its backing SQL query previews and available actions, without requiring the user to copy/paste it.",
+        input_schema_json: r#"{"type":"object","properties":{"panel_id":{"type":"integer","description":"Numeric PanelId from panels.list."},"kind":{"type":"string","description":"Panel kind if looking up by key (e.g. 'mail.thread')."},"arg":{"type":"string","description":"Panel argument paired with kind."}},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "panels.open",
+        app_id: "shell",
+        summary: "Open any panel as child, preview, sidebar panel, or new Locus",
+        description: "Opens a panel identified by `kind` and `arg` (e.g. kind='mail.thread', arg='<thread_id>'; kind='mail.inbox', arg='inbox'|'archive'|'sent'|'drafts'|'spam'|'trash'; kind='mail.draft', arg='draft:<id>'; kind='sql.query', arg='threads'; kind='system.effects', arg='all'). `placement` defaults to 'child' (beside the current chat without replacing it).",
+        input_schema_json: r#"{"type":"object","properties":{"kind":{"type":"string","description":"Panel kind (e.g. 'mail.thread', 'mail.inbox', 'mail.draft', 'sql.tables', 'sql.query', 'system.effects')."},"arg":{"type":"string","description":"Panel argument (e.g. thread_id, folder name, table name). Defaults to empty string."},"placement":{"type":"string","enum":["child","preview","sidebar","new_locus"],"description":"Where to place the panel. Defaults to 'child'."},"focus":{"type":"boolean","description":"Whether to move keyboard focus to the opened panel (defaults to false so the chat stays focused)."}},"required":["kind"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "panels.close",
+        app_id: "shell",
+        summary: "Close an open panel (and its downstream child chain)",
+        description: "Closes the panel identified by `panel_id` via ShellState::close_panel. Refuses to close the currently active agent chat panel itself.",
+        input_schema_json: r#"{"type":"object","properties":{"panel_id":{"type":"integer","description":"Numeric PanelId from panels.list."}},"required":["panel_id"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "panels.focus",
+        app_id: "shell",
+        summary: "Focus an already-open panel (switching Locus or opening Sidebar if needed)",
+        description: "Switches active Locus / opens Sidebar as necessary and focuses the specified `panel_id`.",
+        input_schema_json: r#"{"type":"object","properties":{"panel_id":{"type":"integer","description":"Numeric PanelId from panels.list."}},"required":["panel_id"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "panels.move_to_sidebar",
+        app_id: "shell",
+        summary: "Move an existing panel (+ its children) into the current Locus's right Sidebar",
+        description: "Relocates the panel identified by `panel_id` (carrying its downstream children and severing its parent link) into the active Locus's right 1/3 Sidebar.",
+        input_schema_json: r#"{"type":"object","properties":{"panel_id":{"type":"integer","description":"Numeric PanelId from panels.list."},"open_sidebar":{"type":"boolean","description":"Whether to ensure the Sidebar is visibly open (defaults to true)."}},"required":["panel_id"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "system.effects_recent",
+        app_id: "shell",
+        summary: "Inspect recent isolated side effects (syncs, sends, failures)",
+        description: "Returns recent EffectLog entries (id, kind, status, summary, detail, error) so you can diagnose failed syncs, sends, or actions.",
+        input_schema_json: r#"{"type":"object","properties":{"limit":{"type":"integer","description":"Maximum entries to return (1..=100, default 20)."},"failed_only":{"type":"boolean","description":"If true, return only failed effects."}},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: false,
+        always_loaded: false,
+    },
+];
+
+pub static SHELL_PANELS: &[PanelKindSpec] = &[
+    PanelKindSpec {
+        kind: "system.effects",
+        default_arg: "all",
+        title: "Effects",
+        kind_label: "System",
+        subtitle: "Isolated side-effect log · @mail @note @files @clipboard @failed",
+        default_width_units: 5,
+        launcher_visible: true,
+    },
+    PanelKindSpec {
+        kind: "system.history",
+        default_arg: "all",
+        title: "Navigation History",
+        kind_label: "System",
+        subtitle: "Timeline of opened, closed, and focused panels · @current @past @locus:",
+        default_width_units: 5,
+        launcher_visible: true,
+    },
+];
+
+pub static SHELL_APP: AppDescriptor = AppDescriptor {
+    id: "shell",
+    display_name: "Superapp Shell",
+    agent_overview: "Workspace primitives: Loci (Main linear panel chain + right 1/3 Sidebar), Panel Context introspection, SQLite read engine, and isolated EffectLog.",
+    panel_kinds: SHELL_PANELS,
+    tables: SHELL_TABLES,
+    actions: SHELL_ACTIONS,
+};
+
+// =============================================================================
+// 2. Mail App Descriptor (Declarative Schema + Typed Actions)
+// =============================================================================
+
+pub static MAIL_TABLES: &[TableSchemaDoc] = &[
+    TableSchemaDoc {
+        name: "accounts",
+        app_id: "mail",
+        summary: "Connected Fastmail (JMAP) and Gmail accounts with sync metadata",
+        description: "One row per connected mail account. Credentials/tokens live in OS Keychain/Keystore and never appear in this table.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "TEXT", nullable: false, description: "Primary key, e.g. 'fm:user@example.com' or 'gm:user@gmail.com'." },
+            ColumnDoc { name: "provider", sql_type: "TEXT", nullable: false, description: "'fastmail' or 'gmail'." },
+            ColumnDoc { name: "email", sql_type: "TEXT", nullable: false, description: "Primary account email address." },
+            ColumnDoc { name: "display_name", sql_type: "TEXT", nullable: false, description: "User-visible sender display name." },
+            ColumnDoc { name: "api_url", sql_type: "TEXT", nullable: false, description: "JMAP API endpoint URL (Fastmail) or empty (Gmail)." },
+            ColumnDoc { name: "upload_url", sql_type: "TEXT", nullable: false, description: "JMAP blob upload URL template." },
+            ColumnDoc { name: "download_url", sql_type: "TEXT", nullable: false, description: "JMAP blob download URL template." },
+            ColumnDoc { name: "remote_account_id", sql_type: "TEXT", nullable: false, description: "Provider-native account identifier." },
+            ColumnDoc { name: "sync_cursor", sql_type: "TEXT", nullable: false, description: "Incremental delta sync cursor (JMAP state or Gmail historyId)." },
+            ColumnDoc { name: "folder_map_json", sql_type: "TEXT", nullable: false, description: "JSON map of logical folder role to provider mailbox/label ID." },
+            ColumnDoc { name: "last_synced_at", sql_type: "INTEGER", nullable: false, description: "Unix timestamp in ms of last completed sync." },
+            ColumnDoc { name: "last_error", sql_type: "TEXT", nullable: true, description: "Most recent sync error sentence, or NULL if healthy." },
+            ColumnDoc { name: "backfill_cursor", sql_type: "TEXT", nullable: false, description: "History backfill pagination cursor." },
+            ColumnDoc { name: "backfill_done", sql_type: "INTEGER", nullable: false, description: "1 when full history backfill finished, 0 while still backfilling." },
+            ColumnDoc { name: "remote_total", sql_type: "INTEGER", nullable: false, description: "Provider-reported total message/thread estimate." },
+            ColumnDoc { name: "resync_gen", sql_type: "INTEGER", nullable: false, description: "Monotonic full-resync generation counter." },
+            ColumnDoc { name: "resync_active", sql_type: "INTEGER", nullable: false, description: "1 while a full resync sweep is in progress." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, provider TEXT NOT NULL, email TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', api_url TEXT NOT NULL DEFAULT '', upload_url TEXT NOT NULL DEFAULT '', download_url TEXT NOT NULL DEFAULT '', remote_account_id TEXT NOT NULL DEFAULT '', sync_cursor TEXT NOT NULL DEFAULT '', folder_map_json TEXT NOT NULL DEFAULT '{}', last_synced_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, backfill_cursor TEXT NOT NULL DEFAULT '', backfill_done INTEGER NOT NULL DEFAULT 0, remote_total INTEGER NOT NULL DEFAULT 0, resync_gen INTEGER NOT NULL DEFAULT 0, resync_active INTEGER NOT NULL DEFAULT 0);",
+        read_notes: "Join aliases.account_id = accounts.id or threads.account_id = accounts.id.",
+        write_policy: "Read-only via SQL. Accounts are added/disconnected through Mail Accounts UI.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "aliases",
+        app_id: "mail",
+        summary: "Send-as identities/aliases belonging to each mail account",
+        description: "One row per allowed From identity/alias synced from Fastmail JMAP Identities or Gmail SendAs.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "TEXT", nullable: false, description: "Primary key for the alias." },
+            ColumnDoc { name: "account_id", sql_type: "TEXT", nullable: false, description: "FK -> accounts.id." },
+            ColumnDoc { name: "remote_id", sql_type: "TEXT", nullable: false, description: "Provider identity ID." },
+            ColumnDoc { name: "email", sql_type: "TEXT", nullable: false, description: "Alias email address." },
+            ColumnDoc { name: "display_name", sql_type: "TEXT", nullable: false, description: "Alias display name." },
+            ColumnDoc { name: "is_default", sql_type: "INTEGER", nullable: false, description: "1 if default send-as identity for this account." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS aliases (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, remote_id TEXT NOT NULL DEFAULT '', email TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', is_default INTEGER NOT NULL DEFAULT 0);",
+        read_notes: "Use to see which From addresses exist for the user.",
+        write_policy: "Synced automatically from mail providers.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "threads",
+        app_id: "mail",
+        summary: "Email conversations grouped by thread with canonical subject, sender, folder, and unread flag",
+        description: "One row per email conversation. Canonical subject and Inbox correspondent exclude unsent drafts so drafts never corrupt thread listings.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "TEXT", nullable: false, description: "Primary key (e.g. 'fm:user@dom:t:T123'). Pass this as thread_id to mail.* actions and panels.open('mail.thread', id)." },
+            ColumnDoc { name: "account_id", sql_type: "TEXT", nullable: false, description: "FK -> accounts.id." },
+            ColumnDoc { name: "remote_thread_id", sql_type: "TEXT", nullable: false, description: "Provider-native thread ID." },
+            ColumnDoc { name: "folder", sql_type: "TEXT", nullable: false, description: "Logical folder: 'inbox' | 'archive' | 'sent' | 'drafts' | 'spam' | 'trash'." },
+            ColumnDoc { name: "subject", sql_type: "TEXT", nullable: false, description: "Canonical thread subject (without reply/draft mutation)." },
+            ColumnDoc { name: "snippet", sql_type: "TEXT", nullable: false, description: "Cleaned preview text snippet from the latest non-draft message." },
+            ColumnDoc { name: "from_name", sql_type: "TEXT", nullable: false, description: "Correspondent display name." },
+            ColumnDoc { name: "from_email", sql_type: "TEXT", nullable: false, description: "Correspondent email address." },
+            ColumnDoc { name: "last_message_at", sql_type: "INTEGER", nullable: false, description: "Unix timestamp in milliseconds of the latest non-draft message." },
+            ColumnDoc { name: "unread", sql_type: "INTEGER", nullable: false, description: "1 if thread has any unread non-draft message, else 0." },
+            ColumnDoc { name: "starred", sql_type: "INTEGER", nullable: false, description: "Legacy flag (0/1)." },
+            ColumnDoc { name: "has_attachments", sql_type: "INTEGER", nullable: false, description: "1 if any non-draft message has non-inline attachments." },
+            ColumnDoc { name: "has_draft", sql_type: "INTEGER", nullable: false, description: "1 if an unsent draft exists on this thread." },
+            ColumnDoc { name: "synced_gen", sql_type: "INTEGER", nullable: false, description: "Internal resync generation marker." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, remote_thread_id TEXT NOT NULL, folder TEXT NOT NULL DEFAULT 'inbox', subject TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', from_name TEXT NOT NULL DEFAULT '', from_email TEXT NOT NULL DEFAULT '', last_message_at INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, has_attachments INTEGER NOT NULL DEFAULT 0, has_draft INTEGER NOT NULL DEFAULT 0, synced_gen INTEGER NOT NULL DEFAULT 0);",
+        read_notes: "Order by `last_message_at DESC`. Convert Unix ms via `datetime(last_message_at/1000, 'unixepoch', 'localtime')`. Join `messages` on `messages.thread_id = threads.id` to read full email bodies.",
+        write_policy: "Never mutate directly; use `mail.archive`, `mail.move_to_inbox`, `mail.trash`, `mail.spam`, `mail.set_read`, or `mail.permanent_delete`.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "messages",
+        app_id: "mail",
+        summary: "Individual emails inside threads (sender, recipients, date_ms, is_draft, plain body)",
+        description: "One row per email message inside a thread. Always read `body_plain` before summarizing or answering about an email's contents.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "TEXT", nullable: false, description: "Primary key (e.g. 'fm:user@dom:m:M123'). Pass to mail.create_draft(reply_to_message_id) or mail.read_attachment." },
+            ColumnDoc { name: "thread_id", sql_type: "TEXT", nullable: false, description: "FK -> threads.id." },
+            ColumnDoc { name: "account_id", sql_type: "TEXT", nullable: false, description: "FK -> accounts.id." },
+            ColumnDoc { name: "remote_message_id", sql_type: "TEXT", nullable: false, description: "Provider-native message ID." },
+            ColumnDoc { name: "rfc_message_id", sql_type: "TEXT", nullable: true, description: "RFC 5322 Message-ID header." },
+            ColumnDoc { name: "in_reply_to", sql_type: "TEXT", nullable: true, description: "RFC 5322 In-Reply-To header." },
+            ColumnDoc { name: "references_hdr", sql_type: "TEXT", nullable: true, description: "RFC 5322 References header." },
+            ColumnDoc { name: "from_name", sql_type: "TEXT", nullable: false, description: "Sender display name." },
+            ColumnDoc { name: "from_email", sql_type: "TEXT", nullable: false, description: "Sender email address." },
+            ColumnDoc { name: "reply_to", sql_type: "TEXT", nullable: true, description: "Optional Reply-To header address." },
+            ColumnDoc { name: "to_json", sql_type: "TEXT", nullable: false, description: "JSON array of To recipient strings." },
+            ColumnDoc { name: "cc_json", sql_type: "TEXT", nullable: false, description: "JSON array of Cc recipient strings." },
+            ColumnDoc { name: "date_ms", sql_type: "INTEGER", nullable: false, description: "Message timestamp in Unix milliseconds." },
+            ColumnDoc { name: "is_unread", sql_type: "INTEGER", nullable: false, description: "1 if unread, 0 if read." },
+            ColumnDoc { name: "is_starred", sql_type: "INTEGER", nullable: false, description: "Legacy flag (0/1)." },
+            ColumnDoc { name: "is_draft", sql_type: "INTEGER", nullable: false, description: "1 if this message is an unsent server draft, 0 if real received/sent mail." },
+            ColumnDoc { name: "folder", sql_type: "TEXT", nullable: false, description: "Per-message logical folder." },
+            ColumnDoc { name: "subject", sql_type: "TEXT", nullable: false, description: "Message-level Subject header." },
+            ColumnDoc { name: "body_plain", sql_type: "TEXT", nullable: false, description: "Readable plain-text body of the email (prefer selecting this, NOT body_html_raw/reader_doc_json)." },
+            ColumnDoc { name: "body_html_raw", sql_type: "TEXT", nullable: true, description: "Raw HTML source (large; avoid selecting unless specifically needed)." },
+            ColumnDoc { name: "reader_doc_json", sql_type: "TEXT", nullable: true, description: "Cached internal RichDoc JSON (avoid selecting)." },
+            ColumnDoc { name: "original_doc_json", sql_type: "TEXT", nullable: true, description: "Cached internal RichDoc JSON (avoid selecting)." },
+            ColumnDoc { name: "doc_version", sql_type: "INTEGER", nullable: false, description: "Internal HTML parser version." },
+            ColumnDoc { name: "list_unsubscribe", sql_type: "TEXT", nullable: true, description: "RFC 2369 List-Unsubscribe header if present." },
+            ColumnDoc { name: "list_unsubscribe_post", sql_type: "TEXT", nullable: true, description: "RFC 8058 List-Unsubscribe-Post header if present." },
+            ColumnDoc { name: "synced_gen", sql_type: "INTEGER", nullable: false, description: "Internal resync generation marker." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, remote_message_id TEXT NOT NULL, rfc_message_id TEXT, in_reply_to TEXT, references_hdr TEXT, from_name TEXT NOT NULL DEFAULT '', from_email TEXT NOT NULL DEFAULT '', reply_to TEXT, to_json TEXT NOT NULL DEFAULT '[]', cc_json TEXT NOT NULL DEFAULT '[]', date_ms INTEGER NOT NULL DEFAULT 0, is_unread INTEGER NOT NULL DEFAULT 0, is_starred INTEGER NOT NULL DEFAULT 0, is_draft INTEGER NOT NULL DEFAULT 0, folder TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', body_plain TEXT NOT NULL DEFAULT '', body_html_raw TEXT, reader_doc_json TEXT, original_doc_json TEXT, doc_version INTEGER NOT NULL DEFAULT 0, list_unsubscribe TEXT, list_unsubscribe_post TEXT, synced_gen INTEGER NOT NULL DEFAULT 0);",
+        read_notes: "Select specific columns (`id, thread_id, from_name, from_email, to_json, date_ms, is_draft, subject, body_plain`) — never `SELECT *` because `body_html_raw`/`original_doc_json` are huge. Use `messages_fts` for keyword search.",
+        write_policy: "Read-only via SQL; use `mail.*` actions for mutations.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "messages_fts",
+        app_id: "mail",
+        summary: "FTS5 full-text search index over email subjects, senders, recipients, and plain bodies",
+        description: "SQLite FTS5 virtual table for fast keyword search across all emails.",
+        columns: &[
+            ColumnDoc { name: "message_id", sql_type: "TEXT", nullable: true, description: "UNINDEXED FK -> messages.id." },
+            ColumnDoc { name: "thread_id", sql_type: "TEXT", nullable: true, description: "UNINDEXED FK -> threads.id." },
+            ColumnDoc { name: "subject", sql_type: "TEXT", nullable: true, description: "Indexed subject text." },
+            ColumnDoc { name: "from_name", sql_type: "TEXT", nullable: true, description: "Indexed sender name." },
+            ColumnDoc { name: "from_email", sql_type: "TEXT", nullable: true, description: "Indexed sender email." },
+            ColumnDoc { name: "to_text", sql_type: "TEXT", nullable: true, description: "Indexed recipient addresses." },
+            ColumnDoc { name: "body_plain", sql_type: "TEXT", nullable: true, description: "Indexed plain-text body." },
+        ],
+        ddl: "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(message_id UNINDEXED, thread_id UNINDEXED, subject, from_name, from_email, to_text, body_plain);",
+        read_notes: "Example: `SELECT t.id, t.subject, t.from_name, t.folder, t.last_message_at FROM messages_fts f JOIN threads t ON t.id = f.thread_id WHERE messages_fts MATCH ? ORDER BY t.last_message_at DESC LIMIT 20`.",
+        write_policy: "Maintained automatically on message ingest.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "attachments",
+        app_id: "mail",
+        summary: "Email attachment metadata (filename, mime_type, size_bytes, local_path)",
+        description: "One row per attachment or inline CID part on a message. File bytes are NOT stored in SQLite; call `mail.read_attachment(message_id, attachment_id)` to read PDFs, images, or text files.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "TEXT", nullable: false, description: "Primary key (`attachment_id` passed to `mail.read_attachment`)." },
+            ColumnDoc { name: "message_id", sql_type: "TEXT", nullable: false, description: "FK -> messages.id." },
+            ColumnDoc { name: "part_id", sql_type: "TEXT", nullable: false, description: "Provider blobId or MIME part identifier." },
+            ColumnDoc { name: "content_id", sql_type: "TEXT", nullable: true, description: "Content-ID for inline `cid:` images, NULL for regular file attachments." },
+            ColumnDoc { name: "filename", sql_type: "TEXT", nullable: false, description: "Original attachment filename." },
+            ColumnDoc { name: "mime_type", sql_type: "TEXT", nullable: false, description: "MIME type (e.g. 'application/pdf', 'image/png', 'text/csv')." },
+            ColumnDoc { name: "size_bytes", sql_type: "INTEGER", nullable: false, description: "Attachment size in bytes." },
+            ColumnDoc { name: "is_inline", sql_type: "INTEGER", nullable: false, description: "1 for inline embedded image, 0 for downloadable file attachment." },
+            ColumnDoc { name: "local_path", sql_type: "TEXT", nullable: true, description: "Local disk path if already downloaded to cache, else NULL." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, part_id TEXT NOT NULL DEFAULT '', content_id TEXT, filename TEXT NOT NULL DEFAULT '', mime_type TEXT NOT NULL DEFAULT 'application/octet-stream', size_bytes INTEGER NOT NULL DEFAULT 0, is_inline INTEGER NOT NULL DEFAULT 0, local_path TEXT);",
+        read_notes: "Filter `is_inline = 0` for user-visible file attachments. Join `messages.id = attachments.message_id`. Call `mail.read_attachment` to read file contents.",
+        write_policy: "Managed automatically by mail sync and attachment download.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "drafts",
+        app_id: "mail",
+        summary: "Local & server-synced unsent email drafts (including reply/forward metadata)",
+        description: "One row per unsent email draft or queued send.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "TEXT", nullable: false, description: "Primary key (`draft_id` passed to `mail.update_draft`, `mail.discard_draft`, `mail.send_draft`)." },
+            ColumnDoc { name: "account_id", sql_type: "TEXT", nullable: false, description: "Owning account id." },
+            ColumnDoc { name: "alias_id", sql_type: "TEXT", nullable: false, description: "Selected send-as alias id." },
+            ColumnDoc { name: "from_address", sql_type: "TEXT", nullable: false, description: "From email address." },
+            ColumnDoc { name: "from_name", sql_type: "TEXT", nullable: false, description: "From display name." },
+            ColumnDoc { name: "remote_draft_id", sql_type: "TEXT", nullable: true, description: "Server draft ID once synced." },
+            ColumnDoc { name: "remote_thread_id", sql_type: "TEXT", nullable: true, description: "Provider thread ID if replying." },
+            ColumnDoc { name: "thread_id", sql_type: "TEXT", nullable: true, description: "Local threads.id if replying to a thread." },
+            ColumnDoc { name: "in_reply_to", sql_type: "TEXT", nullable: true, description: "RFC 5322 In-Reply-To header." },
+            ColumnDoc { name: "references_hdr", sql_type: "TEXT", nullable: true, description: "RFC 5322 References header." },
+            ColumnDoc { name: "to_addrs", sql_type: "TEXT", nullable: false, description: "Comma-separated To recipients." },
+            ColumnDoc { name: "cc_addrs", sql_type: "TEXT", nullable: false, description: "Comma-separated Cc recipients." },
+            ColumnDoc { name: "subject", sql_type: "TEXT", nullable: false, description: "Draft subject line." },
+            ColumnDoc { name: "body_plain", sql_type: "TEXT", nullable: false, description: "User-written draft body text." },
+            ColumnDoc { name: "quoted_json", sql_type: "TEXT", nullable: false, description: "Serialized rich quote metadata (avoid selecting unless needed)." },
+            ColumnDoc { name: "include_quoted", sql_type: "INTEGER", nullable: false, description: "1 to include quoted original message on send." },
+            ColumnDoc { name: "attachments_json", sql_type: "TEXT", nullable: false, description: "JSON array of attached files." },
+            ColumnDoc { name: "lifecycle", sql_type: "TEXT", nullable: false, description: "JSON lifecycle enum: 'Editing' | 'SyncingDraft' | 'SavedServer' | 'QueuedSend' | 'Sending' | 'Sent' | 'Failed'." },
+            ColumnDoc { name: "send_after_ms", sql_type: "INTEGER", nullable: true, description: "Scheduled Unix ms for 10s undo-send window." },
+            ColumnDoc { name: "updated_at", sql_type: "INTEGER", nullable: false, description: "Last edit timestamp in Unix ms." },
+            ColumnDoc { name: "last_error", sql_type: "TEXT", nullable: true, description: "Most recent save/send error if Failed." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, alias_id TEXT NOT NULL DEFAULT '', from_address TEXT NOT NULL DEFAULT '', from_name TEXT NOT NULL DEFAULT '', remote_draft_id TEXT, remote_thread_id TEXT, thread_id TEXT, in_reply_to TEXT, references_hdr TEXT, to_addrs TEXT NOT NULL DEFAULT '', cc_addrs TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', body_plain TEXT NOT NULL DEFAULT '', quoted_json TEXT NOT NULL DEFAULT '{}', include_quoted INTEGER NOT NULL DEFAULT 1, attachments_json TEXT NOT NULL DEFAULT '[]', lifecycle TEXT NOT NULL DEFAULT 'editing', send_after_ms INTEGER, updated_at INTEGER NOT NULL DEFAULT 0, last_error TEXT);",
+        read_notes: "Query to inspect existing drafts before updating or sending.",
+        write_policy: "Never mutate directly; use `mail.create_draft`, `mail.update_draft`, `mail.discard_draft`, or `mail.send_draft`.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "pending_ops",
+        app_id: "mail",
+        summary: "Queued offline/retrying mail mutations waiting for server sync",
+        description: "Persistent retry queue for mail actions (moves, flag updates, deletes) awaiting server acknowledgement.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "INTEGER", nullable: false, description: "Primary key." },
+            ColumnDoc { name: "account_id", sql_type: "TEXT", nullable: false, description: "Target account id." },
+            ColumnDoc { name: "op_type", sql_type: "TEXT", nullable: false, description: "Operation kind (e.g. 'move_folder', 'set_flags')." },
+            ColumnDoc { name: "payload_json", sql_type: "TEXT", nullable: false, description: "Serialized operation payload." },
+            ColumnDoc { name: "effect_id", sql_type: "INTEGER", nullable: true, description: "Originating EffectLog id." },
+            ColumnDoc { name: "created_at", sql_type: "INTEGER", nullable: false, description: "Creation Unix ms." },
+            ColumnDoc { name: "attempts", sql_type: "INTEGER", nullable: false, description: "Number of delivery attempts so far." },
+            ColumnDoc { name: "next_retry_at", sql_type: "INTEGER", nullable: false, description: "Next backoff retry Unix ms." },
+            ColumnDoc { name: "last_error", sql_type: "TEXT", nullable: true, description: "Last failure reason." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS pending_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, op_type TEXT NOT NULL, payload_json TEXT NOT NULL, effect_id INTEGER, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_retry_at INTEGER NOT NULL DEFAULT 0, last_error TEXT);",
+        read_notes: "Useful for diagnosing stuck/retrying mail operations.",
+        write_policy: "Managed automatically by MailEngine.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "images",
+        app_id: "mail",
+        summary: "Disk cache metadata for fetched remote email images",
+        description: "Internal remote image download cache metadata.",
+        columns: &[
+            ColumnDoc { name: "url_hash", sql_type: "TEXT", nullable: false, description: "SHA-256 hash of remote URL." },
+            ColumnDoc { name: "url", sql_type: "TEXT", nullable: false, description: "Original HTTPS image URL." },
+            ColumnDoc { name: "local_path", sql_type: "TEXT", nullable: true, description: "Cached local file path." },
+            ColumnDoc { name: "width", sql_type: "INTEGER", nullable: false, description: "Decoded pixel width." },
+            ColumnDoc { name: "height", sql_type: "INTEGER", nullable: false, description: "Decoded pixel height." },
+            ColumnDoc { name: "size_bytes", sql_type: "INTEGER", nullable: false, description: "Cached file size in bytes." },
+            ColumnDoc { name: "status", sql_type: "TEXT", nullable: false, description: "'pending' | 'ready' | 'failed' | 'blocked'." },
+            ColumnDoc { name: "last_accessed_at", sql_type: "INTEGER", nullable: false, description: "LRU access timestamp in Unix ms." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS images (url_hash TEXT PRIMARY KEY, url TEXT NOT NULL, local_path TEXT, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', last_accessed_at INTEGER NOT NULL DEFAULT 0);",
+        read_notes: "Internal image proxy cache.",
+        write_policy: "Managed automatically by MailEngine.",
+        hidden_from_agent: true,
+    },
+    TableSchemaDoc {
+        name: "external_body_parts",
+        app_id: "mail",
+        summary: "Internal tracker for deferred external MIME body parts",
+        description: "Internal MailEngine table tracking large external text/HTML body parts awaiting fetch.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "TEXT", nullable: false, description: "Primary key." },
+            ColumnDoc { name: "message_id", sql_type: "TEXT", nullable: false, description: "FK -> messages.id." },
+            ColumnDoc { name: "part_id", sql_type: "TEXT", nullable: false, description: "MIME part id." },
+            ColumnDoc { name: "attachment_id", sql_type: "TEXT", nullable: false, description: "Provider blob/attachment id." },
+            ColumnDoc { name: "mime_type", sql_type: "TEXT", nullable: false, description: "MIME type." },
+            ColumnDoc { name: "content_type", sql_type: "TEXT", nullable: false, description: "Raw Content-Type header." },
+            ColumnDoc { name: "size_bytes", sql_type: "INTEGER", nullable: false, description: "Part size in bytes." },
+            ColumnDoc { name: "resolved", sql_type: "INTEGER", nullable: false, description: "1 once downloaded." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS external_body_parts (id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE, part_id TEXT NOT NULL DEFAULT '', attachment_id TEXT NOT NULL, mime_type TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL DEFAULT 0, resolved INTEGER NOT NULL DEFAULT 0);",
+        read_notes: "Internal MailEngine bookkeeping.",
+        write_policy: "Managed automatically by MailEngine.",
+        hidden_from_agent: true,
+    },
+    TableSchemaDoc {
+        name: "db_rev",
+        app_id: "mail",
+        summary: "Internal monotonic write sequence for WAL hydration freshness",
+        description: "Single-row sequence table incremented by SQLite triggers on every mail write.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "INTEGER", nullable: false, description: "Always 1." },
+            ColumnDoc { name: "seq", sql_type: "INTEGER", nullable: false, description: "Monotonic write counter." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS db_rev (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL DEFAULT 0);",
+        read_notes: "Internal snapshot sequence.",
+        write_policy: "Maintained automatically via SQLite triggers.",
+        hidden_from_agent: true,
+    },
+];
+
+pub static MAIL_ACTIONS: &[AppActionSpec] = &[
+    AppActionSpec {
+        name: "mail.archive",
+        app_id: "mail",
+        summary: "Move one or more email threads to Archive",
+        description: "Moves the specified `thread_ids` (from `threads.id`) to Archive locally and syncs to Fastmail/Gmail.",
+        input_schema_json: r#"{"type":"object","properties":{"thread_ids":{"type":"array","items":{"type":"string"},"minItems":1,"description":"One or more threads.id values to archive."}},"required":["thread_ids"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.move_to_inbox",
+        app_id: "mail",
+        summary: "Move one or more email threads back to Inbox",
+        description: "Moves the specified `thread_ids` (from `threads.id`) into Inbox locally and syncs to Fastmail/Gmail.",
+        input_schema_json: r#"{"type":"object","properties":{"thread_ids":{"type":"array","items":{"type":"string"},"minItems":1,"description":"One or more threads.id values to move to Inbox."}},"required":["thread_ids"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.trash",
+        app_id: "mail",
+        summary: "Move one or more email threads to Trash (reversible)",
+        description: "Moves the specified `thread_ids` to Trash locally and on the server. Reversible via mail.move_to_inbox.",
+        input_schema_json: r#"{"type":"object","properties":{"thread_ids":{"type":"array","items":{"type":"string"},"minItems":1,"description":"One or more threads.id values to move to Trash."}},"required":["thread_ids"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.spam",
+        app_id: "mail",
+        summary: "Mark one or more email threads as Spam",
+        description: "Moves the specified `thread_ids` to Spam locally and on the server.",
+        input_schema_json: r#"{"type":"object","properties":{"thread_ids":{"type":"array","items":{"type":"string"},"minItems":1,"description":"One or more threads.id values to mark as Spam."}},"required":["thread_ids"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.set_read",
+        app_id: "mail",
+        summary: "Mark one or more email threads read or unread",
+        description: "Sets the unread flag on the specified `thread_ids` (`unread: false` marks read, `unread: true` marks unread).",
+        input_schema_json: r#"{"type":"object","properties":{"thread_ids":{"type":"array","items":{"type":"string"},"minItems":1,"description":"One or more threads.id values."},"unread":{"type":"boolean","description":"true = mark unread, false = mark read."}},"required":["thread_ids","unread"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.create_draft",
+        app_id: "mail",
+        summary: "Create a new email draft (or reply/forward draft) and open it for review",
+        description: "Creates an unsent email draft (fresh compose, reply/reply-all via `reply_to_message_id`, or forward via `forward_message_id`), saves it to server Drafts, and opens the `mail.draft` panel beside the chat by default so the user can review it before sending. Always create a draft first — never send unseen text.",
+        input_schema_json: r#"{"type":"object","properties":{"account_id":{"type":"string","description":"Optional accounts.id (defaults to first account, or the replied message's account)."},"to":{"type":"string","description":"Comma-separated To email addresses (auto-filled when replying)."},"cc":{"type":"string","description":"Optional comma-separated Cc email addresses."},"subject":{"type":"string","description":"Subject line (auto-filled when replying/forwarding)."},"body":{"type":"string","description":"Plain-text body of the draft."},"reply_to_message_id":{"type":"string","description":"Optional messages.id to reply to (preserves threading headers & original HTML quote)."},"reply_all":{"type":"boolean","description":"When replying, include all To/Cc recipients."},"forward_message_id":{"type":"string","description":"Optional messages.id to forward (preserves original HTML & attachments)."},"open_panel":{"type":"boolean","description":"Whether to open the draft panel beside the chat (defaults to true)."}},"required":["body"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.update_draft",
+        app_id: "mail",
+        summary: "Edit an existing unsent draft's recipients, subject, or body",
+        description: "Updates an unsent draft identified by `draft_id` (from `drafts.id`) and refreshes any open `mail.draft` panel. Refuses if the draft is already queued or sent.",
+        input_schema_json: r#"{"type":"object","properties":{"draft_id":{"type":"string","description":"Existing drafts.id to update."},"to":{"type":"string","description":"Updated To recipients."},"cc":{"type":"string","description":"Updated Cc recipients."},"subject":{"type":"string","description":"Updated Subject line."},"body":{"type":"string","description":"Updated plain-text body."}},"required":["draft_id"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.discard_draft",
+        app_id: "mail",
+        summary: "Discard an unsent email draft locally and on the server",
+        description: "Deletes the specified unsent `draft_id` locally and on Fastmail/Gmail, and closes any open draft panel editing it.",
+        input_schema_json: r#"{"type":"object","properties":{"draft_id":{"type":"string","description":"Existing drafts.id to discard."}},"required":["draft_id"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.read_attachment",
+        app_id: "mail",
+        summary: "Read a mail attachment (PDF, image, or text file) on demand",
+        description: "Downloads (if not already cached) and reads a mail attachment identified by `message_id` and `attachment_id` (find them in `attachments`). Text/CSV/JSON/XML/Markdown return paginated UTF-8 text (64 KiB chunks with `next_offset`). Images (PNG/JPEG/WebP/GIF) and PDFs (<= 20 MiB) are attached natively for you to inspect visually and read directly.",
+        input_schema_json: r#"{"type":"object","properties":{"message_id":{"type":"string","description":"messages.id owning the attachment."},"attachment_id":{"type":"string","description":"attachments.id to read."},"offset":{"type":"integer","description":"Optional byte offset for paginated text files (default 0)."}},"required":["message_id","attachment_id"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.send_draft",
+        app_id: "mail",
+        summary: "Send an existing unsent email draft (requires user approval)",
+        description: "Queues an existing unsent draft (`draft_id`) for delivery through Mail's normal 10-second undo-send outbox. Requires explicit user approval first. Only call after creating/reviewing a draft and when the user asked to send it.",
+        input_schema_json: r#"{"type":"object","properties":{"draft_id":{"type":"string","description":"Existing drafts.id to send."}},"required":["draft_id"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "mail.permanent_delete",
+        app_id: "mail",
+        summary: "Permanently destroy email thread(s) — irreversible (requires user approval)",
+        description: "Permanently deletes the specified `thread_ids` from local storage and Fastmail/Gmail. Irreversible — requires explicit user approval first. Prefer `mail.trash` unless the user specifically asked for permanent deletion.",
+        input_schema_json: r#"{"type":"object","properties":{"thread_ids":{"type":"array","items":{"type":"string"},"minItems":1,"description":"One or more threads.id values to permanently destroy."}},"required":["thread_ids"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+];
+
+pub static MAIL_PANELS: &[PanelKindSpec] = &[
+    PanelKindSpec {
+        kind: "mail.inbox",
+        default_arg: "primary",
+        title: "Inbox",
+        kind_label: "Mail",
+        subtitle: "Unified inbox · @in: @account: @unread @has:attachment @from:",
+        default_width_units: 5,
+        launcher_visible: true,
+    },
+    PanelKindSpec {
+        kind: "mail.accounts",
+        default_arg: "all",
+        title: "Mail Accounts",
+        kind_label: "Mail",
+        subtitle: "Connect Gmail (OAuth2 PKCE) & Fastmail (JMAP API token)",
+        default_width_units: 5,
+        launcher_visible: true,
+    },
+    PanelKindSpec {
+        kind: "mail.draft",
+        default_arg: "new",
+        title: "New Email Draft",
+        kind_label: "Compose",
+        subtitle: "Message composer with local undo",
+        default_width_units: 6,
+        launcher_visible: true,
+    },
+];
+
+pub static MAIL_APP: AppDescriptor = AppDescriptor {
+    id: "mail",
+    display_name: "Mail",
+    agent_overview: "Multi-account email client (Fastmail JMAP + Gmail REST). Conversations live in `threads`, individual emails in `messages`, keyword search in `messages_fts`, file metadata in `attachments`, and unsent drafts in `drafts`. Read emails via `sql.query` (selecting `body_plain`, not raw HTML) and act strictly through `mail.*` actions.",
+    panel_kinds: MAIL_PANELS,
+    tables: MAIL_TABLES,
+    actions: MAIL_ACTIONS,
+};
+
+// =============================================================================
+// 3. Agents App Descriptor (Declarative Schema + Panels)
+// =============================================================================
+
+pub static AGENTS_TABLES: &[TableSchemaDoc] = &[
+    TableSchemaDoc {
+        name: "agent_chats",
+        app_id: "agents",
+        summary: "Agent chat conversations with title, selected Claude model, and timestamps",
+        description: "One row per agent chat conversation.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "INTEGER", nullable: false, description: "Primary key (AUTOINCREMENT)." },
+            ColumnDoc { name: "title", sql_type: "TEXT", nullable: false, description: "Chat title (derived from first user message)." },
+            ColumnDoc { name: "model", sql_type: "TEXT", nullable: false, description: "Anthropic model ID, e.g. 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'." },
+            ColumnDoc { name: "created_ms", sql_type: "INTEGER", nullable: false, description: "Creation Unix timestamp in ms." },
+            ColumnDoc { name: "updated_ms", sql_type: "INTEGER", nullable: false, description: "Last activity Unix timestamp in ms." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS agent_chats (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    title TEXT NOT NULL DEFAULT 'New Chat',\n    model TEXT NOT NULL DEFAULT 'claude-opus-5-5',\n    created_ms INTEGER NOT NULL,\n    updated_ms INTEGER NOT NULL\n);",
+        read_notes: "Order by `updated_ms DESC`. Join `agent_turns` and `agent_runs` on `chat_id = agent_chats.id`.",
+        write_policy: "Managed by AgentEngine via chat actions.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "agent_runs",
+        app_id: "agents",
+        summary: "Individual assistant runs with status, stop reason, errors, and token usage",
+        description: "One row per assistant round triggered by a user turn or retry/continue.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "INTEGER", nullable: false, description: "Primary key (AUTOINCREMENT)." },
+            ColumnDoc { name: "chat_id", sql_type: "INTEGER", nullable: false, description: "FK -> agent_chats.id." },
+            ColumnDoc { name: "model", sql_type: "TEXT", nullable: false, description: "Model ID used for this run." },
+            ColumnDoc { name: "status", sql_type: "TEXT", nullable: false, description: "'pending' | 'streaming' | 'waiting_tools' | 'waiting_approval' | 'done' | 'failed' | 'stopped'." },
+            ColumnDoc { name: "stop_reason", sql_type: "TEXT", nullable: true, description: "Anthropic stop_reason ('end_turn', 'max_tokens', 'tool_use', 'refusal', etc.)." },
+            ColumnDoc { name: "error", sql_type: "TEXT", nullable: true, description: "Failure message if status = 'failed'." },
+            ColumnDoc { name: "input_tokens", sql_type: "INTEGER", nullable: false, description: "Uncached input tokens billed." },
+            ColumnDoc { name: "cache_read_tokens", sql_type: "INTEGER", nullable: false, description: "Prompt-cache read tokens." },
+            ColumnDoc { name: "cache_create_tokens", sql_type: "INTEGER", nullable: false, description: "Prompt-cache creation tokens." },
+            ColumnDoc { name: "output_tokens", sql_type: "INTEGER", nullable: false, description: "Output tokens generated." },
+            ColumnDoc { name: "started_ms", sql_type: "INTEGER", nullable: false, description: "Start Unix ms." },
+            ColumnDoc { name: "ended_ms", sql_type: "INTEGER", nullable: true, description: "Completion Unix ms, or NULL while live." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS agent_runs (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    chat_id INTEGER NOT NULL REFERENCES agent_chats(id) ON DELETE CASCADE,\n    model TEXT NOT NULL,\n    status TEXT NOT NULL DEFAULT 'pending',\n    stop_reason TEXT,\n    error TEXT,\n    input_tokens INTEGER NOT NULL DEFAULT 0,\n    cache_read_tokens INTEGER NOT NULL DEFAULT 0,\n    cache_create_tokens INTEGER NOT NULL DEFAULT 0,\n    output_tokens INTEGER NOT NULL DEFAULT 0,\n    started_ms INTEGER NOT NULL,\n    ended_ms INTEGER\n);",
+        read_notes: "Join `agent_calls.run_id = agent_runs.id` to inspect tool calls in a run.",
+        write_policy: "Managed by AgentEngine.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "agent_turns",
+        app_id: "agents",
+        summary: "Chat messages (user, assistant, tool_results) stored in structured Anthropic format",
+        description: "One row per turn in a chat transcript. `text_preview` holds clean readable text; `content_json` holds verbatim Anthropic content blocks (including thinking signatures and server_tool_use blocks).",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "INTEGER", nullable: false, description: "Primary key (AUTOINCREMENT)." },
+            ColumnDoc { name: "chat_id", sql_type: "INTEGER", nullable: false, description: "FK -> agent_chats.id." },
+            ColumnDoc { name: "run_id", sql_type: "INTEGER", nullable: true, description: "Optional FK -> agent_runs.id." },
+            ColumnDoc { name: "seq", sql_type: "INTEGER", nullable: false, description: "Strictly increasing per-chat sequence number." },
+            ColumnDoc { name: "role", sql_type: "TEXT", nullable: false, description: "'user' | 'assistant' | 'tool_results'." },
+            ColumnDoc { name: "text_preview", sql_type: "TEXT", nullable: false, description: "Plain searchable text summary of the turn." },
+            ColumnDoc { name: "content_json", sql_type: "TEXT", nullable: false, description: "JSON array of Anthropic content blocks." },
+            ColumnDoc { name: "created_ms", sql_type: "INTEGER", nullable: false, description: "Creation Unix ms." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS agent_turns (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    chat_id INTEGER NOT NULL REFERENCES agent_chats(id) ON DELETE CASCADE,\n    run_id INTEGER REFERENCES agent_runs(id) ON DELETE SET NULL,\n    seq INTEGER NOT NULL,\n    role TEXT NOT NULL,\n    text_preview TEXT NOT NULL DEFAULT '',\n    content_json TEXT NOT NULL DEFAULT '[]',\n    created_ms INTEGER NOT NULL\n);",
+        read_notes: "Select `seq, role, text_preview, created_ms` for readable history without large raw JSON.",
+        write_policy: "Managed by AgentEngine.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "agent_calls",
+        app_id: "agents",
+        summary: "Client-side tool calls executed or awaiting approval inside agent runs",
+        description: "One row per client-side tool invocation requested by Claude.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "INTEGER", nullable: false, description: "Primary key (AUTOINCREMENT)." },
+            ColumnDoc { name: "run_id", sql_type: "INTEGER", nullable: false, description: "FK -> agent_runs.id." },
+            ColumnDoc { name: "turn_id", sql_type: "INTEGER", nullable: true, description: "FK -> agent_turns.id (the assistant turn that requested this call)." },
+            ColumnDoc { name: "tool_use_id", sql_type: "TEXT", nullable: false, description: "Anthropic tool_use block id (`toolu_...`)." },
+            ColumnDoc { name: "action_name", sql_type: "TEXT", nullable: false, description: "Canonical dotted action name (e.g. 'sql.query', 'mail.archive')." },
+            ColumnDoc { name: "wire_name", sql_type: "TEXT", nullable: false, description: "Anthropic wire tool name (e.g. 'sql__query', 'mail__archive')." },
+            ColumnDoc { name: "input_json", sql_type: "TEXT", nullable: false, description: "JSON input arguments object." },
+            ColumnDoc { name: "gate", sql_type: "TEXT", nullable: false, description: "'auto' | 'ask'." },
+            ColumnDoc { name: "status", sql_type: "TEXT", nullable: false, description: "'pending' | 'awaiting_approval' | 'running' | 'done' | 'failed' | 'refused' | 'cancelled'." },
+            ColumnDoc { name: "summary_label", sql_type: "TEXT", nullable: false, description: "Human-readable one-line summary rendered on the tool card." },
+            ColumnDoc { name: "output_json", sql_type: "TEXT", nullable: true, description: "Tool result text/JSON returned to Claude." },
+            ColumnDoc { name: "media_refs_json", sql_type: "TEXT", nullable: false, description: "JSON array of local media paths (PDF/image) attached for vision/document blocks." },
+            ColumnDoc { name: "approval_meta_json", sql_type: "TEXT", nullable: true, description: "JSON snapshot of human-readable approval preview fields and draft content fingerprint (TOCTOU guard)." },
+            ColumnDoc { name: "created_ms", sql_type: "INTEGER", nullable: false, description: "Creation Unix ms." },
+            ColumnDoc { name: "ended_ms", sql_type: "INTEGER", nullable: true, description: "Completion Unix ms." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS agent_calls (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    run_id INTEGER NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,\n    turn_id INTEGER REFERENCES agent_turns(id) ON DELETE SET NULL,\n    tool_use_id TEXT NOT NULL,\n    action_name TEXT NOT NULL,\n    wire_name TEXT NOT NULL,\n    input_json TEXT NOT NULL DEFAULT '{}',\n    gate TEXT NOT NULL DEFAULT 'auto',\n    status TEXT NOT NULL DEFAULT 'pending',\n    summary_label TEXT NOT NULL DEFAULT '',\n    output_json TEXT,\n    media_refs_json TEXT NOT NULL DEFAULT '[]',\n    approval_meta_json TEXT,\n    created_ms INTEGER NOT NULL,\n    ended_ms INTEGER\n);",
+        read_notes: "Filter `status = 'awaiting_approval'` to find runs waiting on user approval.",
+        write_policy: "Managed by AgentEngine.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "agent_turn_contexts",
+        app_id: "agents",
+        summary: "Frozen panel context snapshots attached as pills to user chat turns",
+        description: "One row per panel context pill sent with a user turn. Stores the exact frozen snapshot rendered and sent to Claude so pills remain inspectable forever.",
+        columns: &[
+            ColumnDoc { name: "id", sql_type: "INTEGER", nullable: false, description: "Primary key (AUTOINCREMENT)." },
+            ColumnDoc { name: "turn_id", sql_type: "INTEGER", nullable: false, description: "FK -> agent_turns.id." },
+            ColumnDoc { name: "panel_kind", sql_type: "TEXT", nullable: false, description: "PanelKey.kind (e.g. 'mail.thread')." },
+            ColumnDoc { name: "panel_arg", sql_type: "TEXT", nullable: false, description: "PanelKey.arg (e.g. thread id)." },
+            ColumnDoc { name: "panel_title", sql_type: "TEXT", nullable: false, description: "Human title shown on the pill." },
+            ColumnDoc { name: "about", sql_type: "TEXT", nullable: false, description: "Panel summary sentence at send time." },
+            ColumnDoc { name: "rendered_markdown", sql_type: "TEXT", nullable: false, description: "Exact frozen `<panel>` context text sent to Claude." },
+            ColumnDoc { name: "sql_queries_json", sql_type: "TEXT", nullable: false, description: "JSON array of SQL queries captured for this panel." },
+            ColumnDoc { name: "created_ms", sql_type: "INTEGER", nullable: false, description: "Capture Unix ms." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS agent_turn_contexts (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    turn_id INTEGER NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,\n    panel_kind TEXT NOT NULL,\n    panel_arg TEXT NOT NULL,\n    panel_title TEXT NOT NULL,\n    about TEXT NOT NULL DEFAULT '',\n    rendered_markdown TEXT NOT NULL,\n    sql_queries_json TEXT NOT NULL DEFAULT '[]',\n    created_ms INTEGER NOT NULL\n);",
+        read_notes: "Join `agent_turn_contexts.turn_id = agent_turns.id`.",
+        write_policy: "Managed by AgentEngine.",
+        hidden_from_agent: false,
+    },
+    TableSchemaDoc {
+        name: "agent_turns_fts",
+        app_id: "agents",
+        summary: "FTS5 full-text search index over agent chat titles and turn text",
+        description: "SQLite FTS5 index powering instant search across previous agent chats.",
+        columns: &[
+            ColumnDoc { name: "chat_id", sql_type: "INTEGER", nullable: true, description: "UNINDEXED FK -> agent_chats.id." },
+            ColumnDoc { name: "turn_id", sql_type: "INTEGER", nullable: true, description: "UNINDEXED FK -> agent_turns.id (0 for chat title entry)." },
+            ColumnDoc { name: "title", sql_type: "TEXT", nullable: true, description: "Indexed chat title." },
+            ColumnDoc { name: "text_preview", sql_type: "TEXT", nullable: true, description: "Indexed message text." },
+        ],
+        ddl: "CREATE VIRTUAL TABLE IF NOT EXISTS agent_turns_fts USING fts5(chat_id UNINDEXED, turn_id UNINDEXED, title, text_preview);",
+        read_notes: "Match keywords via `WHERE agent_turns_fts MATCH ?`.",
+        write_policy: "Maintained automatically by AgentEngine.",
+        hidden_from_agent: false,
+    },
+];
+
+pub static AGENTS_PANELS: &[PanelKindSpec] = &[
+    PanelKindSpec {
+        kind: "agent.sessions",
+        default_arg: "all",
+        title: "Agents",
+        kind_label: "Agents",
+        subtitle: "Agent chats · @waiting @failed @model:",
+        default_width_units: 4,
+        launcher_visible: true,
+    },
+    PanelKindSpec {
+        kind: "agent.session",
+        default_arg: "new",
+        title: "New Agent Chat",
+        kind_label: "Agent",
+        subtitle: "Start a fresh Claude Opus 5.5 conversation",
+        default_width_units: 6,
+        launcher_visible: true,
+    },
+    PanelKindSpec {
+        kind: "agent.settings",
+        default_arg: "anthropic",
+        title: "Agent Settings",
+        kind_label: "Agents",
+        subtitle: "Anthropic API key (Keychain) & default model",
+        default_width_units: 5,
+        launcher_visible: true,
+    },
+];
+
+pub static AGENTS_APP: AppDescriptor = AppDescriptor {
+    id: "agents",
+    display_name: "Agents",
+    agent_overview: "Interactive Claude assistant chats stored locally in `agent_chats`, `agent_runs`, `agent_turns`, `agent_calls`, and `agent_turn_contexts`.",
+    panel_kinds: AGENTS_PANELS,
+    tables: AGENTS_TABLES,
+    actions: &[],
+};
+
+// =============================================================================
+// 4. SQL Explorer App Descriptor
+// =============================================================================
+
+pub static SQL_PANELS: &[PanelKindSpec] = &[PanelKindSpec {
+    kind: "sql.tables",
+    default_arg: "local",
+    title: "SQL Explorer",
+    kind_label: "Data",
+    subtitle: "Live unified superapp.db tables, declarative docs, and rows",
+    default_width_units: 4,
+    launcher_visible: true,
+}];
+
+pub static SQL_APP: AppDescriptor = AppDescriptor {
+    id: "sql",
+    display_name: "SQL Explorer",
+    agent_overview: "Live read-only explorer over every table and declarative schema in unified `superapp.db`.",
+    panel_kinds: SQL_PANELS,
+    tables: &[],
+    actions: &[],
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_registry_registers_cleanly_and_generates_compact_indexes() {
+        let reg = default_registry();
+        assert!(reg.app("shell").is_some());
+        assert!(reg.app("mail").is_some());
+        assert!(reg.app("agents").is_some());
+        assert!(reg.app("sql").is_some());
+
+        // Wire name roundtrip holds for every action.
+        for act in reg.actions() {
+            let wire = canonical_to_wire_name(act.name);
+            assert_eq!(wire_to_canonical_name(&wire), act.name);
+            assert_eq!(reg.action_by_wire_name(&wire).map(|a| a.name), Some(act.name));
+        }
+
+        // Core tools are always_loaded; app & panel actions are deferred.
+        assert!(reg.action("sql.query").unwrap().always_loaded);
+        assert!(reg.action("sql.schema").unwrap().always_loaded);
+        assert!(!reg.action("mail.archive").unwrap().always_loaded);
+        assert!(!reg.action("panels.open").unwrap().always_loaded);
+
+        // Approval gate policy: send & permanent_delete ask; archive & draft auto-run.
+        assert_eq!(reg.action("mail.send_draft").unwrap().gate, ActionGate::AskApproval);
+        assert_eq!(
+            reg.action("mail.permanent_delete").unwrap().gate,
+            ActionGate::AskApproval
+        );
+        assert_eq!(reg.action("mail.archive").unwrap().gate, ActionGate::AutoRun);
+        assert_eq!(reg.action("mail.create_draft").unwrap().gate, ActionGate::AutoRun);
+
+        let schema_idx = reg.render_prompt_schema_index();
+        assert!(schema_idx.contains("`threads`"));
+        assert!(schema_idx.contains("`agent_chats`"));
+        assert!(!schema_idx.contains("`db_rev`"), "hidden internal tables must stay out of prompt index");
+
+        let action_idx = reg.render_prompt_action_index();
+        assert!(action_idx.contains("`mail.archive`"));
+        assert!(action_idx.contains("`mail.send_draft` (tool `mail__send_draft`) [asks approval]"));
+        assert!(!action_idx.contains("`sql.query`"), "always-loaded core tools need not repeat in deferred action index");
+
+        let mail_doc = reg.describe_schema(Some("mail"), Some(&["threads".into()]));
+        assert!(mail_doc.contains("## Table `threads`"));
+        assert!(mail_doc.contains("`last_message_at`"));
+        assert!(!mail_doc.contains("## Table `messages`"));
+    }
+
+    #[test]
+    fn duplicate_app_or_action_registration_fails_fast() {
+        let mut reg = AppRegistry::new();
+        reg.register(&MAIL_APP).unwrap();
+        assert!(reg.register(&MAIL_APP).is_err());
+    }
+}

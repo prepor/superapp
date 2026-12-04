@@ -8,6 +8,7 @@
 //!   the dedicated **Effects** system panel (`system.effects`).
 //! - Tests and headless runs verify effects deterministically.
 
+use crate::agent_model::AgentSendPill;
 use crate::mail_model::{MailDraftRecord, MailFolder};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,16 +23,8 @@ pub enum Effect {
         subject: String,
         body: String,
     },
-    SaveNote {
-        note_id: String,
-        title: String,
-        bytes: usize,
-    },
     ArchiveThreads {
         thread_ids: Vec<String>,
-    },
-    DeleteFiles {
-        paths: Vec<String>,
     },
     SyncWorkspace {
         service: String,
@@ -120,6 +113,52 @@ pub enum Effect {
         panel_id: u64,
         draft_id: String,
     },
+    // --- Live Agents Effects (executed by `superapp-agents` + host shells) ---
+    AgentSendMessage {
+        panel_id: u64,
+        chat_id: Option<i64>,
+        model: String,
+        text: String,
+        pills: Vec<AgentSendPill>,
+    },
+    AgentStopRun {
+        chat_id: i64,
+        run_id: i64,
+    },
+    AgentRetryRun {
+        chat_id: i64,
+    },
+    AgentContinueRun {
+        chat_id: i64,
+    },
+    AgentResolveApproval {
+        chat_id: i64,
+        run_id: i64,
+        call_id: i64,
+        allow: bool,
+    },
+    AgentSetChatModel {
+        chat_id: i64,
+        model: String,
+    },
+    AgentDeleteChats {
+        chat_ids: Vec<i64>,
+    },
+    AgentLoadChat {
+        chat_id: i64,
+    },
+    AgentSaveSettings {
+        api_key: Option<String>,
+        default_model: String,
+        verify: bool,
+    },
+    AgentClearApiKey,
+    AgentCoreActionResult {
+        call_id: i64,
+        ok: bool,
+        output_json: String,
+        summary_label: String,
+    },
 }
 
 impl Effect {
@@ -127,9 +166,7 @@ impl Effect {
         match self {
             Effect::CopyToClipboard { .. } => "clipboard.copy",
             Effect::SendMail { .. } => "mail.send",
-            Effect::SaveNote { .. } => "note.save",
             Effect::ArchiveThreads { .. } => "mail.archive",
-            Effect::DeleteFiles { .. } => "files.delete",
             Effect::SyncWorkspace { .. } => "system.sync",
             Effect::QuitApp => "system.quit",
             Effect::MailMoveFolder { .. } => "mail.move",
@@ -152,6 +189,17 @@ impl Effect {
             Effect::MailDisconnectAccount { .. } => "mail.account.disconnect",
             Effect::OpenUrl { .. } => "system.open_url",
             Effect::PickAttachment { .. } => "mail.attachment.pick",
+            Effect::AgentSendMessage { .. } => "agent.send",
+            Effect::AgentStopRun { .. } => "agent.stop",
+            Effect::AgentRetryRun { .. } => "agent.retry",
+            Effect::AgentContinueRun { .. } => "agent.continue",
+            Effect::AgentResolveApproval { .. } => "agent.approval",
+            Effect::AgentSetChatModel { .. } => "agent.model",
+            Effect::AgentDeleteChats { .. } => "agent.delete",
+            Effect::AgentLoadChat { .. } => "agent.load",
+            Effect::AgentSaveSettings { .. } => "agent.settings.save",
+            Effect::AgentClearApiKey => "agent.settings.clear_key",
+            Effect::AgentCoreActionResult { .. } => "agent.action.result",
         }
     }
 
@@ -179,8 +227,17 @@ impl Effect {
             | Effect::MailStartGmailOAuth { .. }
             | Effect::MailDisconnectAccount { .. }
             | Effect::PickAttachment { .. } => "mail",
-            Effect::SaveNote { .. } => "note",
-            Effect::DeleteFiles { .. } => "files",
+            Effect::AgentSendMessage { .. }
+            | Effect::AgentStopRun { .. }
+            | Effect::AgentRetryRun { .. }
+            | Effect::AgentContinueRun { .. }
+            | Effect::AgentResolveApproval { .. }
+            | Effect::AgentSetChatModel { .. }
+            | Effect::AgentDeleteChats { .. }
+            | Effect::AgentLoadChat { .. }
+            | Effect::AgentSaveSettings { .. }
+            | Effect::AgentClearApiKey
+            | Effect::AgentCoreActionResult { .. } => "agent",
             Effect::SyncWorkspace { .. } | Effect::QuitApp | Effect::OpenUrl { .. } => "system",
         }
     }
@@ -189,11 +246,9 @@ impl Effect {
         match self {
             Effect::CopyToClipboard { label, .. } => format!("Copy · {}", label),
             Effect::SendMail { to, subject, .. } => format!("Send mail → {} · {}", to, subject),
-            Effect::SaveNote { title, bytes, .. } => format!("Save note · {} ({} B)", title, bytes),
             Effect::ArchiveThreads { thread_ids } => {
                 format!("Archive {} thread(s)", thread_ids.len())
             }
-            Effect::DeleteFiles { paths } => format!("Delete {} file(s)", paths.len()),
             Effect::SyncWorkspace { service, .. } => format!("Sync · {}", service),
             Effect::QuitApp => "Quit application".into(),
             Effect::MailMoveFolder {
@@ -235,6 +290,35 @@ impl Effect {
             }
             Effect::OpenUrl { url } => format!("Open URL · {}", url),
             Effect::PickAttachment { draft_id, .. } => format!("Pick attachment · {}", draft_id),
+            Effect::AgentSendMessage { model, pills, .. } => {
+                if pills.is_empty() {
+                    format!("Agent send · {}", model)
+                } else {
+                    format!("Agent send · {} (+{} context)", model, pills.len())
+                }
+            }
+            Effect::AgentStopRun { run_id, .. } => format!("Stop agent run #{}", run_id),
+            Effect::AgentRetryRun { chat_id } => format!("Retry agent chat #{}", chat_id),
+            Effect::AgentContinueRun { chat_id } => format!("Continue agent chat #{}", chat_id),
+            Effect::AgentResolveApproval { call_id, allow, .. } => format!(
+                "{} agent action #{}",
+                if *allow { "Allow" } else { "Refuse" },
+                call_id
+            ),
+            Effect::AgentSetChatModel { chat_id, model } => {
+                format!("Set chat #{} model → {}", chat_id, model)
+            }
+            Effect::AgentDeleteChats { chat_ids } => {
+                format!("Delete {} agent chat(s)", chat_ids.len())
+            }
+            Effect::AgentLoadChat { chat_id } => format!("Load agent chat #{}", chat_id),
+            Effect::AgentSaveSettings { default_model, .. } => {
+                format!("Save agent settings ({})", default_model)
+            }
+            Effect::AgentClearApiKey => "Clear Anthropic API key".into(),
+            Effect::AgentCoreActionResult { summary_label, .. } => {
+                format!("Agent action · {}", summary_label)
+            }
         }
     }
 
@@ -249,14 +333,10 @@ impl Effect {
                 let first = body.lines().next().unwrap_or("");
                 first.chars().take(80).collect()
             }
-            Effect::SaveNote { note_id, bytes, .. } => {
-                format!("note_id={} · {} bytes persisted", note_id, bytes)
-            }
             Effect::ArchiveThreads { thread_ids }
             | Effect::MailMoveFolder { thread_ids, .. }
             | Effect::MailSetFlags { thread_ids, .. }
             | Effect::MailPermanentDelete { thread_ids, .. } => thread_ids.join(", "),
-            Effect::DeleteFiles { paths } => paths.join(", "),
             Effect::SyncWorkspace { detail, .. } => detail.clone(),
             Effect::QuitApp => "Terminate desktop process".into(),
             Effect::MailSaveDraft { draft } => format!("to={} · {}", draft.to, draft.subject),
@@ -284,6 +364,30 @@ impl Effect {
             Effect::MailDisconnectAccount { account_id } => account_id.clone(),
             Effect::OpenUrl { url } => url.chars().take(80).collect(),
             Effect::PickAttachment { draft_id, .. } => format!("Attach file to {}", draft_id),
+            Effect::AgentSendMessage { text, .. } => {
+                text.lines().next().unwrap_or("").chars().take(80).collect()
+            }
+            Effect::AgentStopRun { chat_id, .. } => format!("chat={}", chat_id),
+            Effect::AgentRetryRun { chat_id } | Effect::AgentContinueRun { chat_id } => {
+                format!("chat={}", chat_id)
+            }
+            Effect::AgentResolveApproval { chat_id, run_id, .. } => {
+                format!("chat={} · run={}", chat_id, run_id)
+            }
+            Effect::AgentSetChatModel { model, .. } => model.clone(),
+            Effect::AgentDeleteChats { chat_ids } => format!("{:?}", chat_ids),
+            Effect::AgentLoadChat { chat_id } => format!("chat={}", chat_id),
+            Effect::AgentSaveSettings { verify, .. } => {
+                if *verify {
+                    "Keychain + verify with Anthropic API".into()
+                } else {
+                    "Keychain + default model".into()
+                }
+            }
+            Effect::AgentClearApiKey => "Remove key from Keychain/Keystore".into(),
+            Effect::AgentCoreActionResult { call_id, ok, .. } => {
+                format!("call={} · ok={}", call_id, ok)
+            }
         }
     }
 
@@ -300,19 +404,8 @@ impl Effect {
             Effect::SendMail { to, subject, body } => {
                 format!("kind: mail.send\nto: {}\nsubject: {}\n\n{}", to, subject, body)
             }
-            Effect::SaveNote {
-                note_id,
-                title,
-                bytes,
-            } => format!(
-                "kind: note.save\nnote_id: {}\ntitle: {}\nbytes: {}",
-                note_id, title, bytes
-            ),
             Effect::ArchiveThreads { thread_ids } => {
                 format!("kind: mail.archive\nthreads:\n- {}", thread_ids.join("\n- "))
-            }
-            Effect::DeleteFiles { paths } => {
-                format!("kind: files.delete\npaths:\n- {}", paths.join("\n- "))
             }
             Effect::SyncWorkspace { service, detail } => {
                 format!("kind: system.sync\nservice: {}\ndetail: {}", service, detail)
@@ -435,6 +528,67 @@ impl Effect {
             Effect::PickAttachment { panel_id, draft_id } => {
                 format!("kind: mail.attachment.pick\npanel: {}\ndraft: {}", panel_id, draft_id)
             }
+            Effect::AgentSendMessage {
+                panel_id,
+                chat_id,
+                model,
+                text,
+                pills,
+            } => format!(
+                "kind: agent.send\npanel: {}\nchat_id: {:?}\nmodel: {}\npills: {}\n\n{}",
+                panel_id,
+                chat_id,
+                model,
+                pills.len(),
+                text
+            ),
+            Effect::AgentStopRun { chat_id, run_id } => {
+                format!("kind: agent.stop\nchat_id: {}\nrun_id: {}", chat_id, run_id)
+            }
+            Effect::AgentRetryRun { chat_id } => {
+                format!("kind: agent.retry\nchat_id: {}", chat_id)
+            }
+            Effect::AgentContinueRun { chat_id } => {
+                format!("kind: agent.continue\nchat_id: {}", chat_id)
+            }
+            Effect::AgentResolveApproval {
+                chat_id,
+                run_id,
+                call_id,
+                allow,
+            } => format!(
+                "kind: agent.approval\nchat_id: {}\nrun_id: {}\ncall_id: {}\nallow: {}",
+                chat_id, run_id, call_id, allow
+            ),
+            Effect::AgentSetChatModel { chat_id, model } => {
+                format!("kind: agent.model\nchat_id: {}\nmodel: {}", chat_id, model)
+            }
+            Effect::AgentDeleteChats { chat_ids } => {
+                format!("kind: agent.delete\nchats: {:?}", chat_ids)
+            }
+            Effect::AgentLoadChat { chat_id } => {
+                format!("kind: agent.load\nchat_id: {}", chat_id)
+            }
+            Effect::AgentSaveSettings {
+                api_key,
+                default_model,
+                verify,
+            } => format!(
+                "kind: agent.settings.save\napi_key: {}\ndefault_model: {}\nverify: {}",
+                if api_key.is_some() { "[redacted]" } else { "(unchanged)" },
+                default_model,
+                verify
+            ),
+            Effect::AgentClearApiKey => "kind: agent.settings.clear_key".into(),
+            Effect::AgentCoreActionResult {
+                call_id,
+                ok,
+                summary_label,
+                ..
+            } => format!(
+                "kind: agent.action.result\ncall_id: {}\nok: {}\nsummary: {}",
+                call_id, ok, summary_label
+            ),
         }
     }
 }

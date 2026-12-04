@@ -1,32 +1,77 @@
 //! Command launcher search, existing-panel detection, and launch targets.
 
-use crate::apps::launch_catalog;
+use std::collections::HashSet;
+
+use crate::apps::{LaunchTemplate, launch_catalog, launch_catalog_for_search};
 use crate::hierarchy::Hierarchy;
 use crate::history::NavEventKind;
 use crate::locus::{FocusRegion, Locus};
 use crate::panel::{PanelId, PanelKey};
 
+use super::fuzzy::score_launcher_entry;
 use super::{ExistingMatch, LauncherItem, OverlayMode, ShellState};
+
+const MAX_SEARCH_RESULTS: usize = 60;
 
 impl ShellState {
     pub fn launcher_results(&self) -> Vec<LauncherItem> {
-        let q = self.launcher_query.trim().to_lowercase();
-        launch_catalog(&self.store)
-            .into_iter()
-            .filter(|tpl| {
-                if q.is_empty() {
-                    return true;
+        let q = self.launcher_query.trim();
+        if q.is_empty() {
+            return launch_catalog(&self.store)
+                .into_iter()
+                .map(|template| {
+                    let existing = self.find_existing_by_key(&template.key);
+                    LauncherItem { template, existing }
+                })
+                .collect();
+        }
+
+        let mut candidates = launch_catalog_for_search(&self.store);
+        let mut seen_keys: HashSet<PanelKey> =
+            candidates.iter().map(|tpl| tpl.key.clone()).collect();
+
+        // Also surface any open workspace panel not already in the static catalog (e.g. open files,
+        // contacts, account setup, effect details, or live agent sessions) so ⌘K can always jump to it.
+        for locus in &self.loci {
+            for (_, h) in locus.all_hierarchies() {
+                for &pid in &h.panels {
+                    let Some(inst) = self.panels.get(&pid) else {
+                        continue;
+                    };
+                    if seen_keys.insert(inst.key.clone()) {
+                        candidates.push(LaunchTemplate {
+                            key: inst.key.clone(),
+                            title: self.panel_title(pid),
+                            kind_label: self.panel_app_name(pid),
+                            subtitle: format!("Open panel · {}", inst.key.display()),
+                            default_width: inst.max_width,
+                        });
+                    }
                 }
-                tpl.title.to_lowercase().contains(&q)
-                    || tpl.kind_label.to_lowercase().contains(&q)
-                    || tpl.subtitle.to_lowercase().contains(&q)
-                    || tpl.key.display().to_lowercase().contains(&q)
-            })
-            .map(|template| {
+            }
+        }
+
+        let mut scored: Vec<(i32, usize, LauncherItem)> = candidates
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, template)| {
                 let existing = self.find_existing_by_key(&template.key);
-                LauncherItem { template, existing }
+                let key_display = template.key.display();
+                let score = score_launcher_entry(
+                    q,
+                    &template.title,
+                    &template.kind_label,
+                    &key_display,
+                    &template.subtitle,
+                    existing.is_some(),
+                )?;
+                Some((score, idx, LauncherItem { template, existing }))
             })
-            .collect()
+            .collect();
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(MAX_SEARCH_RESULTS);
+        scored.into_iter().map(|(_, _, item)| item).collect()
     }
 
     pub(super) fn find_existing_by_key(&self, key: &PanelKey) -> Option<ExistingMatch> {

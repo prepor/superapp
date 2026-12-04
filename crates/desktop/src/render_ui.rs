@@ -9,9 +9,10 @@ use gpui::{
     AnyElement, FontWeight, MouseButton, SharedString, UniformListScrollHandle, div, prelude::*,
     px, relative,
 };
-use superapp_core::{Brick, NavTarget, PanelId, PanelView, TextKind, Tone};
+use superapp_core::{Brick, FrozenContextPill, NavTarget, PanelId, PanelKey, PanelView, TextKind, Tone};
 
 use crate::list_widget::{ListWidgetEvent, render_list_view};
+use crate::render_agent::{render_composer_brick, render_conversation_brick};
 use crate::render_rich::{render_attachments_strip, render_form, render_rich_doc};
 use crate::selectable::{SelectableText, SharedSelection};
 use crate::text_input::{EditableText, SharedCursor};
@@ -71,6 +72,44 @@ pub enum BlockEvent {
     TriggerPanelAction {
         panel_id: PanelId,
         action_id: String,
+    },
+    InspectLivePill {
+        key: PanelKey,
+    },
+    InspectFrozenPill {
+        pill: FrozenContextPill,
+    },
+    RemoveComposerPill {
+        panel_id: PanelId,
+        index: usize,
+    },
+    ToggleComposerPicker {
+        panel_id: PanelId,
+    },
+    SelectComposerPicker {
+        panel_id: PanelId,
+        index: usize,
+    },
+    SelectAgentModel {
+        panel_id: PanelId,
+        model_id: String,
+    },
+    SendAgentComposer {
+        panel_id: PanelId,
+    },
+    ToggleAgentThinking {
+        panel_id: PanelId,
+        turn_id: i64,
+    },
+    ToggleAgentCall {
+        panel_id: PanelId,
+        call_id: i64,
+    },
+    ResolveAgentApproval {
+        chat_id: i64,
+        run_id: i64,
+        call_id: i64,
+        allow: bool,
     },
 }
 
@@ -1116,5 +1155,27 @@ where
                 )
                 .into_any_element()
         }
+        Brick::Conversation(conv) => render_conversation_brick(
+            panel_id,
+            &bid,
+            conv,
+            panel_width_px,
+            interactive,
+            allow_hover,
+            theme,
+            selection,
+            on_event,
+        ),
+        Brick::Composer(comp) => render_composer_brick(
+            panel_id,
+            &bid,
+            comp,
+            is_focused,
+            is_editing_active,
+            interactive,
+            theme,
+            editor_cursor,
+            on_event,
+        ),
     }
 }

@@ -1,0 +1,311 @@
+//! Cache-friendly system prompt assembly, Anthropic tool array builder (native `defer_loading`
+//! with `tool_search_tool_regex_20251119` and 4-tool fallback), and bounded `<panel>` context
+//! snapshot rendering against unified `superapp.db`.
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+use superapp_core::{
+    AgentSendPill, AppRegistry, FrozenContextPill, canonical_to_wire_name,
+};
+use superapp_storage::{
+    ReadOnlyQueryOpts, execute_readonly_sql, format_query_markdown_table,
+};
+
+pub const ANTHROPIC_TOOL_SEARCH_TYPE: &str = "tool_search_tool_regex_20251119";
+pub const ANTHROPIC_TOOL_SEARCH_NAME: &str = "tool_search_tool_regex";
+pub const ANTHROPIC_TOOL_SEARCH_BETA: &str = "advanced-tool-use-2025-11-20";
+
+/// Wire tool discovery strategy for an Anthropic API request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolWireMode {
+    /// Anthropic native server-side `tool_search_tool_regex` + `defer_loading: true`.
+    AnthropicDeferredSearch,
+    /// Universal 4-tool fallback (`sql__query`, `sql__schema`, `actions__describe`, `actions__call`).
+    MetaFourToolFallback,
+}
+
+/// Builds the strictly static, cache-friendly system prompt from [`AppRegistry`].
+/// Never embeds live timestamps, panel counts, or transient IDs so Anthropic prompt caching
+/// achieves maximum cache-read hit rates across multi-tool turns.
+pub fn build_system_prompt(registry: &AppRegistry, mode: ToolWireMode) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "You are the assistant inside Superapp v2 — one person's personal workspace where Mail, \
+Agents, SQL Explorer, and future apps run over a single unified local SQLite database (`superapp.db`) \
+arranged into Loci (Main linear panel chain + optional right 1/3 Sidebar).\n\n\
+## How to Read Data\n\
+- Your primary read interface is read-only SQLite via `sql__query`.\n\
+- Before querying an unfamiliar table or guessing column names/enum values, call `sql__schema` \
+to inspect declarative column docs, join notes, and DDL.\n\
+- For email bodies, select `body_plain` (avoid selecting huge `body_html_raw` / `original_doc_json`). \
+Use `messages_fts` for keyword search.\n\
+- For binary email attachments (PDFs, images, text files), find `(message_id, attachment_id)` in \
+`attachments` and call `mail.read_attachment` (PDFs and images are shown to you natively).\n\n\
+## How to Act\n\
+- Never write SQL directly (`sql__query` is strictly read-only). Always use typed Shell & App actions.\n\
+- Reversible actions (opening/closing/moving panels, archiving/trashing/reading mail, creating/editing \
+drafts) run immediately.\n\
+- External or irreversible actions (`mail.send_draft`, `mail.permanent_delete`) pause for the user's \
+explicit Allow / Refuse approval card. If declined, you will receive `Refused by user` — acknowledge it cleanly.\n\
+- Never send email text the user hasn't reviewed: call `mail.create_draft` first (it opens beside the chat) \
+and only call `mail.send_draft` when the user asks to send an existing draft.\n\n",
+    );
+
+    match mode {
+        ToolWireMode::AnthropicDeferredSearch => {
+            out.push_str(
+                "## Discovering Actions\n\
+- Core tools (`sql__query`, `sql__schema`) are always loaded.\n\
+- All workspace and app actions listed below are deferred to keep context clean. \
+Call `tool_search_tool_regex` with an exact pattern (e.g. `^mail__(archive|create_draft)$` or `^panels__`) \
+to load their full schemas and invoke them directly.\n\n",
+            );
+        }
+        ToolWireMode::MetaFourToolFallback => {
+            out.push_str(
+                "## Discovering & Calling Actions\n\
+- Call `actions__describe` with one or more canonical action names from the index below to inspect \
+their full JSON input schemas, then invoke them with `actions__call(name, input)`.\n\n",
+            );
+        }
+    }
+
+    out.push_str("## Unified Database Tables (use `sql__schema` for columns & DDL)\n\n");
+    out.push_str(&registry.render_prompt_schema_index());
+
+    out.push_str("## Available Actions Index\n\n");
+    out.push_str(&registry.render_prompt_action_index());
+
+    out.push_str(
+        "## Style\n\
+- Answer in the same language the user writes in.\n\
+- Refer to emails, chats, and panels by human subject/sender/title rather than raw database IDs.\n\
+- Be concise and direct — this chat sits beside the user's work.\n\
+- Clearly state what actions were performed (and note when a draft was opened for review or awaits approval).\n",
+    );
+    out
+}
+
+/// Builds the Anthropic `tools` JSON array for the selected [`ToolWireMode`].
+pub fn build_anthropic_tools(registry: &AppRegistry, mode: ToolWireMode) -> Vec<Value> {
+    let mut tools = Vec::new();
+    match mode {
+        ToolWireMode::AnthropicDeferredSearch => {
+            tools.push(json!({
+                "type": ANTHROPIC_TOOL_SEARCH_TYPE,
+                "name": ANTHROPIC_TOOL_SEARCH_NAME,
+            }));
+            for act in registry.actions() {
+                let schema: Value =
+                    serde_json::from_str(act.input_schema_json).unwrap_or_else(|_| json!({"type":"object"}));
+                let mut obj = json!({
+                    "name": canonical_to_wire_name(act.name),
+                    "description": act.description,
+                    "input_schema": schema,
+                });
+                if !act.always_loaded
+                    && let Some(m) = obj.as_object_mut()
+                {
+                    m.insert("defer_loading".into(), Value::Bool(true));
+                }
+                tools.push(obj);
+            }
+        }
+        ToolWireMode::MetaFourToolFallback => {
+            for act in registry.actions().into_iter().filter(|a| a.always_loaded) {
+                let schema: Value =
+                    serde_json::from_str(act.input_schema_json).unwrap_or_else(|_| json!({"type":"object"}));
+                tools.push(json!({
+                    "name": canonical_to_wire_name(act.name),
+                    "description": act.description,
+                    "input_schema": schema,
+                }));
+            }
+            tools.push(json!({
+                "name": "actions__describe",
+                "description": "Retrieve full descriptions, approval gate policy, and strict JSON input schemas for one or more action names from the Available Actions Index.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "names": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": 1,
+                            "description": "Canonical action names (e.g. ['mail.archive', 'panels.open'])."
+                        }
+                    },
+                    "required": ["names"],
+                    "additionalProperties": false
+                }
+            }));
+            tools.push(json!({
+                "name": "actions__call",
+                "description": "Execute any action from the Available Actions Index after checking its schema via actions__describe.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Canonical action name (e.g. 'mail.archive', 'panels.open')."
+                        },
+                        "input": {
+                            "type": "object",
+                            "description": "Arguments matching the action's input schema."
+                        }
+                    },
+                    "required": ["name", "input"],
+                    "additionalProperties": false
+                }
+            }));
+        }
+    }
+    tools
+}
+
+/// Evaluates a live [`AgentSendPill`]'s backing SQL queries against `db_path` (read-only,
+/// bounded) and freezes it into a permanent [`FrozenContextPill`] snapshot.
+pub fn freeze_context_pill(db_path: &Path, pill: &AgentSendPill) -> FrozenContextPill {
+    const MAX_PILL_BYTES: usize = 32 * 1024;
+
+    let mut md = String::new();
+    let locus_attr = pill
+        .locus_index
+        .map(|i| format!(" locus=\"{}\"", i + 1))
+        .unwrap_or_default();
+    md.push_str(&format!(
+        "<panel id=\"{}\" title=\"{}\" kind=\"{}\"{}>\n",
+        xml_escape(&pill.key.display()),
+        xml_escape(&pill.title),
+        xml_escape(&pill.kind_label),
+        locus_attr
+    ));
+    if !pill.about.trim().is_empty() {
+        md.push_str(&format!("About: {}\n", escape_panel_close(pill.about.trim())));
+    }
+
+    if !pill.sql_queries.is_empty() {
+        md.push_str("\n## Queries\n");
+        let opts = ReadOnlyQueryOpts {
+            max_rows: 50,
+            max_bytes: 24 * 1024,
+            timeout_ms: 1_500,
+        };
+        let full_text_cols = if pill.key.kind == "mail.thread" {
+            &["body_plain"][..]
+        } else {
+            &[][..]
+        };
+
+        let mut any_query_ok = false;
+        for q in &pill.sql_queries {
+            if md.len() >= MAX_PILL_BYTES {
+                break;
+            }
+            md.push_str(&format!(
+                "\n### {}\n```sql\n{}\n```\n",
+                escape_panel_close(&q.name),
+                escape_panel_close(&q.sql)
+            ));
+            match execute_readonly_sql(db_path, &q.sql, &[], &opts) {
+                Ok(out) => {
+                    any_query_ok = true;
+                    let remaining = MAX_PILL_BYTES.saturating_sub(md.len()).max(512);
+                    let table_md =
+                        format_query_markdown_table(&out, full_text_cols, 200, remaining);
+                    md.push_str(&escape_panel_close(&table_md));
+                }
+                Err(_) => {
+                    md.push_str(&format!(
+                        "_Live table snapshot unavailable for this query (panel reported {} rows)._\n",
+                        q.rows_returned
+                    ));
+                }
+            }
+        }
+        if !any_query_ok && !pill.fallback_markdown.trim().is_empty() && md.len() + 256 < MAX_PILL_BYTES
+        {
+            md.push_str("\n## Panel Snapshot\n");
+            let remaining = MAX_PILL_BYTES.saturating_sub(md.len() + 128);
+            md.push_str(&escape_panel_close(&clip_bytes(
+                pill.fallback_markdown.trim(),
+                remaining.min(MAX_PILL_BYTES / 2),
+            )));
+            md.push('\n');
+        }
+    } else if !pill.fallback_markdown.trim().is_empty() {
+        md.push('\n');
+        md.push_str(&escape_panel_close(&clip_bytes(
+            pill.fallback_markdown.trim(),
+            MAX_PILL_BYTES / 2,
+        )));
+        md.push('\n');
+    }
+
+    if !pill.recent_effects.is_empty() && md.len() + 256 < MAX_PILL_BYTES {
+        md.push_str("\n## Recent Effects\n");
+        for eff in pill.recent_effects.iter().take(10) {
+            md.push_str(&format!("- {}\n", escape_panel_close(eff)));
+        }
+    }
+
+    if md.len() > MAX_PILL_BYTES {
+        md = clip_bytes(&md, MAX_PILL_BYTES - 96);
+        md.push_str("\n_(Context truncated at 32 KiB; use `sql__query` for more rows.)_\n");
+    }
+    md.push_str("</panel>\n");
+
+    FrozenContextPill {
+        id: 0,
+        key: pill.key.clone(),
+        title: pill.title.clone(),
+        about: pill.about.clone(),
+        rendered_markdown: md,
+        sql_queries: pill.sql_queries.clone(),
+    }
+}
+
+fn escape_panel_close(s: &str) -> String {
+    // Prevent untrusted email/table text from closing `<panel>...</panel>` tags
+    // (case-insensitive, including whitespace variants like `</panel >` or `</panel\n>`).
+    if !s.contains('<') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 7 <= bytes.len()
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"</panel")
+            && (i + 7 == bytes.len()
+                || bytes[i + 7] == b'>'
+                || bytes[i + 7].is_ascii_whitespace())
+        {
+            out.push_str("<\\/panel");
+            i += 7;
+        } else if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+}
+
+fn clip_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}

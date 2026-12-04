@@ -22,7 +22,8 @@ use core_graphics::{
 use core_text::{
     font::CTFont,
     font_descriptor::{
-        kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
+        kCTFontDefaultOrientation, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
+        kCTFontWidthTrait,
     },
     line::CTLine,
     string_attributes::kCTFontAttributeName,
@@ -30,7 +31,6 @@ use core_text::{
 use font_kit::{
     font::Font as FontKitFont,
     handle::Handle,
-    hinting::HintingOptions,
     metrics::Metrics,
     properties::{Style as FontkitStyle, Weight as FontkitWeight},
     source::SystemSource,
@@ -39,7 +39,6 @@ use font_kit::{
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{
     rect::{RectF, RectI},
-    transform2d::Transform2F,
     vector::{Vector2F, Vector2I},
 };
 use smallvec::SmallVec;
@@ -328,17 +327,58 @@ impl MacTextSystemState {
     }
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let font = &self.fonts[params.font_id.0];
-        let scale = Transform2F::from_scale(params.scale_factor);
-        Ok(font
-            .raster_bounds(
-                params.glyph_id.0,
-                params.font_size.into(),
-                scale,
-                HintingOptions::None,
-                font_kit::canvas::RasterizationOptions::GrayscaleAa,
-            )?
-            .into())
+        let font_size = f32::from(params.font_size);
+        let scale = params.scale_factor as f64;
+        if font_size <= 0.0 || !font_size.is_finite() || scale <= 0.0 || !scale.is_finite() {
+            return Ok(Bounds::default());
+        }
+
+        // Measure glyph bounds from the actual sized `CTFont` (matching `layout_line` and
+        // `rasterize_glyph`), NOT `font_kit`'s cached 16pt font scaled linearly. Optical-size
+        // variable fonts like macOS `.AppleSystemUIFont` (SF Pro Text -> SF Pro Display at >=20pt)
+        // tighten side-bearings at display sizes; scaling 16pt bounds places `origin.x` too far
+        // right and clips the left edge of display-size glyphs.
+        let ct_font = self.fonts[params.font_id.0]
+            .native_font()
+            .clone_with_font_size(font_size as CGFloat);
+        let rect = ct_font.get_bounding_rects_for_glyphs(
+            kCTFontDefaultOrientation,
+            &[params.glyph_id.0 as CGGlyph],
+        );
+
+        if rect.size.width <= 0.0
+            || rect.size.height <= 0.0
+            || !rect.origin.x.is_finite()
+            || !rect.origin.y.is_finite()
+            || !rect.size.width.is_finite()
+            || !rect.size.height.is_finite()
+        {
+            return Ok(Bounds::default());
+        }
+
+        let min_x = rect.origin.x * scale;
+        let max_x = (rect.origin.x + rect.size.width) * scale;
+        // CoreText bounds are y-up from the baseline; GPUI raster bounds are y-down.
+        let min_y = -(rect.origin.y + rect.size.height) * scale;
+        let max_y = -rect.origin.y * scale;
+
+        // Add a 1px device-pixel margin on each side for non-empty glyphs so CoreGraphics
+        // antialiasing and vertical stem snapping never clip edge coverage. `rasterize_glyph`
+        // translates by `-glyph_bounds.origin` and `paint_glyph` offsets by `+glyph_bounds.origin`,
+        // so the on-screen glyph position is unchanged.
+        const AA_PADDING: i32 = 1;
+        let origin_x = (min_x.floor() as i32) - AA_PADDING;
+        let origin_y = (min_y.floor() as i32) - AA_PADDING;
+        let right_x = (max_x.ceil() as i32) + AA_PADDING;
+        let bottom_y = (max_y.ceil() as i32) + AA_PADDING;
+
+        Ok(Bounds {
+            origin: point(DevicePixels(origin_x), DevicePixels(origin_y)),
+            size: size(
+                DevicePixels((right_x - origin_x).max(0)),
+                DevicePixels((bottom_y - origin_y).max(0)),
+            ),
+        })
     }
 
     fn rasterize_glyph(
@@ -709,7 +749,10 @@ mod lenient_font_attributes {
 
 #[cfg(test)]
 mod tests {
-    use crate::{FontRun, GlyphId, MacTextSystem, PlatformTextSystem, font, px};
+    use crate::{
+        Bounds, DevicePixels, FontRun, FontWeight, GlyphId, IsZero, MacTextSystem,
+        PlatformTextSystem, RenderGlyphParams, font, point, px, size,
+    };
 
     #[test]
     fn test_layout_line_bom_char() {
@@ -842,5 +885,88 @@ mod tests {
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
+    }
+
+    #[test]
+    fn test_display_size_system_font_glyph_raster_bounds_never_clip() {
+        let fonts = MacTextSystem::new();
+        for weight in [FontWeight::LIGHT, FontWeight::NORMAL, FontWeight::BOLD] {
+            let mut f = font(".SystemUIFont");
+            f.weight = weight;
+            let font_id = fonts.font_id(&f).expect("load .SystemUIFont");
+
+            // Whitespace must remain empty (zero bounds) so spaces never allocate atlas sprites.
+            let space_gid = fonts
+                .glyph_for_char(font_id, ' ')
+                .expect("space glyph exists");
+            let space_bounds = fonts
+                .glyph_raster_bounds(&RenderGlyphParams {
+                    font_id,
+                    glyph_id: space_gid,
+                    font_size: px(28.0),
+                    subpixel_variant: point(0, 0),
+                    scale_factor: 2.0,
+                    is_emoji: false,
+                })
+                .expect("space bounds");
+            assert!(
+                space_bounds.is_zero(),
+                "space glyph must keep zero raster bounds, got {:?}",
+                space_bounds
+            );
+
+            for font_size in [12.0_f32, 16.0, 20.0, 28.0, 30.0, 48.0] {
+                for scale_factor in [1.0_f32, 2.0] {
+                    for ch in "connectgmaileffectsQWE".chars() {
+                        let glyph_id = fonts.glyph_for_char(font_id, ch).expect("glyph exists");
+                        for spx in [0_u8, 3] {
+                            for spy in [0_u8, 3] {
+                                let params = RenderGlyphParams {
+                                    font_id,
+                                    glyph_id,
+                                    font_size: px(font_size),
+                                    subpixel_variant: point(spx, spy),
+                                    scale_factor,
+                                    is_emoji: false,
+                                };
+                                let bounds = fonts
+                                    .glyph_raster_bounds(&params)
+                                    .expect("glyph raster bounds");
+                                assert!(!bounds.is_zero(), "non-space glyph {:?} must have bounds", ch);
+
+                                let (_, actual_bytes) = fonts
+                                    .rasterize_glyph(&params, bounds)
+                                    .expect("rasterize glyph with computed bounds");
+
+                                // Rasterize the exact same glyph into a generously expanded canvas
+                                // and verify zero alpha coverage was clipped on any of the 4 sides.
+                                let pad = 8;
+                                let padded_bounds = Bounds {
+                                    origin: point(
+                                        DevicePixels(bounds.origin.x.0 - pad),
+                                        DevicePixels(bounds.origin.y.0 - pad),
+                                    ),
+                                    size: size(
+                                        DevicePixels(bounds.size.width.0 + pad * 2),
+                                        DevicePixels(bounds.size.height.0 + pad * 2),
+                                    ),
+                                };
+                                let (_, padded_bytes) = fonts
+                                    .rasterize_glyph(&params, padded_bounds)
+                                    .expect("rasterize glyph with padded bounds");
+
+                                let actual_sum: u64 = actual_bytes.iter().map(|&b| b as u64).sum();
+                                let padded_sum: u64 = padded_bytes.iter().map(|&b| b as u64).sum();
+                                assert_eq!(
+                                    actual_sum, padded_sum,
+                                    "glyph {:?} (weight={:?}, size={}, scale={}, sp=({},{})) clipped pixels: actual_sum={} != padded_sum={} (bounds={:?})",
+                                    ch, weight, font_size, scale_factor, spx, spy, actual_sum, padded_sum, bounds
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

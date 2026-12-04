@@ -201,7 +201,130 @@ sealed interface BrickDto {
     data class Form(
         val fields: List<FormFieldDto>,
     ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("conversation")
+    data class Conversation(
+        val conversation: ConversationViewDto,
+    ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("composer")
+    data class Composer(
+        val composer: ComposerViewDto,
+    ) : BrickDto
 }
+
+@Immutable
+@Serializable
+data class ContextPillRefDto(
+    val kind: String,
+    val arg: String,
+    val title: String,
+    val kindLabel: String,
+)
+
+@Immutable
+@Serializable
+data class FrozenContextPillDto(
+    val kind: String,
+    val arg: String,
+    val title: String,
+    val about: String,
+    val renderedMarkdown: String,
+    val sqlQueries: List<SqlQueryDto> = emptyList(),
+)
+
+@Immutable
+@Serializable
+data class PanelPickerOptionDto(
+    val panelId: Long,
+    val kind: String,
+    val arg: String,
+    val title: String,
+    val kindLabel: String,
+    val locationLabel: String,
+    val alreadyAttached: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class ToolCallFieldDto(
+    val key: String,
+    val value: String,
+)
+
+@Immutable
+@Serializable
+data class ToolCallCardViewDto(
+    val callId: Long,
+    val runId: Long,
+    val actionName: String,
+    val summaryLabel: String,
+    val inputFields: List<ToolCallFieldDto> = emptyList(),
+    val inputJson: String,
+    val outputPreview: String? = null,
+    val status: String,
+    val writes: Boolean = false,
+    val expanded: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class ConversationTurnViewDto(
+    val id: Long,
+    val isUser: Boolean,
+    val text: String,
+    val richBody: RichDocDto? = null,
+    val contexts: List<FrozenContextPillDto> = emptyList(),
+    val thinking: String? = null,
+    val thinkingExpanded: Boolean = false,
+    val serverSearches: List<String> = emptyList(),
+    val calls: List<ToolCallCardViewDto> = emptyList(),
+    val usageLabel: String? = null,
+    val stopReasonLabel: String? = null,
+    val createdLabel: String = "",
+)
+
+@Immutable
+@Serializable
+data class AgentStreamTailDto(
+    val runId: Long,
+    val thinking: String = "",
+    val text: String = "",
+    val serverSearches: List<String> = emptyList(),
+)
+
+@Immutable
+@Serializable
+data class ConversationViewDto(
+    val chatId: Long? = null,
+    val turns: List<ConversationTurnViewDto> = emptyList(),
+    val streamTail: AgentStreamTailDto? = null,
+    val streamRichBody: RichDocDto? = null,
+    val errorBanner: String? = null,
+    val apiKeyMissing: Boolean = false,
+    val emptyHint: String = "",
+)
+
+@Immutable
+@Serializable
+data class ComposerViewDto(
+    val text: String = "",
+    val placeholder: String = "",
+    val pills: List<ContextPillRefDto> = emptyList(),
+    val modelId: String = "claude-opus-5-5",
+    val modelLabel: String = "Opus 5.5",
+    val modelOptions: List<SelectOptionDto> = emptyList(),
+    val modelLocked: Boolean = false,
+    val pickerOpen: Boolean = false,
+    val pickerQuery: String = "",
+    val pickerSelected: Int = 0,
+    val pickerOptions: List<PanelPickerOptionDto> = emptyList(),
+    val busy: Boolean = false,
+)
 
 @Immutable
 @Serializable
@@ -572,6 +695,9 @@ data class SqlQueryDto(
 @Serializable
 data class PanelContextDto(
     val panelId: Long,
+    val sourceLabel: String = "PANEL CONTEXT",
+    val isFrozen: Boolean = false,
+    val canJumpToPanel: Boolean = false,
     val identity: String,
     val kindLabel: String,
     val title: String,
@@ -866,6 +992,85 @@ internal sealed interface CoreCommand {
     @Serializable
     @SerialName("tick")
     data class Tick(val nowMs: Long? = null, val windowActive: Boolean = true) : CoreCommand
+
+    @Serializable
+    @SerialName("startAgentChatWithFocusedPanel")
+    data object StartAgentChatWithFocusedPanel : CoreCommand
+
+    @Serializable
+    @SerialName("startAgentChatWithPanel")
+    data class StartAgentChatWithPanel(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("pastePanelContext")
+    data class PastePanelContext(
+        val panelId: Long,
+        val text: String,
+        val appendIfNotContext: Boolean = true,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("removeComposerPill")
+    data class RemoveComposerPill(val panelId: Long, val index: Int) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleComposerPicker")
+    data class ToggleComposerPicker(val panelId: Long, val open: Boolean? = null) : CoreCommand
+
+    @Serializable
+    @SerialName("setComposerPickerQuery")
+    data class SetComposerPickerQuery(val panelId: Long, val query: String) : CoreCommand
+
+    @Serializable
+    @SerialName("confirmComposerPicker")
+    data class ConfirmComposerPicker(val panelId: Long, val index: Int? = null) : CoreCommand
+
+    @Serializable
+    @SerialName("selectAgentModel")
+    data class SelectAgentModel(val panelId: Long, val modelId: String) : CoreCommand
+
+    @Serializable
+    @SerialName("sendAgentComposer")
+    data class SendAgentComposer(val panelId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleAgentThinking")
+    data class ToggleAgentThinking(val panelId: Long, val turnId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleAgentCall")
+    data class ToggleAgentCall(val panelId: Long, val callId: Long) : CoreCommand
+
+    @Serializable
+    @SerialName("resolveAgentApproval")
+    data class ResolveAgentApproval(
+        val chatId: Long,
+        val runId: Long,
+        val callId: Long,
+        val allow: Boolean,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("inspectLivePill")
+    data class InspectLivePill(val kind: String, val arg: String) : CoreCommand
+
+    @Serializable
+    @SerialName("inspectFrozenPill")
+    data class InspectFrozenPill(
+        val kind: String,
+        val arg: String,
+        val title: String,
+        val about: String,
+        val renderedMarkdown: String,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("jumpToInspectedPanel")
+    data object JumpToInspectedPanel : CoreCommand
+
+    @Serializable
+    @SerialName("copyInspectedContext")
+    data object CopyInspectedContext : CoreCommand
 }
 
 // =============================================================================
@@ -929,6 +1134,15 @@ class CoreStore(
 
     fun recommendedPollIntervalMs(): Long {
         val active = _windowActive.value
+        val hasActiveAgentStream = active && _snapshot.value.panels.values.any { panel ->
+            panel.bricks.any { brick ->
+                (brick is BrickDto.Composer && brick.composer.busy) ||
+                    (brick is BrickDto.ListView && panel.kind == "agent.sessions" && brick.model.rows.any { row -> row.badgeLabel == "running" })
+            }
+        }
+        if (hasActiveAgentStream) {
+            return 40L
+        }
         val idleCap = if (active) 500L else 1000L
         val timerCap = if (active) 350L else 1000L
         val deadline = nextTimerAtElapsedMs ?: return idleCap
@@ -1130,6 +1344,44 @@ class CoreStore(
         dispatch(CoreCommand.CompleteGmailOAuth(code, state))
 
     fun copyFocusedContext() = dispatch(CoreCommand.CopyFocusedContext)
+    fun copyInspectedContext() = dispatch(CoreCommand.CopyInspectedContext)
+    fun jumpToInspectedPanel() = dispatch(CoreCommand.JumpToInspectedPanel)
+    fun startAgentChatWithFocusedPanel() = dispatch(CoreCommand.StartAgentChatWithFocusedPanel)
+    fun startAgentChatWithPanel(panelId: Long) = dispatch(CoreCommand.StartAgentChatWithPanel(panelId))
+    fun pastePanelContext(panelId: Long, text: String, appendIfNotContext: Boolean = true) =
+        dispatch(CoreCommand.PastePanelContext(panelId, text, appendIfNotContext))
+    fun removeComposerPill(panelId: Long, index: Int) = dispatch(CoreCommand.RemoveComposerPill(panelId, index))
+    fun toggleComposerPicker(panelId: Long, open: Boolean? = null) =
+        dispatch(CoreCommand.ToggleComposerPicker(panelId, open))
+    fun setComposerPickerQuery(panelId: Long, query: String) =
+        dispatch(CoreCommand.SetComposerPickerQuery(panelId, query))
+    fun confirmComposerPicker(panelId: Long, index: Int? = null) =
+        dispatch(CoreCommand.ConfirmComposerPicker(panelId, index))
+    fun selectAgentModel(panelId: Long, modelId: String) =
+        dispatch(CoreCommand.SelectAgentModel(panelId, modelId))
+    fun sendAgentComposer(panelId: Long) = dispatch(CoreCommand.SendAgentComposer(panelId))
+    fun toggleAgentThinking(panelId: Long, turnId: Long) =
+        dispatch(CoreCommand.ToggleAgentThinking(panelId, turnId))
+    fun toggleAgentCall(panelId: Long, callId: Long) =
+        dispatch(CoreCommand.ToggleAgentCall(panelId, callId))
+    fun resolveAgentApproval(chatId: Long, runId: Long, callId: Long, allow: Boolean) =
+        dispatch(CoreCommand.ResolveAgentApproval(chatId, runId, callId, allow))
+    fun inspectLivePill(kind: String, arg: String) =
+        dispatch(CoreCommand.InspectLivePill(kind, arg))
+    fun inspectFrozenPill(pill: FrozenContextPillDto) =
+        dispatch(
+            CoreCommand.InspectFrozenPill(
+                kind = pill.kind,
+                arg = pill.arg,
+                title = pill.title,
+                about = pill.about,
+                renderedMarkdown = pill.renderedMarkdown,
+            ),
+        )
+    fun readClipboardText(): String? = runCatching {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(appContext)?.toString()
+    }.getOrNull()
     fun navBack() = dispatch(CoreCommand.NavBack)
     fun navForward() = dispatch(CoreCommand.NavForward)
     fun navJumpTo(index: Int) = dispatch(CoreCommand.NavJumpTo(index))

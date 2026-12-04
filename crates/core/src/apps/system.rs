@@ -16,7 +16,7 @@ pub(super) fn from_key(key: &PanelKey) -> (PanelWidth, PanelState) {
             PanelState::EffectsLog {
                 list: ListState::new(
                     "effects",
-                    "Filter (@mail @note @files @clipboard @failed @applied @kind:)",
+                    "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
                 ),
             },
         ),
@@ -157,8 +157,7 @@ pub(super) fn effects_list_source(effects: &EffectLog) -> (Vec<ListRow>, Vec<Fil
         FilterTagDef::boolean("failed", "Failed effects"),
         FilterTagDef::boolean("applied", "Applied effects"),
         FilterTagDef::boolean("mail", "Mail effects"),
-        FilterTagDef::boolean("note", "Note effects"),
-        FilterTagDef::boolean("files", "File effects"),
+        FilterTagDef::boolean("agent", "Agent effects"),
         FilterTagDef::boolean("clipboard", "Clipboard effects"),
         FilterTagDef::boolean("system", "System effects"),
         FilterTagDef::valued(
@@ -168,8 +167,7 @@ pub(super) fn effects_list_source(effects: &EffectLog) -> (Vec<ListRow>, Vec<Fil
                 "clipboard.copy".into(),
                 "mail.send".into(),
                 "mail.archive".into(),
-                "note.save".into(),
-                "files.delete".into(),
+                "agent.send".into(),
                 "system.sync".into(),
             ],
         ),

@@ -156,8 +156,14 @@ run_fast_gate() {
   run_step "Layer 1: superapp-core unit & state-machine tests" \
     run_cargo_test_nonempty "superapp-core" -p superapp-core
 
+  run_step "Layer 1: superapp-storage unit tests (unified SQLite, read-only guard, schema validator)" \
+    run_cargo_test_nonempty "superapp-storage" -p superapp-storage
+
   run_step "Layer 1: superapp-mail unit tests (HTML/SSRF/DB/MIME)" \
     run_cargo_test_nonempty "superapp-mail --lib" -p superapp-mail --lib
+
+  run_step "Layer 1/2: superapp-agents unit & Mock Anthropic Claude 5.5 SSE E2E suite" \
+    run_cargo_test_nonempty "superapp-agents" -p superapp-agents
 
   run_step "Layer 1: superapp-android-jni unit & golden tests (production feature set)" \
     run_cargo_test_nonempty "superapp-android-jni --lib (default)" -p superapp-android-jni --lib
@@ -178,12 +184,12 @@ run_fast_gate() {
     run_cargo_test_nonempty "superapp-desktop --test suite" -p superapp-desktop --test suite --features test-harness
 
   run_step "Static gate: cargo clippy (production non-test-harness default)" \
-    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-mail -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
+    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-mail -p superapp-agents -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
 
   run_step "Static gate: cargo clippy (all targets + test-harness + mail-test-support)" \
     bash -c '
       set -euo pipefail
-      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p mail-test-support --all-targets --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-agents -p mail-test-support --all-targets --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-mail --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-desktop --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-android-jni --all-targets --features test-harness --offline --locked -- -D warnings
@@ -191,8 +197,8 @@ run_fast_gate() {
 }
 
 run_debug_desktop_gate() {
-  run_step "Layer 4 (debug): build superapp-desktop" \
-    "$CARGO" "$CARGO_TOOLCHAIN" build -p superapp-desktop --offline --locked
+  run_step "Layer 4 (debug): build & sign superapp-desktop" \
+    bash -c 'set -euo pipefail; "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" build -p superapp-desktop --offline --locked && ./scripts/sign-macos.sh ./target/debug/superapp-desktop'
 
   run_step "Layer 4 (debug): superapp-desktop --headless built-in suite" \
     ./target/debug/superapp-desktop --headless
@@ -281,8 +287,8 @@ run_release_security_guards() {
       echo "cargo tree verified: zero test-harness / test-support / mail-test-support in desktop & Android release graphs."
     '
 
-  run_step "Release build: superapp-desktop --release" \
-    "$CARGO" "$CARGO_TOOLCHAIN" build --release -p superapp-desktop --offline --locked
+  run_step "Release build: superapp-desktop --release (signed)" \
+    bash -c 'set -euo pipefail; "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" build --release -p superapp-desktop --offline --locked && ./scripts/sign-macos.sh ./target/release/superapp-desktop'
 
   run_step "Release Layer 4: ./target/release/superapp-desktop --headless" \
     ./target/release/superapp-desktop --headless

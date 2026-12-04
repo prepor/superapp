@@ -132,6 +132,121 @@ pub enum BrickDto {
     Form {
         fields: Vec<FormFieldDto>,
     },
+    Conversation {
+        conversation: ConversationViewDto,
+    },
+    Composer {
+        composer: ComposerViewDto,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextPillRefDto {
+    pub kind: String,
+    pub arg: String,
+    pub title: String,
+    pub kind_label: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrozenContextPillDto {
+    pub kind: String,
+    pub arg: String,
+    pub title: String,
+    pub about: String,
+    pub rendered_markdown: String,
+    pub sql_queries: Vec<SqlQueryDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelPickerOptionDto {
+    pub panel_id: u64,
+    pub kind: String,
+    pub arg: String,
+    pub title: String,
+    pub kind_label: String,
+    pub location_label: String,
+    pub already_attached: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallFieldDto {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallCardViewDto {
+    pub call_id: i64,
+    pub run_id: i64,
+    pub action_name: String,
+    pub summary_label: String,
+    pub input_fields: Vec<ToolCallFieldDto>,
+    pub input_json: String,
+    pub output_preview: Option<String>,
+    pub status: String,
+    pub writes: bool,
+    pub expanded: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTurnViewDto {
+    pub id: i64,
+    pub is_user: bool,
+    pub text: String,
+    pub rich_body: Option<RichDocDto>,
+    pub contexts: Vec<FrozenContextPillDto>,
+    pub thinking: Option<String>,
+    pub thinking_expanded: bool,
+    pub server_searches: Vec<String>,
+    pub calls: Vec<ToolCallCardViewDto>,
+    pub usage_label: Option<String>,
+    pub stop_reason_label: Option<String>,
+    pub created_label: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStreamTailDto {
+    pub run_id: i64,
+    pub thinking: String,
+    pub text: String,
+    pub server_searches: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationViewDto {
+    pub chat_id: Option<i64>,
+    pub turns: Vec<ConversationTurnViewDto>,
+    pub stream_tail: Option<AgentStreamTailDto>,
+    pub stream_rich_body: Option<RichDocDto>,
+    pub error_banner: Option<String>,
+    pub api_key_missing: bool,
+    pub empty_hint: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerViewDto {
+    pub text: String,
+    pub placeholder: String,
+    pub pills: Vec<ContextPillRefDto>,
+    pub model_id: String,
+    pub model_label: String,
+    pub model_options: Vec<SelectOptionDto>,
+    pub model_locked: bool,
+    pub picker_open: bool,
+    pub picker_query: String,
+    pub picker_selected: usize,
+    pub picker_options: Vec<PanelPickerOptionDto>,
+    pub busy: bool,
 }
 
 #[derive(Serialize)]
@@ -453,6 +568,9 @@ pub struct SqlQueryDto {
 #[serde(rename_all = "camelCase")]
 pub struct PanelContextDto {
     pub panel_id: u64,
+    pub source_label: String,
+    pub is_frozen: bool,
+    pub can_jump_to_panel: bool,
     pub identity: String,
     pub kind_label: String,
     pub title: String,

@@ -32,6 +32,7 @@ pub enum OverlayAction {
     MoveExistingToSidebar(PanelId),
     ExtractExistingToLocus(PanelId),
     CopyContextMarkdown,
+    JumpToInspectedPanel,
     JumpHistory(usize),
     HistoryBack,
     HistoryForward,

@@ -15,13 +15,16 @@ mod tests;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jlong, jstring};
+use superapp_agents::{
+    AgentEngine, AgentEngineConfig, AgentEvent, CallbackAgentCredentialStore,
+};
 use superapp_core::{Effect, PanelId, PanelState, ShellState};
 use superapp_mail::{CallbackCredentialStore, MailEngine, MailEngineConfig, MailEvent};
 
@@ -64,10 +67,16 @@ pub struct BridgeRuntime {
     pub revision: u64,
     pub(crate) host_effects: Vec<EffectDto>,
     pub(crate) engine: Option<Arc<MailEngine>>,
+    pub(crate) agent_engine: Option<Arc<AgentEngine>>,
+    pub(crate) last_open_agent_chats: Vec<i64>,
     pub(crate) wake_seq: Arc<AtomicU64>,
     pub(crate) last_drained_wake_seq: u64,
     pub(crate) clock_base: Instant,
     pub(crate) window_active: bool,
+    pub(crate) pending_sql_tables: Arc<Mutex<Option<Vec<superapp_core::apps::SqlTableData>>>>,
+    pub(crate) sql_refresh_in_flight: Arc<AtomicBool>,
+    pub(crate) pending_live_preview: Arc<Mutex<Option<(u64, superapp_core::PanelKey, String)>>>,
+    pub(crate) inspect_preview_gen: u64,
     #[cfg(feature = "test-harness")]
     pub(crate) test_clock_ms: Option<u64>,
 }
@@ -83,13 +92,60 @@ impl BridgeRuntime {
             revision,
             host_effects: Vec::new(),
             engine: None,
+            agent_engine: None,
+            last_open_agent_chats: Vec::new(),
             wake_seq,
             last_drained_wake_seq: 0,
             clock_base: Instant::now(),
             window_active: true,
+            pending_sql_tables: Arc::new(Mutex::new(None)),
+            sql_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_live_preview: Arc::new(Mutex::new(None)),
+            inspect_preview_gen: 0,
             #[cfg(feature = "test-harness")]
             test_clock_ms: None,
         }
+    }
+
+    fn spawn_sql_explorer_refresh_async(&self, db_path: PathBuf) {
+        if self
+            .sql_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let in_flight = Arc::clone(&self.sql_refresh_in_flight);
+        let slot = Arc::clone(&self.pending_sql_tables);
+        let wake = Arc::clone(&self.wake_seq);
+        std::thread::spawn(move || {
+            let res = superapp_storage::load_sql_explorer_snapshot(
+                &db_path,
+                superapp_core::default_registry(),
+            );
+            if let Ok(tables) = res {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tables);
+                wake.fetch_add(1, Ordering::Release);
+            }
+            in_flight.store(false, Ordering::Release);
+        });
+    }
+
+    fn spawn_live_pill_preview_async(&mut self, key: superapp_core::PanelKey) {
+        self.inspect_preview_gen = self.inspect_preview_gen.wrapping_add(1);
+        let expected_gen = self.inspect_preview_gen;
+        let Some(ref eng) = self.agent_engine else {
+            return;
+        };
+        let db_path = eng.db_path().to_path_buf();
+        let send_pill = self.state.capture_send_pill(&key);
+        let slot = Arc::clone(&self.pending_live_preview);
+        let wake = Arc::clone(&self.wake_seq);
+        std::thread::spawn(move || {
+            let md = superapp_agents::freeze_context_pill(&db_path, &send_pill).rendered_markdown;
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((expected_gen, key, md));
+            wake.fetch_add(1, Ordering::Release);
+        });
     }
 
     pub fn with_engine(
@@ -145,11 +201,13 @@ impl BridgeRuntime {
 
     fn drain_mail_into_state_at(&mut self, now_ms: u64, window_active: bool) -> bool {
         let mut changed = false;
+        // Sample `wake_seq` ONCE BEFORE draining BOTH Mail and Agent queues so any wake emitted
+        // concurrently or between the two drains advances `wake_seq` past `last_drained_wake_seq`
+        // (eliminating the lost-wake race on shared `wake_seq`).
+        let seq_before_drain = self.wake_seq.load(Ordering::Acquire);
+        let drained_any_engine = self.engine.is_some() || self.agent_engine.is_some();
+
         if let Some(engine) = self.engine.clone() {
-            // Sample `wake_seq` BEFORE draining events so any event emitted concurrently or
-            // immediately after `drain_events()` advances `wake_seq` past `last_drained_wake_seq`,
-            // guaranteeing Kotlin's `pollMailIfNeeded` never loses a startup or mid-drain wake!
-            let seq_before_drain = self.wake_seq.load(Ordering::Acquire);
             for ev in engine.drain_events() {
                 match ev {
                     MailEvent::Hydrated(hydration) => {
@@ -240,6 +298,91 @@ impl BridgeRuntime {
                     }
                 }
             }
+        }
+
+        if let Some(agent_engine) = self.agent_engine.clone() {
+            for ev in agent_engine.drain_events() {
+                match ev {
+                    AgentEvent::Hydrated(hydration) => {
+                        self.state.apply_agent_hydration(hydration);
+                        changed = true;
+                    }
+                    AgentEvent::ChatCreated { panel_id, chat_id } => {
+                        self.state
+                            .apply_agent_chat_created(PanelId(panel_id), chat_id);
+                        changed = true;
+                    }
+                    AgentEvent::StreamDelta { chat_id, tail } => {
+                        if self.state.apply_agent_stream_delta(chat_id, tail) {
+                            changed = true;
+                        }
+                    }
+                    AgentEvent::ExecuteCoreAction {
+                        chat_id,
+                        run_id,
+                        call_id,
+                        action_name,
+                        input_json,
+                    } => {
+                        // Guard against stale queued actions from timed-out, stopped, or deleted runs.
+                        if !agent_engine.is_call_live(run_id, call_id) {
+                            continue;
+                        }
+                        // Synchronously upsert newly created/updated drafts directly from the
+                        // returned record (immune to `EffectLog` cap) before replying to AgentEngine.
+                        if let Some(saved_draft) = self.state.execute_agent_core_action(
+                            chat_id,
+                            call_id,
+                            &action_name,
+                            &input_json,
+                        ) && let Ok(mail_db) =
+                            superapp_mail::MailDb::open(agent_engine.db_path())
+                        {
+                            let _ = mail_db.upsert_draft(&saved_draft);
+                        }
+                        changed = true;
+                    }
+                    AgentEvent::EffectOutcome {
+                        effect_id,
+                        ok,
+                        message,
+                    } => {
+                        self.state
+                            .apply_agent_effect_outcome(effect_id, ok, message);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Drain any completed background SQL Explorer snapshot or live context pill preview!
+        if let Some(tables) = self
+            .pending_sql_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            self.state.apply_sql_explorer_snapshot(tables);
+            changed = true;
+        }
+        if let Some((preview_gen, key, md)) = self
+            .pending_live_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            && preview_gen == self.inspect_preview_gen
+            && self.state.overlay == superapp_core::OverlayMode::ContextInspector
+            && self
+                .state
+                .inspected_context
+                .as_ref()
+                .is_some_and(|c| !c.is_frozen && c.key == key)
+        {
+            self.state.set_inspected_context_markdown(md);
+            changed = true;
+        }
+
+        if drained_any_engine && seq_before_drain > self.last_drained_wake_seq {
             self.last_drained_wake_seq = seq_before_drain;
         }
 
@@ -252,10 +395,22 @@ impl BridgeRuntime {
         changed
     }
 
+    fn sync_open_agent_chats(&mut self) {
+        if let Some(ref eng) = self.agent_engine {
+            let open = self.state.open_agent_chat_ids();
+            if open != self.last_open_agent_chats {
+                self.last_open_agent_chats = open.clone();
+                eng.set_open_chats(open);
+            }
+        }
+    }
+
     fn forward_mail_effects(&mut self) {
-        let Some(engine) = self.engine.clone() else {
+        let mail_engine = self.engine.clone();
+        let agent_engine = self.agent_engine.clone();
+        if mail_engine.is_none() && agent_engine.is_none() {
             return;
-        };
+        }
         let mut remaining_host = Vec::new();
         for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
@@ -277,7 +432,24 @@ impl BridgeRuntime {
                 | Effect::MailAddFastmailAccount { .. }
                 | Effect::MailStartGmailOAuth { .. }
                 | Effect::MailDisconnectAccount { .. } => {
-                    engine.dispatch_effect(Some(eid), eff);
+                    if let Some(ref engine) = mail_engine {
+                        engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
+                Effect::AgentSendMessage { .. }
+                | Effect::AgentStopRun { .. }
+                | Effect::AgentRetryRun { .. }
+                | Effect::AgentContinueRun { .. }
+                | Effect::AgentResolveApproval { .. }
+                | Effect::AgentSetChatModel { .. }
+                | Effect::AgentDeleteChats { .. }
+                | Effect::AgentLoadChat { .. }
+                | Effect::AgentSaveSettings { .. }
+                | Effect::AgentClearApiKey
+                | Effect::AgentCoreActionResult { .. } => {
+                    if let Some(ref engine) = agent_engine {
+                        engine.dispatch_effect(Some(eid), eff);
+                    }
                 }
                 Effect::CopyToClipboard { label, text } => {
                     remaining_host.push(EffectDto {
@@ -338,9 +510,11 @@ pub(crate) fn lock_runtime_with(
             let mut guard = poisoned.into_inner();
             let next_rev = guard.revision.wrapping_add(1).max(1);
             let prev_engine = guard.engine.clone();
+            let prev_agent = guard.agent_engine.clone();
             let prev_wake = Arc::clone(&guard.wake_seq);
             let mut fresh = BridgeRuntime::fresh_with_wake(next_rev, prev_wake);
             fresh.engine = prev_engine;
+            fresh.agent_engine = prev_agent;
             *guard = fresh;
             mutex.clear_poison();
             (
@@ -355,7 +529,8 @@ pub(crate) fn serialize_and_clear_pending(
     rt: &mut BridgeRuntime,
     last_error: Option<String>,
 ) -> Result<String, String> {
-    if rt.engine.is_some() {
+    rt.sync_open_agent_chats();
+    if rt.engine.is_some() || rt.agent_engine.is_some() {
         rt.forward_mail_effects();
     }
     let now_ms = rt.current_now_ms();
@@ -474,9 +649,38 @@ pub fn dispatch_on_runtime(
                 | CoreCommand::InsertListTag { panel_id, .. } => Some(PanelId(*panel_id)),
                 _ => None,
             };
+            let inspect_live_pill_key = match &cmd {
+                CoreCommand::InspectLivePill { kind, arg } => {
+                    Some(superapp_core::PanelKey::new(kind.clone(), arg.clone()))
+                }
+                _ => None,
+            };
+            let invalidates_live_preview = matches!(
+                cmd,
+                CoreCommand::InspectFrozenPill { .. } | CoreCommand::SetOverlay { .. }
+            );
+            let prev_focused = rt.state.focused_panel_id();
             let now_ms = rt.current_now_ms();
             rt.state.note_user_interaction(now_ms);
             apply_command(&mut rt.state, cmd);
+            if invalidates_live_preview {
+                rt.inspect_preview_gen = rt.inspect_preview_gen.wrapping_add(1);
+            }
+            if let Some(key) = inspect_live_pill_key {
+                rt.spawn_live_pill_preview_async(key);
+            }
+            if rt.state.focused_panel_id() != prev_focused
+                && let Some(pid) = rt.state.focused_panel_id()
+                && let Some(panel) = rt.state.panels.get(&pid)
+                && matches!(panel.key.kind.as_str(), "sql.tables" | "sql.query")
+                && let Some(db_path) = rt
+                    .agent_engine
+                    .as_ref()
+                    .map(|e| e.db_path().to_path_buf())
+                    .or_else(|| rt.engine.as_ref().map(|e| e.db_path().to_path_buf()))
+            {
+                rt.spawn_sql_explorer_refresh_async(db_path);
+            }
             if rt.window_active {
                 rt.state.schedule_auto_read_dwell(now_ms);
             } else {
@@ -626,6 +830,89 @@ fn build_android_cred_store(
     ))
 }
 
+fn build_android_agent_cred_store(
+    jvm: Arc<jni::JavaVM>,
+    bridge: Arc<GlobalRef>,
+    data_dir: PathBuf,
+) -> Arc<dyn superapp_agents::AgentCredentialStore> {
+    const AGENT_KEY_NAME: &str = "agent.anthropic.api_key";
+    let jvm_g = Arc::clone(&jvm);
+    let br_g = Arc::clone(&bridge);
+    let jvm_s = Arc::clone(&jvm);
+    let br_s = Arc::clone(&bridge);
+    let jvm_d = Arc::clone(&jvm);
+    let br_d = Arc::clone(&bridge);
+
+    Arc::new(CallbackAgentCredentialStore::new(
+        "Android Keystore",
+        data_dir,
+        move || {
+            let mut env = jvm_g.attach_current_thread().ok()?;
+            let jkey = env.new_string(AGENT_KEY_NAME).ok()?;
+            let res = env
+                .call_method(
+                    br_g.as_obj(),
+                    "getSecret",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&jkey)],
+                )
+                .map_err(|_| {
+                    let _ = env.exception_clear();
+                })
+                .ok()?;
+            let obj = res.l().ok()?;
+            if obj.is_null() {
+                return None;
+            }
+            let jstr = JString::from(obj);
+            let s: String = env.get_string(&jstr).ok()?.into();
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        },
+        move |value: &str| {
+            let mut env = jvm_s
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach failed: {e}"))?;
+            let jkey = env
+                .new_string(AGENT_KEY_NAME)
+                .map_err(|e| format!("JNI new_string failed: {e}"))?;
+            let jval = env
+                .new_string(value.trim())
+                .map_err(|e| format!("JNI new_string failed: {e}"))?;
+            env.call_method(
+                br_s.as_obj(),
+                "setSecret",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&jkey), JValue::Object(&jval)],
+            )
+            .map_err(|e| {
+                let _ = env.exception_clear();
+                format!("Android Keystore setSecret failed: {e}")
+            })?;
+            Ok(())
+        },
+        move || {
+            let mut env = jvm_d
+                .attach_current_thread()
+                .map_err(|e| format!("JNI attach failed: {e}"))?;
+            let jkey = env
+                .new_string(AGENT_KEY_NAME)
+                .map_err(|e| format!("JNI new_string failed: {e}"))?;
+            env.call_method(
+                br_d.as_obj(),
+                "deleteSecret",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jkey)],
+            )
+            .map_err(|e| {
+                let _ = env.exception_clear();
+                format!("Android Keystore deleteSecret failed: {e}")
+            })?;
+            Ok(())
+        },
+    ))
+}
+
 // =============================================================================
 // Panic-Safe JNI Exports (`dev.superapp.v2.CoreBridge`)
 // =============================================================================
@@ -680,17 +967,63 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             env.new_global_ref(creds_bridge)
                 .map_err(|e| format!("new_global_ref failed: {e}"))?,
         );
-        let creds = build_android_cred_store(jvm, bridge_ref);
+        let creds: Arc<dyn superapp_mail::CredentialStore> =
+            build_android_cred_store(Arc::clone(&jvm), Arc::clone(&bridge_ref));
+        let data_path = PathBuf::from(&data);
+        let cache_path = PathBuf::from(&cache);
         let config =
-            MailEngineConfig::android(PathBuf::from(data), PathBuf::from(cache), client_id_opt);
+            MailEngineConfig::android(data_path.clone(), cache_path.clone(), client_id_opt);
+
+        // Check engine presence under a brief lock, then start MailEngine & AgentEngine OUTSIDE
+        // the runtime mutex so UI dispatches NEVER block during migration / SQLite initialization!
+        let (need_mail, need_agent, wake_seq) = {
+            let (rt, _) = lock_runtime_with(runtime());
+            (
+                rt.engine.is_none(),
+                rt.agent_engine.is_none(),
+                Arc::clone(&rt.wake_seq),
+            )
+        };
+        let started_mail = if need_mail {
+            let ws = Arc::clone(&wake_seq);
+            Some(Arc::new(MailEngine::start(
+                config,
+                Arc::clone(&creds),
+                move || {
+                    ws.fetch_add(1, Ordering::Release);
+                },
+            )?))
+        } else {
+            None
+        };
+        let started_agent = if need_agent {
+            let ws = Arc::clone(&wake_seq);
+            let agent_creds = build_android_agent_cred_store(jvm, bridge_ref, data_path.clone());
+            let agent_cfg = AgentEngineConfig::android(data_path, cache_path);
+            Some(Arc::new(AgentEngine::start(
+                agent_cfg,
+                agent_creds,
+                Some(creds),
+                move || {
+                    ws.fetch_add(1, Ordering::Release);
+                },
+            )?))
+        } else {
+            None
+        };
 
         let (mut rt, recovery_err) = lock_runtime_with(runtime());
-        if rt.engine.is_none() {
-            let wake_seq = Arc::clone(&rt.wake_seq);
-            let engine = MailEngine::start(config, creds, move || {
-                wake_seq.fetch_add(1, Ordering::Release);
-            })?;
-            rt.engine = Some(Arc::new(engine));
+        if rt.engine.is_none()
+            && let Some(eng) = started_mail
+        {
+            rt.engine = Some(eng);
+        }
+        if rt.agent_engine.is_none()
+            && let Some(aeng) = started_agent
+        {
+            let db_path = aeng.db_path().to_path_buf();
+            rt.agent_engine = Some(aeng);
+            rt.spawn_sql_explorer_refresh_async(db_path);
         }
         if rt.drain_mail_into_state() {
             rt.revision = rt.revision.wrapping_add(1);

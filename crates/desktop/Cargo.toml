@@ -20,7 +20,9 @@ futures = "0.3"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 smol = "2"
 superapp-core = { path = "../core" }
+superapp-storage = { path = "../storage" }
 superapp-mail = { path = "../mail" }
+superapp-agents = { path = "../agents" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26.0"

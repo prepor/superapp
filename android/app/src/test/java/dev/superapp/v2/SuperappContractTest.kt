@@ -61,6 +61,7 @@ class SuperappContractTest {
             "mail_draft_form",
             "overlay_launcher",
             "overview_open",
+            "agent_chat",
         )
         assertEquals(expectedKeys, suite.keys)
 
@@ -87,6 +88,8 @@ class SuperappContractTest {
         assertTrue(allBricks.any { it is BrickDto.Editor })
         assertTrue(allBricks.any { it is BrickDto.RichDocument })
         assertTrue(allBricks.any { it is BrickDto.Form })
+        assertTrue(allBricks.any { it is BrickDto.Conversation })
+        assertTrue(allBricks.any { it is BrickDto.Composer })
 
         val formFields = allBricks.filterIsInstance<BrickDto.Form>().flatMap { it.fields }
         assertTrue(formFields.any { it is FormFieldDto.Select })
@@ -132,6 +135,17 @@ class SuperappContractTest {
         // Verify overlays & overview
         assertEquals("Launcher", suite.getValue("overlay_launcher").overlay)
         assertTrue(suite.getValue("overview_open").overviewOpen)
+
+        // Verify agent_chat assistant Markdown `richBody` decodes natively
+        val agentSnap = suite.getValue("agent_chat")
+        val convBricks = agentSnap.panels.values
+            .flatMap { it.bricks }
+            .filterIsInstance<BrickDto.Conversation>()
+        assertTrue("expected Conversation brick in agent_chat golden", convBricks.isNotEmpty())
+        val asstRich = convBricks.flatMap { it.conversation.turns }.firstOrNull { !it.isUser }?.richBody
+        assertNotNull("assistant Markdown turn must decode richBody", asstRich)
+        assertTrue(asstRich!!.blocks.any { it is DocBlockDto.Heading })
+        assertTrue(asstRich.blocks.any { it is DocBlockDto.ListBlock })
     }
 
     @Test
@@ -252,5 +266,37 @@ class SuperappContractTest {
 
         val tap = SnapshotCodec.encodeCommand(CoreCommand.TapListRow(panelId = 42L, rowKey = "t1", openFocused = true))
         assertEquals("""{"type":"tapListRow","panelId":42,"rowKey":"t1","openFocused":true}""", tap)
+
+        val paste = SnapshotCodec.encodeCommand(
+            CoreCommand.PastePanelContext(panelId = 9L, text = "superapp-panel: mail.thread \"t1\"", appendIfNotContext = false),
+        )
+        assertTrue(paste.contains("\"type\":\"pastePanelContext\""))
+        assertTrue(paste.contains("\"appendIfNotContext\":false"))
+    }
+
+    @Test
+    fun extractInsertedSubstringDetectsMidSentencePanelContextPaste() {
+        val prev = "Please explain "
+        val pasted = "superapp-panel: mail.thread \"thr-1\"\n# Thread"
+        val next = prev + pasted
+        assertEquals(pasted, extractInsertedSubstring(prev, next))
+        assertTrue(isValidPanelContextHeader(pasted))
+
+        // Mid-string paste between prefix and suffix
+        assertEquals(
+            pasted,
+            extractInsertedSubstring("Before  after", "Before " + pasted + " after"),
+        )
+        // Replacement SHORTER than previously selected draft text still extracts pasted header!
+        val longSelected = "This is a much longer selected paragraph that the user is replacing completely right now"
+        val shortHeader = "superapp-panel: sql.tables \"local\""
+        assertEquals(shortHeader, extractInsertedSubstring(longSelected, shortHeader))
+        assertTrue(isValidPanelContextHeader(shortHeader))
+
+        // Invalid prose starting with `superapp-panel:` is NOT intercepted (zero data loss!)
+        assertTrue(!isValidPanelContextHeader("superapp-panel: this is not a valid header"))
+        assertTrue(!isValidPanelContextHeader("superapp-panel: mail.thread \"unterminated"))
+        // Pure deletion returns empty string
+        assertEquals("", extractInsertedSubstring("hello world", "hello"))
     }
 }

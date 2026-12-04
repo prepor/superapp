@@ -160,7 +160,7 @@ fn jni_json_roundtrip_and_fold_commands_work() {
 #[test]
 fn preview_filter_action_focuses_preview_and_blurs_previous_filter() {
     let mut state = ShellState::demo();
-    // Locus 3 has Files (/superapp) -> crates/ (preview), both ListViews!
+    // Locus 3 has Effects -> Navigation History (preview), both ListViews!
     state.switch_locus_index(2);
     let root_id = state.loci[2].main.panels[0].0;
     let preview_id = state.loci[2].main.panels[1].0;
@@ -226,7 +226,7 @@ fn all_wire_commands_deserialize_and_negative_inputs_never_panic() {
         r#"{"type":"setOverlay","mode":"Launcher"}"#,
         r#"{"type":"setLauncherQuery","query":"mail"}"#,
         r#"{"type":"setOverlay","mode":"None"}"#,
-        r#"{"type":"launchTemplate","kind":"notes.index","arg":"all","destination":"Sidebar","focusSidebar":false}"#,
+        r#"{"type":"launchTemplate","kind":"sql.tables","arg":"local","destination":"Sidebar","focusSidebar":false}"#,
         r#"{"type":"switchExistingPanel","panelId":1}"#,
         r#"{"type":"moveExistingToSidebar","panelId":1}"#,
         r#"{"type":"extractExistingToNewLocus","panelId":1}"#,
@@ -318,30 +318,30 @@ fn poisoned_mutex_recovers_cleanly_to_fresh_workspace() {
 #[test]
 fn atomic_editor_and_relocation_commands_work_end_to_end() {
     let mut state = ShellState::demo();
-    state.switch_locus_index(1);
-    let note_pid = state.focused_panel_id().unwrap().0;
+    state.launch_into_new_locus(superapp_core::PanelKey::new("mail.draft", "thr-101"));
+    let draft_pid = state.focused_panel_id().unwrap().0;
 
     apply_command(
         &mut state,
         CoreCommand::EditPanelText {
-            panel_id: note_pid,
+            panel_id: draft_pid,
             text: "Updated via atomic IME edit".into(),
         },
     );
     assert_eq!(
-        state.panels[&superapp_core::PanelId(note_pid)].editor_text(),
+        state.panels[&superapp_core::PanelId(draft_pid)].editor_text(),
         Some("Updated via atomic IME edit")
     );
 
-    apply_command(&mut state, CoreCommand::LocalUndoPanel { panel_id: note_pid });
+    apply_command(&mut state, CoreCommand::LocalUndoPanel { panel_id: draft_pid });
     assert_ne!(
-        state.panels[&superapp_core::PanelId(note_pid)].editor_text(),
+        state.panels[&superapp_core::PanelId(draft_pid)].editor_text(),
         Some("Updated via atomic IME edit")
     );
 
-    apply_command(&mut state, CoreCommand::LocalRedoPanel { panel_id: note_pid });
+    apply_command(&mut state, CoreCommand::LocalRedoPanel { panel_id: draft_pid });
     assert_eq!(
-        state.panels[&superapp_core::PanelId(note_pid)].editor_text(),
+        state.panels[&superapp_core::PanelId(draft_pid)].editor_text(),
         Some("Updated via atomic IME edit")
     );
 
@@ -350,7 +350,7 @@ fn atomic_editor_and_relocation_commands_work_end_to_end() {
     apply_command(
         &mut state,
         CoreCommand::LaunchTemplate {
-            kind: "contacts.list".into(),
+            kind: "mail.accounts".into(),
             arg: "all".into(),
             destination: LaunchDestination::Sidebar,
             focus_sidebar: false,
@@ -358,12 +358,12 @@ fn atomic_editor_and_relocation_commands_work_end_to_end() {
     );
     assert_eq!(state.focused_panel_id(), before_focused);
 
-    // Relocate into NewLocus
+    // Relocate into NewLocus (since draft is alone in Main with a sidebar item, it moves out cleanly)
     let loci_before = state.loci.len();
     apply_command(
         &mut state,
         CoreCommand::RelocatePanel {
-            panel_id: note_pid,
+            panel_id: draft_pid,
             destination: RelocateDestination::NewLocus,
             target_locus_id: None,
         },
@@ -841,8 +841,90 @@ fn golden_snapshots_match_or_update() {
     apply_command(&mut rt4.state, CoreCommand::SetOverviewOpen { open: true });
     goldens.insert("overview_open", build_snapshot(&rt4.state, 6, None));
 
-    // Compile-time exhaustive variant coverage check across all 25 polymorphic DTO variants
-    // (8 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto).
+    // 6. Agent chat (`Conversation` with Markdown `richBody` + `Composer` + live context pill + open panel picker)
+    let mut rt5 = BridgeRuntime::fresh(1);
+    rt5.state.apply_agent_hydration(superapp_core::AgentHydration {
+        chats: vec![superapp_core::AgentChatSummary {
+            id: 7,
+            title: "Invoice Check".into(),
+            model: superapp_core::DEFAULT_AGENT_MODEL.into(),
+            status: superapp_core::AgentRunStatus::Done,
+            last_preview: "Summary ready".into(),
+            updated_ms: 1_700_000_000_000,
+            updated_label: "12:00".into(),
+            turn_count: 2,
+            awaiting_approval: false,
+            last_error: None,
+        }],
+        chat_details: vec![superapp_core::AgentChatDetail {
+            summary: superapp_core::AgentChatSummary {
+                id: 7,
+                title: "Invoice Check".into(),
+                model: superapp_core::DEFAULT_AGENT_MODEL.into(),
+                status: superapp_core::AgentRunStatus::Done,
+                last_preview: "Summary ready".into(),
+                updated_ms: 1_700_000_000_000,
+                updated_label: "12:00".into(),
+                turn_count: 2,
+                awaiting_approval: false,
+                last_error: None,
+            },
+            active_run_id: Some(1),
+            active_status: superapp_core::AgentRunStatus::Done,
+            active_stop_reason: Some("end_turn".into()),
+            active_error: None,
+            turns: vec![
+                superapp_core::AgentTurnRecord {
+                    id: 1,
+                    run_id: Some(1),
+                    seq: 1,
+                    role: "user".into(),
+                    text: "Summarize".into(),
+                    thinking: None,
+                    server_searches: vec![],
+                    contexts: vec![],
+                    calls: vec![],
+                    stop_reason: None,
+                    usage_label: None,
+                    created_label: "12:00".into(),
+                },
+                superapp_core::AgentTurnRecord {
+                    id: 2,
+                    run_id: Some(1),
+                    seq: 2,
+                    role: "assistant".into(),
+                    text: "## Summary\n\n- **Total:** `420 EUR`\n".into(),
+                    thinking: Some("Checked invoice.".into()),
+                    server_searches: vec![],
+                    contexts: vec![],
+                    calls: vec![],
+                    stop_reason: Some("end_turn".into()),
+                    usage_label: Some("1.2k in · 40 out".into()),
+                    created_label: "12:00".into(),
+                },
+            ],
+            stream_tail: None,
+        }],
+        api_key_configured: true,
+        api_key_source: "Android Keystore".into(),
+        default_model: superapp_core::DEFAULT_AGENT_MODEL.into(),
+        settings_status: None,
+    });
+    apply_command(&mut rt5.state, CoreCommand::StartAgentChatWithFocusedPanel);
+    if let Some(chat_pid) = rt5.state.focused_panel_id() {
+        rt5.state.apply_agent_chat_created(chat_pid, 7);
+        apply_command(
+            &mut rt5.state,
+            CoreCommand::ToggleComposerPicker {
+                panel_id: chat_pid.0,
+                open: Some(true),
+            },
+        );
+    }
+    goldens.insert("agent_chat", build_snapshot(&rt5.state, 7, None));
+
+    // Compile-time exhaustive variant coverage check across all 27 polymorphic DTO variants
+    // (10 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto).
     let mut seen_bricks = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_forms = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_spans = std::collections::BTreeSet::<&'static str>::new();
@@ -989,11 +1071,17 @@ fn golden_snapshots_match_or_update() {
                             }
                         }
                     }
+                    BrickDto::Conversation { .. } => {
+                        seen_bricks.insert("Conversation");
+                    }
+                    BrickDto::Composer { .. } => {
+                        seen_bricks.insert("Composer");
+                    }
                 }
             }
         }
     }
-    assert_eq!(seen_bricks.len(), 8, "missing BrickDto variants: {seen_bricks:?}");
+    assert_eq!(seen_bricks.len(), 10, "missing BrickDto variants: {seen_bricks:?}");
     assert_eq!(seen_forms.len(), 3, "missing FormFieldDto variants: {seen_forms:?}");
     assert_eq!(seen_spans.len(), 3, "missing InlineSpanDto variants: {seen_spans:?}");
     assert_eq!(seen_blocks.len(), 11, "missing DocBlockDto variants: {seen_blocks:?}");

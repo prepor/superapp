@@ -6,19 +6,23 @@
 use std::collections::{BTreeMap, HashMap};
 
 use superapp_core::{
-    Align, AttachmentChip, AutocompleteItem, Brick, DocBlock, DocMode, Effect, ExistingMatch,
-    FeedEntry, FormField, GlobalAlert, InlineSpan, InlineStat, LauncherItem, ListViewModel,
-    MetaEntry, NavEntry, NavTarget, OverlayMode, PanelAction, PanelContext, PanelId, PanelView,
-    ProjectedRow, RichDoc, SelectOption, ShellState, SidebarHierarchyTab, SidebarViewInfo,
-    SqlQuery, TextKind, TextRunBlock, Tone,
+    AgentStreamTail, Align, AttachmentChip, AutocompleteItem, Brick, ComposerView,
+    ContextPillRef, ConversationTurnView, ConversationView, DocBlock, DocMode, Effect,
+    ExistingMatch, FeedEntry, FormField, FrozenContextPill, GlobalAlert, InlineSpan, InlineStat,
+    InspectedContext, LauncherItem, ListViewModel, MetaEntry, NavEntry, NavTarget, OverlayMode,
+    PanelAction, PanelContext, PanelId, PanelPickerOption, PanelView, ProjectedRow, RichDoc,
+    SelectOption, ShellState, SidebarHierarchyTab, SidebarViewInfo, SqlQuery, TextKind,
+    TextRunBlock, Tone, ToolCallCardView,
 };
 
 use crate::dto::{
-    AppSnapshot, AttachmentChipDto, AutocompleteDto, BrickDto, DocBlockDto, EffectDto,
-    ExistingMatchDto, FeedEntryDto, FooterSnapshotDto, FormFieldDto, GlobalAlertDto, InlineSpanDto,
-    InlineStatDto, LauncherItemDto, ListViewModelDto, LocusDto, MetaEntryDto, NavEntryDto,
-    NavTargetDto, PanelActionDto, PanelContextDto, PanelViewDto, ProjectedRowDto, RichDocDto,
-    SelectOptionDto, SidebarTabDto, SidebarViewInfoDto, SqlQueryDto, TextBlockDto,
+    AgentStreamTailDto, AppSnapshot, AttachmentChipDto, AutocompleteDto, BrickDto, ComposerViewDto,
+    ContextPillRefDto, ConversationTurnViewDto, ConversationViewDto, DocBlockDto, EffectDto,
+    ExistingMatchDto, FeedEntryDto, FooterSnapshotDto, FormFieldDto, FrozenContextPillDto,
+    GlobalAlertDto, InlineSpanDto, InlineStatDto, LauncherItemDto, ListViewModelDto, LocusDto,
+    MetaEntryDto, NavEntryDto, NavTargetDto, PanelActionDto, PanelContextDto, PanelPickerOptionDto,
+    PanelViewDto, ProjectedRowDto, RichDocDto, SelectOptionDto, SidebarTabDto, SidebarViewInfoDto,
+    SqlQueryDto, TextBlockDto, ToolCallCardViewDto, ToolCallFieldDto,
 };
 
 fn tone_str(t: Tone) -> String {
@@ -457,6 +461,130 @@ fn convert_brick(b: Brick) -> BrickDto {
         Brick::Form(fields) => BrickDto::Form {
             fields: fields.into_iter().map(convert_form_field).collect(),
         },
+        Brick::Conversation(conv) => BrickDto::Conversation {
+            conversation: convert_conversation(conv),
+        },
+        Brick::Composer(comp) => BrickDto::Composer {
+            composer: convert_composer(comp),
+        },
+    }
+}
+
+fn convert_frozen_pill(p: FrozenContextPill) -> FrozenContextPillDto {
+    FrozenContextPillDto {
+        kind: p.key.kind,
+        arg: p.key.arg,
+        title: p.title,
+        about: p.about,
+        rendered_markdown: p.rendered_markdown,
+        sql_queries: p
+            .sql_queries
+            .into_iter()
+            .map(|q| SqlQueryDto {
+                name: q.name,
+                sql: q.sql,
+                rows_returned: q.rows_returned,
+            })
+            .collect(),
+    }
+}
+
+fn convert_tool_call(c: ToolCallCardView) -> ToolCallCardViewDto {
+    ToolCallCardViewDto {
+        call_id: c.call_id,
+        run_id: c.run_id,
+        action_name: c.action_name,
+        summary_label: c.summary_label,
+        input_fields: c
+            .input_fields
+            .into_iter()
+            .map(|(key, value)| ToolCallFieldDto { key, value })
+            .collect(),
+        input_json: c.input_json,
+        output_preview: c.output_preview,
+        status: c.status.as_str().into(),
+        writes: c.writes,
+        expanded: c.expanded,
+    }
+}
+
+fn convert_conversation(c: ConversationView) -> ConversationViewDto {
+    ConversationViewDto {
+        chat_id: c.chat_id,
+        turns: c
+            .turns
+            .into_iter()
+            .map(|t: ConversationTurnView| ConversationTurnViewDto {
+                id: t.id,
+                is_user: t.is_user,
+                text: t.text,
+                rich_body: t.rich_body.map(convert_rich_doc),
+                contexts: t.contexts.into_iter().map(convert_frozen_pill).collect(),
+                thinking: t.thinking,
+                thinking_expanded: t.thinking_expanded,
+                server_searches: t.server_searches,
+                calls: t.calls.into_iter().map(convert_tool_call).collect(),
+                usage_label: t.usage_label,
+                stop_reason_label: t.stop_reason_label,
+                created_label: t.created_label,
+            })
+            .collect(),
+        stream_tail: c.stream_tail.map(|st: AgentStreamTail| AgentStreamTailDto {
+            run_id: st.run_id,
+            thinking: st.thinking,
+            text: st.text,
+            server_searches: st.server_searches,
+        }),
+        stream_rich_body: c.stream_rich_body.map(convert_rich_doc),
+        error_banner: c.error_banner,
+        api_key_missing: c.api_key_missing,
+        empty_hint: c.empty_hint,
+    }
+}
+
+fn convert_composer(c: ComposerView) -> ComposerViewDto {
+    ComposerViewDto {
+        text: c.text,
+        placeholder: c.placeholder,
+        pills: c
+            .pills
+            .into_iter()
+            .map(|p: ContextPillRef| ContextPillRefDto {
+                kind: p.key.kind,
+                arg: p.key.arg,
+                title: p.title,
+                kind_label: p.kind_label,
+            })
+            .collect(),
+        model_id: c.model_id,
+        model_label: c.model_label,
+        model_options: c
+            .model_options
+            .into_iter()
+            .map(|o: SelectOption| SelectOptionDto {
+                value: o.value,
+                label: o.label,
+                detail: o.detail,
+            })
+            .collect(),
+        model_locked: c.model_locked,
+        picker_open: c.picker_open,
+        picker_query: c.picker_query,
+        picker_selected: c.picker_selected,
+        picker_options: c
+            .picker_options
+            .into_iter()
+            .map(|o: PanelPickerOption| PanelPickerOptionDto {
+                panel_id: o.panel_id,
+                kind: o.key.kind,
+                arg: o.key.arg,
+                title: o.title,
+                kind_label: o.kind_label,
+                location_label: o.location_label,
+                already_attached: o.already_attached,
+            })
+            .collect(),
+        busy: c.busy,
     }
 }
 
@@ -564,6 +692,9 @@ fn convert_context(c: PanelContext) -> PanelContextDto {
     let markdown = c.to_markdown();
     PanelContextDto {
         panel_id: c.panel_id.0,
+        source_label: "PANEL CONTEXT".into(),
+        is_frozen: false,
+        can_jump_to_panel: false,
         identity: c.key.display(),
         kind_label: c.kind_label,
         title: c.title,
@@ -582,6 +713,33 @@ fn convert_context(c: PanelContext) -> PanelContextDto {
             })
             .collect(),
         markdown,
+    }
+}
+
+fn convert_inspected_context(c: InspectedContext) -> PanelContextDto {
+    PanelContextDto {
+        panel_id: 0,
+        source_label: c.source_label,
+        is_frozen: c.is_frozen,
+        can_jump_to_panel: c.can_jump_to_panel,
+        identity: c.key.display(),
+        kind_label: c.kind_label,
+        title: c.title,
+        about: c.about,
+        width_units: 6,
+        parent_title: None,
+        child_title: None,
+        child_is_preview: false,
+        sql_queries: c
+            .sql_queries
+            .into_iter()
+            .map(|q: SqlQuery| SqlQueryDto {
+                name: q.name,
+                sql: q.sql,
+                rows_returned: q.rows_returned,
+            })
+            .collect(),
+        markdown: c.rendered_markdown,
     }
 }
 
@@ -730,7 +888,11 @@ pub fn build_snapshot_with_timer(
     };
 
     let focused_context = if state.overlay == OverlayMode::ContextInspector {
-        state.focused_context().map(convert_context)
+        if let Some(ref custom) = state.inspected_context {
+            Some(convert_inspected_context(custom.clone()))
+        } else {
+            state.focused_context().map(convert_context)
+        }
     } else {
         None
     };

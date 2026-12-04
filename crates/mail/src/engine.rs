@@ -426,7 +426,8 @@ impl MailEngine {
             .build()
             .map_err(|e| format!("failed to start mail tokio runtime: {e}"))?;
 
-        let db_path = config.data_dir.join("mail.db");
+        let db_path = superapp_storage::ensure_unified_db(&config.data_dir)
+            .map_err(|e| format!("unified db init/migration failed: {e}"))?;
         let initial_db = MailDb::open(&db_path).map_err(|e| format!("mail db open failed: {e}"))?;
         // Never allow persisted `effect_id`s from prior launches to collide with this session's EffectLog.
         let _ = initial_db.clear_stale_pending_op_effect_ids();
@@ -480,6 +481,10 @@ impl MailEngine {
             on_wake,
             runtime: Mutex::new(Some(rt)),
         })
+    }
+
+    pub fn db_path(&self) -> &std::path::Path {
+        &self.db_path
     }
 
     pub fn dispatch_effect(&self, effect_id: Option<u64>, effect: Effect) {
@@ -891,7 +896,7 @@ async fn run_worker(
     wake: Arc<dyn Fn() + Send + Sync>,
     startup_job: JobGuard,
 ) {
-    let db_path = config.data_dir.join("mail.db");
+    let db_path = superapp_storage::unified_db_path(&config.data_dir);
     let images_dir = config.cache_dir.join("images");
     let attachments_dir = config.cache_dir.join("attachments");
     let html_tmp_dir = config.cache_dir.join("html_tmp");

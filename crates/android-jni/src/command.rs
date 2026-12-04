@@ -273,6 +273,82 @@ pub enum CoreCommand {
         #[serde(default = "default_true")]
         window_active: bool,
     },
+    // --- Agents, Context Pills & Inspector commands ---
+    StartAgentChatWithFocusedPanel,
+    #[serde(rename_all = "camelCase")]
+    StartAgentChatWithPanel {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    PastePanelContext {
+        panel_id: u64,
+        text: String,
+        #[serde(default = "default_true")]
+        append_if_not_context: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoveComposerPill {
+        panel_id: u64,
+        index: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToggleComposerPicker {
+        panel_id: u64,
+        #[serde(default)]
+        open: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetComposerPickerQuery {
+        panel_id: u64,
+        query: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConfirmComposerPicker {
+        panel_id: u64,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SelectAgentModel {
+        panel_id: u64,
+        model_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SendAgentComposer {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToggleAgentThinking {
+        panel_id: u64,
+        turn_id: i64,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToggleAgentCall {
+        panel_id: u64,
+        call_id: i64,
+    },
+    #[serde(rename_all = "camelCase")]
+    ResolveAgentApproval {
+        chat_id: i64,
+        run_id: i64,
+        call_id: i64,
+        allow: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    InspectLivePill {
+        kind: String,
+        arg: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    InspectFrozenPill {
+        kind: String,
+        arg: String,
+        title: String,
+        about: String,
+        rendered_markdown: String,
+    },
+    JumpToInspectedPanel,
+    CopyInspectedContext,
 }
 
 fn default_true() -> bool {

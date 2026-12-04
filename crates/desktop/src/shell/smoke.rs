@@ -234,6 +234,7 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
     let deps = ShellDeps {
         initial_state: state,
         mail_mode: MailRuntimeMode::Disabled,
+        agent_mode: super::deps::AgentRuntimeMode::Disabled,
         os_hooks: Arc::new(NoopSmokeOsHooks),
         anim_mode: AnimMode::Instant,
         bench_overview: false,

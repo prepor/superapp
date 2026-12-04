@@ -1,7 +1,10 @@
 //! `⌘K` Command Launcher overlay for opening or relocating panels into Main, Sidebar, or New Locus.
 
-use gpui::{AnyElement, FontWeight, ScrollHandle, SharedString, Window, div, prelude::*, px};
-use superapp_core::ShellState;
+use gpui::{
+    AnyElement, FontWeight, HighlightStyle, ScrollHandle, SharedString, StyledText, Window, div,
+    prelude::*, px,
+};
+use superapp_core::{ShellState, fuzzy_match_ranges};
 
 use crate::text_input::{EditableText, SharedCursor};
 use crate::theme::{FONT_MONO, Theme};
@@ -19,6 +22,8 @@ where
     F: Fn(OverlayAction, &mut Window, &mut gpui::App) + Clone + 'static,
 {
     let results = state.launcher_results();
+    let results_empty = results.is_empty();
+    let query_trimmed = state.launcher_query.trim().to_string();
     let sel = state.launcher_selected.min(results.len().saturating_sub(1));
     let main_is_empty = state.current_locus().main.is_empty();
     let close_cb = on_action.clone();
@@ -109,6 +114,12 @@ where
                             let is_sel = idx == sel;
                             let tpl = item.template;
                             let existing = item.existing;
+                            let title_hits = fuzzy_match_ranges(&query_trimmed, &tpl.title);
+                            let sub_hits = if title_hits.is_empty() && !query_trimmed.is_empty() {
+                                fuzzy_match_ranges(&query_trimmed, &tpl.subtitle)
+                            } else {
+                                Vec::new()
+                            };
                             let on_row = on_action.clone();
                             let on_primary = on_action.clone();
                             let on_secondary = on_action.clone();
@@ -165,15 +176,37 @@ where
                                                         .text_color(theme.ink_muted)
                                                         .child(tpl.kind_label.to_uppercase()),
                                                 )
-                                                .child(
+                                                .child(if title_hits.is_empty() {
                                                     div()
                                                         .min_w_0()
                                                         .truncate()
                                                         .text_size(px(13.5))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.ink)
-                                                        .child(tpl.title.clone()),
-                                                )
+                                                        .child(tpl.title.clone())
+                                                        .into_any_element()
+                                                } else {
+                                                    let hl = HighlightStyle {
+                                                        color: Some(theme.ink),
+                                                        font_weight: Some(FontWeight::SEMIBOLD),
+                                                        ..Default::default()
+                                                    };
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(13.5))
+                                                        .font_weight(FontWeight::NORMAL)
+                                                        .text_color(theme.ink_secondary)
+                                                        .child(
+                                                            StyledText::new(tpl.title.clone())
+                                                                .with_highlights(
+                                                                    title_hits
+                                                                        .into_iter()
+                                                                        .map(move |r| (r, hl)),
+                                                                ),
+                                                        )
+                                                        .into_any_element()
+                                                })
                                                 .when_some(existing.clone(), |this, ex| {
                                                     this.child(
                                                         div()
@@ -198,15 +231,37 @@ where
                                                     )
                                                 }),
                                         )
-                                        .child(
+                                        .child(if sub_hits.is_empty() {
                                             div()
                                                 .w_full()
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_size(px(11.5))
                                                 .text_color(theme.ink_muted)
-                                                .child(tpl.subtitle.clone()),
-                                        ),
+                                                .child(tpl.subtitle.clone())
+                                                .into_any_element()
+                                        } else {
+                                            let hl = HighlightStyle {
+                                                color: Some(theme.ink_secondary),
+                                                font_weight: Some(FontWeight::MEDIUM),
+                                                ..Default::default()
+                                            };
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.ink_muted)
+                                                .child(
+                                                    StyledText::new(tpl.subtitle.clone())
+                                                        .with_highlights(
+                                                            sub_hits
+                                                                .into_iter()
+                                                                .map(move |r| (r, hl)),
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        }),
                                 )
                                 .child(if let Some(ex) = existing {
                                     let pid = ex.panel_id;
@@ -324,7 +379,25 @@ where
                                             ))
                                         })
                                 })
-                        })),
+                        }))
+                        .when(results_empty, |list| {
+                            list.child(
+                                div()
+                                    .w_full()
+                                    .py(px(40.0))
+                                    .px(px(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.ink_muted)
+                                    .child(if query_trimmed.is_empty() {
+                                        "No panels available".to_string()
+                                    } else {
+                                        format!("No panels matching \"{}\"", query_trimmed)
+                                    }),
+                            )
+                        }),
                 )
                 .child(
                     div()

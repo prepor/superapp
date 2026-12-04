@@ -8,6 +8,7 @@
 //!   while sibling Loci glide smoothly into view from above and below.
 
 mod actions;
+mod agent_host;
 mod bench;
 pub mod deps;
 mod footer;
@@ -62,6 +63,7 @@ pub struct SuperappShell {
     pub(super) form_cursor: SharedCursor,
     pub(super) launcher_cursor: SharedCursor,
     pub(super) mail_engine: Option<Arc<superapp_mail::MailEngine>>,
+    pub(super) agent_engine: Option<Arc<superapp_agents::AgentEngine>>,
     pub(super) os_hooks: Arc<dyn OsHooks>,
     pub(super) anim_mode: AnimMode,
     pub(super) clock_base: Instant,
@@ -70,6 +72,12 @@ pub struct SuperappShell {
     pub(super) scheduled_timer_deadline_ms: Option<u64>,
     pub(super) _core_timer_task: Option<Task<()>>,
     pub(super) _mail_host_task: Option<Task<()>>,
+    pub(super) _agent_host_task: Option<Task<()>>,
+    pub(super) _sql_refresh_task: Option<Task<()>>,
+    pub(super) sql_refresh_in_flight: bool,
+    pub(super) _inspect_preview_task: Option<Task<()>>,
+    pub(super) inspect_preview_gen: u64,
+    pub(super) last_open_agent_chats: Vec<i64>,
     pub(super) last_filter_focused_panel: Option<PanelId>,
     pub(super) text_kill_ring: String,
     pub(super) last_viewport_width: f32,
@@ -142,6 +150,7 @@ impl SuperappShell {
         let ShellDeps {
             initial_state: mut state,
             mail_mode,
+            agent_mode,
             os_hooks,
             anim_mode,
             bench_overview,
@@ -209,6 +218,7 @@ impl SuperappShell {
             form_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             launcher_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             mail_engine: None,
+            agent_engine: None,
             os_hooks,
             anim_mode,
             clock_base,
@@ -217,6 +227,12 @@ impl SuperappShell {
             scheduled_timer_deadline_ms: None,
             _core_timer_task: None,
             _mail_host_task: None,
+            _agent_host_task: None,
+            _sql_refresh_task: None,
+            sql_refresh_in_flight: false,
+            _inspect_preview_task: None,
+            inspect_preview_gen: 0,
+            last_open_agent_chats: Vec::new(),
             last_filter_focused_panel: None,
             text_kill_ring: String::new(),
             last_viewport_width: vw,
@@ -266,6 +282,7 @@ impl SuperappShell {
         };
         shell.sync_macos_menu_bar(cx);
         shell.start_mail_runtime(mail_mode, cx);
+        shell.start_agent_runtime(agent_mode, cx);
         shell
     }
 
@@ -369,6 +386,25 @@ impl SuperappShell {
         let cur_focused = self.state.focused_panel_id();
         let cur_overlay = self.state.overlay;
         let cur_overview = self.state.overview_open;
+        let prev_focused = self.last_focus_context.1;
+
+        if cur_overlay == OverlayMode::None
+            && !cur_overview
+            && cur_focused != prev_focused
+            && let Some(fid) = cur_focused
+            && let Some(superapp_core::PanelState::AgentConversation {
+                session_id,
+                draft_input,
+                ..
+            }) = self.state.panels.get(&fid).map(|p| &p.state)
+            && session_id == "new"
+        {
+            self.active_form_field = None;
+            self.editing_panel = Some(fid);
+            self.editor_cursor
+                .borrow_mut()
+                .move_to_end(draft_input.current());
+        }
 
         if let Some(ed_id) = self.editing_panel {
             let still_valid = cur_overlay == OverlayMode::None
@@ -507,9 +543,18 @@ impl SuperappShell {
     }
 
     pub(super) fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
+        let prev_focused = self.last_focus_context.1;
+        self.sync_open_agent_chats();
         self.flush_effects(cx);
         let now_ms = self.now_ms(cx);
         self.reconcile_focus_state(now_ms);
+        if self.last_focus_context.1 != prev_focused
+            && let Some(pid) = self.last_focus_context.1
+            && let Some(panel) = self.state.panels.get(&pid)
+            && matches!(panel.key.kind.as_str(), "sql.tables" | "sql.query")
+        {
+            self.refresh_sql_explorer_snapshot_async(cx);
+        }
         self.reschedule_core_timers(cx);
         self.sync_sidebar_spring();
         self.sync_macos_menu_bar(cx);
@@ -741,6 +786,11 @@ impl SuperappShell {
     #[cfg(feature = "test-harness")]
     pub fn poll_mail_runtime_now(&mut self, cx: &mut Context<Self>) {
         self.poll_mail_runtime(cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn poll_agent_runtime_now(&mut self, cx: &mut Context<Self>) {
+        self.poll_agent_runtime(cx);
     }
 
     #[cfg(feature = "test-harness")]

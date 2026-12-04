@@ -469,6 +469,14 @@ private fun SystemHelpSheet(
                         onClick = { store.setOverlay("History") },
                     )
                     MonochromePillButton(
+                        label = "Ask Agent",
+                        strong = true,
+                        onClick = {
+                            store.setOverlay("None")
+                            store.startAgentChatWithFocusedPanel()
+                        },
+                    )
+                    MonochromePillButton(
                         label = "Context",
                         strong = false,
                         onClick = { store.setOverlay("ContextInspector") },
@@ -674,7 +682,7 @@ private fun ContextInspectorSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "PANEL CONTEXT & SQL PROVENANCE",
+                        text = ctx?.sourceLabel ?: "PANEL CONTEXT & SQL PROVENANCE",
                         fontFamily = SuperappColors.Mono,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -692,11 +700,18 @@ private fun ContextInspectorSheet(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (ctx != null && ctx.canJumpToPanel) {
+                        MonochromePillButton(
+                            label = "Go to Panel",
+                            strong = true,
+                            onClick = { store.jumpToInspectedPanel() },
+                        )
+                    }
                     if (ctx != null) {
                         MonochromePillButton(
                             label = "Copy MD",
-                            strong = true,
-                            onClick = { store.copyFocusedContext() },
+                            strong = !ctx.canJumpToPanel,
+                            onClick = { store.copyInspectedContext() },
                         )
                     }
                     MonochromePillButton(
@@ -724,6 +739,28 @@ private fun ContextInspectorSheet(
                             "Child",
                             ctx.childTitle?.let { if (ctx.childIsPreview) "$it [preview]" else it } ?: "none",
                         )
+
+                        if (ctx.markdown.isNotBlank()) {
+                            SectionTitle(
+                                if (ctx.isFrozen) "EXACT CONTEXT SENT TO AGENT (FROZEN)" else "CONTEXT PAYLOAD",
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(SuperappColors.InsetBg)
+                                    .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                            ) {
+                                Text(
+                                    text = ctx.markdown,
+                                    fontFamily = SuperappColors.Mono,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                    color = SuperappColors.Ink,
+                                )
+                            }
+                        }
 
                         if (ctx.sqlQueries.isNotEmpty()) {
                             SectionTitle("SQL QUERIES")

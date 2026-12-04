@@ -150,7 +150,7 @@ fn jmap_anchor_not_found_and_partial_not_found_never_skip_messages() {
     // Pause on the 2nd Email/query (which carries anchor="em-0049") and delete the anchor remotely!
     let _ = connect_fastmail(&engine);
     // Reset to test interrupted + anchor-deleted mid-backfill deterministically:
-    let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     let acc = db.list_accounts().unwrap().remove(0);
     // Delete the anchor email em-0049 remotely AND wipe cached threads >= 50 from SQLite so
     // this test genuinely proves anchorNotFound step-back re-downloads every surviving email!
@@ -302,7 +302,7 @@ fn jmap_delta_changes_and_cannot_calculate_changes_preserves_local_drafts() {
     );
 
     // 2. Save a local user draft (Editing) BEFORE expiring changes state!
-    let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     db.upsert_draft(&MailDraftRecord {
         id: "local-unsent-draft-1".into(),
         account_id: acc_id.clone(),
@@ -475,7 +475,7 @@ fn jmap_interrupted_backfill_resumes_cleanly_and_mutations_and_undo_send_work() 
     let _ = engine.drain_events();
 
     // Advance virtual send tick relative to persisted `send_after_ms` (still queued!) -> expect PendingSendTick, zero submission
-    let send_after = MailDb::open(&dir.path().join("data/mail.db"))
+    let send_after = MailDb::open(&dir.path().join("data/superapp.db"))
         .unwrap()
         .get_draft_by_id("draft-undo-1")
         .unwrap()
@@ -550,7 +550,7 @@ fn jmap_interrupted_backfill_resumes_cleanly_and_mutations_and_undo_send_work() 
     engine.wait_idle(Duration::from_secs(10)).unwrap();
     let _ = engine.drain_events();
 
-    let pos_send_after = MailDb::open(&dir.path().join("data/mail.db"))
+    let pos_send_after = MailDb::open(&dir.path().join("data/superapp.db"))
         .unwrap()
         .get_draft_by_id("draft-send-positive")
         .unwrap()
@@ -568,7 +568,7 @@ fn jmap_interrupted_backfill_resumes_cleanly_and_mutations_and_undo_send_work() 
         sub_calls, 1,
         "stepping past Undo-Send deadline must invoke exactly one EmailSubmission/set"
     );
-    let db_check = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db_check = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     assert!(
         db_check
             .get_draft_by_id("draft-send-positive")
@@ -735,7 +735,7 @@ fn jmap_interrupted_full_resync_resumes_prunes_deleted_threads_and_partial_threa
 
     // Verify persistent `resync_active = true` survived the interruption on disk!
     {
-        let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+        let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
         let acc = db.list_accounts().unwrap().remove(0);
         assert!(
             acc.resync_active,
@@ -801,7 +801,7 @@ fn jmap_interrupted_full_resync_resumes_prunes_deleted_threads_and_partial_threa
         "interrupted + restarted full resync must still prune deleted thread th-0055"
     );
     // 2. Deleted message inside surviving thread MUST be pruned and message_count recomputed to 1!
-    let db2 = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db2 = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     let surviving_multi = db2
         .load_thread_with_messages(&multi_tid)
         .unwrap()
@@ -895,7 +895,7 @@ fn jmap_discard_draft_during_inflight_save_cleans_up_orphan_remote_draft() {
         destroyed_orphan,
         "late Email/set create completing after Discard must issue Email/set destroy for the orphan remote draft! calls={calls:?}"
     );
-    let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     assert!(db.get_draft_by_id("draft-race-orphan").unwrap().is_none());
 
     engine.shutdown();
@@ -979,7 +979,7 @@ fn jmap_unread_ordering_barrier_stale_retry_supersede_session_isolation_and_reco
     );
     engine.wait_idle(Duration::from_secs(10)).unwrap();
     let _ = engine.drain_events();
-    let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     assert_eq!(
         db.due_pending_ops(i64::MAX, 20).unwrap().len(),
         1,
@@ -999,7 +999,7 @@ fn jmap_unread_ordering_barrier_stale_retry_supersede_session_isolation_and_reco
     );
     engine.wait_idle(Duration::from_secs(10)).unwrap();
     let _ = engine.drain_events();
-    let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     assert_eq!(
         db.due_pending_ops(i64::MAX, 20).unwrap().len(),
         0,
@@ -1059,7 +1059,7 @@ fn jmap_unread_ordering_barrier_stale_retry_supersede_session_isolation_and_reco
     cfg2.media_host_overrides = Some(media.host_overrides());
     let engine2 = MailEngine::start(cfg2, creds2, || {}).unwrap();
     engine2.wait_idle(Duration::from_secs(10)).unwrap();
-    let db2 = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db2 = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     let ops_after_restart = db2.due_pending_ops(i64::MAX, 20).unwrap();
     assert!(
         ops_after_restart.iter().all(|o| o.effect_id.is_none()),
@@ -1086,7 +1086,7 @@ fn jmap_anchor_not_found_with_isolated_delta_cached_later_page_still_restarts_fr
 
     // Simulate a mid-backfill delta caching an isolated later-page message (`em-0600`) while
     // `em-0300..em-0599` are STILL unfetched!
-    let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     db.upsert_thread(&superapp_core::MailThreadRecord {
         id: format!("{acc_id}:t:th-0600"),
         account_id: acc_id.clone(),
@@ -1159,7 +1159,7 @@ fn jmap_anchor_not_found_with_isolated_delta_cached_later_page_still_restarts_fr
         jmap.anchor_not_found_count() >= 1,
         "test must trigger real anchorNotFound"
     );
-    let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     for idx in 450..650 {
         let tid = format!("{acc_id}:t:th-{idx:04}");
         assert!(
@@ -1217,7 +1217,7 @@ fn jmap_late_failed_read_after_newer_unread_never_enqueues_or_replays_after_rest
     );
     // Deterministically observe that the worker has accepted B (which synchronously writes
     // unread=true to SQLite and bumps `thread_flag_gen` under the same lock) BEFORE releasing A!
-    let db_path = dir.path().join("data/mail.db");
+    let db_path = dir.path().join("data/superapp.db");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut b_accepted = false;
     while std::time::Instant::now() < deadline {
@@ -1238,7 +1238,7 @@ fn jmap_late_failed_read_after_newer_unread_never_enqueues_or_replays_after_rest
     engine.wait_idle(Duration::from_secs(10)).unwrap();
     let _ = engine.drain_events();
 
-    let db = MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     assert_eq!(
         db.due_pending_ops(i64::MAX, 20).unwrap().len(),
         0,
@@ -1295,7 +1295,7 @@ fn jmap_move_folder_ordering_supersede_sqlite_reassert_and_delete_ack_work() {
     let acc_id = initial.accounts[0].id.clone();
     let t0 = initial.threads[0].clone();
     let t1 = initial.threads[1].clone();
-    let db_path = dir.path().join("data/mail.db");
+    let db_path = dir.path().join("data/superapp.db");
 
     // 1. Concurrent stale SQLite write during in-flight Archive MUST be overridden before Ack!
     let barrier = jmap.install_barrier("Email/set");

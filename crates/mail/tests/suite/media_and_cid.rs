@@ -247,7 +247,7 @@ fn remote_images_table_cid_data_tracker_404_redirect_and_retry_work() {
         !imgs.contains_key(&tracker_hash),
         "decoded 1x1 tracker must be stripped completely from RichDoc"
     );
-    let db = superapp_mail::MailDb::open(&dir.path().join("data/mail.db")).unwrap();
+    let db = superapp_mail::MailDb::open(&dir.path().join("data/superapp.db")).unwrap();
     assert_eq!(
         db.all_images_map()
             .unwrap()

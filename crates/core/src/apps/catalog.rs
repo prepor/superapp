@@ -15,6 +15,15 @@ pub struct LaunchTemplate {
 }
 
 pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
+    build_launch_catalog(store, Some(40))
+}
+
+/// Full launcher catalog for active search queries (searches all hydrated live mail threads).
+pub fn launch_catalog_for_search(store: &DemoStore) -> Vec<LaunchTemplate> {
+    build_launch_catalog(store, None)
+}
+
+fn build_launch_catalog(store: &DemoStore, live_thread_limit: Option<usize>) -> Vec<LaunchTemplate> {
     let mut items = vec![
         LaunchTemplate {
             key: PanelKey::new("mail.inbox", "primary"),
@@ -66,34 +75,6 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
             default_width: PanelWidth::new(5),
         },
         LaunchTemplate {
-            key: PanelKey::new("files.dir", "/superapp"),
-            title: "Files (/superapp)".into(),
-            kind_label: "Files".into(),
-            subtitle: "Directory browser · @dir @ext: @recent".into(),
-            default_width: PanelWidth::new(5),
-        },
-        LaunchTemplate {
-            key: PanelKey::new("contacts.list", "all"),
-            title: "Contacts".into(),
-            kind_label: "People".into(),
-            subtitle: "Directory · @loc: @role:".into(),
-            default_width: PanelWidth::new(4),
-        },
-        LaunchTemplate {
-            key: PanelKey::new("notes.index", "all"),
-            title: "Notes".into(),
-            kind_label: "Notes".into(),
-            subtitle: "Documents · @tag: @linked · local Cmd+Z undo".into(),
-            default_width: PanelWidth::new(4),
-        },
-        LaunchTemplate {
-            key: PanelKey::new("tasks.roadmap", "v2"),
-            title: "Roadmap".into(),
-            kind_label: "Tasks".into(),
-            subtitle: "Milestones · @phase: @owner:".into(),
-            default_width: PanelWidth::new(5),
-        },
-        LaunchTemplate {
             key: PanelKey::new("sql.tables", "local"),
             title: "SQL Explorer".into(),
             kind_label: "Data".into(),
@@ -104,8 +85,22 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
             key: PanelKey::new("agent.sessions", "all"),
             title: "Agents".into(),
             kind_label: "Agent".into(),
-            subtitle: "Context-aware sessions · @status: @model:".into(),
+            subtitle: "Context-aware chats · @waiting @failed @model:".into(),
             default_width: PanelWidth::new(4),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("agent.session", "new"),
+            title: "New Agent Chat".into(),
+            kind_label: "Agent".into(),
+            subtitle: "Start a fresh Claude Opus 5.5 chat (⇧⌘A attaches panel context)".into(),
+            default_width: PanelWidth::new(6),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("agent.settings", "anthropic"),
+            title: "Agent Settings".into(),
+            kind_label: "Agent".into(),
+            subtitle: "Anthropic API key (Keychain) & default Claude 5.5 model".into(),
+            default_width: PanelWidth::new(5),
         },
         LaunchTemplate {
             key: PanelKey::new("mail.draft", "new"),
@@ -118,7 +113,7 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
             key: PanelKey::new("system.effects", "all"),
             title: "Effects".into(),
             kind_label: "System".into(),
-            subtitle: "Isolated side-effect log · @mail @note @files @clipboard @failed".into(),
+            subtitle: "Isolated side-effect log · @mail @agent @clipboard @system @failed".into(),
             default_width: PanelWidth::new(5),
         },
         LaunchTemplate {
@@ -131,7 +126,12 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
     ];
 
     if store.mail_live_mode {
-        for t in store.mail.threads.iter().take(40) {
+        let iter = store.mail.threads.iter();
+        let threads: Vec<_> = match live_thread_limit {
+            Some(lim) => iter.take(lim).collect(),
+            None => iter.collect(),
+        };
+        for t in threads {
             items.push(LaunchTemplate {
                 key: PanelKey::new("mail.thread", &t.id),
                 title: t.subject.clone(),
@@ -152,24 +152,6 @@ pub fn launch_catalog(store: &DemoStore) -> Vec<LaunchTemplate> {
                 });
             }
         }
-    }
-    for n in &store.notes {
-        items.push(LaunchTemplate {
-            key: PanelKey::new("notes.doc", &n.id),
-            title: n.title.clone(),
-            kind_label: "Note".into(),
-            subtitle: format!("{} · {}", n.updated, n.tags.join(", ")),
-            default_width: PanelWidth::new(7),
-        });
-    }
-    for m in &store.milestones {
-        items.push(LaunchTemplate {
-            key: PanelKey::new("tasks.milestone", &m.id),
-            title: m.title.clone(),
-            kind_label: "Milestone".into(),
-            subtitle: format!("{} · {}", m.phase, m.owner),
-            default_width: PanelWidth::new(6),
-        });
     }
     for tbl in &store.sql_tables {
         items.push(LaunchTemplate {

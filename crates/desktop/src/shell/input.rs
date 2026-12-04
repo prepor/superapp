@@ -390,6 +390,7 @@ impl SuperappShell {
                         provider: superapp_core::MailProviderKind::Gmail,
                         ..
                     }) => &["client_id", "client_secret"],
+                    Some(superapp_core::PanelState::AgentSettings { .. }) => &["api_key"],
                     _ => &[],
                 };
                 if let Some(pos) = order.iter().position(|f| *f == field_id.as_str()) {
@@ -448,8 +449,61 @@ impl SuperappShell {
             return Some(KeyOutcome::HandledUiOnly);
         }
 
-        // 3. Editable panel surface (MailDraft / NoteEditor — multiline)
+        // 2.75 Inline `+ Context` (`⌘P`) open-panel picker inside AgentConversation
         let fid = self.state.focused_panel_id()?;
+        if let Some(superapp_core::PanelState::AgentConversation {
+            picker_open: true,
+            picker_query,
+            ..
+        }) = self.state.panels.get(&fid).map(|p| &p.state)
+            && !cmd
+            && !ctrl
+            && !alt
+        {
+            match key {
+                "escape" => {
+                    self.state.toggle_composer_picker(fid, Some(false));
+                    return Some(KeyOutcome::Handled);
+                }
+                "up" => {
+                    self.state.step_composer_picker(fid, -1);
+                    return Some(KeyOutcome::Handled);
+                }
+                "down" => {
+                    self.state.step_composer_picker(fid, 1);
+                    return Some(KeyOutcome::Handled);
+                }
+                "enter" => {
+                    if self.state.confirm_composer_picker(fid, None) {
+                        self.editing_panel = Some(fid);
+                    }
+                    return Some(KeyOutcome::Handled);
+                }
+                "backspace" => {
+                    let mut q = picker_query.clone();
+                    q.pop();
+                    self.state.set_composer_picker_query(fid, q);
+                    return Some(KeyOutcome::Handled);
+                }
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref()
+                        && !ch.is_empty()
+                        && !ch.chars().any(|c| c.is_control())
+                    {
+                        let mut q = picker_query.clone();
+                        q.push_str(ch);
+                        self.state.set_composer_picker_query(fid, q);
+                        return Some(KeyOutcome::Handled);
+                    }
+                }
+            }
+        }
+
+        // 3. Editable panel surface (MailDraft / AgentConversation — multiline)
+        let is_agent_chat = matches!(
+            self.state.panels.get(&fid).map(|p| &p.state),
+            Some(superapp_core::PanelState::AgentConversation { .. })
+        );
         let is_editable = self
             .state
             .panels
@@ -459,9 +513,33 @@ impl SuperappShell {
             return None;
         }
 
+        // `⌘I → ⌘V`: pasting a copied panel context (`superapp-panel: <kind> "<arg>"`) into an
+        // Agent chat converts straight into an inspectable context pill!
+        if is_agent_chat
+            && cmd
+            && !ctrl
+            && !alt
+            && !shift
+            && key == "v"
+            && let Some(ref clip) = clipboard_owned
+            && self.state.try_paste_panel_context(fid, clip)
+        {
+            self.editing_panel = Some(fid);
+            return Some(KeyOutcome::Handled);
+        }
+
         let already_editing = self.editing_panel == Some(fid);
         if !already_editing && !is_editor_auto_entry_shortcut(ks) {
             return None;
+        }
+
+        // Plain `Enter` in AgentConversation sends the message (`Shift+Enter` falls through to insert `\n`).
+        if is_agent_chat && !cmd && !ctrl && !alt && !shift && key == "enter" {
+            if self.state.send_agent_composer(fid) {
+                self.editor_cursor.borrow_mut().move_to_end("");
+                self.scroll_focused_panel_edge(true);
+            }
+            return Some(KeyOutcome::Handled);
         }
 
         let mut text = self
@@ -509,8 +587,13 @@ impl SuperappShell {
 
     fn try_run_cmd_backspace_action(&mut self, include_disconnect: bool) -> bool {
         let matches_action = |id: &str| {
-            matches!(id, "draft.discard" | "thread.discard_draft")
-                || (include_disconnect && id == "accounts.disconnect")
+            matches!(
+                id,
+                "draft.discard"
+                    | "thread.discard_draft"
+                    | "agent.refuse_pending"
+                    | "agent_settings.clear_key"
+            ) || (include_disconnect && id == "accounts.disconnect")
         };
         if let Some(fid) = self.state.focused_panel_id()
             && let Some(aid) = self.state.panel_view(fid).and_then(|v| {
@@ -760,12 +843,13 @@ impl SuperappShell {
                     if shift {
                         self.state.overview_open = false;
                         self.overview_spring.set_target(0.0);
-                        let blurred = if self.state.overlay == OverlayMode::ContextInspector {
-                            self.state.overlay = OverlayMode::None;
+                        let was_default_ctx = self.state.overlay == OverlayMode::ContextInspector
+                            && self.state.inspected_context.is_none();
+                        Self::scroll_handle_to_top(&self.context_scroll);
+                        self.state.toggle_focused_context_inspector();
+                        let blurred = if was_default_ctx {
                             false
                         } else {
-                            Self::scroll_handle_to_top(&self.context_scroll);
-                            self.state.overlay = OverlayMode::ContextInspector;
                             self.state.blur_all_list_filters(None)
                         };
                         return if blurred {
@@ -774,8 +858,38 @@ impl SuperappShell {
                             KeyOutcome::HandledUiOnly
                         };
                     }
-                    self.state.copy_focused_context_effect();
+                    if self.state.overlay == OverlayMode::ContextInspector
+                        && let Some(inspected) = self.state.active_inspected_context()
+                    {
+                        self.state.emit_copy_text(inspected.rendered_markdown);
+                    } else {
+                        self.state.copy_focused_context_effect();
+                    }
                     return KeyOutcome::Handled;
+                }
+                "p" if !shift && !alt && !ctrl => {
+                    if !modal_open
+                        && !self.state.overview_open
+                        && let Some(fid) = self.state.focused_panel_id()
+                        && self.state.toggle_composer_picker(fid, None)
+                    {
+                        return KeyOutcome::Handled;
+                    }
+                    return KeyOutcome::HandledUiOnly;
+                }
+                "." if !shift && !alt && !ctrl => {
+                    if !modal_open
+                        && !self.state.overview_open
+                        && let Some(fid) = self.state.focused_panel_id()
+                        && matches!(
+                            self.state.panels.get(&fid).map(|p| &p.state),
+                            Some(superapp_core::PanelState::AgentConversation { .. })
+                        )
+                    {
+                        self.state.run_panel_action(fid, "agent.stop");
+                        return KeyOutcome::Handled;
+                    }
+                    return KeyOutcome::HandledUiOnly;
                 }
                 "c" => {
                     return if self.copy_selected_text(cx) {
@@ -957,37 +1071,32 @@ impl SuperappShell {
                     return KeyOutcome::Handled;
                 }
                 "a" => {
+                    if shift && !modal_open && !self.state.overview_open {
+                        if let Some(fid) = self.state.focused_panel_id()
+                            && self
+                                .state
+                                .panel_view(fid)
+                                .is_some_and(|v| v.actions.iter().any(|a| a.id == "draft.attach" && a.enabled))
+                        {
+                            self.state.run_panel_action(fid, "draft.attach");
+                            return KeyOutcome::Handled;
+                        }
+                        if let Some(chat_pid) = self.state.start_agent_chat_with_focused_panel() {
+                            self.active_form_field = None;
+                            self.editing_panel = Some(chat_pid);
+                            self.editor_cursor.borrow_mut().move_to_end("");
+                            self.animate_camera_to_focus();
+                            return KeyOutcome::Handled;
+                        }
+                        return KeyOutcome::HandledUiOnly;
+                    }
                     if !modal_open
                         && !self.state.overview_open
                         && !self.state.is_focused_filter_active()
                         && self.editing_panel != self.state.focused_panel_id()
                         && self.active_form_field.is_none()
+                        && self.state.toggle_mark_all_in_focused_list()
                     {
-                        if shift {
-                            if let Some(fid) = self.state.focused_panel_id()
-                                && self
-                                    .state
-                                    .panel_view(fid)
-                                    .is_some_and(|v| v.actions.iter().any(|a| a.id == "draft.attach" && a.enabled))
-                            {
-                                self.state.run_panel_action(fid, "draft.attach");
-                                return KeyOutcome::Handled;
-                            }
-                            self.state.clear_marks_in_focused_list();
-                            return KeyOutcome::Handled;
-                        } else if self.state.toggle_mark_all_in_focused_list() {
-                            return KeyOutcome::Handled;
-                        }
-                    } else if shift
-                        && !modal_open
-                        && !self.state.overview_open
-                        && let Some(fid) = self.state.focused_panel_id()
-                        && self
-                            .state
-                            .panel_view(fid)
-                            .is_some_and(|v| v.actions.iter().any(|a| a.id == "draft.attach" && a.enabled))
-                    {
-                        self.state.run_panel_action(fid, "draft.attach");
                         return KeyOutcome::Handled;
                     }
                     return KeyOutcome::HandledUiOnly;
@@ -1121,6 +1230,9 @@ impl SuperappShell {
                                             "draft.send"
                                                 | "setup.connect_fastmail"
                                                 | "setup.start_gmail_oauth"
+                                                | "agent.send"
+                                                | "agent_settings.save_verify"
+                                                | "agent.approve_pending"
                                         )
                                 })
                                 .map(|a| a.id.clone())
@@ -1153,7 +1265,7 @@ impl SuperappShell {
                 return KeyOutcome::HandledUiOnly;
             }
             if self.state.overlay != OverlayMode::None {
-                self.state.overlay = OverlayMode::None;
+                self.state.close_overlay();
                 self.state.launcher_query.clear();
                 self.help_query.clear();
                 return KeyOutcome::HandledUiOnly;
@@ -1668,8 +1780,15 @@ impl SuperappShell {
                 }
             }
             "enter" => {
+                let is_agent_chat = self
+                    .state
+                    .focused_panel_id()
+                    .and_then(|fid| self.state.panels.get(&fid))
+                    .is_some_and(|p| {
+                        matches!(p.state, superapp_core::PanelState::AgentConversation { .. })
+                    });
                 if let Some(fid) = self.state.focused_panel_id()
-                    && self.state.preview_panel_id().is_none()
+                    && (is_agent_chat || self.state.preview_panel_id().is_none())
                     && self
                         .state
                         .panels

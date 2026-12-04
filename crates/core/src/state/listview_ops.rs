@@ -327,6 +327,14 @@ impl ShellState {
             self.focus_list_filter(panel_id);
             return;
         }
+        if action_id == "agent.send" {
+            self.send_agent_composer(panel_id);
+            return;
+        }
+        if action_id == "agent.add_context" {
+            self.toggle_composer_picker(panel_id, None);
+            return;
+        }
 
         // Snapshot parent list rows BEFORE mutating store so child-side archive/delete actions
         // (e.g. `thread.archive`) can advance the parent list & preview in `last_move_dir`.
