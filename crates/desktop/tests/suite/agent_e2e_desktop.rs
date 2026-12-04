@@ -508,3 +508,442 @@ fn desktop_system_sync_create_copy_redacted_and_two_step_join_e2e(cx: &mut TestA
         }
     });
 }
+
+#[gpui::test]
+fn agent_chat_autoscrolls_at_bottom_disengages_on_scroll_up_and_resumes_at_bottom(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase, VisualContext, point, px, size};
+    use superapp_core::{
+        AgentChatDetail, AgentChatSummary, AgentHydration, AgentStreamTail, AgentTurnRecord,
+        PanelKey,
+    };
+
+    let chat_id = "019a0000-0000-7000-8000-000000000701";
+    let make_hydration = |turns: Vec<AgentTurnRecord>, status: AgentRunStatus| {
+        let summary = AgentChatSummary {
+            id: chat_id.into(),
+            title: "Autoscroll Test Chat".into(),
+            model: "claude-opus-5-5".into(),
+            status,
+            last_preview: "Streaming test".into(),
+            updated_ms: 1_700_000_000_000,
+            updated_label: "now".into(),
+            turn_count: turns.len(),
+            awaiting_approval: false,
+            last_error: None,
+            sync_excluded: false,
+            active_origin_label: None,
+        };
+        AgentHydration {
+            chats: vec![summary.clone()],
+            chat_details: vec![AgentChatDetail {
+                summary,
+                active_run_id: Some("run-1".into()),
+                active_status: status,
+                active_stop_reason: None,
+                active_error: None,
+                turns,
+                stream_tail: None,
+                active_run_is_remote: false,
+                active_origin_device_name: None,
+                sync_excluded: false,
+                remote_cancel_requested: false,
+            }],
+            api_key_configured: true,
+            api_key_source: "test".into(),
+            default_model: "claude-opus-5-5".into(),
+            settings_status: None,
+            local_device_id: String::new(),
+        }
+    };
+
+    let mut state = ShellState::demo();
+    state.apply_agent_hydration(make_hydration(
+        vec![AgentTurnRecord {
+            id: "turn-1".into(),
+            run_id: Some("run-1".into()),
+            seq: 1,
+            role: "user".into(),
+            text: "Write a long report with many sections.".into(),
+            thinking: None,
+            contexts: Vec::new(),
+            server_searches: Vec::new(),
+            calls: Vec::new(),
+            usage_label: None,
+            stop_reason: None,
+            created_label: "12:00".into(),
+        }],
+        AgentRunStatus::Streaming,
+    ));
+    state.launch_into_new_locus(PanelKey::new("agent.session", format!("chat:{chat_id}")));
+    let chat_pid = state.focused_panel_id().expect("agent chat focused");
+
+    let deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled);
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    let win = vcx.window_handle();
+    vcx.simulate_window_resize(win, size(px(1200.0), px(520.0)));
+    vcx.simulate_frame();
+
+    // Initially short (1 turn fits inside viewport, max_h == 0 -> at bottom).
+    let (y0, max0) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(y0.abs() < 1.0 && max0 < 1.0, "expected short chat to fit initially: y0={y0}, max0={max0}");
+
+    // 1. Stream multiple chunks growing far beyond viewport -> must stay pinned at bottom!
+    let mut streamed = String::new();
+    for chunk in 1..=28 {
+        streamed.push_str(&format!(
+            "Paragraph {chunk:02}: deterministic streaming text line verifying live bottom-anchored autoscroll.\n\n"
+        ));
+        shell.update(vcx, |s, cx| {
+            s.state_mut().apply_agent_stream_delta(
+                chat_id,
+                AgentStreamTail {
+                    run_id: "run-1".into(),
+                    thinking: String::new(),
+                    text: streamed.clone(),
+                    server_searches: Vec::new(),
+                },
+            );
+            s.notify_state_changed_now(cx);
+        });
+        vcx.simulate_frame();
+    }
+    let (y_stream, max_stream) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        max_stream > 250.0,
+        "streamed chat must overflow viewport: max={max_stream}"
+    );
+    assert!(
+        (y_stream + max_stream).abs() < 2.0,
+        "streaming while at bottom MUST autoscroll to -max ({max_stream}), got {y_stream}"
+    );
+
+    // 2. Typing a multi-line prompt in the composer while at bottom keeps chat anchored at bottom!
+    shell.update(vcx, |s, cx| {
+        s.state_mut()
+            .edit_panel_text(chat_pid, "Line 1\nLine 2\nLine 3\nLine 4".into());
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let (y_comp, max_comp) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        max_comp > max_stream + 10.0,
+        "multiline composer must grow and increase max scroll ({max_stream} -> {max_comp})"
+    );
+    assert!(
+        (y_comp + max_comp).abs() < 2.0,
+        "composer growth while at bottom must keep chat pinned at bottom (max={max_comp}, y={y_comp})"
+    );
+
+    // 3. Even a small upward trackpad scroll (10px) disengages autoscroll immediately!
+    vcx.simulate_event(ScrollWheelEvent {
+        position: point(px(300.0), px(220.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(10.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+    });
+    vcx.simulate_frame();
+    let (y_up_small, max_before_more) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        y_up_small > -max_before_more + 5.0,
+        "upward wheel scroll must move away from bottom: y={y_up_small}, max={max_before_more}"
+    );
+
+    // Stream 6 more paragraphs -> scroll offset MUST NOT jump back to bottom!
+    for chunk in 29..=34 {
+        streamed.push_str(&format!(
+            "Paragraph {chunk:02}: additional streaming output while user is scrolled up reading earlier turns.\n\n"
+        ));
+        shell.update(vcx, |s, cx| {
+            s.state_mut().apply_agent_stream_delta(
+                chat_id,
+                AgentStreamTail {
+                    run_id: "run-1".into(),
+                    thinking: String::new(),
+                    text: streamed.clone(),
+                    server_searches: Vec::new(),
+                },
+            );
+            s.notify_state_changed_now(cx);
+        });
+        vcx.simulate_frame();
+    }
+    let (y_after_up_stream, max_after_up_stream) =
+        shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        max_after_up_stream > max_before_more + 60.0,
+        "new chunks must grow content further ({max_before_more} -> {max_after_up_stream})"
+    );
+    assert!(
+        (y_after_up_stream - y_up_small).abs() < 1.5,
+        "autoscroll MUST stay disengaged when user scrolled up! expected ~{y_up_small}, got {y_after_up_stream} (max={max_after_up_stream})"
+    );
+
+    // 4. Scroll back down to bottom (`End`) -> subsequent streaming RESUMES autoscrolling!
+    vcx.simulate_keystrokes("escape");
+    vcx.simulate_frame();
+    vcx.simulate_keystrokes("end");
+    vcx.simulate_frame();
+    let (y_reattached, max_reattached) =
+        shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        (y_reattached + max_reattached).abs() < 2.0,
+        "End must scroll to bottom: y={y_reattached}, max={max_reattached}"
+    );
+
+    for chunk in 35..=40 {
+        streamed.push_str(&format!(
+            "Paragraph {chunk:02}: resumed autoscroll chunk after user returned to the bottom.\n\n"
+        ));
+        shell.update(vcx, |s, cx| {
+            s.state_mut().apply_agent_stream_delta(
+                chat_id,
+                AgentStreamTail {
+                    run_id: "run-1".into(),
+                    thinking: String::new(),
+                    text: streamed.clone(),
+                    server_searches: Vec::new(),
+                },
+            );
+            s.notify_state_changed_now(cx);
+        });
+        vcx.simulate_frame();
+    }
+    let (y_resumed, max_resumed) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        max_resumed > max_reattached + 60.0,
+        "resumed chunks must grow content ({max_reattached} -> {max_resumed})"
+    );
+    assert!(
+        (y_resumed + max_resumed).abs() < 2.0,
+        "autoscroll MUST resume once back at bottom: expected -{}, got {}",
+        max_resumed,
+        y_resumed
+    );
+
+    // 5. Final hydration with a collapsible Thinking block autoscrolls to bottom;
+    //    then toggling the Thinking drawer open MUST NOT yank the viewport!
+    let long_thinking = (1..=18)
+        .map(|i| format!("Reasoning line {i:02} explaining intermediate analysis steps."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    shell.update(vcx, |s, cx| {
+        s.state_mut().apply_agent_hydration(make_hydration(
+            vec![
+                AgentTurnRecord {
+                    id: "turn-1".into(),
+                    run_id: Some("run-1".into()),
+                    seq: 1,
+                    role: "user".into(),
+                    text: "Write a long report with many sections.".into(),
+                    thinking: None,
+                    contexts: Vec::new(),
+                    server_searches: Vec::new(),
+                    calls: Vec::new(),
+                    usage_label: None,
+                    stop_reason: None,
+                    created_label: "12:00".into(),
+                },
+                AgentTurnRecord {
+                    id: "turn-2".into(),
+                    run_id: Some("run-1".into()),
+                    seq: 2,
+                    role: "assistant".into(),
+                    text: streamed.clone(),
+                    thinking: Some(long_thinking),
+                    contexts: Vec::new(),
+                    server_searches: Vec::new(),
+                    calls: Vec::new(),
+                    usage_label: Some("1.2k in · 840 out".into()),
+                    stop_reason: Some("end_turn".into()),
+                    created_label: "12:01".into(),
+                },
+            ],
+            AgentRunStatus::Done,
+        ));
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let (y_done, max_done) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        (y_done + max_done).abs() < 2.0,
+        "final hydrated assistant turn must stay pinned at bottom (max={max_done}, y={y_done})"
+    );
+
+    // Expand thinking drawer -> max_h grows, but viewport offset must stay put (not jump down)!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().toggle_agent_thinking(chat_pid, "turn-2");
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let (y_after_toggle, max_after_toggle) =
+        shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        max_after_toggle > max_done + 80.0,
+        "expanding thinking drawer must increase content height ({max_done} -> {max_after_toggle})"
+    );
+    assert!(
+        (y_after_toggle - y_done).abs() < 1.5,
+        "expanding a thinking drawer must NOT yank scroll to bottom (before={y_done}, after={y_after_toggle}, max={max_after_toggle})"
+    );
+
+    // 6. Fullscreen mode: scroll to bottom, stream another turn -> autoscrolls cleanly in Fullscreen too!
+    vcx.simulate_keystrokes("end");
+    vcx.simulate_frame();
+    shell.update(vcx, |s, cx| {
+        s.state_mut().toggle_fullscreen();
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let (_, max_fs_before) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    for chunk in 41..=52 {
+        streamed.push_str(&format!(
+            "Fullscreen paragraph {chunk:02}: verifying bottom autoscroll in maximized fullscreen mode.\n\n"
+        ));
+        shell.update(vcx, |s, cx| {
+            s.state_mut().apply_agent_stream_delta(
+                chat_id,
+                AgentStreamTail {
+                    run_id: "run-2".into(),
+                    thinking: String::new(),
+                    text: streamed.clone(),
+                    server_searches: Vec::new(),
+                },
+            );
+            s.notify_state_changed_now(cx);
+        });
+        vcx.simulate_frame();
+    }
+    let (y_fs, max_fs) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        max_fs > max_fs_before + 40.0,
+        "fullscreen stream must grow content ({max_fs_before} -> {max_fs})"
+    );
+    assert!(
+        (y_fs + max_fs).abs() < 2.0,
+        "fullscreen mode must also autoscroll while at bottom (max={max_fs}, y={y_fs})"
+    );
+
+    // 7. Sidebar mode: open the live agent chat inside the right 1/3 Sidebar -> streaming
+    //    autoscrolls cleanly there too!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().toggle_fullscreen();
+        let lid = s.state().current_locus().id;
+        s.state_mut()
+            .relocate_panel(chat_pid, superapp_core::DropDestination::LocusSidebar(lid));
+        s.state_mut().focus_sidebar();
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    vcx.simulate_keystrokes("end");
+    vcx.simulate_frame();
+    let (_, max_sb_before) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    for chunk in 53..=60 {
+        streamed.push_str(&format!(
+            "Sidebar paragraph {chunk:02}: verifying bottom autoscroll inside the right sidebar.\n\n"
+        ));
+        shell.update(vcx, |s, cx| {
+            s.state_mut().apply_agent_stream_delta(
+                chat_id,
+                AgentStreamTail {
+                    run_id: "run-2".into(),
+                    thinking: String::new(),
+                    text: streamed.clone(),
+                    server_searches: Vec::new(),
+                },
+            );
+            s.notify_state_changed_now(cx);
+        });
+        vcx.simulate_frame();
+    }
+    let (y_sb, max_sb) = shell.read_with(vcx, |s, _| s.panel_scroll_offset(chat_pid));
+    assert!(
+        max_sb > max_sb_before + 60.0,
+        "sidebar stream must grow content ({max_sb_before} -> {max_sb})"
+    );
+    assert!(
+        (y_sb + max_sb).abs() < 2.0,
+        "sidebar agent chat must also autoscroll while at bottom (max={max_sb}, y={y_sb})"
+    );
+}
+
+#[gpui::test]
+fn desktop_agent_settings_saves_api_key_and_hydrates_configured_status(cx: &mut TestAppContext) {
+    use superapp_agents::AgentCredentialStore;
+    use superapp_core::PanelKey;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+    superapp_agents::migrate_agents_schema_at_startup(&db_path, &data_dir).unwrap();
+
+    let creds = Arc::new(MemoryAgentCredentialStore::new(None));
+    let (wake_tx, wake_rx) = smol::channel::bounded::<()>(1);
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, "http://127.0.0.1:9".into());
+    let engine = Arc::new(
+        AgentEngine::start(
+            cfg,
+            Arc::clone(&creds) as Arc<dyn AgentCredentialStore>,
+            None,
+            move || {
+                let _ = wake_tx.try_send(());
+            },
+        )
+        .expect("start AgentEngine on v3 unified DB"),
+    );
+
+    let mut state = ShellState::demo();
+    state.launch_into_new_locus(PanelKey::new("agent.settings", "anthropic"));
+    let settings_pid = state.focused_panel_id().unwrap();
+
+    let deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled).with_agent_mode(
+        AgentRuntimeMode::Injected {
+            engine: Arc::clone(&engine),
+            wake_rx: Some(wake_rx),
+        },
+    );
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.simulate_resize(size(px(1200.0), px(760.0)));
+    vcx.run_until_parked();
+    vcx.simulate_frame();
+
+    shell.update(vcx, |s, cx| {
+        assert!(s.set_form_field_for_test(
+            settings_pid,
+            "api_key",
+            "sk-ant-api03-test-key-12345".into()
+        ));
+        s.state_mut()
+            .run_panel_action(settings_pid, "agent_settings.save");
+        s.notify_state_changed_now(cx);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx.run_until_parked();
+        vcx.simulate_frame();
+        let saved = shell.read_with(vcx, |s, _| {
+            s.state().store.agents.api_key_configured
+                && s.state().store.agents.settings_status.as_deref() == Some("Settings saved")
+        });
+        if saved {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for AgentSaveSettings to save and hydrate"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        creds.get_api_key().map(|(k, _)| k).as_deref(),
+        Some("sk-ant-api03-test-key-12345")
+    );
+}

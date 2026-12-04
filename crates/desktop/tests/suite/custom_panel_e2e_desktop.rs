@@ -1243,3 +1243,522 @@ fn inbox_dashboard_accounts_row_never_squishes_counter_or_overlaps_next_row(
         f32::from(sc_bottom_b.origin.y)
     );
 }
+
+#[gpui::test]
+fn custom_panel_wrap_cards_composite_list_layout_click_and_scroll(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, ParentElement, ScrollDelta, ScrollWheelEvent, Styled, TouchPhase, point, px, size};
+    use superapp_core::{CustomNodeKind, CustomPanelBrick, CustomPanelCapability, PanelKey};
+    use superapp_custom_panels::{
+        CreateCustomPanelInput, CustomPanelConfig, CustomPanelEngine, CustomPanelsDb,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("superapp.db");
+    let code_js = r#"
+import { View, header, col, row, wrap, card, text, badge, metric, button, tabs, listView, divider } from "superapp/ui";
+
+const CATS = [
+  { id: "gh_noise", label: "GitHub noise", n: 151, u: 145, rec: "trash" },
+  { id: "promo", label: "Newsletters & promos", n: 204, u: 171, rec: "trash" },
+  { id: "social", label: "Social", n: 28, u: 22, rec: "trash" },
+  { id: "alerts", label: "Monitoring alerts", n: 26, u: 23, rec: "trash" },
+  { id: "shipping", label: "Orders & shipping", n: 38, u: 20, rec: "trash" },
+  { id: "auth", label: "Login codes & links", n: 7, u: 1, rec: "trash" },
+  { id: "receipts", label: "Receipts & invoices", n: 33, u: 26, rec: "archive" },
+  { id: "notices", label: "Service notices", n: 42, u: 36, rec: "review" },
+  { id: "gh_mine", label: "GitHub: yours", n: 10, u: 4, rec: "review" },
+  { id: "people", label: "People & work", n: 28, u: 13, rec: "review" },
+];
+
+export default class InboxCleanup extends View {
+  init() {
+    this.sel = "gh_noise";
+    this.tab = "threads";
+    this.clicks = 0;
+  }
+  select(cx, id) {
+    this.sel = id;
+    this.clicks += 1;
+    cx.notify();
+  }
+  renderCard(c) {
+    const active = c.id === this.sel;
+    return card([
+      text(c.label, { weight: "semibold", truncate: true }),
+      text(`${c.n} threads · ${c.u} unread`, { ink: "muted", size: "sm" }),
+      badge(c.rec === "trash" ? "safe to trash" : c.rec === "archive" ? "archive" : "review", {
+        tone: c.rec === "trash" ? "alert" : c.rec === "review" ? "signal" : "neutral",
+      }),
+    ], { surface: active ? "cursor" : "surface", border: true, p: 8, gap: 4, radius: 4, onClick: (cx) => this.select(cx, c.id) });
+  }
+  render() {
+    const rows = Array.from({ length: 40 }, (_, i) => ({
+      key: `${this.sel}-${i}`,
+      title: `${this.sel} thread #${i}`,
+      subtitle: `Sender ${i} — snippet preview`,
+      meta: "Dec 4",
+    }));
+    return [
+      header("Inbox Cleanup", {
+        stats: [
+          { label: "sel", value: this.sel },
+          { label: "clicks", value: String(this.clicks) },
+        ],
+      }),
+      row([
+        metric({ label: "Inbox threads", value: "567", detail: "461 unread" }),
+        metric({ label: "Safe to trash", value: "454", detail: "80% of inbox", tone: "alert" }),
+        metric({ label: "Needs a look", value: "80", detail: "notices · people", tone: "signal" }),
+      ], { gap: 8 }),
+      wrap(CATS.map((c) => this.renderCard(c)), { gap: 8 }),
+      divider(),
+      col([
+        text(`Selected: ${this.sel}`, { size: "lg", weight: "semibold" }),
+        wrap([
+          button("Trash all", { tone: "strong", onClick: (cx) => { this.clicks += 100; cx.notify(); } }),
+          button("Archive all", { onClick: (cx) => { this.clicks += 10; cx.notify(); } }),
+        ], { gap: 8 }),
+        tabs({
+          items: [{ id: "threads", label: "Threads" }, { id: "senders", label: "Senders" }],
+          activeId: this.tab,
+          onSelect: (cx, ev) => { this.tab = ev.id; cx.notify(); },
+        }),
+      ], { gap: 6 }),
+      listView({
+        id: `cleanup_${this.sel}`,
+        placeholder: "Filter threads…",
+        rows,
+      }),
+    ];
+  }
+}
+"#;
+    let db = CustomPanelsDb::open(&db_path).unwrap();
+    db.create_panel(CreateCustomPanelInput {
+        slug: "inbox-cleanup".into(),
+        title: "Inbox Cleanup".into(),
+        subtitle: String::new(),
+        description: String::new(),
+        kind_label: "Mail".into(),
+        default_width: 8,
+        launcher_visible: true,
+        capabilities: vec![CustomPanelCapability::Kv],
+        code_js: code_js.into(),
+        note: "regression".into(),
+    })
+    .unwrap();
+    drop(db);
+
+    let (wake_tx, wake_rx) = smol::channel::bounded::<()>(1);
+    let cfg = CustomPanelConfig::for_test(dir.path().to_path_buf(), false);
+    let engine = Arc::new(
+        CustomPanelEngine::start(cfg, move || {
+            let _ = wake_tx.try_send(());
+        })
+        .unwrap(),
+    );
+
+    let mut state = ShellState::demo();
+    state.launch_into_new_locus(PanelKey::new("custom.inbox-cleanup", ""));
+    state.toggle_fullscreen();
+    let pid = state.focused_panel_id().unwrap();
+
+    let probe = superapp_desktop::DesktopTestProbe::new();
+    cx.set_global(probe.clone());
+    let deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled).with_custom_panel_mode(
+        CustomPanelRuntimeMode::Injected {
+            engine: Arc::clone(&engine),
+            wake_rx: Some(wake_rx),
+        },
+    );
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.simulate_resize(size(px(1000.0), px(895.0)));
+    engine.wait_idle(std::time::Duration::from_secs(5)).unwrap();
+    vcx.run_until_parked();
+    vcx.simulate_frame();
+
+    // 1. Regression check for GPUI TextLayout stale wrap_width cache + composite ListView height:
+    //    `wrap([card x 10])` must stay compact (~185px, NEVER ~985px) and ListView below it must
+    //    remain visible with a healthy bounded viewport height (NEVER crushed to <= 0px!).
+    let p_snap = probe.snapshot();
+    let lv_bounds = p_snap
+        .list_viewports
+        .get(&pid)
+        .copied()
+        .expect("composite custom panel listView viewport must be probed");
+    assert!(
+        f32::from(lv_bounds.origin.y) < 620.0,
+        "wrap cards exploded vertically and pushed listView off-screen: {lv_bounds:?}"
+    );
+    assert!(
+        f32::from(lv_bounds.size.height) >= 160.0,
+        "composite custom panel listView viewport must stay bounded & visible: {lv_bounds:?}"
+    );
+
+    // 2. Verify clicking a wrapped card selects it cleanly AND does NOT trigger SelectableText
+    //    selection inside clickable cards.
+    let click_pt = point(px(235.0), px(235.0));
+    vcx.simulate_mouse_move(click_pt, None, Modifiers::none());
+    vcx.simulate_frame();
+    vcx.simulate_click(click_pt, Modifiers::none());
+    vcx.simulate_frame();
+    engine.wait_idle(std::time::Duration::from_secs(5)).unwrap();
+    vcx.run_until_parked();
+    vcx.simulate_frame();
+
+    let snap_after = shell
+        .read_with(vcx, |s, _| {
+            s.state().store.custom_snapshots.get(&pid.0).cloned()
+        })
+        .expect("snapshot after card click");
+    let header_stats = match snap_after.bricks.first() {
+        Some(CustomPanelBrick::Header { stats, .. }) => stats.clone(),
+        other => panic!("expected Header brick, got {other:?}"),
+    };
+    assert!(
+        header_stats
+            .iter()
+            .any(|s| s.label == "sel" && s.value == "promo"),
+        "clicking Newsletters & promos card should select 'promo', got stats={header_stats:?}"
+    );
+
+    // 3. Even on a short/narrow window (620x520) where dashboard bricks + action bar + listView
+    //    exceed viewport height, the outer panel body MUST remain vertically scrollable so controls
+    //    and the listView scroll cleanly into view!
+    vcx.simulate_resize(size(px(620.0), px(520.0)));
+    vcx.simulate_frame();
+    let lv_before_scroll = probe.snapshot().list_viewports.get(&pid).copied().unwrap();
+    vcx.simulate_event(ScrollWheelEvent {
+        position: point(px(300.0), px(220.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-480.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
+    vcx.simulate_frame();
+    let lv_after_scroll = probe.snapshot().list_viewports.get(&pid).copied().unwrap();
+    assert!(
+        f32::from(lv_after_scroll.origin.y) < f32::from(lv_before_scroll.origin.y) - 200.0,
+        "outer composite custom panel must scroll down to reveal listView: before={lv_before_scroll:?} after={lv_after_scroll:?}"
+    );
+    assert!(
+        f32::from(lv_after_scroll.size.height) >= 160.0,
+        "listView must become visibly exposed after scrolling down on narrow/short window: {lv_after_scroll:?}"
+    );
+
+    // 4. Direct layout & selection probe on `wrap([card x 10])`:
+    //    - Total wrap height at 936px width stays compact (< 240px, NOT ~985px)
+    //    - Clicking subtitle text inside a clickable card triggers onClick without setting text selection
+    let wrap_node = snap_after
+        .bricks
+        .iter()
+        .find_map(|b| match b {
+            CustomPanelBrick::Custom(n) if matches!(n.kind, CustomNodeKind::Wrap) => {
+                Some(n.clone())
+            }
+            _ => None,
+        })
+        .expect("wrap node");
+    let measured =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::<gpui::Bounds<gpui::Pixels>>::new()));
+    let clicked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u64>::new()));
+    let selection = std::rc::Rc::new(std::cell::RefCell::new(
+        superapp_desktop::selectable::TextSelectionState::default(),
+    ));
+    struct WrapProbe {
+        node: superapp_core::CustomUiNode,
+        measured: std::rc::Rc<std::cell::RefCell<Vec<gpui::Bounds<gpui::Pixels>>>>,
+        clicked: std::rc::Rc<std::cell::RefCell<Vec<u64>>>,
+        selection: superapp_desktop::selectable::SharedSelection,
+    }
+    impl gpui::Render for WrapProbe {
+        fn render(
+            &mut self,
+            _w: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let theme = superapp_desktop::theme::Theme::monochrome();
+            let cur = std::rc::Rc::new(std::cell::RefCell::new(
+                superapp_desktop::text_input::TextCursorState::default(),
+            ));
+            let clicked = self.clicked.clone();
+            let el = superapp_desktop::render_custom::render_custom_node(
+                superapp_core::PanelId(1),
+                1,
+                "wrap-probe",
+                &self.node,
+                None,
+                true,
+                true,
+                &theme,
+                &self.selection,
+                &cur,
+                move |ev, _, _| {
+                    if let superapp_desktop::render_ui::BlockEvent::CustomPanelCallback {
+                        callback_id,
+                        ..
+                    } = ev
+                    {
+                        clicked.borrow_mut().push(callback_id);
+                    }
+                },
+            );
+            let m = self.measured.clone();
+            gpui::div()
+                .w(px(936.0))
+                .h(px(900.0))
+                .font_family(superapp_desktop::theme::FONT_SANS)
+                .flex()
+                .flex_col()
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(superapp_desktop::test_probe::probe_layout(
+                            el,
+                            move |b, _, _, _| {
+                                m.borrow_mut().push(b);
+                            },
+                        ))
+                        .child(gpui::div().flex_1().min_h_0()),
+                )
+        }
+    }
+    let (_wv, wvcx) = cx.add_window_view(|_, _| WrapProbe {
+        node: wrap_node,
+        measured: measured.clone(),
+        clicked: clicked.clone(),
+        selection: selection.clone(),
+    });
+    wvcx.simulate_resize(size(px(936.0), px(900.0)));
+    wvcx.simulate_frame();
+
+    let wrap_bounds = *measured.borrow().last().expect("wrap bounds");
+    assert!(
+        f32::from(wrap_bounds.size.height) < 240.0,
+        "10 wrapped cards at 936px width must stay compact (~185px), got {wrap_bounds:?}"
+    );
+
+    // Click right on the subtitle line of card 1 ("204 threads · 171 unread"):
+    let subtitle_pt = point(px(230.0), px(38.0));
+    wvcx.simulate_mouse_move(subtitle_pt, None, Modifiers::none());
+    wvcx.simulate_frame();
+    wvcx.simulate_click(subtitle_pt, Modifiers::none());
+    wvcx.simulate_frame();
+    assert!(
+        !clicked.borrow().is_empty(),
+        "clicking subtitle inside clickable card must fire onClick"
+    );
+    assert!(
+        selection.borrow().active_block.is_none(),
+        "clickable card text must not activate SelectableText drag/selection"
+    );
+
+    engine.shutdown();
+}
+
+#[gpui::test]
+fn custom_panel_actions_mail_trash_commits_sqlite_before_resolving_so_immediate_sql_reload_updates(
+    cx: &mut TestAppContext,
+) {
+    use mail_test_support::{MockJmapEmail, MockJmapServer};
+    use superapp_core::{CustomPanelBrick, CustomPanelCapability, Effect, PanelKey};
+    use superapp_custom_panels::{
+        CreateCustomPanelInput, CustomPanelConfig, CustomPanelEngine, CustomPanelsDb,
+    };
+    use superapp_mail::{MailEngine, MailEngineConfig, MemoryCredentialStore};
+
+    let jmap = MockJmapServer::start();
+    for (eid, tid, from_email, subject) in [
+        ("em-gh-1", "th-gh-1", "notifications@github.com", "CI failed #1"),
+        ("em-gh-2", "th-gh-2", "notifications@github.com", "PR merged #2"),
+        ("em-human-1", "th-human-1", "alice@stelaxis.com", "Lunch tomorrow"),
+    ] {
+        let mut m = MockJmapEmail::simple(eid, tid, "mb-inbox", subject, 1_730_000_000_000, true);
+        m.from_email = from_email.into();
+        jmap.insert_email(m, false);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+    let cp_db = CustomPanelsDb::open(&db_path).unwrap();
+    cp_db
+        .create_panel(CreateCustomPanelInput {
+            slug: "cleanup-fence-test".into(),
+            title: "Cleanup Fence".into(),
+            subtitle: String::new(),
+            description: String::new(),
+            kind_label: "Mail".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: vec![
+                CustomPanelCapability::SqlRead,
+                CustomPanelCapability::Actions,
+            ],
+            code_js: r#"
+import { View, header, button } from "superapp/ui";
+import { sql, actions } from "superapp";
+
+export default class CleanupFence extends View {
+  init() {
+    this.load();
+  }
+  load() {
+    const r = sql.query("SELECT id, from_email FROM threads WHERE folder = 'inbox'");
+    this.inboxTotal = r.rows.length;
+    this.ghIds = r.rows.filter((x) => x.from_email === "notifications@github.com").map((x) => String(x.id));
+  }
+  trashGithub(cx) {
+    const ids = [...this.ghIds];
+    cx.spawn(async (cx) => {
+      await actions.call("mail.trash", { thread_ids: ids });
+      // Must immediately observe the trashed threads in SQLite without racing MailEngine!
+      this.load();
+      cx.notify();
+    });
+  }
+  render() {
+    return [
+      header("Cleanup Fence", {
+        stats: [
+          { label: "inbox", value: String(this.inboxTotal) },
+          { label: "gh", value: String(this.ghIds.length) },
+        ],
+      }),
+      button("Trash GitHub", { tone: "strong", onClick: (cx) => this.trashGithub(cx) }),
+    ];
+  }
+}
+"#
+            .into(),
+            note: "fence test".into(),
+        })
+        .unwrap();
+    drop(cp_db);
+
+    let (mail_wake_tx, mail_wake_rx) = smol::channel::bounded::<()>(1);
+    let mut mail_cfg = MailEngineConfig::for_test(data_dir.clone(), cache_dir);
+    mail_cfg.fastmail_session_url = Some(jmap.session_url());
+    let mail_engine = Arc::new(
+        MailEngine::start(mail_cfg, Arc::new(MemoryCredentialStore::default()), move || {
+            let _ = mail_wake_tx.try_send(());
+        })
+        .unwrap(),
+    );
+    mail_engine.dispatch_effect(
+        Some(1),
+        Effect::MailAddFastmailAccount {
+            token: "fence-e2e-token".into(),
+            display_name: "Fence Fastmail".into(),
+        },
+    );
+    mail_engine.wait_idle(Duration::from_secs(10)).unwrap();
+
+    let (cp_wake_tx, cp_wake_rx) = smol::channel::bounded::<()>(1);
+    let cp_cfg = CustomPanelConfig::for_test(data_dir, false);
+    let cp_engine = Arc::new(
+        CustomPanelEngine::start(cp_cfg, move || {
+            let _ = cp_wake_tx.try_send(());
+        })
+        .unwrap(),
+    );
+
+    let mut state = ShellState::demo();
+    state.launch_into_new_locus(PanelKey::new("custom.cleanup-fence-test", ""));
+    let pid = state.focused_panel_id().unwrap();
+
+    let deps = ShellDeps::for_test(
+        state,
+        MailRuntimeMode::Injected {
+            engine: Arc::clone(&mail_engine),
+            wake_rx: Some(mail_wake_rx),
+            poll_interval: None,
+        },
+    )
+    .with_custom_panel_mode(CustomPanelRuntimeMode::Injected {
+        engine: Arc::clone(&cp_engine),
+        wake_rx: Some(cp_wake_rx),
+    });
+
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.simulate_resize(size(px(1000.0), px(720.0)));
+
+    // Wait for both MailEngine hydration and CustomPanelEngine initial snapshot.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (gen0, btn_cb) = loop {
+        vcx.run_until_parked();
+        vcx.simulate_frame();
+        let ready = shell.read_with(vcx, |s, _| {
+            if !s.state().store.mail_live_mode || s.state().store.mail.threads.len() < 3 {
+                return None;
+            }
+            let snap = s.state().store.custom_snapshots.get(&pid.0)?;
+            let btn_cb = snap.bricks.iter().find_map(|b| match b {
+                CustomPanelBrick::Custom(n) => match n.kind {
+                    superapp_core::CustomNodeKind::Button { on_click, .. } => Some(on_click),
+                    _ => None,
+                },
+                _ => None,
+            })?;
+            Some((snap.generation, btn_cb, snap.bricks.first().cloned()))
+        });
+        if let Some((g, cb, hdr)) = ready {
+            assert!(
+                format!("{hdr:?}").contains("\"inbox\"") && format!("{hdr:?}").contains("\"3\""),
+                "expected 3 inbox threads initially: {hdr:?}"
+            );
+            break (g, cb);
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for initial mount");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Dispatch button click -> triggers `await actions.call("mail.trash", ...)` + immediate `this.load()`.
+    shell.update(vcx, |s, cx| {
+        assert!(s.state_mut().dispatch_custom_panel_event(pid, gen0, btn_cb, "{}".into()));
+        s.notify_state_changed_now(cx);
+    });
+
+    // The very next snapshot emitted after `this.load()` MUST show inbox=1, gh=0!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx.run_until_parked();
+        vcx.simulate_frame();
+        let stats = shell.read_with(vcx, |s, _| {
+            s.state()
+                .store
+                .custom_snapshots
+                .get(&pid.0)
+                .and_then(|snap| match snap.bricks.first() {
+                    Some(CustomPanelBrick::Header { stats, .. }) => Some(stats.clone()),
+                    _ => None,
+                })
+        });
+        if let Some(st) = stats
+            && st.iter().any(|x| x.label == "inbox" && x.value == "1")
+            && st.iter().any(|x| x.label == "gh" && x.value == "0")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "custom panel did not observe mail.trash SQLite update immediately after actions.call!"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    mail_engine.wait_idle(Duration::from_secs(5)).unwrap();
+    cp_engine.shutdown();
+}

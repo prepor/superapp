@@ -5,7 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -247,6 +249,181 @@ fn collapse_inline(raw: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Parses Google API JSON error details (`reason`, `message`) from a Gmail HTTP error body.
+fn parse_gmail_error_details(body: &str) -> (Option<String>, Option<String>) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return (None, None);
+    };
+    let err = v.get("error");
+    let reason = err
+        .and_then(|e| e.get("errors"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("reason"))
+        .and_then(Value::as_str)
+        .map(|s| collapse_inline(s, 64))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            err.and_then(|e| e.get("status"))
+                .and_then(Value::as_str)
+                .map(|s| collapse_inline(s, 64))
+                .filter(|s| !s.is_empty())
+        });
+    let message = err
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .map(|s| collapse_inline(s, 180))
+        .filter(|s| !s.is_empty());
+    (reason, message)
+}
+
+/// Returns `true` iff a Gmail API HTTP error response represents a transient rate-limit / quota
+/// burst error that should be retried with backoff.
+///
+/// Gmail's per-user quota (`250 quota units/sec`) famously returns **HTTP 403** with reason
+/// `userRateLimitExceeded` or `rateLimitExceeded` (not just HTTP 429). Permanent 403 errors
+/// (`insufficientPermissions`, `ACCESS_TOKEN_SCOPE_INSUFFICIENT`, `dailyLimitExceeded`,
+/// `forbidden`) return `false` so they fail fast with an actionable diagnostic message.
+pub fn is_gmail_rate_limit_error(status: u16, body: &str) -> bool {
+    if status == 429 {
+        return true;
+    }
+    if status != 403 {
+        return false;
+    }
+    let (reason, message) = parse_gmail_error_details(body);
+    if let Some(ref r) = reason {
+        if matches!(
+            r.as_str(),
+            "userRateLimitExceeded" | "rateLimitExceeded" | "backendError"
+        ) {
+            return true;
+        }
+        if matches!(
+            r.as_str(),
+            "dailyLimitExceeded"
+                | "insufficientPermissions"
+                | "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+                | "PERMISSION_DENIED"
+                | "forbidden"
+                | "accountDeleted"
+                | "accountDisabled"
+        ) {
+            return false;
+        }
+    }
+    if let Some(ref m) = message {
+        let lower = m.to_ascii_lowercase();
+        if lower.contains("daily") || lower.contains("insufficient") || lower.contains("permission") {
+            return false;
+        }
+        if lower.contains("rate limit")
+            || lower.contains("rate-limit")
+            || lower.contains("too many concurrent requests")
+            || lower.contains("quota exceeded for quota metric")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff a formatted Gmail error string indicates a transient rate-limit pause
+/// (used by `MailEngine` backfill to pause cleanly until the next tick instead of flashing a
+/// false permanent sync error).
+pub fn is_rate_limit_error_message(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("userratelimitexceeded")
+        || lower.contains("ratelimitexceeded")
+        || lower.contains("rate limited")
+        || lower.contains("rate-limit")
+        || lower.contains("rate limit")
+        || lower.contains("http 429")
+}
+
+fn is_gmail_retryable_status(status: u16, body: &str, retry_5xx: bool) -> bool {
+    is_gmail_rate_limit_error(status, body)
+        || (retry_5xx && matches!(status, 500 | 502 | 503 | 504))
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(secs.saturating_mul(1000).clamp(250, 15_000))
+}
+
+fn gmail_retry_delay_ms(attempt: u32, retry_base_ms: u64, retry_after_ms: Option<u64>) -> u64 {
+    if retry_base_ms == 0 {
+        return 0;
+    }
+    let exp = retry_base_ms.saturating_mul(1u64 << attempt.min(4));
+    // In fast unit/integration tests (`retry_base_ms < 50`), keep Retry-After bounded so mocks stay instant.
+    if retry_base_ms < 50 {
+        return exp;
+    }
+    retry_after_ms.map_or(exp, |ra| ra.max(exp)).min(15_000)
+}
+
+/// Formats a Gmail API HTTP error with Google's parsed `reason` and `message` while preserving
+/// the `"{context} HTTP {status}"` prefix expected by callers.
+pub fn format_gmail_api_error(context: &str, status: u16, body: &str) -> String {
+    let (reason, message) = parse_gmail_error_details(body);
+    match (reason, message) {
+        (Some(r), Some(m)) => format!("{context} HTTP {status} ({r}): {m}"),
+        (Some(r), None) => format!("{context} HTTP {status} ({r})"),
+        (None, Some(m)) => format!("{context} HTTP {status}: {m}"),
+        (None, None) => {
+            let clean = collapse_inline(body, 140);
+            if clean.is_empty() {
+                format!("{context} HTTP {status}")
+            } else {
+                format!("{context} HTTP {status}: {clean}")
+            }
+        }
+    }
+}
+
+/// Executes a Gmail API request with automatic backoff on HTTP 429, HTTP 403 rate-limit responses
+/// (`userRateLimitExceeded` / `rateLimitExceeded`), and (when `retry_5xx == true`) transient 5xx.
+/// Returns `Ok((status, body_text, hit_rate_limit))` on completion.
+async fn send_gmail_with_retry<F>(
+    mut build_req: F,
+    context: &str,
+    retry_base_ms: u64,
+    max_attempts: u32,
+    retry_5xx: bool,
+) -> Result<(u16, String, bool), String>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let attempts = max_attempts.max(1);
+    let mut hit_rate_limit = false;
+    for attempt in 0..attempts {
+        let resp = build_req()
+            .send()
+            .await
+            .map_err(|e| format!("{context} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let retry_after = parse_retry_after_ms(resp.headers());
+        let body = resp.text().await.unwrap_or_default();
+        if (200..300).contains(&status) {
+            return Ok((status, body, hit_rate_limit));
+        }
+        if is_gmail_rate_limit_error(status, &body) {
+            hit_rate_limit = true;
+        }
+        if attempt + 1 < attempts && is_gmail_retryable_status(status, &body, retry_5xx) {
+            let delay_ms = gmail_retry_delay_ms(attempt, retry_base_ms, retry_after);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            continue;
+        }
+        return Ok((status, body, hit_rate_limit));
+    }
+    Err(format!("{context} rate limited"))
 }
 
 /// Formats a Google OAuth or Gmail API error response body into a clean, single-line message.
@@ -593,12 +770,19 @@ pub async fn sync_gmail_delta(
 ) -> Result<GmailDeltaOutcome, String> {
     let base = gmail_api_base(acc)?;
     let client = http_client()?;
-    let (thread_ids, deleted_msg_ids, latest_history) =
-        match list_delta_gmail_threads(&client, base, access_token, &acc.sync_cursor).await {
-            Ok(v) => v,
-            Err(e) if e.contains("HTTP 404") => return Ok(GmailDeltaOutcome::NeedFullResync),
-            Err(e) => return Err(e),
-        };
+    let (thread_ids, deleted_msg_ids, latest_history) = match list_delta_gmail_threads(
+        &client,
+        base,
+        access_token,
+        &acc.sync_cursor,
+        retry_429_base_ms,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) if e.contains("HTTP 404") => return Ok(GmailDeltaOutcome::NeedFullResync),
+        Err(e) => return Err(e),
+    };
 
     if !deleted_msg_ids.is_empty() {
         let db = MailDb::open(db_path).map_err(|e| e.to_string())?;
@@ -625,6 +809,7 @@ pub async fn sync_gmail_delta(
         &mut draft_map_opt,
         images_dir,
         retry_429_base_ms,
+        false,
     )
     .await?;
 
@@ -659,19 +844,23 @@ pub async fn sync_gmail_backfill_batch(
     let mut remote_total = acc.remote_total;
 
     if is_first_page || acc.sync_cursor.is_empty() || remote_total == 0 {
-        let prof_resp = client
-            .get(format!("{base}/profile"))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| format!("Gmail profile failed: {e}"))?;
-        if !prof_resp.status().is_success() {
-            return Err(format!(
-                "Gmail profile HTTP {}",
-                prof_resp.status().as_u16()
+        let prof_url = format!("{base}/profile");
+        let (prof_status, prof_body, _) = send_gmail_with_retry(
+            || client.get(&prof_url).bearer_auth(access_token),
+            "Gmail profile",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?;
+        if !(200..300).contains(&prof_status) {
+            return Err(format_gmail_api_error(
+                "Gmail profile",
+                prof_status,
+                &prof_body,
             ));
         }
-        let prof: Value = prof_resp.json().await.map_err(|e| e.to_string())?;
+        let prof: Value = serde_json::from_str(&prof_body).map_err(|e| e.to_string())?;
         if acc.sync_cursor.is_empty()
             && let Some(hid) = prof["historyId"].as_str()
             && !hid.is_empty()
@@ -694,13 +883,14 @@ pub async fn sync_gmail_backfill_batch(
             qp.append_pair("pageToken", &acc.backfill_cursor);
         }
     }
-    let resp = client
-        .get(url)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|e| format!("Gmail threads.list failed: {e}"))?;
-    let status = resp.status().as_u16();
+    let (status, list_body, _) = send_gmail_with_retry(
+        || client.get(url.clone()).bearer_auth(access_token),
+        "Gmail threads.list",
+        retry_429_base_ms,
+        4,
+        true,
+    )
+    .await?;
     if status == 400 && !acc.backfill_cursor.is_empty() {
         return Ok(GmailBackfillOutcome {
             initial_history_id,
@@ -711,10 +901,14 @@ pub async fn sync_gmail_backfill_batch(
             seen_remote_thread_ids: Vec::new(),
         });
     }
-    if !resp.status().is_success() {
-        return Err(format!("Gmail threads.list HTTP {status}"));
+    if !(200..300).contains(&status) {
+        return Err(format_gmail_api_error(
+            "Gmail threads.list",
+            status,
+            &list_body,
+        ));
     }
-    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body: Value = serde_json::from_str(&list_body).map_err(|e| e.to_string())?;
     let next_page = body["nextPageToken"]
         .as_str()
         .map(str::to_string)
@@ -754,6 +948,7 @@ pub async fn sync_gmail_backfill_batch(
         cached_draft_map,
         images_dir,
         retry_429_base_ms,
+        true,
     )
     .await?;
 
@@ -788,6 +983,7 @@ async fn fetch_and_persist_gmail_threads(
     draft_id_by_msg: &mut Option<HashMap<String, String>>,
     images_dir: &Path,
     retry_429_base_ms: u64,
+    is_backfill: bool,
 ) -> Result<(), String> {
     if thread_ids.is_empty() {
         return Ok(());
@@ -796,39 +992,45 @@ async fn fetch_and_persist_gmail_threads(
         .and_then(|db| db.ready_images_map())
         .unwrap_or_default();
 
-    // Fetch threads in bounded concurrent chunks of 4 with 429 retry backoff.
-    for chunk in thread_ids.chunks(4) {
+    // Gmail enforces a per-user quota of 250 quota units/sec (`threads.get` = 10 units each)
+    // and returns HTTP 403 (`userRateLimitExceeded`) or 429 when burst-exceeded.
+    // Pace production backfill at <= ~115 units/sec (chunks of 3 every >= 260ms) so >50% of
+    // quota stays permanently available for interactive flag/move actions and `history.list`.
+    let paced_backfill = is_backfill && retry_429_base_ms >= 100;
+    let chunk_size = if paced_backfill { 3 } else { 4 };
+    let mut min_chunk_interval_ms: u64 = if paced_backfill { 260 } else { 0 };
+
+    for chunk in thread_ids.chunks(chunk_size) {
+        let chunk_started = Instant::now();
+        let chunk_hit_rate_limit = Arc::new(AtomicBool::new(false));
         let mut join_set = tokio::task::JoinSet::new();
         for (order, remote_tid) in chunk.iter().cloned().enumerate() {
             let cli = client.clone();
             let tok = access_token.to_string();
             let base_owned = base.to_string();
+            let rl_flag = Arc::clone(&chunk_hit_rate_limit);
             join_set.spawn(async move {
-                for attempt in 0..3u32 {
-                    let resp = cli
-                        .get(format!("{base_owned}/threads/{remote_tid}?format=full"))
-                        .bearer_auth(&tok)
-                        .send()
-                        .await
-                        .map_err(|e| format!("Gmail thread.get failed: {e}"))?;
-                    let status = resp.status().as_u16();
-                    if status == 429 && attempt < 2 {
-                        let delay_ms = retry_429_base_ms.saturating_mul(1u64 << attempt);
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                        continue;
-                    }
-                    if status == 404 {
-                        return Ok((order, remote_tid, None));
-                    }
-                    if !resp.status().is_success() {
-                        return Err(format!("Gmail thread.get {remote_tid} HTTP {status}"));
-                    }
-                    let thread_json: Value = resp.json().await.map_err(|e| e.to_string())?;
-                    return Ok((order, remote_tid, Some(thread_json)));
+                let url = format!("{base_owned}/threads/{remote_tid}?format=full");
+                let ctx = format!("Gmail thread.get {remote_tid}");
+                let (status, body, hit_rl) = send_gmail_with_retry(
+                    || cli.get(&url).bearer_auth(&tok),
+                    &ctx,
+                    retry_429_base_ms,
+                    4,
+                    true,
+                )
+                .await?;
+                if hit_rl {
+                    rl_flag.store(true, Ordering::Relaxed);
                 }
-                Err(format!("Gmail thread.get {remote_tid} rate limited"))
+                if status == 404 {
+                    return Ok((order, remote_tid, None));
+                }
+                if !(200..300).contains(&status) {
+                    return Err(format_gmail_api_error(&ctx, status, &body));
+                }
+                let thread_json: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+                Ok((order, remote_tid, Some(thread_json)))
             });
         }
 
@@ -838,6 +1040,9 @@ async fn fetch_and_persist_gmail_threads(
             fetched.push(item);
         }
         fetched.sort_by_key(|(ord, _, _)| *ord);
+        if chunk_hit_rate_limit.load(Ordering::Relaxed) && paced_backfill {
+            min_chunk_interval_ms = (min_chunk_interval_ms.saturating_mul(2)).clamp(500, 1500);
+        }
 
         // Ensure EVERY active (non-Trash, non-Spam) DRAFT message resolves its authoritative
         // `remote_draft_id`! Even if `draft_id_by_msg` was fetched on page 0, a draft created/updated
@@ -1320,6 +1525,12 @@ async fn fetch_and_persist_gmail_threads(
             })
             .map_err(|e| format!("Gmail db commit failed: {e}"))?;
         }
+        if min_chunk_interval_ms > 0 {
+            let target = Duration::from_millis(min_chunk_interval_ms);
+            if let Some(remaining) = target.checked_sub(chunk_started.elapsed()) {
+                tokio::time::sleep(remaining).await;
+            }
+        }
     }
 
     Ok(())
@@ -1330,6 +1541,7 @@ async fn list_delta_gmail_threads(
     base: &str,
     access_token: &str,
     start_history_id: &str,
+    retry_429_base_ms: u64,
 ) -> Result<(Vec<String>, Vec<String>, String), String> {
     let mut touched = HashSet::new();
     let mut deleted_msgs = Vec::new();
@@ -1346,16 +1558,18 @@ async fn list_delta_gmail_threads(
                 qp.append_pair("pageToken", pt);
             }
         }
-        let resp = client
-            .get(url)
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| format!("Gmail history.list failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Gmail history HTTP {}", resp.status().as_u16()));
+        let (status, body_text, _) = send_gmail_with_retry(
+            || client.get(url.clone()).bearer_auth(access_token),
+            "Gmail history",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?;
+        if !(200..300).contains(&status) {
+            return Err(format_gmail_api_error("Gmail history", status, &body_text));
         }
-        let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let body: Value = serde_json::from_str(&body_text).map_err(|e| e.to_string())?;
         if let Some(hid) = body["historyId"].as_str() {
             next_hid = hid.to_string();
         }
@@ -1407,29 +1621,22 @@ async fn list_gmail_draft_ids(
                 qp.append_pair("pageToken", pt);
             }
         }
-        let mut body_opt = None;
-        for attempt in 0..3u32 {
-            let resp = client
-                .get(url.clone())
-                .bearer_auth(access_token)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            let status = resp.status().as_u16();
-            if status == 429 && attempt < 2 {
-                let delay_ms = retry_429_base_ms.saturating_mul(1u64 << attempt);
-                if delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
-                continue;
-            }
-            if !resp.status().is_success() {
-                return Err(format!("Gmail drafts.list HTTP {status}"));
-            }
-            body_opt = Some(resp.json::<Value>().await.map_err(|e| e.to_string())?);
-            break;
+        let (status, body_text, _) = send_gmail_with_retry(
+            || client.get(url.clone()).bearer_auth(access_token),
+            "Gmail drafts.list",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?;
+        if !(200..300).contains(&status) {
+            return Err(format_gmail_api_error(
+                "Gmail drafts.list",
+                status,
+                &body_text,
+            ));
         }
-        let body = body_opt.ok_or_else(|| "Gmail drafts.list rate limited".to_string())?;
+        let body: Value = serde_json::from_str(&body_text).map_err(|e| e.to_string())?;
         if let Some(list) = body["drafts"].as_array() {
             for d in list {
                 if let (Some(did), Some(mid)) = (d["id"].as_str(), d["message"]["id"].as_str()) {
@@ -1450,47 +1657,44 @@ pub async fn move_threads(
     access_token: &str,
     remote_thread_ids: &[String],
     folder: MailFolder,
+    retry_429_base_ms: u64,
 ) -> Result<(), String> {
     let base = gmail_api_base(acc)?;
     let client = http_client()?;
     for tid in remote_thread_ids {
-        let resp = match folder {
-            MailFolder::Trash => {
-                client
-                    .post(format!("{base}/threads/{tid}/trash"))
-                    .bearer_auth(access_token)
-                    .send()
-                    .await
-            }
-            MailFolder::Archive => {
-                client
-                    .post(format!("{base}/threads/{tid}/modify"))
-                    .bearer_auth(access_token)
-                    .json(&json!({ "removeLabelIds": ["INBOX", "SPAM", "TRASH"] }))
-                    .send()
-                    .await
-            }
-            MailFolder::Inbox => {
-                client
-                    .post(format!("{base}/threads/{tid}/modify"))
-                    .bearer_auth(access_token)
-                    .json(&json!({ "addLabelIds": ["INBOX"], "removeLabelIds": ["SPAM", "TRASH"] }))
-                    .send()
-                    .await
-            }
-            MailFolder::Spam => {
-                client
-                    .post(format!("{base}/threads/{tid}/modify"))
-                    .bearer_auth(access_token)
-                    .json(&json!({ "addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"] }))
-                    .send()
-                    .await
-            }
+        let (url, payload_opt) = match folder {
+            MailFolder::Trash => (format!("{base}/threads/{tid}/trash"), None),
+            MailFolder::Archive => (
+                format!("{base}/threads/{tid}/modify"),
+                Some(json!({ "removeLabelIds": ["INBOX", "SPAM", "TRASH"] })),
+            ),
+            MailFolder::Inbox => (
+                format!("{base}/threads/{tid}/modify"),
+                Some(json!({ "addLabelIds": ["INBOX"], "removeLabelIds": ["SPAM", "TRASH"] })),
+            ),
+            MailFolder::Spam => (
+                format!("{base}/threads/{tid}/modify"),
+                Some(json!({ "addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"] })),
+            ),
             MailFolder::Sent | MailFolder::Drafts => continue,
-        }
-        .map_err(|e| format!("Gmail move failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Gmail move HTTP {}", resp.status().as_u16()));
+        };
+        let (status, body, _) = send_gmail_with_retry(
+            || {
+                let req = client.post(&url).bearer_auth(access_token);
+                if let Some(ref p) = payload_opt {
+                    req.json(p)
+                } else {
+                    req
+                }
+            },
+            "Gmail move",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?;
+        if !(200..300).contains(&status) {
+            return Err(format_gmail_api_error("Gmail move", status, &body));
         }
     }
     Ok(())
@@ -1502,6 +1706,7 @@ pub async fn set_flags(
     remote_thread_ids: &[String],
     unread: Option<bool>,
     starred: Option<bool>,
+    retry_429_base_ms: u64,
 ) -> Result<(), String> {
     let base = gmail_api_base(acc)?;
     let client = http_client()?;
@@ -1520,16 +1725,19 @@ pub async fn set_flags(
     if add.is_empty() && remove.is_empty() {
         return Ok(());
     }
+    let payload = json!({ "addLabelIds": add, "removeLabelIds": remove });
     for tid in remote_thread_ids {
-        let resp = client
-            .post(format!("{base}/threads/{tid}/modify"))
-            .bearer_auth(access_token)
-            .json(&json!({ "addLabelIds": add, "removeLabelIds": remove }))
-            .send()
-            .await
-            .map_err(|e| format!("Gmail flags failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Gmail flags HTTP {}", resp.status().as_u16()));
+        let url = format!("{base}/threads/{tid}/modify");
+        let (status, body, _) = send_gmail_with_retry(
+            || client.post(&url).bearer_auth(access_token).json(&payload),
+            "Gmail flags",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?;
+        if !(200..300).contains(&status) {
+            return Err(format_gmail_api_error("Gmail flags", status, &body));
         }
     }
     Ok(())
@@ -1539,28 +1747,31 @@ pub async fn delete_messages(
     acc: &StoredAccountRow,
     access_token: &str,
     remote_message_ids: &[String],
+    retry_429_base_ms: u64,
 ) -> Result<(), String> {
     if remote_message_ids.is_empty() {
         return Ok(());
     }
     let base = gmail_api_base(acc)?;
     let client = http_client()?;
-    let resp = client
-        .post(format!("{base}/messages/batchDelete"))
-        .bearer_auth(access_token)
-        .json(&json!({ "ids": remote_message_ids }))
-        .send()
-        .await
-        .map_err(|e| format!("Gmail batchDelete failed: {e}"))?;
-    let status = resp.status().as_u16();
-    if status == 403 {
+    let url = format!("{base}/messages/batchDelete");
+    let payload = json!({ "ids": remote_message_ids });
+    let (status, body, _) = send_gmail_with_retry(
+        || client.post(&url).bearer_auth(access_token).json(&payload),
+        "Gmail batchDelete",
+        retry_429_base_ms,
+        4,
+        true,
+    )
+    .await?;
+    if status == 403 && !is_gmail_rate_limit_error(status, &body) {
         return Err(
             "Permanent delete requires full Gmail scope (moved to Trash; empty Trash in Gmail web)"
                 .into(),
         );
     }
-    if !resp.status().is_success() && status != 404 {
-        return Err(format!("Gmail batchDelete HTTP {status}"));
+    if !(200..300).contains(&status) && status != 404 {
+        return Err(format_gmail_api_error("Gmail batchDelete", status, &body));
     }
     Ok(())
 }
@@ -1569,24 +1780,28 @@ pub async fn delete_threads(
     acc: &StoredAccountRow,
     access_token: &str,
     remote_thread_ids: &[String],
+    retry_429_base_ms: u64,
 ) -> Result<(), String> {
     let base = gmail_api_base(acc)?;
     let client = http_client()?;
     for tid in remote_thread_ids {
-        let resp = client
-            .delete(format!("{base}/threads/{tid}"))
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| format!("Gmail delete failed: {e}"))?;
-        if resp.status().as_u16() == 403 {
+        let url = format!("{base}/threads/{tid}");
+        let (status, body, _) = send_gmail_with_retry(
+            || client.delete(&url).bearer_auth(access_token),
+            "Gmail delete",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?;
+        if status == 403 && !is_gmail_rate_limit_error(status, &body) {
             return Err(
                 "Permanent delete requires full Gmail scope (moved to Trash; empty Trash in Gmail web)"
                     .into(),
             );
         }
-        if !resp.status().is_success() && resp.status().as_u16() != 404 {
-            return Err(format!("Gmail delete HTTP {}", resp.status().as_u16()));
+        if !(200..300).contains(&status) && status != 404 {
+            return Err(format_gmail_api_error("Gmail delete", status, &body));
         }
     }
     Ok(())
@@ -1679,19 +1894,23 @@ async fn fetch_attachment_bytes(
     remote_message_id: &str,
     attachment_id: &str,
 ) -> Result<Vec<u8>, (u16, String)> {
-    let resp = client
-        .get(format!(
-            "{base}/messages/{remote_message_id}/attachments/{attachment_id}"
-        ))
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|e| (0, format!("Gmail attachment fetch failed: {e}")))?;
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        return Err((status, format!("Gmail attachment HTTP {status}")));
+    let url = format!("{base}/messages/{remote_message_id}/attachments/{attachment_id}");
+    let (status, body_text, _) = send_gmail_with_retry(
+        || client.get(&url).bearer_auth(access_token),
+        "Gmail attachment",
+        500,
+        4,
+        true,
+    )
+    .await
+    .map_err(|e| (0, e))?;
+    if !(200..300).contains(&status) {
+        return Err((
+            status,
+            format_gmail_api_error("Gmail attachment", status, &body_text),
+        ));
     }
-    let body: Value = resp.json().await.map_err(|e| (status, e.to_string()))?;
+    let body: Value = serde_json::from_str(&body_text).map_err(|e| (status, e.to_string()))?;
     let data = body["data"]
         .as_str()
         .ok_or_else(|| (status, "Gmail attachment missing data".to_string()))?;
@@ -1706,6 +1925,7 @@ pub async fn save_draft(
     draft: &MailDraftRecord,
     inline_parts: &[MimeBinaryPart],
     file_attachments: &[MimeBinaryPart],
+    retry_429_base_ms: u64,
 ) -> Result<String, String> {
     let base = gmail_api_base(acc)?;
     let client = http_client()?;
@@ -1719,41 +1939,53 @@ pub async fn save_draft(
         msg["threadId"] = json!(tid);
     }
     let payload = json!({ "message": msg });
-    let mut resp = if let Some(did) = draft
+    let existing_did = draft
         .remote_draft_id
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        client
-            .put(format!("{base}/drafts/{did}"))
-            .bearer_auth(access_token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("Gmail save draft failed: {e}"))?
+        .filter(|s| !s.trim().is_empty());
+    let (mut status, mut body_text, _) = if let Some(did) = existing_did {
+        let url = format!("{base}/drafts/{did}");
+        send_gmail_with_retry(
+            || client.put(&url).bearer_auth(access_token).json(&payload),
+            "Gmail save draft",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?
     } else {
-        client
-            .post(format!("{base}/drafts"))
-            .bearer_auth(access_token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("Gmail save draft failed: {e}"))?
+        let url = format!("{base}/drafts");
+        send_gmail_with_retry(
+            || client.post(&url).bearer_auth(access_token).json(&payload),
+            "Gmail save draft",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?
     };
     // If updating a stale/deleted Gmail draft ID returned 404, fall back to creating a fresh draft.
-    if resp.status().as_u16() == 404 {
-        resp = client
-            .post(format!("{base}/drafts"))
-            .bearer_auth(access_token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("Gmail save draft fallback failed: {e}"))?;
+    if status == 404 && existing_did.is_some() {
+        let url = format!("{base}/drafts");
+        let (st, bt, _) = send_gmail_with_retry(
+            || client.post(&url).bearer_auth(access_token).json(&payload),
+            "Gmail save draft fallback",
+            retry_429_base_ms,
+            4,
+            true,
+        )
+        .await?;
+        status = st;
+        body_text = bt;
     }
-    if !resp.status().is_success() {
-        return Err(format!("Gmail save draft HTTP {}", resp.status().as_u16()));
+    if !(200..300).contains(&status) {
+        return Err(format_gmail_api_error(
+            "Gmail save draft",
+            status,
+            &body_text,
+        ));
     }
-    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let body: Value = serde_json::from_str(&body_text).map_err(|e| e.to_string())?;
     body["id"]
         .as_str()
         .map(str::to_string)
@@ -1764,17 +1996,21 @@ pub async fn discard_draft(
     acc: &StoredAccountRow,
     access_token: &str,
     remote_draft_id: &str,
+    retry_429_base_ms: u64,
 ) -> Result<(), String> {
     let base = gmail_api_base(acc)?;
     let client = http_client()?;
-    let resp = client
-        .delete(format!("{base}/drafts/{remote_draft_id}"))
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|e| format!("Gmail discard draft failed: {e}"))?;
-    if !resp.status().is_success() && resp.status().as_u16() != 404 {
-        return Err(format!("Gmail discard HTTP {}", resp.status().as_u16()));
+    let url = format!("{base}/drafts/{remote_draft_id}");
+    let (status, body, _) = send_gmail_with_retry(
+        || client.delete(&url).bearer_auth(access_token),
+        "Gmail discard",
+        retry_429_base_ms,
+        4,
+        true,
+    )
+    .await?;
+    if !(200..300).contains(&status) && status != 404 {
+        return Err(format_gmail_api_error("Gmail discard", status, &body));
     }
     Ok(())
 }
@@ -1785,6 +2021,7 @@ pub async fn send_draft(
     draft: &MailDraftRecord,
     inline_parts: &[MimeBinaryPart],
     file_attachments: &[MimeBinaryPart],
+    retry_429_base_ms: u64,
 ) -> Result<(), String> {
     let base = gmail_api_base(acc)?;
     let client = http_client()?;
@@ -1797,45 +2034,49 @@ pub async fn send_draft(
     {
         msg["threadId"] = json!(tid);
     }
-    let mut resp = if let Some(did) = draft
+    let existing_did = draft
         .remote_draft_id
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        client
-            .post(format!("{base}/drafts/send"))
-            .bearer_auth(access_token)
-            .json(&json!({ "id": did, "message": msg }))
-            .send()
-            .await
-            .map_err(|e| format!("Gmail send failed: {e}"))?
+        .filter(|s| !s.trim().is_empty());
+    // Retry send ONLY on explicit 429/403 rate-limit rejection (never 5xx!) so we never duplicate mail.
+    let (mut status, mut body_text, _) = if let Some(did) = existing_did {
+        let url = format!("{base}/drafts/send");
+        let payload = json!({ "id": did, "message": msg });
+        send_gmail_with_retry(
+            || client.post(&url).bearer_auth(access_token).json(&payload),
+            "Gmail send",
+            retry_429_base_ms,
+            4,
+            false,
+        )
+        .await?
     } else {
-        client
-            .post(format!("{base}/messages/send"))
-            .bearer_auth(access_token)
-            .json(&msg)
-            .send()
-            .await
-            .map_err(|e| format!("Gmail send failed: {e}"))?
+        let url = format!("{base}/messages/send");
+        send_gmail_with_retry(
+            || client.post(&url).bearer_auth(access_token).json(&msg),
+            "Gmail send",
+            retry_429_base_ms,
+            4,
+            false,
+        )
+        .await?
     };
     // If `drafts/send` returned 404 because the server draft was removed externally, send raw directly.
-    if resp.status().as_u16() == 404 && draft.remote_draft_id.is_some() {
-        resp = client
-            .post(format!("{base}/messages/send"))
-            .bearer_auth(access_token)
-            .json(&msg)
-            .send()
-            .await
-            .map_err(|e| format!("Gmail send fallback failed: {e}"))?;
+    if status == 404 && existing_did.is_some() {
+        let url = format!("{base}/messages/send");
+        let (st, bt, _) = send_gmail_with_retry(
+            || client.post(&url).bearer_auth(access_token).json(&msg),
+            "Gmail send fallback",
+            retry_429_base_ms,
+            4,
+            false,
+        )
+        .await?;
+        status = st;
+        body_text = bt;
     }
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "Gmail send HTTP {}: {}",
-            status,
-            body.chars().take(200).collect::<String>()
-        ));
+    if !(200..300).contains(&status) {
+        return Err(format_gmail_api_error("Gmail send", status, &body_text));
     }
     Ok(())
 }
@@ -2008,5 +2249,32 @@ fn walk_gmail_parts(
         for c in children {
             walk_gmail_parts(c, plain, html, attachments, ext_bodies);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gmail_403_rate_limit_classifier_distinguishes_quota_from_permissions() {
+        let user_rl = r#"{"error":{"code":403,"message":"User-rate limit exceeded. Retry after 2026-12-04T22:30:00Z","errors":[{"message":"User-rate limit exceeded.","domain":"usageLimits","reason":"userRateLimitExceeded"}]}}"#;
+        assert!(is_gmail_rate_limit_error(403, user_rl));
+        let fmt = format_gmail_api_error("Gmail flags", 403, user_rl);
+        assert!(fmt.contains("Gmail flags HTTP 403 (userRateLimitExceeded)"), "{fmt}");
+        assert!(is_rate_limit_error_message(&fmt));
+
+        let rl = r#"{"error":{"code":403,"message":"Rate Limit Exceeded","errors":[{"domain":"usageLimits","reason":"rateLimitExceeded"}]}}"#;
+        assert!(is_gmail_rate_limit_error(403, rl));
+        assert!(is_gmail_rate_limit_error(429, ""));
+
+        let perm = r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED","errors":[{"reason":"insufficientPermissions"}]}}"#;
+        assert!(!is_gmail_rate_limit_error(403, perm));
+        let fmt_perm = format_gmail_api_error("Gmail flags", 403, perm);
+        assert!(!is_rate_limit_error_message(&fmt_perm));
+        assert!(fmt_perm.contains("insufficientPermissions"), "{fmt_perm}");
+
+        let daily = r#"{"error":{"code":403,"message":"Daily Limit Exceeded","errors":[{"reason":"dailyLimitExceeded"}]}}"#;
+        assert!(!is_gmail_rate_limit_error(403, daily));
     }
 }

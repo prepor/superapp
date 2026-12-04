@@ -210,6 +210,74 @@ fn gmail_stale_page_token_400_429_retry_and_history_404_recover_cleanly() {
 }
 
 #[test]
+fn gmail_403_user_rate_limit_retries_cleanly_across_backfill_history_and_flags() {
+    let gmail = MockGmailServer::start();
+    gmail.seed_mailbox(10);
+    // Inject Google's real HTTP 403 `userRateLimitExceeded` on threads.get during backfill!
+    gmail.set_fail_next_thread_get_403_rate_limit(2);
+
+    let (dir, engine, acc_id) = seed_gmail_engine(&gmail, false);
+    engine.trigger_sync();
+    engine
+        .wait_idle(Duration::from_secs(20))
+        .expect("gmail 403 userRateLimitExceeded backfill idle");
+    let hydration = drain_latest_hydration(&engine);
+    assert!(
+        hydration.accounts[0].last_error.is_none(),
+        "403 userRateLimitExceeded during backfill must recover cleanly: {:?}",
+        hydration.accounts[0].last_error
+    );
+    assert!(hydration.accounts[0].backfill_done);
+    assert_eq!(hydration.threads.len(), 10);
+
+    // Inject HTTP 403 `userRateLimitExceeded` on `history.list` during delta sync!
+    gmail.set_fail_next_history_403_rate_limit(2);
+    engine.trigger_sync();
+    engine
+        .wait_idle(Duration::from_secs(15))
+        .expect("gmail 403 history retry idle");
+    let after_delta = drain_latest_hydration(&engine);
+    assert!(
+        after_delta.accounts[0].last_error.is_none(),
+        "403 userRateLimitExceeded on history.list must recover cleanly: {:?}",
+        after_delta.accounts[0].last_error
+    );
+
+    // Inject HTTP 403 `userRateLimitExceeded` on `threads.modify` during mark-read!
+    let tid = after_delta.threads[0].id.clone();
+    gmail.set_fail_next_modify_403_rate_limit(2);
+    engine.dispatch_effect(
+        Some(42),
+        Effect::MailSetFlags {
+            account_id: acc_id,
+            thread_ids: vec![tid],
+            unread: Some(false),
+            starred: None,
+        },
+    );
+    engine
+        .wait_idle(Duration::from_secs(15))
+        .expect("gmail 403 flags retry idle");
+    let evs = engine.drain_events();
+    let flag_outcome = evs.iter().find_map(|e| match e {
+        MailEvent::EffectOutcome {
+            effect_id: Some(42),
+            ok,
+            message,
+        } => Some((*ok, message.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        flag_outcome,
+        Some((true, String::new())),
+        "403 userRateLimitExceeded on set_flags must retry and succeed without queuing error"
+    );
+
+    engine.shutdown();
+    drop(dir);
+}
+
+#[test]
 fn gmail_volatile_attachment_id_refresh_and_oauth_refresh_work() {
     let gmail = MockGmailServer::start();
     gmail.seed_mailbox(5);

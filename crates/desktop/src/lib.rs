@@ -29,4 +29,6 @@ pub use crate::shell::deps::{
 };
 pub use crate::shell::SuperappShell;
 #[cfg(feature = "test-harness")]
-pub use crate::test_probe::{DesktopTestProbe, FrameProbeSnapshot, ProbedListRow, ProbedRichImage};
+pub use crate::test_probe::{
+    DesktopTestProbe, FrameProbeSnapshot, ProbedListRow, ProbedRichImage, ProbedSelectableLink,
+};

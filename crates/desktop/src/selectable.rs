@@ -11,7 +11,8 @@ use std::rc::Rc;
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
     Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText,
+    TextAlign, TextLayout, Window, WrappedLineLayout, point, px, size,
 };
 
 #[derive(Default, Clone, Debug)]
@@ -104,7 +105,7 @@ impl IntoElement for SelectableText {
 
 impl Element for SelectableText {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = (Hitbox, Vec<(Hitbox, String)>);
 
     fn id(&self) -> Option<ElementId> {
         Some(ElementId::Name(SharedString::from(self.block_id.clone())))
@@ -153,7 +154,18 @@ impl Element for SelectableText {
     ) -> Self::PrepaintState {
         self.styled
             .prepaint(None, inspector_id, bounds, state, window, cx);
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        let text_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let mut link_hitboxes = Vec::new();
+        if !self.link_runs.is_empty() && self.on_link.is_some() {
+            let layout = self.styled.layout();
+            let text_align = window.text_style().text_align;
+            for (rect, href) in link_segment_bounds(&self.text, layout, text_align, &self.link_runs)
+            {
+                let hb = window.insert_hitbox(rect, HitboxBehavior::Normal);
+                link_hitboxes.push((hb, href));
+            }
+        }
+        (text_hitbox, link_hitboxes)
     }
 
     fn paint(
@@ -162,18 +174,48 @@ impl Element for SelectableText {
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        let (text_hitbox, link_hitboxes) = prepaint;
+        window.set_cursor_style(CursorStyle::IBeam, text_hitbox);
+
+        // Show pointing-hand cursor over inline links unless the user is actively drag-selecting.
+        let is_drag_selecting = {
+            let sel = self.selection.borrow();
+            sel.dragging && sel.anchor != sel.head
+        };
+        let show_link_pointer = !is_drag_selecting;
+        if show_link_pointer {
+            for (link_hb, _) in link_hitboxes.iter() {
+                window.set_cursor_style(CursorStyle::PointingHand, link_hb);
+            }
+        }
+
+        #[cfg(feature = "test-harness")]
+        if !link_hitboxes.is_empty()
+            && let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>()
+        {
+            let clip = window.content_mask().bounds;
+            for (link_hb, href) in link_hitboxes.iter() {
+                probe.record_selectable_link(
+                    self.block_id.clone(),
+                    href.clone(),
+                    link_hb.bounds,
+                    clip,
+                    show_link_pointer,
+                );
+            }
+        }
 
         let layout = self.styled.layout().clone();
+        let text_align = window.text_style().text_align;
         let current_view = window.current_view();
 
         // Mouse down inside this text block starts selection (or word/block select on multi-click).
         {
-            let hitbox = hitbox.clone();
+            let hitbox = text_hitbox.clone();
             let layout = layout.clone();
             let selection = self.selection.clone();
             let block_id = self.block_id.clone();
@@ -183,7 +225,12 @@ impl Element for SelectableText {
                     && event.button == MouseButton::Left
                     && hitbox.is_hovered(window)
                 {
-                    let raw_idx = match layout.index_for_position(event.position) {
+                    let raw_idx = match index_for_aligned_position(
+                        &text,
+                        &layout,
+                        text_align,
+                        event.position,
+                    ) {
                         Ok(i) | Err(i) => i,
                     };
                     let idx = clamp_char_boundary(&text, raw_idx);
@@ -231,7 +278,12 @@ impl Element for SelectableText {
                 if phase == DispatchPhase::Bubble && event.dragging() {
                     let mut sel = selection.borrow_mut();
                     if sel.dragging && sel.active_block.as_deref() == Some(&block_id) {
-                        let raw_idx = match layout.index_for_position(event.position) {
+                        let raw_idx = match index_for_aligned_position(
+                            &text,
+                            &layout,
+                            text_align,
+                            event.position,
+                        ) {
                             Ok(i) | Err(i) => i,
                         };
                         let idx = clamp_char_boundary(&text, raw_idx);
@@ -250,35 +302,35 @@ impl Element for SelectableText {
 
         // Mouse up ends active drag, and activates a link if clicked cleanly without dragging.
         {
-            let hitbox = hitbox.clone();
-            let layout = layout.clone();
+            let hitbox = text_hitbox.clone();
+            let link_hitboxes = link_hitboxes.clone();
             let selection = self.selection.clone();
             let block_id = self.block_id.clone();
-            let text = self.text.clone();
-            let link_runs = self.link_runs.clone();
             let on_link = self.on_link.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            window.on_mouse_event(move |_event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     let mut clicked_link: Option<String> = None;
+                    let mut restore_link_cursors = false;
                     {
                         let mut sel = selection.borrow_mut();
                         if sel.dragging && sel.active_block.as_deref() == Some(&block_id) {
+                            let had_selection = sel.anchor != sel.head;
                             sel.dragging = false;
-                            if sel.anchor == sel.head
-                                && !link_runs.is_empty()
+                            if had_selection && !link_hitboxes.is_empty() {
+                                restore_link_cursors = true;
+                            }
+                            if !had_selection
+                                && !link_hitboxes.is_empty()
                                 && hitbox.is_hovered(window)
+                                && let Some((_, href)) =
+                                    link_hitboxes.iter().find(|(hb, _)| hb.is_hovered(window))
                             {
-                                let raw_idx = match layout.index_for_position(event.position) {
-                                    Ok(i) | Err(i) => i,
-                                };
-                                let idx = clamp_char_boundary(&text, raw_idx);
-                                if let Some((_, href)) =
-                                    link_runs.iter().find(|(r, _)| idx >= r.start && idx < r.end)
-                                {
-                                    clicked_link = Some(href.clone());
-                                }
+                                clicked_link = Some(href.clone());
                             }
                         }
+                    }
+                    if restore_link_cursors {
+                        cx.notify(current_view);
                     }
                     if let (Some(href), Some(cb)) = (clicked_link, on_link.as_ref()) {
                         cb(href, window, cx);
@@ -290,6 +342,151 @@ impl Element for SelectableText {
         self.styled
             .paint(None, inspector_id, bounds, state, &mut (), window, cx);
     }
+}
+
+fn subline_metrics(wrapped: &WrappedLineLayout, sub_ix: usize) -> (usize, Pixels, usize, Pixels) {
+    let unwrapped = &wrapped.unwrapped_layout;
+    let boundaries = &wrapped.wrap_boundaries;
+    let (start_idx, start_x) = if sub_ix == 0 {
+        (0, px(0.0))
+    } else if let Some(b) = boundaries.get(sub_ix - 1)
+        && let Some(glyph) = unwrapped
+            .runs
+            .get(b.run_ix)
+            .and_then(|r| r.glyphs.get(b.glyph_ix))
+    {
+        (glyph.index, glyph.position.x)
+    } else {
+        (unwrapped.len, unwrapped.width)
+    };
+    let (end_idx, end_x) = if let Some(b) = boundaries.get(sub_ix)
+        && let Some(glyph) = unwrapped
+            .runs
+            .get(b.run_ix)
+            .and_then(|r| r.glyphs.get(b.glyph_ix))
+    {
+        (glyph.index, glyph.position.x)
+    } else {
+        (unwrapped.len, unwrapped.width)
+    };
+    (start_idx, start_x, end_idx, end_x)
+}
+
+fn aligned_x_offset(bounds_width: Pixels, sub_width: Pixels, text_align: TextAlign) -> Pixels {
+    match text_align {
+        TextAlign::Left => px(0.0),
+        TextAlign::Center => (bounds_width - sub_width) * 0.5,
+        TextAlign::Right => bounds_width - sub_width,
+    }
+}
+
+/// Computes exact visual rectangles for every wrapped/multiline inline link segment, matching
+/// GPUI's `TextAlign` painting geometry so hover cursors and click hit-testing align pixel-for-pixel.
+fn link_segment_bounds(
+    text: &str,
+    layout: &TextLayout,
+    text_align: TextAlign,
+    link_runs: &[(Range<usize>, String)],
+) -> Vec<(Bounds<Pixels>, String)> {
+    let bounds = layout.bounds();
+    let line_height = layout.line_height();
+    let mut para_start = 0usize;
+    let mut para_y = bounds.origin.y;
+    let mut out = Vec::new();
+
+    for para in text.split('\n') {
+        let para_end = para_start + para.len();
+        let Some(wrapped) = layout.line_layout_for_index(para_start) else {
+            break;
+        };
+        let has_overlap = link_runs
+            .iter()
+            .any(|(r, _)| r.start < para_end && r.end > para_start);
+        if has_overlap {
+            let unwrapped = &wrapped.unwrapped_layout;
+            let subline_count = wrapped.wrap_boundaries.len() + 1;
+            for sub_ix in 0..subline_count {
+                let (sub_start_idx, sub_start_x, sub_end_idx, sub_end_x) =
+                    subline_metrics(&wrapped, sub_ix);
+                let sub_width = (sub_end_x - sub_start_x).max(px(0.0));
+                let sub_origin_x =
+                    bounds.origin.x + aligned_x_offset(bounds.size.width, sub_width, text_align);
+                let sub_y = para_y + line_height * (sub_ix as f32);
+
+                for (r, href) in link_runs {
+                    let seg_start_abs = r.start.max(para_start + sub_start_idx);
+                    let seg_end_abs = r.end.min(para_start + sub_end_idx);
+                    if seg_start_abs >= seg_end_abs {
+                        continue;
+                    }
+                    let local_start = seg_start_abs - para_start;
+                    let local_end = seg_end_abs - para_start;
+                    let x0 = if local_start == sub_start_idx {
+                        px(0.0)
+                    } else {
+                        (unwrapped.x_for_index(local_start) - sub_start_x).clamp(px(0.0), sub_width)
+                    };
+                    let x1 = if local_end == sub_end_idx {
+                        sub_width
+                    } else {
+                        (unwrapped.x_for_index(local_end) - sub_start_x).clamp(px(0.0), sub_width)
+                    };
+                    if x1 > x0 {
+                        out.push((
+                            Bounds {
+                                origin: point(sub_origin_x + x0, sub_y),
+                                size: size(x1 - x0, line_height),
+                            },
+                            href.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        para_y += wrapped.size(line_height).height;
+        para_start = para_end + 1;
+    }
+
+    out
+}
+
+/// Maps a visual mouse position into a text byte index while accounting for `TextAlign`
+/// (`Center` / `Right`), which GPUI's `TextLayout::index_for_position` does not adjust for.
+fn index_for_aligned_position(
+    text: &str,
+    layout: &TextLayout,
+    text_align: TextAlign,
+    position: Point<Pixels>,
+) -> Result<usize, usize> {
+    if text_align == TextAlign::Left {
+        return layout.index_for_position(position);
+    }
+    let bounds = layout.bounds();
+    if position.y < bounds.top() {
+        return Err(0);
+    }
+    let line_height = layout.line_height();
+    let mut para_start = 0usize;
+    let mut para_y = bounds.origin.y;
+    for para in text.split('\n') {
+        let Some(wrapped) = layout.line_layout_for_index(para_start) else {
+            break;
+        };
+        let para_bottom = para_y + wrapped.size(line_height).height;
+        if position.y > para_bottom {
+            para_y = para_bottom;
+            para_start += para.len() + 1;
+            continue;
+        }
+        let subline_count = wrapped.wrap_boundaries.len() + 1;
+        let sub_ix = (((position.y - para_y) / line_height).floor().max(0.0) as usize)
+            .min(subline_count.saturating_sub(1));
+        let (_, sub_start_x, _, sub_end_x) = subline_metrics(&wrapped, sub_ix);
+        let sub_width = (sub_end_x - sub_start_x).max(px(0.0));
+        let dx = aligned_x_offset(bounds.size.width, sub_width, text_align);
+        return layout.index_for_position(point(position.x - dx, position.y));
+    }
+    Err(text.len())
 }
 
 /// Merges sorted non-overlapping `base` highlight runs with an optional active selection

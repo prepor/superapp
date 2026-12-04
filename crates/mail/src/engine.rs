@@ -285,10 +285,36 @@ struct PendingOAuth {
     pkce: PkceChallenge,
 }
 
+struct FenceCallback(Option<Box<dyn FnOnce() + Send>>);
+
+impl FenceCallback {
+    fn new(f: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(f)))
+    }
+
+    fn run(mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+impl Drop for FenceCallback {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
 enum EngineCmd {
     ExecuteEffect {
         effect_id: Option<u64>,
         effect: Effect,
+        _job: JobGuard,
+    },
+    LocalWriteFence {
+        on_done: FenceCallback,
         _job: JobGuard,
     },
     SyncAll {
@@ -494,6 +520,16 @@ impl MailEngine {
             effect,
             _job,
         });
+    }
+
+    /// Runs `on_done` on the mail worker strictly AFTER all previously queued effects have
+    /// committed their optimistic local SQLite writes to `superapp.db` (without waiting for
+    /// slow remote IMAP/JMAP/Gmail network round-trips). Also invokes `on_done` if the engine
+    /// is shutting down so callers waiting on a reply never hang.
+    pub fn after_local_writes(&self, on_done: impl FnOnce() + Send + 'static) {
+        let _job = self.jobs.begin();
+        let cb = FenceCallback::new(on_done);
+        let _ = self.tx.send(EngineCmd::LocalWriteFence { on_done: cb, _job });
     }
 
     pub fn trigger_sync(&self) {
@@ -1064,6 +1100,10 @@ async fn run_worker(
                             &mut queued_sends,
                         )
                         .await;
+                        drop(_job);
+                    }
+                    EngineCmd::LocalWriteFence { on_done, _job } => {
+                        on_done.run();
                         drop(_job);
                     }
                 }
@@ -2541,6 +2581,15 @@ async fn sync_all_accounts(env: &Arc<WorkerEnv>) {
                     env.emit_hydration(true);
                 }
                 DeltaStep::Error(err) => {
+                    if acc.provider == MailProviderKind::Gmail
+                        && gmail::is_rate_limit_error_message(&err)
+                    {
+                        // Transient Gmail quota pause: skip this cycle cleanly without flashing a
+                        // permanent sync error banner; next 30s sync tick resumes automatically.
+                        env.hydrate_scope.clear_phase(&acc.id);
+                        env.emit_hydration(true);
+                        continue;
+                    }
                     // Preserve any per-page sync_cursor checkpoints written before the error!
                     if let Ok(db) = MailDb::open(&env.db_path) {
                         let _ = db.update_account_error(
@@ -2726,6 +2775,19 @@ async fn sync_all_accounts(env: &Arc<WorkerEnv>) {
                     }
                 }
                 Err(err) => {
+                    if cur_acc.provider == MailProviderKind::Gmail
+                        && gmail::is_rate_limit_error_message(&err)
+                    {
+                        // Transient Gmail quota pause during large-mailbox backfill: preserve
+                        // saved `backfill_cursor`, avoid flashing a scary red sync error, and
+                        // resume smoothly on the next periodic sync tick.
+                        if let Ok(db) = MailDb::open(&env.db_path) {
+                            let _ = db.update_account_error(&cur_acc.id, now, None);
+                        }
+                        env.hydrate_scope.clear_phase(&cur_acc.id);
+                        env.emit_hydration(true);
+                        break;
+                    }
                     if let Ok(db) = MailDb::open(&env.db_path) {
                         let _ = db.update_account_error(&cur_acc.id, now, Some(&err));
                     }
@@ -3238,7 +3300,14 @@ async fn execute_move_remote(
         }
         MailProviderKind::Gmail => {
             let access = env.get_gmail_token(account_id).await?;
-            gmail::move_threads(&acc, &access, &r_tids, folder).await
+            gmail::move_threads(
+                &acc,
+                &access,
+                &r_tids,
+                folder,
+                env.schedule.gmail_429_base_ms,
+            )
+            .await
         }
     }
 }
@@ -3259,7 +3328,15 @@ async fn execute_flags_remote(
         }
         MailProviderKind::Gmail => {
             let access = env.get_gmail_token(account_id).await?;
-            gmail::set_flags(&acc, &access, &r_tids, unread, starred).await
+            gmail::set_flags(
+                &acc,
+                &access,
+                &r_tids,
+                unread,
+                starred,
+                env.schedule.gmail_429_base_ms,
+            )
+            .await
         }
     }
 }
@@ -3280,10 +3357,12 @@ async fn execute_delete_remote(
         MailProviderKind::Gmail => {
             let access = env.get_gmail_token(account_id).await?;
             if r_mids.is_empty() {
-                gmail::delete_threads(&acc, &access, &r_tids).await?;
+                gmail::delete_threads(&acc, &access, &r_tids, env.schedule.gmail_429_base_ms)
+                    .await?;
                 Ok(Vec::new())
             } else {
-                gmail::delete_messages(&acc, &access, &r_mids).await?;
+                gmail::delete_messages(&acc, &access, &r_mids, env.schedule.gmail_429_base_ms)
+                    .await?;
                 Ok(r_mids)
             }
         }
@@ -3343,7 +3422,15 @@ async fn sync_draft_to_server(
         }
         MailProviderKind::Gmail => {
             let access = env.get_gmail_token(&acc.id).await?;
-            gmail::save_draft(&acc, &access, draft, &inline, &files).await
+            gmail::save_draft(
+                &acc,
+                &access,
+                draft,
+                &inline,
+                &files,
+                env.schedule.gmail_429_base_ms,
+            )
+            .await
         }
     }
 }
@@ -3361,7 +3448,13 @@ async fn discard_remote_draft(
         }
         MailProviderKind::Gmail => {
             let access = env.get_gmail_token(account_id).await?;
-            gmail::discard_draft(&acc, &access, remote_draft_id).await
+            gmail::discard_draft(
+                &acc,
+                &access,
+                remote_draft_id,
+                env.schedule.gmail_429_base_ms,
+            )
+            .await
         }
     }
 }
@@ -3387,7 +3480,15 @@ async fn transmit_draft(env: &Arc<WorkerEnv>, draft: &MailDraftRecord) -> Result
         }
         MailProviderKind::Gmail => {
             let access = env.get_gmail_token(&acc.id).await?;
-            gmail::send_draft(&acc, &access, draft, &inline, &files).await
+            gmail::send_draft(
+                &acc,
+                &access,
+                draft,
+                &inline,
+                &files,
+                env.schedule.gmail_429_base_ms,
+            )
+            .await
         }
     }
 }

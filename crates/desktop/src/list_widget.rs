@@ -70,6 +70,22 @@ pub enum ListWidgetEvent {
     },
 }
 
+/// Returns `true` when a panel combines `Brick::ListView` with rich custom layout bricks
+/// (`Brick::Custom`) or multiple `Brick::ListView`s, so the outer panel body must stay vertically
+/// scrollable while each `ListView` keeps a bounded virtualized viewport height.
+pub fn panel_has_composite_list(view: &PanelView) -> bool {
+    let mut list_count = 0usize;
+    let mut has_custom = false;
+    for b in &view.document.bricks {
+        match b {
+            Brick::ListView(_) => list_count += 1,
+            Brick::Custom(_) => has_custom = true,
+            _ => {}
+        }
+    }
+    list_count > 1 || (list_count == 1 && has_custom)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_list_view<F>(
     panel_id: PanelId,
@@ -107,6 +123,7 @@ where
             .iter()
             .any(|r| !r.subtitle.is_empty() || r.badge.is_some());
 
+    let is_composite_list = panel_has_composite_list(view);
     let mut root = div()
         .w_full()
         .min_w_0()
@@ -114,7 +131,11 @@ where
         .flex_col()
         .gap(px(8.0));
     if interactive && list_scroll.is_some() {
-        root = root.flex_1().min_h_0().overflow_hidden();
+        if is_composite_list {
+            root = root.flex_shrink_0().overflow_hidden();
+        } else {
+            root = root.flex_1().min_h_0().overflow_hidden();
+        }
     }
 
     root
@@ -588,7 +609,7 @@ where
         // Virtualized `uniform_list` in interactive mode -> O(visible) 120 FPS even at 50,000+ rows!
         .child(if vm.rows.is_empty() {
             div()
-                .flex_1()
+                .when(!is_composite_list, |d| d.flex_1())
                 .w_full()
                 .py(px(22.0))
                 .text_size(px(12.5))
@@ -603,7 +624,7 @@ where
             let theme_c = *theme;
             let on_event_c = on_event.clone();
             let row_count = vm.rows.len();
-            let mut ul = uniform_list(
+            let ul = uniform_list(
                 SharedString::from(format!("{}-rows", bid)),
                 row_count,
                 move |range, _window, _cx| {
@@ -674,10 +695,20 @@ where
                         })
                         .collect()
                 },
-            )
-            .flex_1()
-            .w_full()
-            .min_h_0()
+            );
+            let mut ul = if is_composite_list {
+                let est_row_h = if is_tabular {
+                    34.0
+                } else if uniform_two_line {
+                    58.0
+                } else {
+                    38.0
+                };
+                let bounded_h = ((row_count.min(10) as f32) * est_row_h + 12.0).clamp(160.0, 440.0);
+                ul.flex_shrink_0().w_full().h(px(bounded_h))
+            } else {
+                ul.flex_1().w_full().min_h_0()
+            }
             .with_sizing_behavior(ListSizingBehavior::Auto)
             .track_scroll(scroll_handle.clone());
             ul.style().restrict_scroll_to_axis = Some(true);

@@ -67,6 +67,9 @@ struct GmailInner {
     expired_att_ids: HashMap<(String, String), String>,
     fail_next_page_token_400: bool,
     fail_next_thread_get_429: usize,
+    fail_next_thread_get_403_rl: usize,
+    fail_next_history_403_rl: usize,
+    fail_next_modify_403_rl: usize,
     history_events: Vec<Value>,
     attachment_downloads: Vec<(String, String)>,
     recorded_calls: Vec<(String, String)>,
@@ -180,6 +183,9 @@ impl MockGmailServer {
             expired_att_ids: HashMap::new(),
             fail_next_page_token_400: false,
             fail_next_thread_get_429: 0,
+            fail_next_thread_get_403_rl: 0,
+            fail_next_history_403_rl: 0,
+            fail_next_modify_403_rl: 0,
             history_events: Vec::new(),
             attachment_downloads: Vec::new(),
             recorded_calls: Vec::new(),
@@ -291,6 +297,18 @@ impl MockGmailServer {
 
     pub fn set_fail_next_thread_get_429(&self, count: usize) {
         self.inner.lock().unwrap().fail_next_thread_get_429 = count;
+    }
+
+    pub fn set_fail_next_thread_get_403_rate_limit(&self, count: usize) {
+        self.inner.lock().unwrap().fail_next_thread_get_403_rl = count;
+    }
+
+    pub fn set_fail_next_history_403_rate_limit(&self, count: usize) {
+        self.inner.lock().unwrap().fail_next_history_403_rl = count;
+    }
+
+    pub fn set_fail_next_modify_403_rate_limit(&self, count: usize) {
+        self.inner.lock().unwrap().fail_next_modify_403_rl = count;
     }
 
     pub fn set_history_expired(&self, expired: bool) {
@@ -668,6 +686,19 @@ fn handle_gmail_http(inner: &Arc<Mutex<GmailInner>>, req: HttpRequest) -> HttpRe
     }
 
     if req.method == "GET" && rel == "/history" {
+        if g.fail_next_history_403_rl > 0 {
+            g.fail_next_history_403_rl -= 1;
+            return HttpResponse::json(
+                403,
+                &json!({
+                    "error": {
+                        "code": 403,
+                        "message": "User-rate limit exceeded.",
+                        "errors": [{ "domain": "usageLimits", "reason": "userRateLimitExceeded" }]
+                    }
+                }),
+            );
+        }
         if g.history_expired {
             return HttpResponse::json(
                 404,
@@ -714,6 +745,19 @@ fn handle_gmail_http(inner: &Arc<Mutex<GmailInner>>, req: HttpRequest) -> HttpRe
         if let Some(tid) = rest.strip_suffix("/modify")
             && req.method == "POST"
         {
+            if g.fail_next_modify_403_rl > 0 {
+                g.fail_next_modify_403_rl -= 1;
+                return HttpResponse::json(
+                    403,
+                    &json!({
+                        "error": {
+                            "code": 403,
+                            "message": "User-rate limit exceeded.",
+                            "errors": [{ "domain": "usageLimits", "reason": "userRateLimitExceeded" }]
+                        }
+                    }),
+                );
+            }
             if let Ok(body) = req.json_body()
                 && let Some(thr) = g.threads.get_mut(tid)
             {
@@ -747,6 +791,19 @@ fn handle_gmail_http(inner: &Arc<Mutex<GmailInner>>, req: HttpRequest) -> HttpRe
                 return HttpResponse::json(
                     429,
                     &json!({ "error": { "code": 429, "message": "Rate limit exceeded" } }),
+                );
+            }
+            if g.fail_next_thread_get_403_rl > 0 {
+                g.fail_next_thread_get_403_rl -= 1;
+                return HttpResponse::json(
+                    403,
+                    &json!({
+                        "error": {
+                            "code": 403,
+                            "message": "User-rate limit exceeded.",
+                            "errors": [{ "domain": "usageLimits", "reason": "userRateLimitExceeded" }]
+                        }
+                    }),
                 );
             }
             let Some(thr) = g.threads.get(rest) else {
