@@ -78,6 +78,7 @@ pub enum MailEvent {
         auth_url: String,
         state: String,
     },
+    GmailOAuthFinished,
     DraftCreated {
         draft: Box<MailDraftRecord>,
     },
@@ -1429,8 +1430,17 @@ async fn handle_effect(
                                     env.push(MailEvent::OpenUrl(auth_url));
                                 }
                                 let env_c = Arc::clone(env);
+                                let return_link = env
+                                    .is_android
+                                    .then_some("dev.superapp.v2:/oauth2complete");
                                 *oauth_task = Some(tokio::spawn(async move {
-                                    match gmail::await_loopback_code(listener, &pkce.state).await {
+                                    match gmail::await_loopback_code_with_return(
+                                        listener,
+                                        &pkce.state,
+                                        return_link,
+                                    )
+                                    .await
+                                    {
                                         Ok(code) => {
                                             finish_gmail_oauth(
                                                 &env_c,
@@ -1449,6 +1459,7 @@ async fn handle_effect(
                                                 ok: false,
                                                 message: e,
                                             });
+                                            env_c.push(MailEvent::GmailOAuthFinished);
                                         }
                                     }
                                 }));
@@ -2431,6 +2442,7 @@ async fn finish_gmail_oauth(
                             ok: false,
                             message: format!("Keychain save failed: {e}"),
                         });
+                        env.push(MailEvent::GmailOAuthFinished);
                         return;
                     }
                     if let Ok(db) = MailDb::open(&env.db_path) {
@@ -2442,6 +2454,7 @@ async fn finish_gmail_oauth(
                         ok: true,
                         message: format!("Connected Gmail ({})", acc.email),
                     });
+                    env.push(MailEvent::GmailOAuthFinished);
                     env.emit_hydration(true);
                     env.trigger_sync_tracked();
                 }
@@ -2451,6 +2464,7 @@ async fn finish_gmail_oauth(
                         ok: false,
                         message: err,
                     });
+                    env.push(MailEvent::GmailOAuthFinished);
                 }
             }
         }
@@ -2460,6 +2474,7 @@ async fn finish_gmail_oauth(
                 ok: false,
                 message: err,
             });
+            env.push(MailEvent::GmailOAuthFinished);
         }
     }
 }

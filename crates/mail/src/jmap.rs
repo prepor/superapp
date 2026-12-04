@@ -80,27 +80,138 @@ fn http_client() -> Result<Client, String> {
         .map_err(|e| format!("http client init failed: {e}"))
 }
 
-async fn jmap_post(api_url: &str, token: &str, method_calls: Value) -> Result<Value, String> {
-    let client = http_client()?;
+fn format_reqwest_error(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push_str(": ");
+            out.push_str(&s);
+        }
+        cur = src.source();
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JmapRetryPolicy {
+    /// Safe for read-only calls (`Mailbox/get`, `Email/query`, `Email/changes`, `Email/get`, GET):
+    /// retries transient transport errors and HTTP 429/502/503/504 up to 2 times.
+    Idempotent,
+    /// Safe for mutating calls (`Email/set`, `EmailSubmission/set`): retries ONLY when TCP/TLS
+    /// connect failed before any request bytes were sent (`e.is_connect()`).
+    ConnectOnly,
+}
+
+const JMAP_RETRY_BACKOFFS_MS: [u64; 2] = [300, 1000];
+
+fn is_retryable_status(code: u16) -> bool {
+    matches!(code, 429 | 502 | 503 | 504)
+}
+
+fn is_retryable_reqwest_err(e: &reqwest::Error, policy: JmapRetryPolicy) -> bool {
+    match policy {
+        JmapRetryPolicy::ConnectOnly => e.is_connect(),
+        JmapRetryPolicy::Idempotent => {
+            e.is_connect() || e.is_timeout() || e.is_request() || e.is_body()
+        }
+    }
+}
+
+async fn jmap_post_with_policy(
+    api_url: &str,
+    token: &str,
+    method_calls: Value,
+    policy: JmapRetryPolicy,
+    backoffs_ms: &[u64],
+) -> Result<Value, String> {
     let body = json!({
         "using": JMAP_USING,
         "methodCalls": method_calls,
     });
-    let resp = client
-        .post(api_url)
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("JMAP request failed: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(format!("JMAP HTTP {}: {}", status.as_u16(), txt.chars().take(200).collect::<String>()));
+    let mut last_err = String::new();
+    for attempt in 0..=backoffs_ms.len() {
+        let next_delay = backoffs_ms.get(attempt).copied();
+        let client = http_client()?;
+        match client.post(api_url).bearer_auth(token).json(&body).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    let code = status.as_u16();
+                    let txt = resp.text().await.unwrap_or_default();
+                    last_err = format!(
+                        "JMAP HTTP {}: {}",
+                        code,
+                        txt.chars().take(200).collect::<String>()
+                    );
+                    if policy == JmapRetryPolicy::Idempotent
+                        && is_retryable_status(code)
+                        && let Some(delay_ms) = next_delay
+                    {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                match resp.json::<Value>().await {
+                    Ok(v) => return Ok(v),
+                    Err(e) => {
+                        last_err = format!("JMAP JSON decode failed: {}", format_reqwest_error(&e));
+                        if is_retryable_reqwest_err(&e, policy)
+                            && let Some(delay_ms) = next_delay
+                        {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!("JMAP request failed: {}", format_reqwest_error(&e));
+                if is_retryable_reqwest_err(&e, policy)
+                    && let Some(delay_ms) = next_delay
+                {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| format!("JMAP JSON decode failed: {e}"))
+    Err(last_err)
+}
+
+async fn jmap_post_idempotent(
+    api_url: &str,
+    token: &str,
+    method_calls: Value,
+) -> Result<Value, String> {
+    jmap_post_with_policy(
+        api_url,
+        token,
+        method_calls,
+        JmapRetryPolicy::Idempotent,
+        &JMAP_RETRY_BACKOFFS_MS,
+    )
+    .await
+}
+
+async fn jmap_post_mutation(
+    api_url: &str,
+    token: &str,
+    method_calls: Value,
+) -> Result<Value, String> {
+    jmap_post_with_policy(
+        api_url,
+        token,
+        method_calls,
+        JmapRetryPolicy::ConnectOnly,
+        &JMAP_RETRY_BACKOFFS_MS,
+    )
+    .await
 }
 
 fn find_method_response<'a>(resp: &'a Value, call_id: &str) -> Result<(&'a str, &'a Value), String> {
@@ -153,23 +264,47 @@ pub async fn connect_fastmail(
     token: &str,
     display_name_override: &str,
 ) -> Result<(StoredAccountRow, Vec<MailAlias>), String> {
-    let client = http_client()?;
-    let resp = client
-        .get(session_url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("Fastmail session request failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "Fastmail auth failed (HTTP {}): check your API token",
-            resp.status().as_u16()
-        ));
+    let mut session_resp = None;
+    let mut last_session_err = String::new();
+    for attempt in 0..=JMAP_RETRY_BACKOFFS_MS.len() {
+        let next_delay = JMAP_RETRY_BACKOFFS_MS.get(attempt).copied();
+        let client = http_client()?;
+        match client.get(session_url).bearer_auth(token).send().await {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    let code = resp.status().as_u16();
+                    last_session_err = format!(
+                        "Fastmail auth failed (HTTP {code}): check your API token"
+                    );
+                    if is_retryable_status(code)
+                        && let Some(delay_ms) = next_delay
+                    {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(last_session_err);
+                }
+                session_resp = Some(resp);
+                break;
+            }
+            Err(e) => {
+                last_session_err =
+                    format!("Fastmail session request failed: {}", format_reqwest_error(&e));
+                if is_retryable_reqwest_err(&e, JmapRetryPolicy::Idempotent)
+                    && let Some(delay_ms) = next_delay
+                {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return Err(last_session_err);
+            }
+        }
     }
+    let resp = session_resp.ok_or(last_session_err)?;
     let session: Value = resp
         .json()
         .await
-        .map_err(|e| format!("Fastmail session JSON error: {e}"))?;
+        .map_err(|e| format!("Fastmail session JSON error: {}", format_reqwest_error(&e)))?;
 
     let api_url = session["apiUrl"]
         .as_str()
@@ -190,7 +325,7 @@ pub async fn connect_fastmail(
         ["Mailbox/get", { "accountId": remote_account_id, "ids": null }, "mb"],
         ["Identity/get", { "accountId": remote_account_id, "ids": null }, "id"]
     ]);
-    let init_resp = jmap_post(&api_url, token, calls).await?;
+    let init_resp = jmap_post_idempotent(&api_url, token, calls).await?;
     let (_, mb_data) = find_method_response(&init_resp, "mb")?;
     let (_, id_data) = find_method_response(&init_resp, "id")?;
 
@@ -344,7 +479,7 @@ pub async fn sync_fastmail_delta(
                 "maxChanges": 500
             }, "c"]
         ]);
-        let resp = jmap_post(&acc.api_url, token, calls).await?;
+        let resp = jmap_post_idempotent(&acc.api_url, token, calls).await?;
         let c_data = match find_method_response(&resp, "c") {
             Ok((_, v)) => v,
             Err(e) if e.contains("cannotCalculateChanges") => {
@@ -590,7 +725,7 @@ async fn query_jmap_email_ids(
             "limit": JMAP_QUERY_BATCH_SIZE,
             "calculateTotal": true
         }));
-        let resp = jmap_post(&acc.api_url, token, calls).await?;
+        let resp = jmap_post_idempotent(&acc.api_url, token, calls).await?;
         match find_method_response(&resp, "q") {
             Ok((_, q_data)) => {
                 let ids = q_data["ids"]
@@ -626,7 +761,7 @@ async fn query_jmap_email_ids(
         "limit": JMAP_QUERY_BATCH_SIZE,
         "calculateTotal": true
     }));
-    let resp = jmap_post(&acc.api_url, token, calls).await?;
+    let resp = jmap_post_idempotent(&acc.api_url, token, calls).await?;
     let (_, q_data) = find_method_response(&resp, "q")?;
     let ids = q_data["ids"]
         .as_array()
@@ -658,7 +793,7 @@ async fn fetch_emails_by_ids(
                 "properties": ["id"]
             }, "g"]
         ]);
-        let resp = jmap_post(&acc.api_url, token, calls).await?;
+        let resp = jmap_post_idempotent(&acc.api_url, token, calls).await?;
         let (_, g_data) = find_method_response(&resp, "g")?;
         let state = g_data["state"].as_str().unwrap_or("").to_string();
         return Ok((Vec::new(), state));
@@ -677,7 +812,7 @@ async fn fetch_emails_by_ids(
                 "maxBodyValueBytes": 4_194_304
             }, "g"]
         ]);
-        let resp = jmap_post(&acc.api_url, token, calls).await?;
+        let resp = jmap_post_idempotent(&acc.api_url, token, calls).await?;
         let (_, g_data) = find_method_response(&resp, "g")?;
         if let Some(st) = g_data["state"].as_str()
             && !st.is_empty()
@@ -1172,7 +1307,7 @@ pub async fn move_messages(
     let calls = json!([
         ["Email/set", { "accountId": acc.remote_account_id, "update": update }, "mv"]
     ]);
-    let resp = jmap_post(&acc.api_url, token, calls).await?;
+    let resp = jmap_post_mutation(&acc.api_url, token, calls).await?;
     let (_, data) = find_method_response(&resp, "mv")?;
     if let Some(nu) = data["notUpdated"].as_object()
         && !nu.is_empty()
@@ -1210,7 +1345,7 @@ pub async fn set_flags(
     let calls = json!([
         ["Email/set", { "accountId": acc.remote_account_id, "update": update }, "fl"]
     ]);
-    let resp = jmap_post(&acc.api_url, token, calls).await?;
+    let resp = jmap_post_mutation(&acc.api_url, token, calls).await?;
     let (_, data) = find_method_response(&resp, "fl")?;
     if let Some(nu) = data["notUpdated"].as_object()
         && !nu.is_empty()
@@ -1232,7 +1367,7 @@ pub async fn destroy_messages(
     let calls = json!([
         ["Email/set", { "accountId": acc.remote_account_id, "destroy": remote_message_ids }, "rm"]
     ]);
-    let resp = jmap_post(&acc.api_url, token, calls).await?;
+    let resp = jmap_post_mutation(&acc.api_url, token, calls).await?;
     let (_, data) = find_method_response(&resp, "rm")?;
     if let Some(nd) = data["notDestroyed"].as_object()
         && !nd.is_empty()
@@ -1267,20 +1402,50 @@ pub async fn download_jmap_blob(
             &percent_encoding::utf8_percent_encode(mime_type, percent_encoding::NON_ALPHANUMERIC)
                 .to_string(),
         );
-    let client = http_client()?;
-    let resp = client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| format!("JMAP blob download failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("JMAP blob HTTP {}", resp.status().as_u16()));
+    let mut last_err = String::new();
+    for attempt in 0..=JMAP_RETRY_BACKOFFS_MS.len() {
+        let next_delay = JMAP_RETRY_BACKOFFS_MS.get(attempt).copied();
+        let client = http_client()?;
+        match client.get(&url).bearer_auth(token).send().await {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    let code = resp.status().as_u16();
+                    last_err = format!("JMAP blob HTTP {code}");
+                    if is_retryable_status(code)
+                        && let Some(delay_ms) = next_delay
+                    {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                match resp.bytes().await {
+                    Ok(b) => return Ok(b.to_vec()),
+                    Err(e) => {
+                        last_err = format!("JMAP blob read failed: {}", format_reqwest_error(&e));
+                        if is_retryable_reqwest_err(&e, JmapRetryPolicy::Idempotent)
+                            && let Some(delay_ms) = next_delay
+                        {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!("JMAP blob download failed: {}", format_reqwest_error(&e));
+                if is_retryable_reqwest_err(&e, JmapRetryPolicy::Idempotent)
+                    && let Some(delay_ms) = next_delay
+                {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("JMAP blob read failed: {e}"))
+    Err(last_err)
 }
 
 async fn upload_jmap_blob(
@@ -1423,7 +1588,7 @@ pub async fn save_draft(
         "accountId": acc.remote_account_id,
         "create": { "d1": email_obj },
     });
-    let resp = jmap_post(&acc.api_url, token, json!([["Email/set", set_args, "sd"]])).await?;
+    let resp = jmap_post_mutation(&acc.api_url, token, json!([["Email/set", set_args, "sd"]])).await?;
     let (_, data) = find_method_response(&resp, "sd")?;
     let new_id = data["created"]["d1"]["id"]
         .as_str()
@@ -1486,7 +1651,7 @@ pub async fn send_draft(
         }, "s1"]
     ]);
 
-    let resp = jmap_post(&acc.api_url, token, calls).await?;
+    let resp = jmap_post_mutation(&acc.api_url, token, calls).await?;
     let (_, e_data) = find_method_response(&resp, "e1")?;
     if e_data["created"].get("msg1").is_none() {
         return Err(format!("Fastmail email create failed: {}", e_data["notCreated"]));
@@ -1626,5 +1791,94 @@ mod tests {
         let (plain2, html2) = extract_jmap_bodies(&html_email);
         assert_eq!(plain2, "Hello");
         assert_eq!(html2.as_deref(), Some("<p>Hello <b>world</b></p>"));
+    }
+
+    #[test]
+    fn jmap_post_idempotent_retries_transient_disconnect_and_503_while_mutations_do_not() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. Idempotent read retries abrupt TCP drop + HTTP 503 and succeeds on attempt 3.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_srv = Arc::clone(&attempts);
+            let srv = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    if n == 0 {
+                        // Drop immediately without HTTP response (simulates mobile socket reset).
+                        drop(sock);
+                    } else if n == 1 {
+                        let resp =
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"methodResponses":[["Email/changes",{"newState":"J9"}, "c"]]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+
+            let url = format!("http://127.0.0.1:{port}/jmap/api/");
+            let v = jmap_post_with_policy(
+                &url,
+                "tok",
+                json!([["Email/changes", {}, "c"]]),
+                JmapRetryPolicy::Idempotent,
+                &[10, 10],
+            )
+            .await
+            .expect("idempotent JMAP call must recover after transient drop + 503");
+            srv.await.unwrap();
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(v["methodResponses"][0][1]["newState"], "J9");
+
+            // 2. Mutation (`ConnectOnly`) MUST NOT retry a post-connect drop (prevents double-send),
+            //    and its error message must preserve the inner transport root cause.
+            let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port2 = listener2.local_addr().unwrap().port();
+            let mut_attempts = Arc::new(AtomicUsize::new(0));
+            let mut_attempts_srv = Arc::clone(&mut_attempts);
+            let srv2 = tokio::spawn(async move {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                mut_attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                drop(sock);
+            });
+
+            let url2 = format!("http://127.0.0.1:{port2}/jmap/api/");
+            let err = jmap_post_with_policy(
+                &url2,
+                "tok",
+                json!([["EmailSubmission/set", {}, "s1"]]),
+                JmapRetryPolicy::ConnectOnly,
+                &[10, 10],
+            )
+            .await
+            .expect_err("post-connect drop must fail mutation without retry");
+            srv2.await.unwrap();
+            assert_eq!(
+                mut_attempts.load(Ordering::SeqCst),
+                1,
+                "ConnectOnly policy must NOT retry after request bytes were sent"
+            );
+            assert!(
+                err.contains("JMAP request failed:") && err.matches(": ").count() >= 2,
+                "error must preserve inner reqwest source chain, got: {err}"
+            );
+        });
     }
 }

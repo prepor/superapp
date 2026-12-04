@@ -716,3 +716,97 @@ fn gmail_oauth_client_secret_exchange_refresh_and_error_formatting() {
         assert_eq!(code, "real-code");
     });
 }
+
+#[test]
+fn loopback_handles_parallel_chrome_preconnects_without_blocking_and_renders_android_return_link() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (listener, redirect_uri) = superapp_mail::gmail::bind_loopback_listener()
+            .await
+            .expect("bind loopback");
+        let port = url::Url::parse(&redirect_uri).unwrap().port().unwrap();
+
+        let client_task = tokio::spawn(async move {
+            // Open 3 idle speculative preconnect sockets (sending 0 bytes and staying open).
+            // Old serial accept would stall 3 * 15s = 45s; concurrent accept must resolve < 2s.
+            let mut idle_sockets = Vec::new();
+            for _ in 0..3 {
+                idle_sockets.push(
+                    tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .unwrap(),
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+            let client = reqwest::Client::new();
+            let cb = client
+                .get(format!(
+                    "http://127.0.0.1:{port}/callback?code=android-code&state=state-123"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cb.status().as_u16(), 200);
+            assert_eq!(
+                cb.headers()
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let body = cb.text().await.unwrap();
+            assert!(
+                body.contains("dev.superapp.v2:/oauth2complete"),
+                "Android loopback response must include auto-return deep link: {body}"
+            );
+            drop(idle_sockets);
+        });
+
+        let started = std::time::Instant::now();
+        let code = superapp_mail::gmail::await_loopback_code_with_return(
+            listener,
+            "state-123",
+            Some("dev.superapp.v2:/oauth2complete"),
+        )
+        .await
+        .expect("loopback must succeed despite idle preconnect sockets");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "idle preconnects must NOT head-of-line block /callback (took {:?})",
+            started.elapsed()
+        );
+        client_task.await.unwrap();
+        assert_eq!(code, "android-code");
+
+        // Unsafe non-app deep links must never be injected into HTML.
+        let (listener2, redirect_uri2) = superapp_mail::gmail::bind_loopback_listener()
+            .await
+            .expect("bind loopback 2");
+        let port2 = url::Url::parse(&redirect_uri2).unwrap().port().unwrap();
+        let client_task2 = tokio::spawn(async move {
+            let body = reqwest::Client::new()
+                .get(format!(
+                    "http://127.0.0.1:{port2}/callback?code=ok2&state=st2"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                !body.contains("javascript:"),
+                "unsafe deep link must be rejected: {body}"
+            );
+        });
+        let code2 = superapp_mail::gmail::await_loopback_code_with_return(
+            listener2,
+            "st2",
+            Some("javascript:alert(1)"),
+        )
+        .await
+        .unwrap();
+        client_task2.await.unwrap();
+        assert_eq!(code2, "ok2");
+    });
+}

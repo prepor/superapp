@@ -1367,6 +1367,9 @@ internal sealed interface CoreCommand {
 class CoreStore(
     private val appContext: Context,
     private val onPickAttachmentRequest: (panelId: Long, draftId: String) -> Unit = { _, _ -> },
+    private val onLaunchOAuthUrl: (url: String) -> Unit = { url ->
+        MailPlatformBridge.openOAuthUrl(appContext, url)
+    },
 ) {
     private val credsBridge = AndroidCredentialBridge(appContext)
     private var lastMailWakeSeq: Long = -1L
@@ -1482,7 +1485,14 @@ class CoreStore(
                         cm?.setPrimaryClip(ClipData.newPlainText(eff.label, eff.text))
                     }
                     "openUrl" -> if (eff.text != null) {
-                        MailPlatformBridge.openExternalUrl(appContext, eff.text)
+                        if (isGmailOAuthLaunchEffect(eff.kind, eff.label)) {
+                            onLaunchOAuthUrl(eff.text)
+                        } else {
+                            MailPlatformBridge.openExternalUrl(appContext, eff.text)
+                        }
+                    }
+                    "oauthFinished" -> {
+                        OAuthKeepAliveService.stop(appContext)
                     }
                     "openFile" -> if (eff.text != null) {
                         MailPlatformBridge.openLocalFile(appContext, eff.text, eff.label)

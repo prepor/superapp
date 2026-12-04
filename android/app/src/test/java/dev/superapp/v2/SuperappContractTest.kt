@@ -380,4 +380,12 @@ class SuperappContractTest {
         assertTrue(resolveJson.contains("\"chatId\":\"0194b8c0-0000-7000-8000-000000000007\""))
         assertTrue(resolveJson.contains("\"allow\":false"))
     }
+
+    @Test
+    fun gmailOAuthLaunchEffectRoutingDistinguishesOAuthFromPlainLinks() {
+        assertTrue(isGmailOAuthLaunchEffect("openUrl", "Gmail OAuth"))
+        assertTrue(!isGmailOAuthLaunchEffect("openUrl", "Open URL"))
+        assertTrue(!isGmailOAuthLaunchEffect("oauthFinished", "Gmail OAuth"))
+        assertTrue(!isGmailOAuthLaunchEffect("openFile", "Gmail OAuth"))
+    }
 }

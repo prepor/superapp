@@ -10,12 +10,14 @@
  */
 package dev.superapp.v2
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
@@ -228,9 +230,16 @@ data class PickedAttachmentFile(
     val localPath: String,
 )
 
+internal fun isGmailOAuthLaunchEffect(kind: String, label: String): Boolean =
+    kind == "openUrl" && label == "Gmail OAuth"
+
 object MailPlatformBridge {
     private const val TAG = "MailPlatformBridge"
     private const val FILE_PROVIDER_AUTH = "dev.superapp.v2.fileprovider"
+    private const val EXTRA_CUSTOM_TABS_SESSION = "android.support.customtabs.extra.SESSION"
+    private const val EXTRA_CUSTOM_TABS_TITLE_VISIBILITY =
+        "android.support.customtabs.extra.TITLE_VISIBILITY"
+    private const val CUSTOM_TABS_SHOW_PAGE_TITLE = 1
 
     fun openExternalUrl(context: Context, url: String) {
         if (!url.startsWith("https://", ignoreCase = true) &&
@@ -245,6 +254,40 @@ object MailPlatformBridge {
             context.startActivity(intent)
         }.onFailure { err ->
             Log.e(TAG, "Failed to open URL: $url", err)
+        }
+    }
+
+    /**
+     * Launches browser OAuth inside a Chrome Custom Tab attached to `MainActivity`'s task
+     * (when `context` is an `Activity`) and starts [OAuthKeepAliveService] first so Android's
+     * Cached App Freezer / Samsung Freecess cannot freeze our `127.0.0.1` loopback listener
+     * while the user completes Google's consent flow.
+     */
+    fun openOAuthUrl(context: Context, url: String) {
+        if (!url.startsWith("https://", ignoreCase = true) &&
+            !url.startsWith("http://", ignoreCase = true)
+        ) {
+            return
+        }
+        OAuthKeepAliveService.start(context.applicationContext)
+        val launched = runCatching {
+            val customTabExtras = Bundle().apply {
+                putBinder(EXTRA_CUSTOM_TABS_SESSION, null)
+            }
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                putExtras(customTabExtras)
+                putExtra(EXTRA_CUSTOM_TABS_TITLE_VISIBILITY, CUSTOM_TABS_SHOW_PAGE_TITLE)
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(intent)
+            true
+        }.onFailure { err ->
+            Log.w(TAG, "Custom Tab OAuth launch failed, falling back to external browser", err)
+        }.getOrDefault(false)
+        if (!launched) {
+            openExternalUrl(context, url)
         }
     }
 
