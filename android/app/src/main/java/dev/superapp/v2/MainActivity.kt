@@ -271,6 +271,9 @@ private fun SuperappFoldShell(
     LaunchedEffect(snapshot.activeLocus) {
         showMruSwitcher = false
     }
+    LaunchedEffect(fold.isCover) {
+        store.setViewportPosture(if (fold.isCover) "fold_cover" else "fold_inner")
+    }
     // Keep zero-spin wake/autosave polling active even when unfocused (e.g. Fold split-screen)
     // so coalesced mail updates & draft saves still apply while auto-read dwell stays strictly paused!
     LaunchedEffect(store) {

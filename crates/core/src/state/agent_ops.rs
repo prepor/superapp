@@ -729,8 +729,16 @@ impl ShellState {
         input_json: &str,
     ) -> Option<MailDraftRecord> {
         let input: Value = serde_json::from_str(input_json).unwrap_or_else(|_| json!({}));
+        let chat_arg = format!("chat:{chat_id}");
+        let chat_pid = self
+            .panels
+            .iter()
+            .find_map(|(&pid, p)| {
+                (p.key.kind == "agent.session" && p.key.arg == chat_arg).then_some(pid)
+            })
+            .or_else(|| self.focused_panel_id());
         let (ok, output_val, summary_label, saved_draft) =
-            match self.dispatch_core_action_inner(chat_id, action_name, &input) {
+            match self.dispatch_core_action_inner(chat_pid, action_name, &input) {
                 Ok((val, label, draft)) => (true, val, label, draft),
                 Err(err) => (
                     false,
@@ -749,12 +757,10 @@ impl ShellState {
         saved_draft
     }
 
-    fn dispatch_core_action_inner(
-        &mut self,
-        chat_id: i64,
-        action_name: &str,
-        input: &Value,
-    ) -> Result<(Value, String, Option<MailDraftRecord>), String> {
+    /// Fire-and-forget `panels.open` triggered alongside a background tool (such as
+    /// `custom_panels.create`) without emitting an `AgentCoreActionResult`.
+    pub fn open_panel_from_agent(&mut self, chat_id: i64, input_json: &str) {
+        let input: Value = serde_json::from_str(input_json).unwrap_or_else(|_| json!({}));
         let chat_arg = format!("chat:{chat_id}");
         let chat_pid = self
             .panels
@@ -763,6 +769,37 @@ impl ShellState {
                 (p.key.kind == "agent.session" && p.key.arg == chat_arg).then_some(pid)
             })
             .or_else(|| self.focused_panel_id());
+        let _ = self.dispatch_core_action_inner(chat_pid, "panels.open", &input);
+    }
+
+    pub(super) fn run_core_action_from_panel(
+        &mut self,
+        origin_pid: Option<PanelId>,
+        action_name: &str,
+        input_json: &str,
+    ) -> (bool, String, Option<MailDraftRecord>) {
+        let input: Value = serde_json::from_str(input_json).unwrap_or_else(|_| json!({}));
+        match self.dispatch_core_action_inner(origin_pid, action_name, &input) {
+            Ok((val, _, draft)) => (
+                true,
+                serde_json::to_string(&val).unwrap_or_else(|_| "{}".into()),
+                draft,
+            ),
+            Err(err) => (
+                false,
+                serde_json::to_string(&json!({ "error": err }))
+                    .unwrap_or_else(|_| r#"{"error":"action failed"}"#.into()),
+                None,
+            ),
+        }
+    }
+
+    fn dispatch_core_action_inner(
+        &mut self,
+        chat_pid: Option<PanelId>,
+        action_name: &str,
+        input: &Value,
+    ) -> Result<(Value, String, Option<MailDraftRecord>), String> {
 
         match action_name {
             "panels.list" => {
@@ -1674,7 +1711,7 @@ impl ShellState {
         })
     }
 
-    fn make_pill_ref_for_key(&self, key: &PanelKey) -> ContextPillRef {
+    pub(super) fn make_pill_ref_for_key(&self, key: &PanelKey) -> ContextPillRef {
         if let Some(pid) = self.find_panel_id_by_key(key)
             && let Some(pill) = self.make_pill_ref_for_panel(pid)
         {

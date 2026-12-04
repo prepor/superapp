@@ -27,10 +27,16 @@ esac
 ADB="$SDK/platform-tools/adb"
 SERIAL="${ANDROID_SERIAL:-R3GL70B5D3N}"
 
-# 1. Cross-compile shared Rust core + JNI bridge for arm64-v8a (API 31 matching minSdk = 31)
+# 1. Cross-compile shared Rust core + JNI bridge + QuickJS-NG for arm64-v8a (API 31 matching minSdk = 31)
 echo "==> Building libsuperapp_android.so (aarch64-linux-android, release, API 31)..."
-CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android31-clang" \
-  "$CARGO_BIN" build --release -p superapp-android-jni --target aarch64-linux-android --offline
+export PATH="$HOME/.cargo/bin:$PATH"
+NDK_TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64"
+CC_aarch64_linux_android="$NDK_TOOLCHAIN/bin/aarch64-linux-android31-clang" \
+AR_aarch64_linux_android="$NDK_TOOLCHAIN/bin/llvm-ar" \
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_TOOLCHAIN/bin/aarch64-linux-android31-clang" \
+LIBCLANG_PATH="$NDK_TOOLCHAIN/lib" \
+BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$NDK_TOOLCHAIN/sysroot -target aarch64-linux-android31" \
+  "$CARGO_BIN" +stable build --release -p superapp-android-jni --target aarch64-linux-android --offline
 
 mkdir -p "$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 cp "$ROOT/target/aarch64-linux-android/release/libsuperapp_android.so" \

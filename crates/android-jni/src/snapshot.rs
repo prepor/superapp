@@ -17,7 +17,8 @@ use superapp_core::{
 
 use crate::dto::{
     AgentStreamTailDto, AppSnapshot, AttachmentChipDto, AutocompleteDto, BrickDto, ComposerViewDto,
-    ContextPillRefDto, ConversationTurnViewDto, ConversationViewDto, DocBlockDto, EffectDto,
+    ContextPillRefDto, ConversationTurnViewDto, ConversationViewDto, CustomBarItemDto,
+    CustomNodeKindDto, CustomStyleDto, CustomTabItemDto, CustomUiNodeDto, DocBlockDto, EffectDto,
     ExistingMatchDto, FeedEntryDto, FooterSnapshotDto, FormFieldDto, FrozenContextPillDto,
     GlobalAlertDto, InlineSpanDto, InlineStatDto, LauncherItemDto, ListViewModelDto, LocusDto,
     MetaEntryDto, NavEntryDto, NavTargetDto, PanelActionDto, PanelContextDto, PanelPickerOptionDto,
@@ -469,6 +470,189 @@ fn convert_brick(b: Brick) -> BrickDto {
         Brick::Composer(comp) => BrickDto::Composer {
             composer: convert_composer(comp),
         },
+        Brick::Custom(node) => BrickDto::Custom {
+            node: convert_custom_node(node),
+        },
+    }
+}
+
+fn convert_custom_style(s: superapp_core::CustomStyle) -> CustomStyleDto {
+    use superapp_core::{
+        CustomAlign, CustomFontSize, CustomFontWeight, CustomInk, CustomJustify, CustomSurface,
+    };
+    CustomStyleDto {
+        surface: match s.surface {
+            CustomSurface::Transparent => "transparent",
+            CustomSurface::Surface => "surface",
+            CustomSurface::Inset => "inset",
+            CustomSurface::Cursor => "cursor",
+        }
+        .into(),
+        ink: match s.ink {
+            CustomInk::Default => "default",
+            CustomInk::Secondary => "secondary",
+            CustomInk::Muted => "muted",
+            CustomInk::Inverse => "inverse",
+        }
+        .into(),
+        tone: tone_str(s.tone),
+        font_size: match s.font_size {
+            CustomFontSize::Xs => "xs",
+            CustomFontSize::Sm => "sm",
+            CustomFontSize::Md => "md",
+            CustomFontSize::Lg => "lg",
+            CustomFontSize::Xl => "xl",
+            CustomFontSize::Display => "display",
+        }
+        .into(),
+        font_weight: match s.font_weight {
+            CustomFontWeight::Light => "light",
+            CustomFontWeight::Regular => "regular",
+            CustomFontWeight::Medium => "medium",
+            CustomFontWeight::Semibold => "semibold",
+        }
+        .into(),
+        mono: s.mono,
+        truncate: s.truncate,
+        gap_px: s.gap_px,
+        pad_x_px: s.pad_x_px,
+        pad_y_px: s.pad_y_px,
+        border: s.border,
+        radius_px: s.radius_px,
+        flex_weight: s.flex_weight,
+        fill_width: s.fill_width,
+        align: match s.align {
+            CustomAlign::Start => "start",
+            CustomAlign::Center => "center",
+            CustomAlign::End => "end",
+            CustomAlign::Stretch => "stretch",
+        }
+        .into(),
+        justify: match s.justify {
+            CustomJustify::Start => "start",
+            CustomJustify::Center => "center",
+            CustomJustify::End => "end",
+            CustomJustify::SpaceBetween => "spaceBetween",
+        }
+        .into(),
+    }
+}
+
+fn convert_custom_node(node: superapp_core::CustomUiNode) -> CustomUiNodeDto {
+    use superapp_core::CustomNodeKind;
+    let kind = match node.kind {
+        CustomNodeKind::Column => CustomNodeKindDto::Column,
+        CustomNodeKind::Row => CustomNodeKindDto::Row,
+        CustomNodeKind::Wrap => CustomNodeKindDto::Wrap,
+        CustomNodeKind::Card { on_click } => CustomNodeKindDto::Card { on_click },
+        CustomNodeKind::Scroll { max_height_px } => CustomNodeKindDto::Scroll { max_height_px },
+        CustomNodeKind::Divider => CustomNodeKindDto::Divider,
+        CustomNodeKind::Spacer { size_px } => CustomNodeKindDto::Spacer { size_px },
+        CustomNodeKind::Text { text, selectable } => CustomNodeKindDto::Text { text, selectable },
+        CustomNodeKind::Metric {
+            label,
+            value,
+            detail,
+            tone,
+        } => CustomNodeKindDto::Metric {
+            label,
+            value,
+            detail,
+            tone: tone_str(tone),
+        },
+        CustomNodeKind::Badge { label, tone } => CustomNodeKindDto::Badge {
+            label,
+            tone: tone_str(tone),
+        },
+        CustomNodeKind::Progress {
+            value_permille,
+            label,
+            tone,
+        } => CustomNodeKindDto::Progress {
+            value_permille,
+            label,
+            tone: tone_str(tone),
+        },
+        CustomNodeKind::BarChart { items, max_value } => CustomNodeKindDto::BarChart {
+            items: items
+                .into_iter()
+                .map(|i| CustomBarItemDto {
+                    label: i.label,
+                    value: i.value,
+                    detail: i.detail,
+                    tone: tone_str(i.tone),
+                })
+                .collect(),
+            max_value,
+        },
+        CustomNodeKind::Sparkline {
+            values,
+            label,
+            tone,
+        } => CustomNodeKindDto::Sparkline {
+            values,
+            label,
+            tone: tone_str(tone),
+        },
+        CustomNodeKind::Spinner { label } => CustomNodeKindDto::Spinner { label },
+        CustomNodeKind::Button {
+            label,
+            tone,
+            disabled,
+            on_click,
+        } => CustomNodeKindDto::Button {
+            label,
+            tone: tone_str(tone),
+            disabled,
+            on_click,
+        },
+        CustomNodeKind::Toggle {
+            label,
+            checked,
+            disabled,
+            on_change,
+        } => CustomNodeKindDto::Toggle {
+            label,
+            checked,
+            disabled,
+            on_change,
+        },
+        CustomNodeKind::Tabs {
+            items,
+            active_id,
+            on_select,
+        } => CustomNodeKindDto::Tabs {
+            items: items
+                .into_iter()
+                .map(|t| CustomTabItemDto {
+                    id: t.id,
+                    label: t.label,
+                })
+                .collect(),
+            active_id,
+            on_select,
+        },
+        CustomNodeKind::Input {
+            input_id,
+            value,
+            placeholder,
+            multiline,
+            on_change,
+            on_submit,
+        } => CustomNodeKindDto::Input {
+            input_id,
+            value,
+            placeholder,
+            multiline,
+            on_change,
+            on_submit,
+        },
+    };
+    CustomUiNodeDto {
+        id: node.id,
+        kind,
+        style: convert_custom_style(node.style),
+        children: node.children.into_iter().map(convert_custom_node).collect(),
     }
 }
 
@@ -611,6 +795,7 @@ fn convert_panel(v: PanelView) -> PanelViewDto {
         width_units: v.max_width.units(),
         supports_local_undo: v.supports_local_undo,
         is_editable: v.is_editable,
+        custom_panel_generation: v.custom_panel_generation,
         bricks: v.document.bricks.into_iter().map(convert_brick).collect(),
     }
 }

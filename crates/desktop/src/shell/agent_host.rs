@@ -135,6 +135,25 @@ impl SuperappShell {
                     self.animate_camera_to_focus();
                     changed = true;
                 }
+                AgentEvent::CustomPanelsChanged {
+                    chat_id,
+                    reload_slug,
+                    closed_slug,
+                    open_panel_input_json,
+                } => {
+                    if let Some(ref slug) = closed_slug {
+                        self.state.close_custom_panels_by_slug(slug);
+                    }
+                    if let Some(ref cp_engine) = self.custom_panel_engine {
+                        cp_engine.notify_db_changed(reload_slug, closed_slug);
+                    }
+                    if let Some(ref open_json) = open_panel_input_json {
+                        self.state.open_panel_from_agent(chat_id, open_json);
+                        self.animate_camera_to_focus();
+                    }
+                    self.refresh_sql_explorer_snapshot_async(cx);
+                    changed = true;
+                }
                 AgentEvent::EffectOutcome {
                     effect_id,
                     ok,

@@ -122,6 +122,8 @@ fn jni_json_roundtrip_and_fold_commands_work() {
         CoreCommand::SetListFilter {
             panel_id: inbox_id,
             text: "@unread".into(),
+            list_id: None,
+            generation: None,
         },
     );
     apply_command(
@@ -129,13 +131,22 @@ fn jni_json_roundtrip_and_fold_commands_work() {
         CoreCommand::ToggleListMark {
             panel_id: inbox_id,
             row_key: "thr-101".into(),
+            list_id: None,
+            generation: None,
         },
     );
     let serialized = serialize_and_clear_pending(&mut rt, None).unwrap();
     assert!(serialized.contains("thr-101"));
 
     // Clearing filter must clear text AND blur filter_focused
-    apply_command(&mut rt.state, CoreCommand::ClearListFilter { panel_id: inbox_id });
+    apply_command(
+        &mut rt.state,
+        CoreCommand::ClearListFilter {
+            panel_id: inbox_id,
+            list_id: None,
+            generation: None,
+        },
+    );
     let cleared = build_snapshot(&rt.state, 4, None);
     let lv = find_listview(&cleared, inbox_id);
     assert!(lv.filter_text.is_empty());
@@ -148,6 +159,8 @@ fn jni_json_roundtrip_and_fold_commands_work() {
         CoreCommand::FocusListFilter {
             panel_id: inbox_id,
             focused: true,
+            list_id: None,
+            generation: None,
         },
     );
     apply_command(
@@ -195,6 +208,8 @@ fn preview_filter_action_focuses_preview_and_blurs_previous_filter() {
         CoreCommand::FocusListFilter {
             panel_id: root_id,
             focused: true,
+            list_id: None,
+            generation: None,
         },
     );
     apply_command(
@@ -533,6 +548,8 @@ fn golden_snapshots_match_or_update() {
         CoreCommand::ToggleListMark {
             panel_id: inbox_id,
             row_key: "thr-101".into(),
+            list_id: None,
+            generation: None,
         },
     );
     apply_command(
@@ -540,6 +557,8 @@ fn golden_snapshots_match_or_update() {
         CoreCommand::SetListFilter {
             panel_id: inbox_id,
             text: "@unread".into(),
+            list_id: None,
+            generation: None,
         },
     );
     goldens.insert("mail_filtered", build_snapshot(&rt1.state, 2, None));
@@ -819,6 +838,8 @@ fn golden_snapshots_match_or_update() {
             panel_id: live_inbox_id,
             row_key: "t-golden-1".into(),
             open_focused: true,
+            list_id: None,
+            generation: None,
         },
     );
     goldens.insert("mail_thread_rich_images", build_snapshot(&rt2.state, 3, None));
@@ -978,12 +999,230 @@ fn golden_snapshots_match_or_update() {
     }
     goldens.insert("agent_chat", build_snapshot(&rt5.state, 7, None));
 
-    // Compile-time exhaustive variant coverage check across all 27 polymorphic DTO variants
-    // (10 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto).
+    // 8) Custom Panel golden covering BrickDto::Custom + all 18 CustomNodeKindDto variants!
+    let mut rt6 = BridgeRuntime::fresh(8);
+    rt6.state.apply_custom_panels_hydration(superapp_core::CustomPanelsHydration {
+        panels: vec![superapp_core::CustomPanelSummary {
+            slug: "ops-board".into(),
+            title: "Ops Board".into(),
+            subtitle: "Fold 8 portable dashboard".into(),
+            description: "Cross-platform custom panel".into(),
+            kind_label: "Custom".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: superapp_core::CustomPanelCapability::DEFAULT_SET.to_vec(),
+            version: 1,
+            enabled: true,
+            last_error: None,
+            created_ms: 1_730_000_000_000,
+            updated_ms: 1_730_000_000_000,
+        }],
+        details: vec![],
+    });
+    apply_command(
+        &mut rt6.state,
+        CoreCommand::LaunchTemplate {
+            kind: "custom.ops-board".into(),
+            arg: String::new(),
+            destination: LaunchDestination::NewLocus,
+            focus_sidebar: false,
+        },
+    );
+    if let Some(cp_pid) = rt6.state.focused_panel_id() {
+        use superapp_core::{
+            CustomBarItem, CustomFontSize, CustomFontWeight, CustomNodeKind, CustomPanelBrick,
+            CustomPanelSnapshot, CustomStyle, CustomSurface, CustomTabItem, CustomUiNode, Tone,
+        };
+        let tree = CustomUiNode::container(
+            CustomNodeKind::Column,
+            CustomStyle {
+                gap_px: 8,
+                ..Default::default()
+            },
+            vec![
+                CustomUiNode::container(
+                    CustomNodeKind::Row,
+                    CustomStyle {
+                        gap_px: 8,
+                        ..Default::default()
+                    },
+                    vec![
+                        CustomUiNode::leaf(CustomNodeKind::Metric {
+                            label: "Unread".into(),
+                            value: "12".into(),
+                            detail: Some("+3 today".into()),
+                            tone: Tone::Signal,
+                        }),
+                        CustomUiNode::leaf(CustomNodeKind::Badge {
+                            label: "LIVE".into(),
+                            tone: Tone::Strong,
+                        }),
+                    ],
+                ),
+                CustomUiNode::container(
+                    CustomNodeKind::Wrap,
+                    CustomStyle {
+                        gap_px: 6,
+                        ..Default::default()
+                    },
+                    vec![
+                        CustomUiNode::leaf(CustomNodeKind::Button {
+                            label: "Refresh".into(),
+                            tone: Tone::Strong,
+                            disabled: false,
+                            on_click: 1,
+                        }),
+                        CustomUiNode::leaf(CustomNodeKind::Toggle {
+                            label: "Auto".into(),
+                            checked: true,
+                            disabled: false,
+                            on_change: 2,
+                        }),
+                    ],
+                ),
+                CustomUiNode::container(
+                    CustomNodeKind::Card { on_click: Some(3) },
+                    CustomStyle {
+                        surface: CustomSurface::Inset,
+                        pad_x_px: 12,
+                        pad_y_px: 8,
+                        border: true,
+                        radius_px: 4,
+                        ..Default::default()
+                    },
+                    vec![
+                        CustomUiNode::container(
+                            CustomNodeKind::Scroll {
+                                max_height_px: Some(120),
+                            },
+                            CustomStyle::default(),
+                            vec![
+                                CustomUiNode {
+                                    id: Some("txt-1".into()),
+                                    kind: CustomNodeKind::Text {
+                                        text: "Selectable custom panel prose".into(),
+                                        selectable: true,
+                                    },
+                                    style: CustomStyle {
+                                        font_size: CustomFontSize::Md,
+                                        font_weight: CustomFontWeight::Medium,
+                                        ..Default::default()
+                                    },
+                                    children: vec![],
+                                },
+                                CustomUiNode::leaf(CustomNodeKind::Divider),
+                                CustomUiNode::leaf(CustomNodeKind::Spacer { size_px: 6 }),
+                                CustomUiNode::leaf(CustomNodeKind::Progress {
+                                    value_permille: 650,
+                                    label: Some("Sync".into()),
+                                    tone: Tone::Neutral,
+                                }),
+                                CustomUiNode::leaf(CustomNodeKind::BarChart {
+                                    items: vec![CustomBarItem {
+                                        label: "Inbox".into(),
+                                        value: 12,
+                                        detail: Some("12".into()),
+                                        tone: Tone::Strong,
+                                    }],
+                                    max_value: Some(20),
+                                }),
+                                CustomUiNode::leaf(CustomNodeKind::Sparkline {
+                                    values: vec![2, 5, 3, 8, 6],
+                                    label: Some("7d".into()),
+                                    tone: Tone::Signal,
+                                }),
+                                CustomUiNode::leaf(CustomNodeKind::Spinner {
+                                    label: Some("Updating…".into()),
+                                }),
+                                CustomUiNode::leaf(CustomNodeKind::Tabs {
+                                    items: vec![
+                                        CustomTabItem {
+                                            id: "all".into(),
+                                            label: "All".into(),
+                                        },
+                                        CustomTabItem {
+                                            id: "vip".into(),
+                                            label: "VIP".into(),
+                                        },
+                                    ],
+                                    active_id: "all".into(),
+                                    on_select: 4,
+                                }),
+                                CustomUiNode::leaf(CustomNodeKind::Input {
+                                    input_id: "note".into(),
+                                    value: "hello".into(),
+                                    placeholder: "Type…".into(),
+                                    multiline: false,
+                                    on_change: Some(5),
+                                    on_submit: Some(6),
+                                }),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+        );
+        rt6.state.apply_custom_panel_snapshot(CustomPanelSnapshot {
+            panel_id: cp_pid.0,
+            slug: "ops-board".into(),
+            arg: String::new(),
+            generation: 1,
+            version: 1,
+            title: "Ops Board".into(),
+            about: "Ops Board Fold 8 golden".into(),
+            width_units: 6,
+            bricks: vec![
+                CustomPanelBrick::Header {
+                    title: "Ops Board".into(),
+                    stats: vec![],
+                },
+                CustomPanelBrick::Custom(tree),
+            ],
+            actions: vec![],
+            sql_queries: vec![],
+            error: None,
+        });
+    }
+    goldens.insert("custom_panel", build_snapshot(&rt6.state, 8, None));
+
+    // Compile-time exhaustive variant coverage check across all 46 polymorphic DTO variants
+    // (11 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto + 18 CustomNodeKindDto).
     let mut seen_bricks = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_forms = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_spans = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_blocks = std::collections::BTreeSet::<&'static str>::new();
+    let mut seen_custom_nodes = std::collections::BTreeSet::<&'static str>::new();
+
+    fn record_custom_node(
+        node: &crate::CustomUiNodeDto,
+        out: &mut std::collections::BTreeSet<&'static str>,
+    ) {
+        use crate::CustomNodeKindDto;
+        let name = match &node.kind {
+            CustomNodeKindDto::Column => "Column",
+            CustomNodeKindDto::Row => "Row",
+            CustomNodeKindDto::Wrap => "Wrap",
+            CustomNodeKindDto::Card { .. } => "Card",
+            CustomNodeKindDto::Scroll { .. } => "Scroll",
+            CustomNodeKindDto::Divider => "Divider",
+            CustomNodeKindDto::Spacer { .. } => "Spacer",
+            CustomNodeKindDto::Text { .. } => "Text",
+            CustomNodeKindDto::Metric { .. } => "Metric",
+            CustomNodeKindDto::Badge { .. } => "Badge",
+            CustomNodeKindDto::Progress { .. } => "Progress",
+            CustomNodeKindDto::BarChart { .. } => "BarChart",
+            CustomNodeKindDto::Sparkline { .. } => "Sparkline",
+            CustomNodeKindDto::Spinner { .. } => "Spinner",
+            CustomNodeKindDto::Button { .. } => "Button",
+            CustomNodeKindDto::Toggle { .. } => "Toggle",
+            CustomNodeKindDto::Tabs { .. } => "Tabs",
+            CustomNodeKindDto::Input { .. } => "Input",
+        };
+        out.insert(name);
+        for c in &node.children {
+            record_custom_node(c, out);
+        }
+    }
 
     fn record_span(span: &InlineSpanDto, out: &mut std::collections::BTreeSet<&'static str>) {
         match span {
@@ -1132,14 +1371,23 @@ fn golden_snapshots_match_or_update() {
                     BrickDto::Composer { .. } => {
                         seen_bricks.insert("Composer");
                     }
+                    BrickDto::Custom { node } => {
+                        seen_bricks.insert("Custom");
+                        record_custom_node(node, &mut seen_custom_nodes);
+                    }
                 }
             }
         }
     }
-    assert_eq!(seen_bricks.len(), 10, "missing BrickDto variants: {seen_bricks:?}");
+    assert_eq!(seen_bricks.len(), 11, "missing BrickDto variants: {seen_bricks:?}");
     assert_eq!(seen_forms.len(), 3, "missing FormFieldDto variants: {seen_forms:?}");
     assert_eq!(seen_spans.len(), 3, "missing InlineSpanDto variants: {seen_spans:?}");
     assert_eq!(seen_blocks.len(), 11, "missing DocBlockDto variants: {seen_blocks:?}");
+    assert_eq!(
+        seen_custom_nodes.len(),
+        18,
+        "missing CustomNodeKindDto variants: {seen_custom_nodes:?}"
+    );
 
     let rendered = serde_json::to_string_pretty(&goldens).expect("serialize golden snapshots");
     let golden_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1163,4 +1411,173 @@ fn golden_snapshots_match_or_update() {
             "Android AppSnapshot golden JSON drifted! Update Kotlin DTOs and re-run with UPDATE_GOLDEN=1 if intentional."
         );
     }
+}
+
+#[test]
+fn android_custom_panel_jni_roundtrip_posture_and_exec_disabled() {
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+    use std::time::{Duration, Instant};
+    use superapp_core::CustomPanelCapability;
+    use superapp_custom_panels::{
+        CreateCustomPanelInput, CustomPanelConfig, CustomPanelEngine, CustomPanelsDb,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+    let code_js = r#"
+import { exec, viewport } from "superapp";
+import { View, header, metric, button } from "superapp/ui";
+export default class FoldProbe extends View {
+  init() {
+    this.clicks = 0;
+  }
+  render() {
+    const vp = viewport();
+    return [
+      header("Fold Probe"),
+      metric({ label: "Posture", value: vp.posture + ":" + (vp.compact ? "compact" : "wide") }),
+      metric({ label: "ExecAvailable", value: String(exec.available) }),
+      metric({ label: "Clicks", value: String(this.clicks) }),
+      button("Tap", { onClick: (cx) => { this.clicks += 1; cx.notify(); } }),
+    ];
+  }
+}
+"#;
+
+    let cp_db = CustomPanelsDb::open(&db_path).unwrap();
+    cp_db
+        .create_panel(CreateCustomPanelInput {
+            slug: "fold-probe".into(),
+            title: "Fold Probe".into(),
+            subtitle: "Tests Fold 8 posture & exec.available".into(),
+            description: String::new(),
+            kind_label: "Custom".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: vec![
+                CustomPanelCapability::SqlRead,
+                CustomPanelCapability::Kv,
+                CustomPanelCapability::Exec,
+            ],
+            code_js: code_js.into(),
+            note: "initial".into(),
+        })
+        .unwrap();
+
+    let wake = Arc::new(AtomicU64::new(0));
+    let ws = Arc::clone(&wake);
+    let cp_engine = Arc::new(
+        CustomPanelEngine::start(CustomPanelConfig::android(data_dir), move || {
+            ws.fetch_add(1, Ordering::Release);
+        })
+        .unwrap(),
+    );
+
+    let mut rt = BridgeRuntime::fresh_with_wake(1, wake);
+    rt.custom_panel_engine = Some(Arc::clone(&cp_engine));
+
+    // Launch custom.fold-probe via JSON wire command
+    let launch_cmd = r#"{"type":"launchTemplate","kind":"custom.fold-probe","arg":"","destination":"NewLocus","focusSidebar":false}"#;
+    let _ = crate::dispatch_on_runtime(&mut rt, launch_cmd, None).unwrap();
+
+    // Wait for initial fold_inner snapshot
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut last_json = String::new();
+    while Instant::now() < deadline {
+        last_json = crate::dispatch_on_runtime(&mut rt, r#"{"type":"pollMailEvents"}"#, None).unwrap();
+        if last_json.contains("fold_inner:compact") && last_json.contains(r#""value":"false""#) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        last_json.contains("fold_inner:compact"),
+        "Android Fold Inner panel should report fold_inner posture: {last_json}"
+    );
+    assert!(
+        last_json.contains(r#""label":"ExecAvailable","value":"false""#),
+        "Android runtime MUST report exec.available === false: {last_json}"
+    );
+
+    // Switch posture to fold_cover via JSON wire command
+    let _ = crate::dispatch_on_runtime(
+        &mut rt,
+        r#"{"type":"setViewportPosture","posture":"fold_cover"}"#,
+        None,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        last_json = crate::dispatch_on_runtime(&mut rt, r#"{"type":"pollMailEvents"}"#, None).unwrap();
+        if last_json.contains("fold_cover:compact") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        last_json.contains("fold_cover:compact"),
+        "SetViewportPosture must update mounted JS viewport().posture: {last_json}"
+    );
+
+    // Extract live panelId, customPanelGeneration, and button callbackId from rendered snapshot.
+    let parsed: serde_json::Value = serde_json::from_str(&last_json).unwrap();
+    let panel = parsed["panels"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|p| p["kind"] == "custom.fold-probe")
+        .expect("custom.fold-probe panel in snapshot");
+    let pid = panel["id"].as_u64().unwrap();
+    let live_gen = panel["customPanelGeneration"].as_u64().unwrap_or(0);
+    assert!(
+        live_gen >= 1,
+        "rendered custom panel DTO must expose non-zero customPanelGeneration"
+    );
+    let tap_cb = panel["bricks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|b| {
+            if b["type"] == "custom" && b["node"]["kind"]["type"] == "button" {
+                b["node"]["kind"]["onClick"].as_u64()
+            } else {
+                None
+            }
+        })
+        .expect("Tap button callbackId");
+
+    // 1) Stale generation (999) MUST be dropped (Clicks remains 0)!
+    let stale_cmd = format!(
+        r#"{{"type":"customPanelEvent","panelId":{pid},"generation":999,"callbackId":{tap_cb},"payloadJson":"{{}}"}}"#
+    );
+    let _ = crate::dispatch_on_runtime(&mut rt, &stale_cmd, None).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    last_json = crate::dispatch_on_runtime(&mut rt, r#"{"type":"pollMailEvents"}"#, None).unwrap();
+    assert!(
+        last_json.contains(r#""label":"Clicks","value":"0""#),
+        "stale generation callback MUST be dropped: {last_json}"
+    );
+
+    // 2) Matching origin generation MUST succeed (Clicks becomes 1)!
+    let live_cmd = format!(
+        r#"{{"type":"customPanelEvent","panelId":{pid},"generation":{live_gen},"callbackId":{tap_cb},"payloadJson":"{{}}"}}"#
+    );
+    let _ = crate::dispatch_on_runtime(&mut rt, &live_cmd, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        last_json = crate::dispatch_on_runtime(&mut rt, r#"{"type":"pollMailEvents"}"#, None).unwrap();
+        if last_json.contains(r#""label":"Clicks","value":"1""#) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        last_json.contains(r#""label":"Clicks","value":"1""#),
+        "matching origin generation callback must update JS state: {last_json}"
+    );
+
+    cp_engine.shutdown();
 }

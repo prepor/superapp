@@ -10,6 +10,7 @@
 mod actions;
 mod agent_host;
 mod bench;
+mod custom_panel_host;
 pub mod deps;
 mod footer;
 mod input;
@@ -58,6 +59,7 @@ pub struct SuperappShell {
     pub(super) selection: SharedSelection,
     pub(super) editing_panel: Option<PanelId>,
     pub(super) active_form_field: Option<(PanelId, String)>,
+    pub(super) active_custom_input_gen: Option<u64>,
     pub(super) editor_cursor: SharedCursor,
     pub(super) filter_cursor: SharedCursor,
     pub(super) form_cursor: SharedCursor,
@@ -66,6 +68,7 @@ pub struct SuperappShell {
     pub(super) agent_engine: Option<Arc<superapp_agents::AgentEngine>>,
     #[cfg(target_os = "macos")]
     pub(super) secret_vault: Option<Arc<superapp_storage::SecretVault>>,
+    pub(super) custom_panel_engine: Option<Arc<superapp_custom_panels::CustomPanelEngine>>,
     pub(super) os_hooks: Arc<dyn OsHooks>,
     pub(super) anim_mode: AnimMode,
     pub(super) clock_base: Instant,
@@ -75,6 +78,7 @@ pub struct SuperappShell {
     pub(super) _core_timer_task: Option<Task<()>>,
     pub(super) _mail_host_task: Option<Task<()>>,
     pub(super) _agent_host_task: Option<Task<()>>,
+    pub(super) _custom_panel_host_task: Option<Task<()>>,
     pub(super) _sql_refresh_task: Option<Task<()>>,
     pub(super) sql_refresh_in_flight: bool,
     pub(super) sql_page_tasks: HashMap<u64, (u64, std::sync::Arc<std::sync::atomic::AtomicBool>, Task<()>)>,
@@ -83,6 +87,7 @@ pub struct SuperappShell {
     pub(super) _inspect_preview_task: Option<Task<()>>,
     pub(super) inspect_preview_gen: u64,
     pub(super) last_open_agent_chats: Vec<i64>,
+    pub(super) last_custom_panel_mounts: Vec<superapp_core::CustomPanelMountSpec>,
     pub(super) last_filter_focused_panel: Option<PanelId>,
     pub(super) text_kill_ring: String,
     pub(super) last_viewport_width: f32,
@@ -115,7 +120,7 @@ pub struct SuperappShell {
     pub(super) launcher_scroll: ScrollHandle,
     pub(super) history_scroll: ScrollHandle,
     pub(super) panel_scrolls: RefCell<HashMap<PanelId, ScrollHandle>>,
-    pub(super) list_scrolls: RefCell<HashMap<PanelId, UniformListScrollHandle>>,
+    pub(super) list_scrolls: RefCell<HashMap<(PanelId, String), UniformListScrollHandle>>,
     pub(super) history_selected: usize,
     /// Delayed HUD reveal so a quick `Ctrl+Tab` tap switches instantly with zero popup flash.
     pub(super) switcher_hud_visible: bool,
@@ -128,6 +133,7 @@ pub struct SuperappShell {
     pub(super) sidebar_hscroll_in_momentum: bool,
     pub(super) sidebar_hscroll_last_at: Instant,
     pub(super) _window_activation_sub: Subscription,
+    pub(super) _app_quit_sub: Subscription,
 }
 
 impl SuperappShell {
@@ -156,6 +162,7 @@ impl SuperappShell {
             initial_state: mut state,
             mail_mode,
             agent_mode,
+            custom_panel_mode,
             os_hooks,
             anim_mode,
             bench_overview,
@@ -212,12 +219,20 @@ impl SuperappShell {
             }
         });
 
+        let app_quit_sub = cx.on_app_quit(|this, _cx| {
+            if let Some(ref engine) = this.custom_panel_engine {
+                engine.shutdown();
+            }
+            async {}
+        });
+
         let mut shell = Self {
             state,
             focus_handle,
             selection: Rc::new(RefCell::new(TextSelectionState::default())),
             editing_panel: None,
             active_form_field: None,
+            active_custom_input_gen: None,
             editor_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             filter_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             form_cursor: Rc::new(RefCell::new(TextCursorState::default())),
@@ -226,6 +241,7 @@ impl SuperappShell {
             agent_engine: None,
             #[cfg(target_os = "macos")]
             secret_vault: None,
+            custom_panel_engine: None,
             os_hooks,
             anim_mode,
             clock_base,
@@ -235,6 +251,7 @@ impl SuperappShell {
             _core_timer_task: None,
             _mail_host_task: None,
             _agent_host_task: None,
+            _custom_panel_host_task: None,
             _sql_refresh_task: None,
             sql_refresh_in_flight: false,
             sql_page_tasks: HashMap::new(),
@@ -243,6 +260,7 @@ impl SuperappShell {
             _inspect_preview_task: None,
             inspect_preview_gen: 0,
             last_open_agent_chats: Vec::new(),
+            last_custom_panel_mounts: Vec::new(),
             last_filter_focused_panel: None,
             text_kill_ring: String::new(),
             last_viewport_width: vw,
@@ -289,10 +307,12 @@ impl SuperappShell {
             sidebar_hscroll_in_momentum: false,
             sidebar_hscroll_last_at: clock_base,
             _window_activation_sub: window_activation_sub,
+            _app_quit_sub: app_quit_sub,
         };
         shell.sync_macos_menu_bar(cx);
         shell.start_mail_runtime(mail_mode, cx);
         shell.start_agent_runtime(agent_mode, cx);
+        shell.start_custom_panel_runtime(custom_panel_mode, cx);
         shell
     }
 
@@ -512,7 +532,7 @@ impl SuperappShell {
             .retain(|pid, _| self.state.panels.contains_key(pid));
         self.list_scrolls
             .borrow_mut()
-            .retain(|pid, _| self.state.panels.contains_key(pid));
+            .retain(|(pid, _), _| self.state.panels.contains_key(pid));
 
         // Track dwell auto-mark-read via core logical clock when the window is active.
         if self.window_active {
@@ -569,6 +589,7 @@ impl SuperappShell {
     pub(super) fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
         let prev_focused = self.last_focus_context.1;
         self.sync_open_agent_chats();
+        self.sync_open_custom_panels();
         self.flush_effects(cx);
         let now_ms = self.now_ms(cx);
         self.reconcile_focus_state(now_ms);
@@ -686,12 +707,41 @@ impl SuperappShell {
             .clone()
     }
 
-    pub(super) fn list_scroll_handle(&self, id: PanelId) -> UniformListScrollHandle {
+    pub(super) fn list_scroll_handle_for(
+        &self,
+        id: PanelId,
+        list_id: &str,
+    ) -> UniformListScrollHandle {
         self.list_scrolls
             .borrow_mut()
-            .entry(id)
+            .entry((id, list_id.to_string()))
             .or_default()
             .clone()
+    }
+
+    pub(super) fn list_scroll_handle(&self, id: PanelId) -> UniformListScrollHandle {
+        let list_id = self
+            .state
+            .panels
+            .get(&id)
+            .and_then(|p| p.list_state())
+            .map(|ls| ls.id.clone())
+            .unwrap_or_default();
+        self.list_scroll_handle_for(id, &list_id)
+    }
+
+    pub(super) fn list_scroll_handles_for_view(
+        &self,
+        id: PanelId,
+        view: &PanelView,
+    ) -> HashMap<String, UniformListScrollHandle> {
+        let mut out = HashMap::new();
+        for b in &view.document.bricks {
+            if let Brick::ListView(vm) = b {
+                out.insert(vm.id.clone(), self.list_scroll_handle_for(id, &vm.id));
+            }
+        }
+        out
     }
 
     pub(super) fn focused_panel_is_list(&self) -> bool {
@@ -839,6 +889,11 @@ impl SuperappShell {
     #[cfg(feature = "test-harness")]
     pub fn poll_agent_runtime_now(&mut self, cx: &mut Context<Self>) {
         self.poll_agent_runtime(cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn poll_custom_panel_runtime_now(&mut self, cx: &mut Context<Self>) {
+        self.poll_custom_panel_runtime(cx);
     }
 
     #[cfg(feature = "test-harness")]

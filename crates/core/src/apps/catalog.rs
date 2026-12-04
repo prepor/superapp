@@ -1,5 +1,6 @@
 //! Launcher catalog templates generated from `DemoStore`.
 
+use crate::custom_panel_model::custom_panel_kind;
 use crate::panel::{PanelKey, PanelWidth};
 
 use super::store::DemoStore;
@@ -123,7 +124,38 @@ fn build_launch_catalog(store: &DemoStore, live_thread_limit: Option<usize>) -> 
             subtitle: "Timeline of opened, closed, and focused panels · @current @past @locus:".into(),
             default_width: PanelWidth::new(5),
         },
+        LaunchTemplate {
+            key: PanelKey::new("custom.panels", "all"),
+            title: "Custom Panels".into(),
+            kind_label: "Custom".into(),
+            subtitle: "Agent-authored JS panels · @enabled @disabled @error @cap:".into(),
+            default_width: PanelWidth::new(4),
+        },
     ];
+
+    // Surface all enabled launcher-visible agent-authored custom panels dynamically in ⌘K!
+    for cp in &store.custom_panels.panels {
+        if cp.enabled && cp.launcher_visible {
+            let subtitle = if !cp.subtitle.is_empty() {
+                cp.subtitle.clone()
+            } else if !cp.description.is_empty() {
+                cp.description.clone()
+            } else {
+                format!("Custom panel · custom.{} (v{})", cp.slug, cp.version)
+            };
+            items.push(LaunchTemplate {
+                key: PanelKey::new(custom_panel_kind(&cp.slug), ""),
+                title: cp.title.clone(),
+                kind_label: if cp.kind_label.is_empty() {
+                    "Custom".into()
+                } else {
+                    cp.kind_label.clone()
+                },
+                subtitle,
+                default_width: PanelWidth::new(cp.default_width),
+            });
+        }
+    }
 
     if store.mail_live_mode {
         let iter = store.mail.threads.iter();

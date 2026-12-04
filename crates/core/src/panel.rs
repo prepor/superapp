@@ -389,6 +389,11 @@ pub struct PanelView {
     pub sql_queries: Vec<SqlQuery>,
     pub supports_local_undo: bool,
     pub is_editable: bool,
+    /// Rendered QuickJS VM generation for `PanelState::CustomPanel` (`0` for non-custom or loading).
+    /// Captured end-to-end by desktop & Android widgets so stale clicks/edits after a hot-reload
+    /// are dropped instead of being re-stamped with the new VM generation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub custom_panel_generation: u64,
 }
 
 #[cfg(test)]

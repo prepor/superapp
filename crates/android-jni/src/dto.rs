@@ -94,6 +94,7 @@ pub struct PanelViewDto {
     pub width_units: u8,
     pub supports_local_undo: bool,
     pub is_editable: bool,
+    pub custom_panel_generation: u64,
     pub bricks: Vec<BrickDto>,
 }
 
@@ -139,6 +140,143 @@ pub enum BrickDto {
     Composer {
         composer: ComposerViewDto,
     },
+    Custom {
+        node: CustomUiNodeDto,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomStyleDto {
+    pub surface: String,
+    pub ink: String,
+    pub tone: String,
+    pub font_size: String,
+    pub font_weight: String,
+    pub mono: bool,
+    pub truncate: bool,
+    pub gap_px: u8,
+    pub pad_x_px: u8,
+    pub pad_y_px: u8,
+    pub border: bool,
+    pub radius_px: u8,
+    pub flex_weight: Option<u8>,
+    pub fill_width: bool,
+    pub align: String,
+    pub justify: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomBarItemDto {
+    pub label: String,
+    pub value: i64,
+    pub detail: Option<String>,
+    pub tone: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomTabItemDto {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum CustomNodeKindDto {
+    Column,
+    Row,
+    Wrap,
+    #[serde(rename_all = "camelCase")]
+    Card {
+        on_click: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Scroll {
+        max_height_px: Option<u16>,
+    },
+    Divider,
+    #[serde(rename_all = "camelCase")]
+    Spacer {
+        size_px: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    Text {
+        text: String,
+        selectable: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Metric {
+        label: String,
+        value: String,
+        detail: Option<String>,
+        tone: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Badge {
+        label: String,
+        tone: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Progress {
+        value_permille: u16,
+        label: Option<String>,
+        tone: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    BarChart {
+        items: Vec<CustomBarItemDto>,
+        max_value: Option<i64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Sparkline {
+        values: Vec<i64>,
+        label: Option<String>,
+        tone: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Spinner {
+        label: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Button {
+        label: String,
+        tone: String,
+        disabled: bool,
+        on_click: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Toggle {
+        label: String,
+        checked: bool,
+        disabled: bool,
+        on_change: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Tabs {
+        items: Vec<CustomTabItemDto>,
+        active_id: String,
+        on_select: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Input {
+        input_id: String,
+        value: String,
+        placeholder: String,
+        multiline: bool,
+        on_change: Option<u64>,
+        on_submit: Option<u64>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomUiNodeDto {
+    pub id: Option<String>,
+    pub kind: CustomNodeKindDto,
+    pub style: CustomStyleDto,
+    pub children: Vec<CustomUiNodeDto>,
 }
 
 #[derive(Serialize)]

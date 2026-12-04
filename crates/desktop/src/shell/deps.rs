@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use superapp_agents::AgentEngine;
 use superapp_core::ShellState;
+use superapp_custom_panels::CustomPanelEngine;
 use superapp_mail::MailEngine;
 
 use crate::macos;
@@ -46,6 +47,19 @@ pub enum AgentRuntimeMode {
         wake_rx: Option<smol::channel::Receiver<()>>,
     },
     /// Do not start or attach any `AgentEngine` (pure UI / scroll / mail-only tests).
+    Disabled,
+}
+
+/// How `SuperappShell` acquires its `CustomPanelEngine` QuickJS runtime.
+pub enum CustomPanelRuntimeMode {
+    /// Start the real user `CustomPanelEngine` against unified `superapp.db` (macOS exec enabled).
+    Production,
+    /// Use a caller-constructed `CustomPanelEngine` (temp dir + deterministic tests).
+    Injected {
+        engine: Arc<CustomPanelEngine>,
+        wake_rx: Option<smol::channel::Receiver<()>>,
+    },
+    /// Do not start or attach any `CustomPanelEngine` (pure UI / bench / scroll tests).
     Disabled,
 }
 
@@ -151,6 +165,7 @@ pub struct ShellDeps {
     pub initial_state: ShellState,
     pub mail_mode: MailRuntimeMode,
     pub agent_mode: AgentRuntimeMode,
+    pub custom_panel_mode: CustomPanelRuntimeMode,
     pub os_hooks: Arc<dyn OsHooks>,
     pub anim_mode: AnimMode,
     pub bench_overview: bool,
@@ -172,6 +187,11 @@ impl ShellDeps {
             } else {
                 AgentRuntimeMode::Production
             },
+            custom_panel_mode: if bench_overview || bench_sidebar {
+                CustomPanelRuntimeMode::Disabled
+            } else {
+                CustomPanelRuntimeMode::Production
+            },
             os_hooks: Arc::new(ProductionOsHooks),
             anim_mode: AnimMode::Smooth,
             bench_overview,
@@ -186,6 +206,7 @@ impl ShellDeps {
             initial_state,
             mail_mode,
             agent_mode: AgentRuntimeMode::Disabled,
+            custom_panel_mode: CustomPanelRuntimeMode::Disabled,
             os_hooks: RecordingOsHooks::new(),
             anim_mode: AnimMode::Instant,
             bench_overview: false,
@@ -197,6 +218,12 @@ impl ShellDeps {
     #[cfg(feature = "test-harness")]
     pub fn with_agent_mode(mut self, agent_mode: AgentRuntimeMode) -> Self {
         self.agent_mode = agent_mode;
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_custom_panel_mode(mut self, custom_panel_mode: CustomPanelRuntimeMode) -> Self {
+        self.custom_panel_mode = custom_panel_mode;
         self
     }
 }

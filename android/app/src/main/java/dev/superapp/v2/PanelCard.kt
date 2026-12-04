@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,7 +76,14 @@ fun PanelCard(
     val bodyBricks = if (pinnedComposer != null) panel.bricks.dropLast(1) else panel.bricks
     val scrollStore = LocalPanelScrollStore.current
     val scrollState: ScrollState? = if (interactive && !hasListView) scrollStore.bodyScrollFor(panel.id) else null
-    val listState: LazyListState? = if (hasListView) scrollStore.listScrollFor(panel.id) else null
+    val listViewIds = remember(panel.bricks) {
+        panel.bricks.mapNotNull { (it as? BrickDto.ListView)?.model?.id }.distinct()
+    }
+    val listStates: Map<String, LazyListState> = if (hasListView) {
+        listViewIds.associateWith { lid -> scrollStore.listScrollFor(panel.id, lid) }
+    } else {
+        emptyMap()
+    }
     val focusManager = if (interactive) LocalFocusManager.current else null
     val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
     val haptics = if (interactive) LocalHapticFeedback.current else null
@@ -109,19 +117,22 @@ fun PanelCard(
                 for (brick in bodyBricks) {
                     when (brick) {
                         is BrickDto.Header -> HeaderBrick(brick, interactive = interactive)
-                        is BrickDto.ListView -> ListViewBrick(
-                            panelId = panel.id,
-                            model = brick.model,
-                            isPanelFocused = isFocused,
-                            isCoverMode = isCoverMode,
-                            inSidebar = inSidebar,
-                            isFullscreen = isFullscreen,
-                            interactive = interactive,
-                            panelScrollState = scrollState,
-                            lazyListState = listState,
-                            store = store,
-                            modifier = if (hasListView) Modifier.weight(1f) else Modifier,
-                        )
+                        is BrickDto.ListView -> key(brick.model.id) {
+                            ListViewBrick(
+                                panelId = panel.id,
+                                generation = panel.customPanelGeneration,
+                                model = brick.model,
+                                isPanelFocused = isFocused,
+                                isCoverMode = isCoverMode,
+                                inSidebar = inSidebar,
+                                isFullscreen = isFullscreen,
+                                interactive = interactive,
+                                panelScrollState = scrollState,
+                                lazyListState = listStates[brick.model.id],
+                                store = store,
+                                modifier = if (hasListView) Modifier.weight(1f) else Modifier,
+                            )
+                        }
                         is BrickDto.Meta -> MetaBrick(
                             panelId = panel.id,
                             entries = brick.entries,
@@ -181,6 +192,13 @@ fun PanelCard(
                             autoFocus = interactive && isFocused && panel.kind == "agent.session" && panel.arg == "new",
                             store = store,
                         )
+                        is BrickDto.Custom -> CustomPanelBrick(
+                            panelId = panel.id,
+                            generation = panel.customPanelGeneration,
+                            node = brick.node,
+                            interactive = interactive,
+                            store = store,
+                        )
                     }
                 }
                 if (!hasListView) {
@@ -213,7 +231,7 @@ fun PanelCard(
         if (interactive) {
             PanelCloseButton(
                 scrollState = scrollState,
-                listState = listState,
+                listStates = listStates.values.toList(),
                 cardBg = bg,
                 onClick = {
                     focusManager?.clearFocus()
@@ -232,16 +250,17 @@ fun PanelCard(
 @Composable
 private fun PanelCloseButton(
     scrollState: ScrollState?,
-    listState: LazyListState?,
+    listStates: List<LazyListState>,
     cardBg: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val scrolled by remember(scrollState, listState) {
+    val scrolled by remember(scrollState, listStates) {
         derivedStateOf {
             (scrollState?.value ?: 0) > 6 ||
-                (listState != null &&
-                    (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 6))
+                listStates.any { ls ->
+                    ls.firstVisibleItemIndex > 0 || ls.firstVisibleItemScrollOffset > 6
+                }
         }
     }
 

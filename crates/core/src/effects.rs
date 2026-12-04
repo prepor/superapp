@@ -176,6 +176,47 @@ pub enum Effect {
         request_id: u64,
         locator: crate::apps::SqlRowLocator,
     },
+    // --- Agent-Authored Custom Panels Effects (executed by `superapp-custom-panels`) ---
+    CustomPanelEvent {
+        panel_id: u64,
+        slug: String,
+        generation: u64,
+        callback_id: u64,
+        payload_json: String,
+    },
+    CustomPanelAction {
+        panel_id: u64,
+        slug: String,
+        generation: u64,
+        action_id: String,
+        callback_id: u64,
+        payload_json: String,
+    },
+    CustomPanelReload {
+        slug: String,
+    },
+    CustomPanelSetEnabled {
+        slug: String,
+        enabled: bool,
+    },
+    CustomPanelRollback {
+        slug: String,
+        version: i64,
+    },
+    CustomPanelDelete {
+        slug: String,
+        delete_kv: bool,
+    },
+    CustomPanelAudit {
+        slug: String,
+        op: String,
+        detail: String,
+    },
+    CustomPanelCoreActionResult {
+        request_id: u64,
+        ok: bool,
+        output_json: String,
+    },
 }
 
 impl Effect {
@@ -219,6 +260,14 @@ impl Effect {
             Effect::AgentCoreActionResult { .. } => "agent.action.result",
             Effect::SqlLoadTablePage { .. } => "sql.page.load",
             Effect::SqlLoadRowDetail { .. } => "sql.row.load",
+            Effect::CustomPanelEvent { .. } => "custom_panel.event",
+            Effect::CustomPanelAction { .. } => "custom_panel.action",
+            Effect::CustomPanelReload { .. } => "custom_panel.reload",
+            Effect::CustomPanelSetEnabled { .. } => "custom_panel.set_enabled",
+            Effect::CustomPanelRollback { .. } => "custom_panel.rollback",
+            Effect::CustomPanelDelete { .. } => "custom_panel.delete",
+            Effect::CustomPanelAudit { .. } => "custom_panel.audit",
+            Effect::CustomPanelCoreActionResult { .. } => "custom_panel.core_action_result",
         }
     }
 
@@ -262,6 +311,14 @@ impl Effect {
             | Effect::OpenUrl { .. }
             | Effect::SqlLoadTablePage { .. }
             | Effect::SqlLoadRowDetail { .. } => "system",
+            Effect::CustomPanelEvent { .. }
+            | Effect::CustomPanelAction { .. }
+            | Effect::CustomPanelReload { .. }
+            | Effect::CustomPanelSetEnabled { .. }
+            | Effect::CustomPanelRollback { .. }
+            | Effect::CustomPanelDelete { .. }
+            | Effect::CustomPanelAudit { .. }
+            | Effect::CustomPanelCoreActionResult { .. } => "custom_panel",
         }
     }
 
@@ -348,6 +405,23 @@ impl Effect {
             Effect::SqlLoadRowDetail {
                 table_name, row_key, ..
             } => format!("Load SQL row · {} ({})", table_name, row_key),
+            Effect::CustomPanelEvent { slug, .. } => format!("Custom panel event · {slug}"),
+            Effect::CustomPanelAction {
+                slug, action_id, ..
+            } => format!("Custom panel action · {slug}.{action_id}"),
+            Effect::CustomPanelReload { slug } => format!("Reload custom panel · {slug}"),
+            Effect::CustomPanelSetEnabled { slug, enabled } => format!(
+                "{} custom panel · {slug}",
+                if *enabled { "Enable" } else { "Disable" }
+            ),
+            Effect::CustomPanelRollback { slug, version } => {
+                format!("Rollback custom panel · {slug} → v{version}")
+            }
+            Effect::CustomPanelDelete { slug, .. } => format!("Delete custom panel · {slug}"),
+            Effect::CustomPanelAudit { slug, op, .. } => format!("Custom panel {op} · {slug}"),
+            Effect::CustomPanelCoreActionResult { request_id, ok, .. } => {
+                format!("Custom panel core action #{request_id} (ok={ok})")
+            }
         }
     }
 
@@ -434,6 +508,30 @@ impl Effect {
                 locator,
                 ..
             } => format!("table={} · {}", table_name, locator.display_label()),
+            Effect::CustomPanelEvent {
+                panel_id,
+                callback_id,
+                ..
+            } => format!("panel={panel_id} · cb={callback_id}"),
+            Effect::CustomPanelAction {
+                panel_id,
+                action_id,
+                ..
+            } => format!("panel={panel_id} · action={action_id}"),
+            Effect::CustomPanelReload { slug } => format!("Hot-reload custom.{slug}"),
+            Effect::CustomPanelSetEnabled { slug, enabled } => {
+                format!("custom.{slug} enabled={enabled}")
+            }
+            Effect::CustomPanelRollback { slug, version } => {
+                format!("Restore custom.{slug} v{version}")
+            }
+            Effect::CustomPanelDelete { slug, delete_kv } => {
+                format!("custom.{slug} (delete_kv={delete_kv})")
+            }
+            Effect::CustomPanelAudit { detail, .. } => detail.chars().take(80).collect(),
+            Effect::CustomPanelCoreActionResult { request_id, .. } => {
+                format!("request={request_id}")
+            }
         }
     }
 
@@ -657,6 +755,47 @@ impl Effect {
                 "kind: sql.row.load\ntable: {}\nrow_key: {}\nrequest_id: {}\nlocator: {:?}",
                 table_name, row_key, request_id, locator
             ),
+            Effect::CustomPanelEvent {
+                panel_id,
+                slug,
+                generation,
+                callback_id,
+                payload_json,
+            } => format!(
+                "kind: custom_panel.event\npanel_id: {panel_id}\nslug: {slug}\ngeneration: {generation}\ncallback_id: {callback_id}\npayload: {payload_json}"
+            ),
+            Effect::CustomPanelAction {
+                panel_id,
+                slug,
+                generation,
+                action_id,
+                callback_id,
+                payload_json,
+            } => format!(
+                "kind: custom_panel.action\npanel_id: {panel_id}\nslug: {slug}\ngeneration: {generation}\naction_id: {action_id}\ncallback_id: {callback_id}\npayload: {payload_json}"
+            ),
+            Effect::CustomPanelReload { slug } => {
+                format!("kind: custom_panel.reload\nslug: {slug}")
+            }
+            Effect::CustomPanelSetEnabled { slug, enabled } => {
+                format!("kind: custom_panel.set_enabled\nslug: {slug}\nenabled: {enabled}")
+            }
+            Effect::CustomPanelRollback { slug, version } => {
+                format!("kind: custom_panel.rollback\nslug: {slug}\nversion: {version}")
+            }
+            Effect::CustomPanelDelete { slug, delete_kv } => {
+                format!("kind: custom_panel.delete\nslug: {slug}\ndelete_kv: {delete_kv}")
+            }
+            Effect::CustomPanelAudit { slug, op, detail } => {
+                format!("kind: custom_panel.audit\nslug: {slug}\nop: {op}\ndetail: {detail}")
+            }
+            Effect::CustomPanelCoreActionResult {
+                request_id,
+                ok,
+                output_json,
+            } => format!(
+                "kind: custom_panel.core_action_result\nrequest_id: {request_id}\nok: {ok}\noutput: {output_json}"
+            ),
         }
     }
 }
@@ -736,6 +875,27 @@ impl EffectLog {
         if !status.is_failed() {
             self.pending.push(effect);
             self.pending_ids.push(id);
+        }
+        id
+    }
+
+    /// Records an already-executed audit entry in `system.effects` without queuing it for host drain.
+    pub fn record_audit(&mut self, effect: Effect, status: EffectStatus) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        let record = EffectRecord {
+            id,
+            kind: effect.kind_code().into(),
+            category: effect.category().into(),
+            summary: effect.summary(),
+            subtitle: effect.subtitle(),
+            status,
+            effect,
+        };
+        self.records.push(record);
+        if self.records.len() > MAX_EFFECT_RECORDS {
+            let overflow = self.records.len() - MAX_EFFECT_RECORDS;
+            self.records.drain(0..overflow);
         }
         id
     }

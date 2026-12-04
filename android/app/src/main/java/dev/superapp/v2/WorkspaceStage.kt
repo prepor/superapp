@@ -49,9 +49,9 @@ internal fun isPanelRemountingInPlace(
  */
 internal class PanelScrollStore {
     private val bodyScrolls = mutableMapOf<Long, ScrollState>()
-    private val listScrolls = mutableMapOf<Long, LazyListState>()
-    private val listLastCursorIndices = mutableMapOf<Long, Int>()
-    private val listLastFilterFocused = mutableMapOf<Long, Boolean>()
+    private val listScrolls = mutableMapOf<Pair<Long, String>, LazyListState>()
+    private val listLastCursorIndices = mutableMapOf<Pair<Long, String>, Int>()
+    private val listLastFilterFocused = mutableMapOf<Pair<Long, String>, Boolean>()
     private val locusMainScrolls = mutableMapOf<Long, ScrollState>()
     private val locusLastCameraKeys = mutableMapOf<Long, Any>()
     private val inputValues = mutableMapOf<Pair<Long, String>, TextFieldValue>()
@@ -61,8 +61,8 @@ internal class PanelScrollStore {
     fun bodyScrollFor(panelId: Long): ScrollState =
         bodyScrolls.getOrPut(panelId) { ScrollState(initial = 0) }
 
-    fun listScrollFor(panelId: Long): LazyListState =
-        listScrolls.getOrPut(panelId) { LazyListState() }
+    fun listScrollFor(panelId: Long, listId: String = ""): LazyListState =
+        listScrolls.getOrPut(panelId to listId) { LazyListState() }
 
     fun locusMainScrollFor(locusId: Long, initialPx: Int): ScrollState =
         locusMainScrolls.getOrPut(locusId) { ScrollState(initial = initialPx) }
@@ -123,24 +123,26 @@ internal class PanelScrollStore {
     )
 
     /**
-     * Returns `true` only when `cursorIndex` genuinely changed for `panelId`, preventing
+     * Returns `true` only when `cursorIndex` genuinely changed for `(panelId, listId)`, preventing
      * fullscreen remounts from scrolling back to the cursor over a user's manual scroll offset.
      */
-    fun consumeListCursorChange(panelId: Long, cursorIndex: Int): Boolean {
-        val prev = listLastCursorIndices[panelId]
+    fun consumeListCursorChange(panelId: Long, listId: String, cursorIndex: Int): Boolean {
+        val key = panelId to listId
+        val prev = listLastCursorIndices[key]
         if (prev == cursorIndex) return false
-        listLastCursorIndices[panelId] = cursorIndex
+        listLastCursorIndices[key] = cursorIndex
         return true
     }
 
     /**
-     * Returns `true` only when `filterActive` transitioned for `panelId`, preventing fullscreen
+     * Returns `true` only when `filterActive` transitioned for `(panelId, listId)`, preventing fullscreen
      * remounts while a filter is focused from snapping scroll back to row 0.
      */
-    fun consumeListFilterFocusChange(panelId: Long, filterActive: Boolean): Boolean {
-        val prev = listLastFilterFocused[panelId]
+    fun consumeListFilterFocusChange(panelId: Long, listId: String, filterActive: Boolean): Boolean {
+        val key = panelId to listId
+        val prev = listLastFilterFocused[key]
         if (prev == filterActive) return false
-        listLastFilterFocused[panelId] = filterActive
+        listLastFilterFocused[key] = filterActive
         return true
     }
 
@@ -157,9 +159,9 @@ internal class PanelScrollStore {
 
     fun prune(livePanelIds: Set<Long>, liveLocusIds: Set<Long>) {
         bodyScrolls.keys.retainAll(livePanelIds)
-        listScrolls.keys.retainAll(livePanelIds)
-        listLastCursorIndices.keys.retainAll(livePanelIds)
-        listLastFilterFocused.keys.retainAll(livePanelIds)
+        listScrolls.keys.retainAll { it.first in livePanelIds }
+        listLastCursorIndices.keys.retainAll { it.first in livePanelIds }
+        listLastFilterFocused.keys.retainAll { it.first in livePanelIds }
         locusMainScrolls.keys.retainAll(liveLocusIds)
         locusLastCameraKeys.keys.retainAll(liveLocusIds)
         inputValues.keys.retainAll { it.first in livePanelIds }

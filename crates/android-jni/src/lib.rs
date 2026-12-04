@@ -26,7 +26,8 @@ use jni::sys::{jlong, jstring};
 use superapp_agents::{
     AgentEngine, AgentEngineConfig, AgentEvent, CallbackAgentCredentialStore,
 };
-use superapp_core::{Effect, PanelId, PanelState, ShellState};
+use superapp_core::{CustomPanelMountSpec, Effect, PanelId, PanelState, ShellState};
+use superapp_custom_panels::{CustomPanelConfig, CustomPanelEngine, CustomPanelEvent};
 use superapp_mail::{CallbackCredentialStore, MailEngine, MailEngineConfig, MailEvent};
 
 pub use command::{CoreCommand, LaunchDestination, OverlayTarget, RelocateDestination};
@@ -74,7 +75,10 @@ pub struct BridgeRuntime {
     pub(crate) host_effects: Vec<EffectDto>,
     pub(crate) engine: Option<Arc<MailEngine>>,
     pub(crate) agent_engine: Option<Arc<AgentEngine>>,
+    pub(crate) custom_panel_engine: Option<Arc<CustomPanelEngine>>,
     pub(crate) last_open_agent_chats: Vec<i64>,
+    pub(crate) last_custom_panel_mounts: Vec<CustomPanelMountSpec>,
+    pub(crate) viewport_posture: String,
     pub(crate) wake_seq: Arc<AtomicU64>,
     pub(crate) last_drained_wake_seq: u64,
     pub(crate) clock_base: Instant,
@@ -107,7 +111,10 @@ impl BridgeRuntime {
             host_effects: Vec::new(),
             engine: None,
             agent_engine: None,
+            custom_panel_engine: None,
             last_open_agent_chats: Vec::new(),
+            last_custom_panel_mounts: Vec::new(),
+            viewport_posture: "fold_inner".into(),
             wake_seq,
             last_drained_wake_seq: 0,
             clock_base: Instant::now(),
@@ -367,7 +374,9 @@ impl BridgeRuntime {
         // concurrently or between the two drains advances `wake_seq` past `last_drained_wake_seq`
         // (eliminating the lost-wake race on shared `wake_seq`).
         let seq_before_drain = self.wake_seq.load(Ordering::Acquire);
-        let drained_any_engine = self.engine.is_some() || self.agent_engine.is_some();
+        let drained_any_engine = self.engine.is_some()
+            || self.agent_engine.is_some()
+            || self.custom_panel_engine.is_some();
 
         if let Some(engine) = self.engine.clone() {
             for ev in engine.drain_events() {
@@ -504,6 +513,24 @@ impl BridgeRuntime {
                         }
                         changed = true;
                     }
+                    AgentEvent::CustomPanelsChanged {
+                        chat_id,
+                        reload_slug,
+                        closed_slug,
+                        open_panel_input_json,
+                    } => {
+                        if let Some(ref slug) = closed_slug {
+                            self.state.close_custom_panels_by_slug(slug);
+                        }
+                        if let Some(ref cp_engine) = self.custom_panel_engine {
+                            cp_engine.notify_db_changed(reload_slug, closed_slug);
+                        }
+                        if let Some(ref open_json) = open_panel_input_json {
+                            self.state.open_panel_from_agent(chat_id, open_json);
+                        }
+                        self.spawn_sql_explorer_refresh_async(agent_engine.db_path().to_path_buf());
+                        changed = true;
+                    }
                     AgentEvent::EffectOutcome {
                         effect_id,
                         ok,
@@ -511,6 +538,80 @@ impl BridgeRuntime {
                     } => {
                         self.state
                             .apply_agent_effect_outcome(effect_id, ok, message);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(cp_engine) = self.custom_panel_engine.clone() {
+            for ev in cp_engine.drain_events() {
+                match ev {
+                    CustomPanelEvent::Hydrated(hydration) => {
+                        self.state.apply_custom_panels_hydration(hydration);
+                        changed = true;
+                    }
+                    CustomPanelEvent::Snapshot(snapshot) => {
+                        self.state.apply_custom_panel_snapshot(snapshot);
+                        changed = true;
+                    }
+                    CustomPanelEvent::Unmounted { panel_id } => {
+                        self.state.apply_custom_panel_unmounted(panel_id);
+                        changed = true;
+                    }
+                    CustomPanelEvent::PanelNav {
+                        panel_id,
+                        kind,
+                        arg,
+                        label,
+                        placement,
+                    } => {
+                        self.state.apply_custom_panel_nav(
+                            PanelId(panel_id),
+                            &kind,
+                            &arg,
+                            &label,
+                            &placement,
+                        );
+                        changed = true;
+                    }
+                    CustomPanelEvent::ExecuteCoreAction {
+                        request_id,
+                        panel_id,
+                        action_name,
+                        input_json,
+                    } => {
+                        if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
+                            request_id,
+                            PanelId(panel_id),
+                            &action_name,
+                            &input_json,
+                        ) && let Ok(mail_db) = superapp_mail::MailDb::open(cp_engine.db_path())
+                        {
+                            let _ = mail_db.upsert_draft(&saved_draft);
+                        }
+                        changed = true;
+                    }
+                    CustomPanelEvent::Audit {
+                        slug,
+                        op,
+                        detail,
+                        ok,
+                    } => {
+                        self.state.apply_custom_panel_audit(slug, op, detail, ok);
+                        changed = true;
+                    }
+                    CustomPanelEvent::CloseSlug { slug } => {
+                        self.state.close_custom_panels_by_slug(&slug);
+                        changed = true;
+                    }
+                    CustomPanelEvent::EffectOutcome {
+                        effect_id,
+                        ok,
+                        message,
+                    } => {
+                        self.state
+                            .apply_custom_panel_effect_outcome(effect_id, ok, message);
                         changed = true;
                     }
                 }
@@ -603,10 +704,23 @@ impl BridgeRuntime {
         }
     }
 
+    fn sync_open_custom_panels(&mut self) {
+        if let Some(ref eng) = self.custom_panel_engine {
+            let mounts = self
+                .state
+                .open_custom_panel_mounts("android", &self.viewport_posture);
+            if mounts != self.last_custom_panel_mounts {
+                self.last_custom_panel_mounts = mounts.clone();
+                eng.sync_mounts(mounts);
+            }
+        }
+    }
+
     fn forward_mail_effects(&mut self) {
         let mail_engine = self.engine.clone();
         let agent_engine = self.agent_engine.clone();
-        if mail_engine.is_none() && agent_engine.is_none() {
+        let custom_panel_engine = self.custom_panel_engine.clone();
+        if mail_engine.is_none() && agent_engine.is_none() && custom_panel_engine.is_none() {
             return;
         }
         let mut remaining_host = Vec::new();
@@ -646,6 +760,17 @@ impl BridgeRuntime {
                 | Effect::AgentClearApiKey
                 | Effect::AgentCoreActionResult { .. } => {
                     if let Some(ref engine) = agent_engine {
+                        engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
+                Effect::CustomPanelEvent { .. }
+                | Effect::CustomPanelAction { .. }
+                | Effect::CustomPanelReload { .. }
+                | Effect::CustomPanelSetEnabled { .. }
+                | Effect::CustomPanelRollback { .. }
+                | Effect::CustomPanelDelete { .. }
+                | Effect::CustomPanelCoreActionResult { .. } => {
+                    if let Some(ref engine) = custom_panel_engine {
                         engine.dispatch_effect(Some(eid), eff);
                     }
                 }
@@ -758,10 +883,14 @@ pub(crate) fn lock_runtime_with(
             let next_rev = guard.revision.wrapping_add(1).max(1);
             let prev_engine = guard.engine.clone();
             let prev_agent = guard.agent_engine.clone();
+            let prev_custom = guard.custom_panel_engine.clone();
+            let prev_posture = guard.viewport_posture.clone();
             let prev_wake = Arc::clone(&guard.wake_seq);
             let mut fresh = BridgeRuntime::fresh_with_wake(next_rev, prev_wake);
             fresh.engine = prev_engine;
             fresh.agent_engine = prev_agent;
+            fresh.custom_panel_engine = prev_custom;
+            fresh.viewport_posture = prev_posture;
             *guard = fresh;
             mutex.clear_poison();
             (
@@ -777,7 +906,8 @@ pub(crate) fn serialize_and_clear_pending(
     last_error: Option<String>,
 ) -> Result<String, String> {
     rt.sync_open_agent_chats();
-    if rt.engine.is_some() || rt.agent_engine.is_some() {
+    rt.sync_open_custom_panels();
+    if rt.engine.is_some() || rt.agent_engine.is_some() || rt.custom_panel_engine.is_some() {
         rt.forward_mail_effects();
     }
     let now_ms = rt.current_now_ms();
@@ -823,6 +953,20 @@ pub fn dispatch_on_runtime(
             }
         }
         Ok(CoreCommand::PollMailEvents) => {
+            if rt.drain_mail_into_state() {
+                rt.revision = rt.revision.wrapping_add(1);
+            }
+        }
+        Ok(CoreCommand::SetViewportPosture { posture }) => {
+            let norm = if posture == "fold_cover" {
+                "fold_cover"
+            } else {
+                "fold_inner"
+            };
+            if rt.viewport_posture != norm {
+                rt.viewport_posture = norm.to_string();
+                rt.sync_open_custom_panels();
+            }
             if rt.drain_mail_into_state() {
                 rt.revision = rt.revision.wrapping_add(1);
             }
@@ -892,7 +1036,7 @@ pub fn dispatch_on_runtime(
             );
             let fts_panel_id = match &cmd {
                 CoreCommand::SetListFilter { panel_id, .. }
-                | CoreCommand::ClearListFilter { panel_id }
+                | CoreCommand::ClearListFilter { panel_id, .. }
                 | CoreCommand::InsertListTag { panel_id, .. } => Some(PanelId(*panel_id)),
                 _ => None,
             };
@@ -1229,11 +1373,12 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let (need_mail, need_agent, wake_seq) = {
+        let (need_mail, need_agent, need_custom, wake_seq) = {
             let (rt, _) = lock_runtime_with(runtime());
             (
                 rt.engine.is_none(),
                 rt.agent_engine.is_none(),
+                rt.custom_panel_engine.is_none(),
                 Arc::clone(&rt.wake_seq),
             )
         };
@@ -1256,7 +1401,7 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
         if need_agent {
             let ws = Arc::clone(&wake_seq);
             let agent_creds = build_android_agent_cred_store(jvm, bridge_ref, data_path.clone());
-            let agent_cfg = AgentEngineConfig::android(data_path, cache_path);
+            let agent_cfg = AgentEngineConfig::android(data_path.clone(), cache_path);
             match AgentEngine::start(agent_cfg, agent_creds, Some(creds), move || {
                 ws.fetch_add(1, Ordering::Release);
             }) {
@@ -1274,10 +1419,33 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                 }
             }
         }
+        let (started_custom, custom_start_err) = if need_custom {
+            let ws = Arc::clone(&wake_seq);
+            let cp_cfg = CustomPanelConfig::android(data_path);
+            match CustomPanelEngine::start(cp_cfg, move || {
+                ws.fetch_add(1, Ordering::Release);
+            }) {
+                Ok(eng) => (Some(Arc::new(eng)), None),
+                Err(err) => (
+                    None,
+                    Some(format!("Custom panels engine failed to start: {err}")),
+                ),
+            }
+        } else {
+            (None, None)
+        };
 
         let (mut rt, recovery_err) = lock_runtime_with(runtime());
         if let Some(err) = agent_init_err {
             rt.state.apply_agent_effect_outcome(None, false, err);
+        }
+        if rt.custom_panel_engine.is_none()
+            && let Some(ceng) = started_custom
+        {
+            rt.custom_panel_engine = Some(ceng);
+        }
+        if let Some(err) = custom_start_err {
+            rt.state.apply_custom_panel_effect_outcome(None, false, err);
         }
         if rt.drain_mail_into_state() {
             rt.revision = rt.revision.wrapping_add(1);

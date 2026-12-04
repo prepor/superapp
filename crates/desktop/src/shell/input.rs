@@ -421,25 +421,55 @@ impl SuperappShell {
                 }
             }
 
+            let custom_meta = self.state.custom_panel_input_meta(fpid, &field_id);
+            let is_custom_input = matches!(
+                self.state.panels.get(&fpid).map(|p| &p.state),
+                Some(superapp_core::PanelState::CustomPanel { .. })
+            );
+            let is_multiline = custom_meta.map(|(m, _, _)| m).unwrap_or(false);
+
+            if is_custom_input
+                && key == "enter"
+                && !ctrl
+                && !alt
+                && ((cmd && is_multiline) || (!cmd && !shift && !is_multiline))
+            {
+                let input_gen = self.active_custom_input_gen.unwrap_or(0);
+                if self
+                    .state
+                    .submit_custom_panel_input(fpid, input_gen, &field_id)
+                {
+                    return Some(KeyOutcome::Handled);
+                }
+                return Some(KeyOutcome::HandledUiOnly);
+            }
+
             let outcome = {
                 let mut cur = self.form_cursor.borrow_mut();
                 apply_macos_text_key(
                     &mut text,
                     &mut cur,
                     &mut self.text_kill_ring,
-                    text_key_input(ks, false, clipboard_owned.as_deref()),
+                    text_key_input(ks, is_multiline, clipboard_owned.as_deref()),
                 )
             };
             if !outcome.handled {
                 return None;
             }
             if outcome.text_changed {
-                self.state.set_panel_form_field(fpid, &field_id, text);
+                if is_custom_input {
+                    let on_change = custom_meta.and_then(|(_, oc, _)| oc);
+                    let input_gen = self.active_custom_input_gen.unwrap_or(0);
+                    self.state
+                        .set_custom_panel_input(fpid, input_gen, &field_id, text, on_change);
+                } else {
+                    self.state.set_panel_form_field(fpid, &field_id, text);
+                    let now_ms = self.now_ms(cx);
+                    self.state.note_draft_edited(now_ms);
+                }
                 if let Some(updated) = self.form_field_value(fpid, &field_id) {
                     self.form_cursor.borrow_mut().clamp(&updated);
                 }
-                let now_ms = self.now_ms(cx);
-                self.state.note_draft_edited(now_ms);
             }
             if let Some(copied) = outcome.copy_to_clipboard {
                 self.state.emit_copy_text(copied);
@@ -647,6 +677,9 @@ impl SuperappShell {
 
         // Always allow Cmd+Q, even while Ctrl+Tab switcher or an overlay is open.
         if cmd && key == "q" {
+            if let Some(ref engine) = self.custom_panel_engine {
+                engine.shutdown();
+            }
             cx.quit();
             return KeyOutcome::HandledUiOnly;
         }

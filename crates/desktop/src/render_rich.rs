@@ -1796,6 +1796,7 @@ where
                                                 BlockEvent::FocusFormField {
                                                     panel_id,
                                                     field_id: fid_down.clone(),
+                                                    custom_generation: 0,
                                                 },
                                                 window,
                                                 cx,
@@ -1820,6 +1821,7 @@ where
                                             BlockEvent::FocusFormFieldAtCaret {
                                                 panel_id,
                                                 field_id: fid_caret.clone(),
+                                                custom_generation: 0,
                                             },
                                             window,
                                             cx,

@@ -33,7 +33,13 @@ impl SuperappShell {
                 .any(|b| matches!(b, Brick::ListView(_)))
         });
         let panel_scroll = self.panel_scroll_handle(pid);
-        let list_scroll = (interactive && has_list_view).then(|| self.list_scroll_handle(pid));
+        let list_scrolls = (interactive && has_list_view)
+            .then(|| {
+                view_opt
+                    .as_ref()
+                    .map(|view| self.list_scroll_handles_for_view(pid, view))
+            })
+            .flatten();
         let doc_elements = view_opt
             .as_ref()
             .map(|view| {
@@ -53,7 +59,7 @@ impl SuperappShell {
                     &self.editor_cursor,
                     &self.filter_cursor,
                     &self.form_cursor,
-                    list_scroll.as_ref(),
+                    list_scrolls.as_ref(),
                     move |ev, window, cx| {
                         entity.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);

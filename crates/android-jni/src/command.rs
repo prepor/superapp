@@ -33,39 +33,71 @@ pub enum CoreCommand {
         panel_id: u64,
         row_key: String,
         open_focused: bool,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     ToggleListMark {
         panel_id: u64,
         row_key: String,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     SetListFilter {
         panel_id: u64,
         text: String,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     FocusListFilter {
         panel_id: u64,
         focused: bool,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     ClearListFilter {
         panel_id: u64,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     InsertListTag {
         panel_id: u64,
         tag: String,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     ApplyAutocomplete {
         panel_id: u64,
         index: usize,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     ClearListMarks {
         panel_id: u64,
+        #[serde(default)]
+        list_id: Option<String>,
+        #[serde(default)]
+        generation: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     RunPanelAction {
@@ -351,6 +383,36 @@ pub enum CoreCommand {
     },
     JumpToInspectedPanel,
     CopyInspectedContext,
+    // --- Agent-Authored Custom Panels commands ---
+    #[serde(rename_all = "camelCase")]
+    CustomPanelEvent {
+        panel_id: u64,
+        #[serde(default)]
+        generation: u64,
+        callback_id: u64,
+        payload_json: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetCustomPanelInput {
+        panel_id: u64,
+        #[serde(default)]
+        generation: u64,
+        input_id: String,
+        value: String,
+        #[serde(default)]
+        on_change: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    SubmitCustomPanelInput {
+        panel_id: u64,
+        #[serde(default)]
+        generation: u64,
+        input_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    SetViewportPosture {
+        posture: String,
+    },
 }
 
 fn default_true() -> bool {

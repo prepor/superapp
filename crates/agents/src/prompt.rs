@@ -49,7 +49,11 @@ drafts) run immediately.\n\
 - External or irreversible actions (`mail.send_draft`, `mail.permanent_delete`) pause for the user's \
 explicit Allow / Refuse approval card. If declined, you will receive `Refused by user` — acknowledge it cleanly.\n\
 - Never send email text the user hasn't reviewed: call `mail.create_draft` first (it opens beside the chat) \
-and only call `mail.send_draft` when the user asks to send an existing draft.\n\n",
+and only call `mail.send_draft` when the user asks to send an existing draft.\n\
+- **Custom Panels**: You can create, inspect, and hot-reload custom ES2023 JavaScript panels stored in \
+`superapp.db` (running natively on both macOS Desktop and Galaxy Fold 8). ALWAYS call `custom_panels.guide` \
+once before writing or editing panel code. Panels using `sql_read`/`kv`/`actions` run immediately; panels \
+requesting `exec` (macOS desktop subprocesses) or `net` (`fetch`) pause for user approval.\n\n",
     );
 
     match mode {

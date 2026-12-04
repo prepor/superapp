@@ -80,6 +80,8 @@ impl AgentDb {
         let conn = superapp_storage::open_rw(path)?;
         let db = Self { conn };
         db.init_schema()?;
+        // Ensure custom_panels tables exist on unified superapp.db before approval previews read them.
+        let _ = superapp_custom_panels::CustomPanelsDb::open(path);
         Ok(db)
     }
 
@@ -643,6 +645,17 @@ impl AgentDb {
                     draft_fingerprint: None,
                 }
             }
+            "custom_panels.create"
+            | "custom_panels.update"
+            | "custom_panels.rollback"
+            | "custom_panels.set_enabled"
+            | "custom_panels.delete" => {
+                crate::custom_panel_tools::build_custom_panel_approval_meta(
+                    &self.conn,
+                    action_name,
+                    &parsed,
+                )
+            }
             _ => ApprovalMeta {
                 fields: extract_input_fields(input_json),
                 draft_fingerprint: None,
@@ -848,6 +861,18 @@ impl AgentDb {
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_call_gate(&self, call_id: i64, gate: ActionGate) -> AgentDbResult<()> {
+        let gate_s = match gate {
+            ActionGate::AutoRun => "auto",
+            ActionGate::AskApproval => "ask",
+        };
+        self.conn.execute(
+            "UPDATE agent_calls SET gate = ?2 WHERE id = ?1",
+            params![call_id, gate_s],
+        )?;
+        Ok(())
     }
 
     pub fn update_call(

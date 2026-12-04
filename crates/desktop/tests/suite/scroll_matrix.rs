@@ -39,7 +39,9 @@ enum PanelScrollClass {
     ScrollableDocument,
 }
 
-const PANEL_STATE_VARIANT_SLOTS: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+const PANEL_STATE_VARIANT_SLOTS: [usize; 17] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+];
 
 fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
     match state {
@@ -57,6 +59,9 @@ fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
         PanelState::AgentConversation { .. } => (PanelScrollClass::ScrollableDocument, 11),
         PanelState::EffectDetail { .. } => (PanelScrollClass::ScrollableDocument, 12),
         PanelState::AgentSettings { .. } => (PanelScrollClass::ScrollableDocument, 13),
+        PanelState::CustomPanelList { .. } => (PanelScrollClass::ListView, 14),
+        PanelState::CustomPanelDetail { .. } => (PanelScrollClass::ScrollableDocument, 15),
+        PanelState::CustomPanel { .. } => (PanelScrollClass::ScrollableDocument, 16),
     }
 }
 
@@ -253,6 +258,44 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
             format!("History Entry #{i:02}"),
         );
     }
+
+    // Seed 35 custom panels + detailed source for `custom.panels`, `custom.panel_detail`, and `custom.<slug>`
+    let mut cp_panels = Vec::new();
+    for i in 0..35 {
+        cp_panels.push(superapp_core::CustomPanelSummary {
+            slug: format!("scroll-panel-{i:02}"),
+            title: format!("Custom Scroll Panel #{i:02}"),
+            subtitle: format!("Scroll test panel #{i:02}"),
+            description: "Overflowing custom panel summary".into(),
+            kind_label: "Custom".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: superapp_core::CustomPanelCapability::DEFAULT_SET.to_vec(),
+            version: 1,
+            enabled: true,
+            last_error: None,
+            created_ms: 1_730_000_000_000 - (i as i64) * 1000,
+            updated_ms: 1_730_000_000_000 - (i as i64) * 1000,
+        });
+    }
+    let detail_00 = superapp_core::CustomPanelDetail {
+        summary: cp_panels[0].clone(),
+        code_js: long_text("// custom panel source", 40),
+        revisions: vec![superapp_core::CustomPanelRevision {
+            id: 1,
+            slug: cp_panels[0].slug.clone(),
+            version: 1,
+            title: cp_panels[0].title.clone(),
+            code_js: long_text("// custom panel source", 40),
+            note: "Initial scroll fixture".into(),
+            capabilities: superapp_core::CustomPanelCapability::DEFAULT_SET.to_vec(),
+            created_ms: 1_730_000_000_000,
+        }],
+    };
+    state.apply_custom_panels_hydration(superapp_core::CustomPanelsHydration {
+        panels: cp_panels,
+        details: vec![detail_00],
+    });
 
     state
 }
@@ -739,7 +782,8 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("agent.sessions", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("system.effects", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("system.history", "all"), PanelScrollClass::ListView, 640.0),
-        // 7 ScrollableDocument variants
+        (PanelKey::new("custom.panels", "all"), PanelScrollClass::ListView, 640.0),
+        // 9 ScrollableDocument variants
         (PanelKey::new("mail.thread", "fm:test:t:0000"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.draft", "draft:draft-scroll-00"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.account_setup", "fastmail"), PanelScrollClass::ScrollableDocument, 280.0),
@@ -747,6 +791,8 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("agent.session", "ag-00"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("system.effect_detail", "1"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("agent.settings", "anthropic"), PanelScrollClass::ScrollableDocument, 280.0),
+        (PanelKey::new("custom.panel_detail", "scroll-panel-00"), PanelScrollClass::ScrollableDocument, 420.0),
+        (PanelKey::new("custom.scroll-panel-00", ""), PanelScrollClass::ScrollableDocument, 420.0),
     ];
 
     let mut seen_slots = HashSet::new();
@@ -756,6 +802,44 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         cx.simulate_resize(size(px(1280.0), px(win_h)));
         shell.update(cx, |s, cx| {
             s.state_mut().launch_into_new_locus(key.clone());
+            if key.kind == "custom.scroll-panel-00"
+                && let Some(pid) = s.state().focused_panel_id()
+            {
+                let items: Vec<superapp_core::CustomUiNode> = (0..30)
+                    .map(|i| {
+                        superapp_core::CustomUiNode::leaf(superapp_core::CustomNodeKind::Text {
+                            text: format!(
+                                "Custom panel line {i:02} — verifying real vertical scroll overflow inside Brick::Custom."
+                            ),
+                            selectable: true,
+                        })
+                    })
+                    .collect();
+                s.state_mut()
+                    .apply_custom_panel_snapshot(superapp_core::CustomPanelSnapshot {
+                        panel_id: pid.0,
+                        slug: "scroll-panel-00".into(),
+                        arg: String::new(),
+                        generation: 1,
+                        version: 1,
+                        title: "Custom Scroll Panel #00".into(),
+                        about: "Scroll matrix fixture".into(),
+                        width_units: 6,
+                        bricks: vec![superapp_core::CustomPanelBrick::Custom(
+                            superapp_core::CustomUiNode::container(
+                                superapp_core::CustomNodeKind::Column,
+                                superapp_core::CustomStyle {
+                                    gap_px: 8,
+                                    ..Default::default()
+                                },
+                                items,
+                            ),
+                        )],
+                        actions: Vec::new(),
+                        sql_queries: Vec::new(),
+                        error: None,
+                    });
+            }
             s.notify_state_changed_now(cx);
         });
         cx.simulate_frame();

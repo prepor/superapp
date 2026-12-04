@@ -13,6 +13,7 @@ use superapp_core::{Brick, FrozenContextPill, NavTarget, PanelId, PanelKey, Pane
 
 use crate::list_widget::{ListWidgetEvent, render_list_view};
 use crate::render_agent::{render_composer_brick, render_conversation_brick};
+use crate::render_custom::render_custom_node;
 use crate::render_rich::{render_attachments_strip, render_form, render_rich_doc};
 use crate::selectable::{SelectableText, SharedSelection};
 use crate::text_input::{EditableText, SharedCursor};
@@ -34,10 +35,12 @@ pub enum BlockEvent {
     FocusFormField {
         panel_id: PanelId,
         field_id: String,
+        custom_generation: u64,
     },
     FocusFormFieldAtCaret {
         panel_id: PanelId,
         field_id: String,
+        custom_generation: u64,
     },
     SelectFormOption {
         panel_id: PanelId,
@@ -111,6 +114,12 @@ pub enum BlockEvent {
         call_id: i64,
         allow: bool,
     },
+    CustomPanelCallback {
+        panel_id: PanelId,
+        generation: u64,
+        callback_id: u64,
+        payload_json: String,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -130,7 +139,7 @@ pub fn render_document<F>(
     editor_cursor: &SharedCursor,
     filter_cursor: &SharedCursor,
     form_cursor: &SharedCursor,
-    list_scroll: Option<&UniformListScrollHandle>,
+    list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
     on_event: F,
 ) -> Vec<AnyElement>
 where
@@ -159,7 +168,7 @@ where
                 editor_cursor,
                 filter_cursor,
                 form_cursor,
-                list_scroll,
+                list_scrolls,
                 on_event.clone(),
             )
         })
@@ -199,7 +208,7 @@ fn render_brick<F>(
     editor_cursor: &SharedCursor,
     filter_cursor: &SharedCursor,
     form_cursor: &SharedCursor,
-    list_scroll: Option<&UniformListScrollHandle>,
+    list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
     on_event: F,
 ) -> AnyElement
 where
@@ -305,6 +314,7 @@ where
         // 2. Universal ListView brick
         Brick::ListView(vm) => {
             let on_event = on_event.clone();
+            let list_scroll = list_scrolls.and_then(|map| map.get(&vm.id));
             render_list_view(
                 panel_id,
                 view,
@@ -1184,6 +1194,19 @@ where
             interactive,
             theme,
             editor_cursor,
+            on_event,
+        ),
+        Brick::Custom(node) => render_custom_node(
+            panel_id,
+            view.custom_panel_generation,
+            &bid,
+            node,
+            active_form_field,
+            interactive,
+            allow_hover,
+            theme,
+            selection,
+            form_cursor,
             on_event,
         ),
     }

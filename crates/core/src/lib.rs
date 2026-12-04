@@ -3,6 +3,7 @@
 
 pub mod agent_model;
 pub mod apps;
+pub mod custom_panel_model;
 pub mod effects;
 pub mod headless;
 pub mod hierarchy;
@@ -25,10 +26,18 @@ pub use agent_model::{
     PanelPickerOption, agent_model_label, agent_model_option, mail_draft_fingerprint,
 };
 pub use apps::{
-    DemoStore, LaunchTemplate, PanelInstance, PanelState, SqlColumnInfo, SqlDesiredQuery,
-    SqlExplorerSnapshot, SqlForeignKeyInfo, SqlIndexInfo, SqlRowDetail, SqlRowFieldDetail,
-    SqlRowLocator, SqlScalar, SqlTableData, SqlTableLayout, SqlTablePageData, SqlTablesSort,
-    SqlTriggerInfo, SqlValueType, format_bytes, parse_sql_row_panel_arg,
+    CustomInputDraft, DemoStore, LaunchTemplate, PanelInstance, PanelState, SqlColumnInfo,
+    SqlDesiredQuery, SqlExplorerSnapshot, SqlForeignKeyInfo, SqlIndexInfo, SqlRowDetail,
+    SqlRowFieldDetail, SqlRowLocator, SqlScalar, SqlTableData, SqlTableLayout, SqlTablePageData,
+    SqlTablesSort, SqlTriggerInfo, SqlValueType, format_bytes, parse_sql_row_panel_arg,
+};
+pub use custom_panel_model::{
+    CustomAlign, CustomBarItem, CustomFontSize, CustomFontWeight, CustomInk, CustomJustify,
+    CustomListDef, CustomListRowDef, CustomNodeKind, CustomPanelActionDef, CustomPanelBrick,
+    CustomPanelCapability, CustomPanelDetail, CustomPanelMountSpec, CustomPanelRevision,
+    CustomPanelSnapshot, CustomPanelSummary, CustomPanelsHydration, CustomStyle, CustomSurface,
+    CustomTabItem, CustomUiNode, CustomViewport, capabilities_require_approval, custom_panel_kind,
+    custom_panel_slug_from_kind, validate_custom_panel_slug,
 };
 pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeClock};
 pub use headless::{HeadlessSession, run_builtin_headless_suite};

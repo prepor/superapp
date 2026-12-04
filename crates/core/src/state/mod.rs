@@ -10,6 +10,7 @@
 //! - Dedicated Navigational History & Panel-Local Undo dispatch
 
 mod agent_ops;
+mod custom_panel_ops;
 mod fuzzy;
 mod history_ops;
 mod launcher;
@@ -636,6 +637,10 @@ impl ShellState {
             k if k.starts_with("sql.") => "Data".into(),
             k if k.starts_with("agent.") => "Agents".into(),
             k if k.starts_with("system.") => "System".into(),
+            k if k.starts_with("custom.") => self
+                .panel_view(id)
+                .map(|v| v.kind_label)
+                .unwrap_or_else(|| "Custom".into()),
             _ => self
                 .panel_view(id)
                 .map(|v| v.kind_label)

@@ -93,6 +93,7 @@ internal fun computeMinimalScrollTarget(
 @Composable
 internal fun ListViewBrick(
     panelId: Long,
+    generation: Long = 0L,
     model: ListViewModelDto,
     isPanelFocused: Boolean,
     isCoverMode: Boolean,
@@ -104,6 +105,8 @@ internal fun ListViewBrick(
     store: CoreStore,
     modifier: Modifier = Modifier,
 ) {
+    val listId = model.id
+    val eventGen = generation.takeIf { it > 0L }
     val filterShape = RoundedCornerShape(10.dp)
     val filterActive = interactive && isPanelFocused && model.filterFocused
 
@@ -172,19 +175,20 @@ internal fun ListViewBrick(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val scrollStore = LocalPanelScrollStore.current
-    val focusRequester = remember(panelId) { FocusRequester() }
-    var textFieldValue by remember(panelId) {
-        mutableStateOf(scrollStore.textFieldValueFor(panelId, "filter", model.filterText))
+    val filterFieldKey = "filter:$listId"
+    val focusRequester = remember(panelId, listId) { FocusRequester() }
+    var textFieldValue by remember(panelId, listId) {
+        mutableStateOf(scrollStore.textFieldValueFor(panelId, filterFieldKey, model.filterText))
     }
-    var hasLocalFocus by remember(panelId) { mutableStateOf(false) }
+    var hasLocalFocus by remember(panelId, listId) { mutableStateOf(false) }
 
     // Sync external Rust filter updates (e.g. tapping @tag chip, autocomplete, or Clear)
     // outside composition to preserve Compose snapshot purity and IME state.
-    LaunchedEffect(panelId, model.filterText) {
+    LaunchedEffect(panelId, listId, model.filterText) {
         if (textFieldValue.text != model.filterText) {
             val next = TextFieldValue(model.filterText, TextRange(model.filterText.length))
             textFieldValue = next
-            scrollStore.updateTextFieldValue(panelId, "filter", next)
+            scrollStore.updateTextFieldValue(panelId, filterFieldKey, next)
         }
     }
 
@@ -193,8 +197,8 @@ internal fun ListViewBrick(
 
     // Keep keyboard/cursor-selected row scrolled into view minimally ONLY when cursor actually
     // changes (preserving manual scroll position across Fullscreen enter/exit remounts!).
-    LaunchedEffect(panelId, cursorIndex) {
-        if (scrollStore.consumeListCursorChange(panelId, cursorIndex) && cursorIndex >= 0) {
+    LaunchedEffect(panelId, listId, cursorIndex) {
+        if (scrollStore.consumeListCursorChange(panelId, listId, cursorIndex) && cursorIndex >= 0) {
             val layoutInfo = effectiveListState.layoutInfo
             val visible = layoutInfo.visibleItemsInfo
             if (visible.isNotEmpty()) {
@@ -219,8 +223,8 @@ internal fun ListViewBrick(
     }
 
     // Bridge Rust `filterFocused` -> Compose FocusRequester + Android soft keyboard.
-    LaunchedEffect(panelId, filterActive) {
-        val transitioned = scrollStore.consumeListFilterFocusChange(panelId, filterActive)
+    LaunchedEffect(panelId, listId, filterActive) {
+        val transitioned = scrollStore.consumeListFilterFocusChange(panelId, listId, filterActive)
         if (filterActive) {
             if (transitioned) {
                 panelScrollState?.scrollTo(0)
@@ -253,7 +257,7 @@ internal fun ListViewBrick(
                 .background(SuperappColors.InsetBg)
                 .border(1.dp, filterBorder, filterShape)
                 .clickable {
-                    store.focusListFilter(panelId, true)
+                    store.focusListFilter(panelId, true, listId = listId, generation = eventGen)
                     runCatching { focusRequester.requestFocus() }
                     keyboardController?.show()
                 }
@@ -282,9 +286,9 @@ internal fun ListViewBrick(
                     value = textFieldValue,
                     onValueChange = { next ->
                         textFieldValue = next
-                        scrollStore.updateTextFieldValue(panelId, "filter", next)
+                        scrollStore.updateTextFieldValue(panelId, filterFieldKey, next)
                         if (next.text != model.filterText) {
-                            store.setListFilter(panelId, next.text)
+                            store.setListFilter(panelId, next.text, listId = listId, generation = eventGen)
                         }
                     },
                     singleLine = true,
@@ -299,7 +303,7 @@ internal fun ListViewBrick(
                         onSearch = {
                             focusManager.clearFocus()
                             keyboardController?.hide()
-                            store.focusListFilter(panelId, false)
+                            store.focusListFilter(panelId, false, listId = listId, generation = eventGen)
                         },
                     ),
                     modifier = Modifier
@@ -309,7 +313,7 @@ internal fun ListViewBrick(
                             val prev = hasLocalFocus
                             hasLocalFocus = fs.isFocused
                             if (fs.isFocused && !model.filterFocused) {
-                                store.focusListFilter(panelId, true)
+                                store.focusListFilter(panelId, true, listId = listId, generation = eventGen)
                             } else if (
                                 !fs.isFocused &&
                                 prev &&
@@ -321,7 +325,7 @@ internal fun ListViewBrick(
                                     isFullscreen,
                                 )
                             ) {
-                                store.focusListFilter(panelId, false)
+                                store.focusListFilter(panelId, false, listId = listId, generation = eventGen)
                             }
                         },
                 )
@@ -335,7 +339,7 @@ internal fun ListViewBrick(
                         .clickable {
                             focusManager.clearFocus()
                             keyboardController?.hide()
-                            store.clearListFilter(panelId)
+                            store.clearListFilter(panelId, listId = listId, generation = eventGen)
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -371,7 +375,7 @@ internal fun ListViewBrick(
                             .clip(RoundedCornerShape(6.dp))
                             .background(SuperappColors.TagBg)
                             .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(6.dp))
-                            .clickable { store.insertListTag(panelId, tag) }
+                            .clickable { store.insertListTag(panelId, tag, listId = listId, generation = eventGen) }
                             .padding(horizontal = 9.dp, vertical = 6.dp),
                     ) {
                         Text(
@@ -412,7 +416,7 @@ internal fun ListViewBrick(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (active) SuperappColors.CursorBg else Color.Transparent)
-                            .clickable { store.applyAutocomplete(panelId, idx) }
+                            .clickable { store.applyAutocomplete(panelId, idx, listId = listId, generation = eventGen) }
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -483,7 +487,7 @@ internal fun ListViewBrick(
                     modifier = Modifier
                         .clip(RoundedCornerShape(5.dp))
                         .background(SuperappColors.InkInverse.copy(alpha = 0.18f))
-                        .clickable { store.clearListMarks(panelId) }
+                        .clickable { store.clearListMarks(panelId, listId = listId, generation = eventGen) }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
@@ -518,7 +522,7 @@ internal fun ListViewBrick(
                         color = SuperappColors.Ink,
                         modifier = Modifier
                             .clip(RoundedCornerShape(5.dp))
-                            .clickable { store.clearListMarks(panelId) }
+                            .clickable { store.clearListMarks(panelId, listId = listId, generation = eventGen) }
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
@@ -528,7 +532,7 @@ internal fun ListViewBrick(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { store.toggleListMark(panelId, hm.key) }
+                                .clickable { store.toggleListMark(panelId, hm.key, listId = listId, generation = eventGen) }
                                 .padding(horizontal = 4.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
@@ -621,22 +625,28 @@ internal fun ListViewBrick(
                                 keyboardController?.hide()
                             }
                             if (model.markedCount > 0) {
-                                store.toggleListMark(panelId, row.key)
+                                store.toggleListMark(panelId, row.key, listId = listId, generation = eventGen)
                             } else {
                                 // On Cover screen (1x4u) or inside Sidebar: tap navigates straight to child.
                                 // On Inner screen (2x4u): first tap updates right 4u Preview; tapping cursor row promotes!
                                 val openFocused = isCoverMode || inSidebar || row.isCursor
-                                store.tapListRow(panelId, row.key, openFocused)
+                                store.tapListRow(
+                                    panelId,
+                                    row.key,
+                                    openFocused,
+                                    listId = listId,
+                                    generation = eventGen,
+                                )
                             }
                         },
                         onLongPress = {
                             if (filterActive || hasLocalFocus) {
                                 focusManager.clearFocus()
                                 keyboardController?.hide()
-                                store.focusListFilter(panelId, false)
+                                store.focusListFilter(panelId, false, listId = listId, generation = eventGen)
                             }
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            store.toggleListMark(panelId, row.key)
+                            store.toggleListMark(panelId, row.key, listId = listId, generation = eventGen)
                         },
                     )
                 }

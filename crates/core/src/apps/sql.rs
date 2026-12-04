@@ -1191,6 +1191,7 @@ pub(super) fn render_view(
                 }],
                 supports_local_undo: false,
                 is_editable: false,
+                custom_panel_generation: 0,
             }
         }
         PanelState::SqlQueryView {
@@ -1543,6 +1544,7 @@ fn render_table_data_view(
         }],
         supports_local_undo: false,
         is_editable: false,
+        custom_panel_generation: 0,
     }
 }
 
@@ -2028,6 +2030,7 @@ fn render_table_schema_view(
         }],
         supports_local_undo: false,
         is_editable: false,
+        custom_panel_generation: 0,
     }
 }
 
@@ -2174,6 +2177,7 @@ fn render_row_inspector_view(
             sql_queries: Vec::new(),
             supports_local_undo: false,
             is_editable: false,
+            custom_panel_generation: 0,
         };
     }
 
@@ -2214,6 +2218,7 @@ fn render_row_inspector_view(
                 .collect(),
             supports_local_undo: false,
             is_editable: false,
+            custom_panel_generation: 0,
         };
     }
 
@@ -2539,6 +2544,7 @@ fn render_row_inspector_view(
             .collect(),
         supports_local_undo: false,
         is_editable: false,
+        custom_panel_generation: 0,
     }
 }
 
