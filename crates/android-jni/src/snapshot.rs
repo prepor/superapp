@@ -62,6 +62,7 @@ fn convert_row(r: ProjectedRow) -> ProjectedRowDto {
         starred: r.starred,
         checked: r.checked,
         cells: r.cells,
+        cell_nulls: r.cell_nulls,
         has_target: r.target.is_some(),
         is_cursor: r.is_cursor,
         is_marked: r.is_marked,
@@ -74,6 +75,7 @@ fn convert_listview(lv: ListViewModel) -> ListViewModelDto {
         id: lv.id,
         placeholder: lv.placeholder,
         columns: lv.columns,
+        column_weights: lv.column_weights,
         filter_text: lv.filter_text,
         filter_focused: lv.filter_focused,
         filter_errors: lv.filter_errors,
@@ -794,6 +796,7 @@ pub fn build_snapshot_with_timer(
 
     let focused_pid = state.focused_panel_id();
     let preview_pid = state.preview_panel_id();
+    let fullscreen_pid = state.active_fullscreen_panel();
 
     let mut focused_actions: Vec<PanelActionDto> = Vec::new();
     let mut preview_actions: Vec<PanelActionDto> = Vec::new();
@@ -858,6 +861,9 @@ pub fn build_snapshot_with_timer(
         ensure_panel(pid);
     }
     if let Some(pid) = preview_pid {
+        ensure_panel(pid);
+    }
+    if let Some(pid) = fullscreen_pid {
         ensure_panel(pid);
     }
 
@@ -927,6 +933,7 @@ pub fn build_snapshot_with_timer(
         panels,
         focused_panel_id: focused_pid.map(|p| p.0),
         preview_panel_id: preview_pid.map(|p| p.0),
+        fullscreen_panel_id: fullscreen_pid.map(|p| p.0),
         footer,
         focused_context,
         history,

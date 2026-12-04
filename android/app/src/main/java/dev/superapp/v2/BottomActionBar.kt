@@ -68,6 +68,7 @@ fun BottomActionBar(
     val footer = snapshot.footer
     val focusedId = snapshot.focusedPanelId
     val previewId = snapshot.previewPanelId
+    val isFullscreen = snapshot.fullscreenPanelId != null
     val modalOpen = snapshot.overlay != "None"
 
     // Omit desktop-only and undo/redo actions on touch mobile:
@@ -92,7 +93,7 @@ fun BottomActionBar(
                 !it.id.endsWith(".redo")
         }
     }
-    val showPreviewActions = fold.isInner && footer.hasPreview && previewActions.isNotEmpty() && locus?.sidebarOpen != true
+    val showPreviewActions = fold.isInner && !isFullscreen && footer.hasPreview && previewActions.isNotEmpty() && locus?.sidebarOpen != true
 
     val actionsScrollState = rememberScrollState()
     LaunchedEffect(focusedId, snapshot.overviewOpen) {
@@ -114,12 +115,12 @@ fun BottomActionBar(
             .fillMaxWidth()
             .background(SuperappColors.FooterBg),
     ) {
-        // Crisp 1dp top hairline
+        // Crisp top hairline (thickens to 2dp solid Ink in Fullscreen to frame the solo stage)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(1.dp)
-                .background(SuperappColors.Border)
+                .height(if (isFullscreen) 2.dp else 1.dp)
+                .background(if (isFullscreen) SuperappColors.Ink else SuperappColors.Border)
                 .align(Alignment.TopCenter),
         )
 
@@ -338,6 +339,63 @@ fun BottomActionBar(
                                 color = if (isErr) SuperappColors.Alert else SuperappColors.InkMuted,
                             )
                         }
+                    }
+                }
+
+                // 1.5. Fullscreen Indicator / Toggle Pill (inverted Ink pill while active;
+                // compact ⤢ toggle on Fold Inner when not in Fullscreen or Overview)
+                if (isFullscreen) {
+                    val fsShape = RoundedCornerShape(8.dp)
+                    Row(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(fsShape)
+                            .background(SuperappColors.Ink)
+                            .border(1.dp, SuperappColors.Ink, fsShape)
+                            .clickable {
+                                dismissSoftInput()
+                                store.exitFullscreen()
+                            }
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = if (fold.isInner) "FULLSCREEN" else "FULL",
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SuperappColors.InkInverse,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = "×",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SuperappColors.InkInverse.copy(alpha = 0.8f),
+                            maxLines = 1,
+                        )
+                    }
+                } else if (fold.isInner && !snapshot.overviewOpen) {
+                    val fsShape = RoundedCornerShape(8.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(fsShape)
+                            .background(SuperappColors.InsetBg)
+                            .border(1.dp, SuperappColors.Border, fsShape)
+                            .clickable {
+                                dismissSoftInput()
+                                store.toggleFullscreen()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "⤢",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = SuperappColors.Ink,
+                        )
                     }
                 }
 

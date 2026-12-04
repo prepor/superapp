@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -154,8 +153,9 @@ internal fun InnerLocusStage(
                 // Native 1:1 touch horizontal scroll + fling momentum per Locus!
                 // NEVER steals focus when user drags right-to-left across 3+ columns, and NEVER snaps back!
                 key(locus.id) {
+                    val scrollStore = LocalPanelScrollStore.current
                     val initialTarget = remember(locus.id) { computeFocusVisibleScrollPx(0f) }
-                    val mainScrollState = rememberScrollState(initial = initialTarget)
+                    val mainScrollState = scrollStore.locusMainScrollFor(locus.id, initialTarget)
                     val latestScrollCallback by rememberUpdatedState(onInnerScrollColsChanged)
 
                     // Report live horizontal scroll offset (in column strides) without triggering
@@ -169,24 +169,28 @@ internal fun InnerLocusStage(
                     }
 
                     // Only glide camera programmatically when focus, preview, sidebar state,
-                    // panel count, or viewport/slot geometry changes!
-                    LaunchedEffect(
+                    // panel count, or viewport/slot geometry genuinely changes (preserving exact
+                    // manual horizontal pan when returning from Fullscreen!).
+                    val cameraKey = listOf(
                         locus.mainFocusedIndex,
                         locus.mainPreviewIndex,
                         sidebarOpen,
                         panelIds.size,
-                        stridePx,
-                        mainViewportOpenPx,
-                    ) {
-                        val nextPx = computeFocusVisibleScrollPx(mainScrollState.value.toFloat())
-                        if (abs(nextPx - mainScrollState.value) > 2) {
-                            mainScrollState.animateScrollTo(
-                                value = nextPx,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = 520f,
-                                ),
-                            )
+                        stridePx.roundToInt(),
+                        mainViewportOpenPx.roundToInt(),
+                    )
+                    LaunchedEffect(locus.id, cameraKey) {
+                        if (scrollStore.consumeCameraKeyChange(locus.id, cameraKey)) {
+                            val nextPx = computeFocusVisibleScrollPx(mainScrollState.value.toFloat())
+                            if (abs(nextPx - mainScrollState.value) > 2) {
+                                mainScrollState.animateScrollTo(
+                                    value = nextPx,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        stiffness = 520f,
+                                    ),
+                                )
+                            }
                         }
                     }
 

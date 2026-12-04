@@ -154,11 +154,32 @@ fn build_launch_catalog(store: &DemoStore, live_thread_limit: Option<usize>) -> 
         }
     }
     for tbl in &store.sql_tables {
+        if tbl.is_internal {
+            continue;
+        }
+        let desc = if !tbl.summary.is_empty() {
+            tbl.summary.as_str()
+        } else {
+            tbl.description.as_str()
+        };
+        let app_tag = if !tbl.app_id.is_empty() {
+            tbl.app_id.as_str()
+        } else {
+            "sqlite"
+        };
+        let size_part = tbl
+            .total_bytes()
+            .map(|b| format!(" · {}", super::format_bytes(b)))
+            .unwrap_or_default();
         items.push(LaunchTemplate {
             key: PanelKey::new("sql.query", &tbl.name),
-            title: format!("SELECT * FROM {}", tbl.name),
-            kind_label: "Query".into(),
-            subtitle: tbl.description.clone(),
+            title: format!("SQL · {}", tbl.name),
+            kind_label: "Table".into(),
+            subtitle: format!(
+                "{app_tag} · {} cols · {} rows{size_part} — {desc}",
+                tbl.columns.len(),
+                tbl.row_count
+            ),
             default_width: PanelWidth::new(7),
         });
     }

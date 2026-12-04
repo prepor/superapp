@@ -62,6 +62,7 @@ impl ShellState {
     pub fn switch_locus_index(&mut self, index: usize) {
         self.blur_all_list_filters(None);
         if index < self.loci.len() && index != self.active_locus {
+            self.fullscreen_panel = None;
             self.active_locus = index;
             self.touch_active_locus_mru();
             self.mark_focused_thread_read_if_mail();
@@ -130,6 +131,7 @@ impl ShellState {
             };
             self.overlay = OverlayMode::None;
             self.overview_open = false;
+            self.fullscreen_panel = None;
             self.locus_switcher = Some(LocusSwitcherState { order, selected });
         }
         blurred

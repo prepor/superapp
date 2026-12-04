@@ -52,6 +52,11 @@ fn assert_snapshot_invariants(snap: &AppSnapshot) {
     if let Some(pid) = snap.preview_panel_id {
         assert!(snap.panels.contains_key(&pid.to_string()));
     }
+    if let Some(fs_id) = snap.fullscreen_panel_id {
+        assert!(snap.panels.contains_key(&fs_id.to_string()));
+        assert_eq!(snap.focused_panel_id, Some(fs_id));
+        assert_eq!(snap.preview_panel_id, None);
+    }
     if snap.overlay != "Launcher" {
         assert!(snap.launcher_items.is_empty());
     }
@@ -155,6 +160,26 @@ fn jni_json_roundtrip_and_fold_commands_work() {
     assert_snapshot_invariants(&overlay_snap);
     assert!(!overlay_snap.launcher_items.is_empty());
     assert!(!find_listview(&overlay_snap, inbox_id).filter_focused);
+
+    // Fullscreen toggle / exit roundtrip via wire JSON
+    apply_command(
+        &mut rt.state,
+        CoreCommand::SetOverlay {
+            mode: OverlayTarget::None,
+        },
+    );
+    let fs_on: CoreCommand = serde_json::from_str(r#"{"type":"toggleFullscreen"}"#).unwrap();
+    apply_command(&mut rt.state, fs_on);
+    let fs_snap = build_snapshot(&rt.state, 6, None);
+    assert_snapshot_invariants(&fs_snap);
+    assert_eq!(fs_snap.fullscreen_panel_id, fs_snap.focused_panel_id);
+    assert!(!fs_snap.footer.has_preview);
+
+    let fs_off: CoreCommand = serde_json::from_str(r#"{"type":"exitFullscreen"}"#).unwrap();
+    apply_command(&mut rt.state, fs_off);
+    let fs_exit_snap = build_snapshot(&rt.state, 7, None);
+    assert_snapshot_invariants(&fs_exit_snap);
+    assert_eq!(fs_exit_snap.fullscreen_panel_id, None);
 }
 
 #[test]
@@ -215,6 +240,8 @@ fn all_wire_commands_deserialize_and_negative_inputs_never_panic() {
         r#"{"type":"extractFocusedToNewLocus"}"#,
         r#"{"type":"relocatePanel","panelId":999,"destination":"LocusSidebar","targetLocusId":999}"#,
         r#"{"type":"toggleOverview"}"#,
+        r#"{"type":"toggleFullscreen"}"#,
+        r#"{"type":"exitFullscreen"}"#,
         r#"{"type":"setOverviewOpen","open":false}"#,
         r#"{"type":"switchLocusIndex","index":99}"#,
         r#"{"type":"switchLocusById","locusId":999}"#,

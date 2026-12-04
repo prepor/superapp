@@ -23,6 +23,7 @@ impl SuperappShell {
         let footer = self.cached_footer_snapshot();
         let focused_id = self.state.focused_panel_id();
         let preview_id = self.state.preview_panel_id();
+        let is_fullscreen = self.state.is_fullscreen();
         let show_preview_group = footer.has_preview && !footer.preview_actions.is_empty();
 
         // Consolidate multiple error alerts into one calm pill showing the latest error + count,
@@ -46,8 +47,8 @@ impl SuperappShell {
             .min_h(px(FOOTER_HEIGHT))
             .flex_none()
             .bg(theme.footer_bg)
-            .border_t_1()
-            .border_color(theme.border)
+            .when(is_fullscreen, |d| d.border_t_2().border_color(theme.ink))
+            .when(!is_fullscreen, |d| d.border_t_1().border_color(theme.border))
             .px(px(16.0))
             .py(px(8.0))
             .flex()
@@ -137,6 +138,74 @@ impl SuperappShell {
                     .children(visible_alerts.into_iter().map(|(alert, extra_count)| {
                         render_footer_alert_pill(alert, extra_count, theme, cx)
                     }))
+                    .when(is_fullscreen, |row| {
+                        row.child(
+                            div()
+                                .id("footer-fullscreen-btn")
+                                .h(px(24.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .bg(theme.ink)
+                                .border_1()
+                                .border_color(theme.ink)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    window.focus(&this.focus_handle);
+                                    if this.state.exit_fullscreen() {
+                                        this.restore_camera_after_fullscreen_exit();
+                                        this.notify_state_changed(cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink_inverse)
+                                        .child("FULLSCREEN"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_KEYCAP)
+                                        .text_size(px(10.0))
+                                        .text_color(theme.ink_inverse.opacity(0.75))
+                                        .child("⇧⌘F · Esc"),
+                                ),
+                        )
+                    })
+                    .when(!is_fullscreen && !self.state.overview_open, |row| {
+                        row.child(
+                            div()
+                                .id("footer-fullscreen-btn")
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .bg(theme.inset_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(FONT_KEYCAP)
+                                .text_size(px(12.0))
+                                .text_color(theme.ink_secondary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.cursor_bg).text_color(theme.ink))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    window.focus(&this.focus_handle);
+                                    this.state.overlay = OverlayMode::None;
+                                    if this.state.toggle_fullscreen() {
+                                        this.notify_state_changed(cx);
+                                    }
+                                }))
+                                .child("⤢"),
+                        )
+                    })
                     .child(
                         div()
                             .id("footer-help-btn")

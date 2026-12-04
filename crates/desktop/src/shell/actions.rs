@@ -94,6 +94,47 @@ impl SuperappShell {
                         engine.dispatch_effect(Some(eid), eff);
                     }
                 }
+                Effect::SqlLoadTablePage {
+                    panel_id,
+                    request_id,
+                    table_name,
+                    offset,
+                    limit,
+                    order_by,
+                    order_desc,
+                    filter_text,
+                } => {
+                    self.load_sql_table_page_async(
+                        superapp_storage::SqlPageRequest {
+                            panel_id,
+                            request_id,
+                            table_name,
+                            offset,
+                            limit,
+                            order_by,
+                            order_desc,
+                            filter_text,
+                            cancel: None,
+                        },
+                        cx,
+                    );
+                }
+                Effect::SqlLoadRowDetail {
+                    table_name,
+                    row_key,
+                    request_id,
+                    locator,
+                } => {
+                    self.load_sql_row_detail_async(
+                        superapp_storage::SqlRowDetailRequest {
+                            table_name,
+                            row_key,
+                            request_id,
+                            locator,
+                        },
+                        cx,
+                    );
+                }
                 Effect::SendMail { .. }
                 | Effect::ArchiveThreads { .. }
                 | Effect::SyncWorkspace { .. } => {}

@@ -176,6 +176,7 @@
               "id": "inbox",
               "placeholder": "Filter (@unread @from:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -196,6 +197,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -212,6 +214,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -228,6 +231,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -244,6 +248,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -260,6 +265,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -306,6 +312,7 @@
               "id": "effects",
               "placeholder": "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -364,6 +371,7 @@
               "id": "history",
               "placeholder": "Filter (@current @past @future @kind: @locus:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -384,6 +392,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -400,6 +409,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": false,
                   "isMarked": false,
@@ -1038,7 +1048,7 @@
         "kindLabel": "SQL Tables",
         "eyebrow": "SQL",
         "title": "tables",
-        "about": "Local SQLite tables",
+        "about": "Local SQLite tables (3 visible, 11 total rows, 64.0 KB on disk)",
         "widthUnits": 4,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -1052,6 +1062,16 @@
                 "label": "tables",
                 "value": "3",
                 "tone": "neutral"
+              },
+              {
+                "label": "db",
+                "value": "64.0 KB",
+                "tone": "strong"
+              },
+              {
+                "label": "rows",
+                "value": "11",
+                "tone": "neutral"
               }
             ]
           },
@@ -1059,8 +1079,9 @@
             "type": "listView",
             "model": {
               "id": "sql-tables",
-              "placeholder": "Filter tables",
+              "placeholder": "Filter tables (@app: @large @wide @empty @virtual)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -1071,16 +1092,17 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "mail_threads",
-                  "title": "mail_threads",
-                  "subtitle": "Normalized email threads synced across local devices.",
-                  "meta": "42 KB",
-                  "badgeLabel": "5 rows",
+                  "key": "effects_log",
+                  "title": "effects_log",
+                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "20.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -1090,29 +1112,31 @@
                   "key": "loci_state",
                   "title": "loci_state",
                   "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
-                  "meta": "12 KB",
-                  "badgeLabel": "3 rows",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "12.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
                   "isRetained": false
                 },
                 {
-                  "key": "effects_log",
-                  "title": "effects_log",
-                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
-                  "meta": "4 KB",
-                  "badgeLabel": "6 rows",
+                  "key": "mail_threads",
+                  "title": "mail_threads",
+                  "subtitle": "Normalized email threads synced across local devices.",
+                  "meta": "mail · 5 cols · 5 rows",
+                  "badgeLabel": "32.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -1120,7 +1144,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@app:",
+                "@large",
+                "@wide",
+                "@empty",
+                "@virtual"
+              ]
             }
           }
         ]
@@ -1129,22 +1159,37 @@
         "id": 7,
         "kind": "sql.query",
         "arg": "mail_threads",
-        "kindLabel": "SQL Query",
-        "eyebrow": "QUERY",
+        "kindLabel": "SQL Table",
+        "eyebrow": "TABLE",
         "title": "mail_threads",
-        "about": "Query on 'mail_threads' (5 rows)",
+        "about": "mail_threads (5 rows, 5 cols, 32.0 KB) — Normalized email threads synced across local devices.",
         "widthUnits": 7,
         "supportsLocalUndo": false,
         "isEditable": false,
         "bricks": [
           {
             "type": "header",
-            "eyebrow": "SQL QUERY",
+            "eyebrow": "SQL TABLE",
             "title": "mail_threads",
             "stats": [
               {
                 "label": "rows",
                 "value": "5",
+                "tone": "neutral"
+              },
+              {
+                "label": "cols",
+                "value": "1–3/5",
+                "tone": "strong"
+              },
+              {
+                "label": "size",
+                "value": "32.0 KB",
+                "tone": "neutral"
+              },
+              {
+                "label": "",
+                "value": "Mail",
                 "tone": "neutral"
               }
             ]
@@ -1153,11 +1198,11 @@
             "type": "text",
             "blocks": [
               {
-                "kind": "code",
-                "language": "SQL",
+                "kind": "body",
+                "language": null,
                 "caption": null,
                 "tone": null,
-                "content": "SELECT * FROM mail_threads LIMIT 50;"
+                "content": "Normalized email threads synced across local devices."
               }
             ]
           },
@@ -1165,13 +1210,16 @@
             "type": "listView",
             "model": {
               "id": "sql-mail_threads",
-              "placeholder": "Filter rows",
+              "placeholder": "Filter rows (text or @col:value)",
               "columns": [
                 "id",
                 "sender",
-                "subject",
-                "status",
-                "time"
+                "subject"
+              ],
+              "columnWeights": [
+                95,
+                150,
+                220
               ],
               "filterText": "",
               "filterFocused": false,
@@ -1183,7 +1231,7 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "row-0",
+                  "key": "pk:1;2:idt7:thr-101",
                   "title": "thr-101",
                   "subtitle": "",
                   "meta": "",
@@ -1195,9 +1243,12 @@
                   "cells": [
                     "thr-101",
                     "Elena Rostova",
-                    "v2 UI Language & Windows Phone typography",
-                    "unread · ★",
-                    "16:42"
+                    "v2 UI Language & Windows Phone typography"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": true,
@@ -1205,7 +1256,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-1",
+                  "key": "pk:1;2:idt7:thr-102",
                   "title": "thr-102",
                   "subtitle": "",
                   "meta": "",
@@ -1217,9 +1268,12 @@
                   "cells": [
                     "thr-102",
                     "Marcus Chen",
-                    "GPUI 0.2.2 Metal rendering & selectable prose",
-                    "unread",
-                    "14:15"
+                    "GPUI 0.2.2 Metal rendering & selectable prose"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -1227,7 +1281,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-2",
+                  "key": "pk:1;2:idt7:thr-103",
                   "title": "thr-103",
                   "subtitle": "",
                   "meta": "",
@@ -1239,9 +1293,12 @@
                   "cells": [
                     "thr-103",
                     "Soren Lindqvist",
-                    "Linear Locus hierarchies vs freeform grids",
-                    "read · ★",
-                    "11:08"
+                    "Linear Locus hierarchies vs freeform grids"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -1249,7 +1306,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-3",
+                  "key": "pk:1;2:idt7:thr-104",
                   "title": "thr-104",
                   "subtitle": "",
                   "meta": "",
@@ -1261,9 +1318,12 @@
                   "cells": [
                     "thr-104",
                     "Nadia Okafor",
-                    "SQLite provenance queries for Panel Context",
-                    "read",
-                    "Yesterday"
+                    "SQLite provenance queries for Panel Context"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -1271,7 +1331,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-4",
+                  "key": "pk:1;2:idt7:thr-105",
                   "title": "thr-105",
                   "subtitle": "",
                   "meta": "",
@@ -1283,9 +1343,12 @@
                   "cells": [
                     "thr-105",
                     "Hanna Berg",
-                    "Zoom-out overview ergonomics on desktop & touch",
-                    "unread",
-                    "Mon"
+                    "Zoom-out overview ergonomics on desktop & touch"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -1294,7 +1357,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@subject:",
+                "@status:",
+                "@id:",
+                "@sender:",
+                "@time:"
+              ]
             }
           }
         ]
@@ -1305,8 +1374,8 @@
         "arg": "mail_threads:0",
         "kindLabel": "Row",
         "eyebrow": "ROW",
-        "title": "mail_threads #1",
-        "about": "Record #1 from mail_threads",
+        "title": "mail_threads · #1",
+        "about": "Record #1 from mail_threads (5/5 populated)",
         "widthUnits": 5,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -1314,8 +1383,24 @@
           {
             "type": "header",
             "eyebrow": "MAIL_THREADS",
-            "title": "row #1",
-            "stats": []
+            "title": "#1",
+            "stats": [
+              {
+                "label": "populated",
+                "value": "5/5",
+                "tone": "neutral"
+              },
+              {
+                "label": "id",
+                "value": "thr-101",
+                "tone": "strong"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
           },
           {
             "type": "meta",
@@ -1344,18 +1429,6 @@
                 "key": "TIME",
                 "value": "16:42",
                 "link": null
-              }
-            ]
-          },
-          {
-            "type": "text",
-            "blocks": [
-              {
-                "kind": "code",
-                "language": "SQL",
-                "caption": "SCHEMA",
-                "tone": null,
-                "content": "CREATE TABLE mail_threads (\n  id TEXT PRIMARY KEY,\n  subject TEXT NOT NULL,\n  sender_id TEXT NOT NULL,\n  unread INTEGER NOT NULL,\n  starred INTEGER NOT NULL,\n  updated_at TEXT NOT NULL\n);"
               }
             ]
           }
@@ -1403,6 +1476,7 @@
               "id": "accounts",
               "placeholder": "Filter accounts...",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -1423,6 +1497,7 @@
     },
     "focusedPanelId": 13,
     "previewPanelId": null,
+    "fullscreenPanelId": null,
     "footer": {
       "focusedActions": [
         {
@@ -1636,6 +1711,7 @@
               "id": "inbox",
               "placeholder": "Filter (@unread @from:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -1656,6 +1732,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -1672,6 +1749,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -1688,6 +1766,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -1704,6 +1783,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -1720,6 +1800,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -1766,6 +1847,7 @@
               "id": "effects",
               "placeholder": "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -1824,6 +1906,7 @@
               "id": "history",
               "placeholder": "Filter (@current @past @future @kind: @locus:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -1844,6 +1927,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -2202,7 +2286,7 @@
         "kindLabel": "SQL Tables",
         "eyebrow": "SQL",
         "title": "tables",
-        "about": "Local SQLite tables",
+        "about": "Local SQLite tables (3 visible, 11 total rows, 64.0 KB on disk)",
         "widthUnits": 4,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -2216,6 +2300,16 @@
                 "label": "tables",
                 "value": "3",
                 "tone": "neutral"
+              },
+              {
+                "label": "db",
+                "value": "64.0 KB",
+                "tone": "strong"
+              },
+              {
+                "label": "rows",
+                "value": "11",
+                "tone": "neutral"
               }
             ]
           },
@@ -2223,8 +2317,9 @@
             "type": "listView",
             "model": {
               "id": "sql-tables",
-              "placeholder": "Filter tables",
+              "placeholder": "Filter tables (@app: @large @wide @empty @virtual)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -2235,16 +2330,17 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "mail_threads",
-                  "title": "mail_threads",
-                  "subtitle": "Normalized email threads synced across local devices.",
-                  "meta": "42 KB",
-                  "badgeLabel": "5 rows",
+                  "key": "effects_log",
+                  "title": "effects_log",
+                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "20.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -2254,29 +2350,31 @@
                   "key": "loci_state",
                   "title": "loci_state",
                   "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
-                  "meta": "12 KB",
-                  "badgeLabel": "3 rows",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "12.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
                   "isRetained": false
                 },
                 {
-                  "key": "effects_log",
-                  "title": "effects_log",
-                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
-                  "meta": "4 KB",
-                  "badgeLabel": "6 rows",
+                  "key": "mail_threads",
+                  "title": "mail_threads",
+                  "subtitle": "Normalized email threads synced across local devices.",
+                  "meta": "mail · 5 cols · 5 rows",
+                  "badgeLabel": "32.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -2284,7 +2382,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@app:",
+                "@large",
+                "@wide",
+                "@empty",
+                "@virtual"
+              ]
             }
           }
         ]
@@ -2293,22 +2397,37 @@
         "id": 7,
         "kind": "sql.query",
         "arg": "mail_threads",
-        "kindLabel": "SQL Query",
-        "eyebrow": "QUERY",
+        "kindLabel": "SQL Table",
+        "eyebrow": "TABLE",
         "title": "mail_threads",
-        "about": "Query on 'mail_threads' (5 rows)",
+        "about": "mail_threads (5 rows, 5 cols, 32.0 KB) — Normalized email threads synced across local devices.",
         "widthUnits": 7,
         "supportsLocalUndo": false,
         "isEditable": false,
         "bricks": [
           {
             "type": "header",
-            "eyebrow": "SQL QUERY",
+            "eyebrow": "SQL TABLE",
             "title": "mail_threads",
             "stats": [
               {
                 "label": "rows",
                 "value": "5",
+                "tone": "neutral"
+              },
+              {
+                "label": "cols",
+                "value": "1–3/5",
+                "tone": "strong"
+              },
+              {
+                "label": "size",
+                "value": "32.0 KB",
+                "tone": "neutral"
+              },
+              {
+                "label": "",
+                "value": "Mail",
                 "tone": "neutral"
               }
             ]
@@ -2317,11 +2436,11 @@
             "type": "text",
             "blocks": [
               {
-                "kind": "code",
-                "language": "SQL",
+                "kind": "body",
+                "language": null,
                 "caption": null,
                 "tone": null,
-                "content": "SELECT * FROM mail_threads LIMIT 50;"
+                "content": "Normalized email threads synced across local devices."
               }
             ]
           },
@@ -2329,13 +2448,16 @@
             "type": "listView",
             "model": {
               "id": "sql-mail_threads",
-              "placeholder": "Filter rows",
+              "placeholder": "Filter rows (text or @col:value)",
               "columns": [
                 "id",
                 "sender",
-                "subject",
-                "status",
-                "time"
+                "subject"
+              ],
+              "columnWeights": [
+                95,
+                150,
+                220
               ],
               "filterText": "",
               "filterFocused": false,
@@ -2347,7 +2469,7 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "row-0",
+                  "key": "pk:1;2:idt7:thr-101",
                   "title": "thr-101",
                   "subtitle": "",
                   "meta": "",
@@ -2359,9 +2481,12 @@
                   "cells": [
                     "thr-101",
                     "Elena Rostova",
-                    "v2 UI Language & Windows Phone typography",
-                    "unread · ★",
-                    "16:42"
+                    "v2 UI Language & Windows Phone typography"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": true,
@@ -2369,7 +2494,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-1",
+                  "key": "pk:1;2:idt7:thr-102",
                   "title": "thr-102",
                   "subtitle": "",
                   "meta": "",
@@ -2381,9 +2506,12 @@
                   "cells": [
                     "thr-102",
                     "Marcus Chen",
-                    "GPUI 0.2.2 Metal rendering & selectable prose",
-                    "unread",
-                    "14:15"
+                    "GPUI 0.2.2 Metal rendering & selectable prose"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -2391,7 +2519,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-2",
+                  "key": "pk:1;2:idt7:thr-103",
                   "title": "thr-103",
                   "subtitle": "",
                   "meta": "",
@@ -2403,9 +2531,12 @@
                   "cells": [
                     "thr-103",
                     "Soren Lindqvist",
-                    "Linear Locus hierarchies vs freeform grids",
-                    "read · ★",
-                    "11:08"
+                    "Linear Locus hierarchies vs freeform grids"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -2413,7 +2544,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-3",
+                  "key": "pk:1;2:idt7:thr-104",
                   "title": "thr-104",
                   "subtitle": "",
                   "meta": "",
@@ -2425,9 +2556,12 @@
                   "cells": [
                     "thr-104",
                     "Nadia Okafor",
-                    "SQLite provenance queries for Panel Context",
-                    "read",
-                    "Yesterday"
+                    "SQLite provenance queries for Panel Context"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -2435,7 +2569,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-4",
+                  "key": "pk:1;2:idt7:thr-105",
                   "title": "thr-105",
                   "subtitle": "",
                   "meta": "",
@@ -2447,9 +2581,12 @@
                   "cells": [
                     "thr-105",
                     "Hanna Berg",
-                    "Zoom-out overview ergonomics on desktop & touch",
-                    "unread",
-                    "Mon"
+                    "Zoom-out overview ergonomics on desktop & touch"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -2458,7 +2595,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@subject:",
+                "@status:",
+                "@id:",
+                "@sender:",
+                "@time:"
+              ]
             }
           }
         ]
@@ -2469,8 +2612,8 @@
         "arg": "mail_threads:0",
         "kindLabel": "Row",
         "eyebrow": "ROW",
-        "title": "mail_threads #1",
-        "about": "Record #1 from mail_threads",
+        "title": "mail_threads · #1",
+        "about": "Record #1 from mail_threads (5/5 populated)",
         "widthUnits": 5,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -2478,8 +2621,24 @@
           {
             "type": "header",
             "eyebrow": "MAIL_THREADS",
-            "title": "row #1",
-            "stats": []
+            "title": "#1",
+            "stats": [
+              {
+                "label": "populated",
+                "value": "5/5",
+                "tone": "neutral"
+              },
+              {
+                "label": "id",
+                "value": "thr-101",
+                "tone": "strong"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
           },
           {
             "type": "meta",
@@ -2508,18 +2667,6 @@
                 "key": "TIME",
                 "value": "16:42",
                 "link": null
-              }
-            ]
-          },
-          {
-            "type": "text",
-            "blocks": [
-              {
-                "kind": "code",
-                "language": "SQL",
-                "caption": "SCHEMA",
-                "tone": null,
-                "content": "CREATE TABLE mail_threads (\n  id TEXT PRIMARY KEY,\n  subject TEXT NOT NULL,\n  sender_id TEXT NOT NULL,\n  unread INTEGER NOT NULL,\n  starred INTEGER NOT NULL,\n  updated_at TEXT NOT NULL\n);"
               }
             ]
           }
@@ -2567,6 +2714,7 @@
               "id": "accounts",
               "placeholder": "Filter accounts...",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -2587,6 +2735,7 @@
     },
     "focusedPanelId": 1,
     "previewPanelId": 2,
+    "fullscreenPanelId": null,
     "footer": {
       "focusedActions": [
         {
@@ -2831,6 +2980,7 @@
               "id": "inbox",
               "placeholder": "Filter (@unread @from:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -2851,6 +3001,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -2900,6 +3051,7 @@
               "id": "effects",
               "placeholder": "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -2920,6 +3072,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -2936,6 +3089,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -2952,6 +3106,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -3007,6 +3162,7 @@
               "id": "history",
               "placeholder": "Filter (@current @past @future @kind: @locus:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -3027,6 +3183,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -3043,6 +3200,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": false,
                   "isMarked": false,
@@ -3059,6 +3217,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": false,
                   "isMarked": false,
@@ -3075,6 +3234,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": false,
                   "isMarked": false,
@@ -3091,6 +3251,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": false,
                   "isMarked": false,
@@ -3825,7 +3986,7 @@
         "kindLabel": "SQL Tables",
         "eyebrow": "SQL",
         "title": "tables",
-        "about": "Local SQLite tables",
+        "about": "Local SQLite tables (3 visible, 11 total rows, 64.0 KB on disk)",
         "widthUnits": 4,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -3839,6 +4000,16 @@
                 "label": "tables",
                 "value": "3",
                 "tone": "neutral"
+              },
+              {
+                "label": "db",
+                "value": "64.0 KB",
+                "tone": "strong"
+              },
+              {
+                "label": "rows",
+                "value": "11",
+                "tone": "neutral"
               }
             ]
           },
@@ -3846,8 +4017,9 @@
             "type": "listView",
             "model": {
               "id": "sql-tables",
-              "placeholder": "Filter tables",
+              "placeholder": "Filter tables (@app: @large @wide @empty @virtual)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -3858,16 +4030,17 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "mail_threads",
-                  "title": "mail_threads",
-                  "subtitle": "Normalized email threads synced across local devices.",
-                  "meta": "42 KB",
-                  "badgeLabel": "5 rows",
+                  "key": "effects_log",
+                  "title": "effects_log",
+                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "20.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -3877,29 +4050,31 @@
                   "key": "loci_state",
                   "title": "loci_state",
                   "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
-                  "meta": "12 KB",
-                  "badgeLabel": "3 rows",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "12.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
                   "isRetained": false
                 },
                 {
-                  "key": "effects_log",
-                  "title": "effects_log",
-                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
-                  "meta": "4 KB",
-                  "badgeLabel": "6 rows",
+                  "key": "mail_threads",
+                  "title": "mail_threads",
+                  "subtitle": "Normalized email threads synced across local devices.",
+                  "meta": "mail · 5 cols · 5 rows",
+                  "badgeLabel": "32.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -3907,7 +4082,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@app:",
+                "@large",
+                "@wide",
+                "@empty",
+                "@virtual"
+              ]
             }
           }
         ]
@@ -3916,22 +4097,37 @@
         "id": 7,
         "kind": "sql.query",
         "arg": "mail_threads",
-        "kindLabel": "SQL Query",
-        "eyebrow": "QUERY",
+        "kindLabel": "SQL Table",
+        "eyebrow": "TABLE",
         "title": "mail_threads",
-        "about": "Query on 'mail_threads' (5 rows)",
+        "about": "mail_threads (5 rows, 5 cols, 32.0 KB) — Normalized email threads synced across local devices.",
         "widthUnits": 7,
         "supportsLocalUndo": false,
         "isEditable": false,
         "bricks": [
           {
             "type": "header",
-            "eyebrow": "SQL QUERY",
+            "eyebrow": "SQL TABLE",
             "title": "mail_threads",
             "stats": [
               {
                 "label": "rows",
                 "value": "5",
+                "tone": "neutral"
+              },
+              {
+                "label": "cols",
+                "value": "1–3/5",
+                "tone": "strong"
+              },
+              {
+                "label": "size",
+                "value": "32.0 KB",
+                "tone": "neutral"
+              },
+              {
+                "label": "",
+                "value": "Mail",
                 "tone": "neutral"
               }
             ]
@@ -3940,11 +4136,11 @@
             "type": "text",
             "blocks": [
               {
-                "kind": "code",
-                "language": "SQL",
+                "kind": "body",
+                "language": null,
                 "caption": null,
                 "tone": null,
-                "content": "SELECT * FROM mail_threads LIMIT 50;"
+                "content": "Normalized email threads synced across local devices."
               }
             ]
           },
@@ -3952,13 +4148,16 @@
             "type": "listView",
             "model": {
               "id": "sql-mail_threads",
-              "placeholder": "Filter rows",
+              "placeholder": "Filter rows (text or @col:value)",
               "columns": [
                 "id",
                 "sender",
-                "subject",
-                "status",
-                "time"
+                "subject"
+              ],
+              "columnWeights": [
+                95,
+                150,
+                220
               ],
               "filterText": "",
               "filterFocused": false,
@@ -3970,7 +4169,7 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "row-0",
+                  "key": "pk:1;2:idt7:thr-101",
                   "title": "thr-101",
                   "subtitle": "",
                   "meta": "",
@@ -3982,9 +4181,12 @@
                   "cells": [
                     "thr-101",
                     "Elena Rostova",
-                    "v2 UI Language & Windows Phone typography",
-                    "unread · ★",
-                    "16:42"
+                    "v2 UI Language & Windows Phone typography"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": true,
@@ -3992,7 +4194,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-1",
+                  "key": "pk:1;2:idt7:thr-102",
                   "title": "thr-102",
                   "subtitle": "",
                   "meta": "",
@@ -4004,9 +4206,12 @@
                   "cells": [
                     "thr-102",
                     "Marcus Chen",
-                    "GPUI 0.2.2 Metal rendering & selectable prose",
-                    "unread",
-                    "14:15"
+                    "GPUI 0.2.2 Metal rendering & selectable prose"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -4014,7 +4219,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-2",
+                  "key": "pk:1;2:idt7:thr-103",
                   "title": "thr-103",
                   "subtitle": "",
                   "meta": "",
@@ -4026,9 +4231,12 @@
                   "cells": [
                     "thr-103",
                     "Soren Lindqvist",
-                    "Linear Locus hierarchies vs freeform grids",
-                    "read · ★",
-                    "11:08"
+                    "Linear Locus hierarchies vs freeform grids"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -4036,7 +4244,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-3",
+                  "key": "pk:1;2:idt7:thr-104",
                   "title": "thr-104",
                   "subtitle": "",
                   "meta": "",
@@ -4048,9 +4256,12 @@
                   "cells": [
                     "thr-104",
                     "Nadia Okafor",
-                    "SQLite provenance queries for Panel Context",
-                    "read",
-                    "Yesterday"
+                    "SQLite provenance queries for Panel Context"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -4058,7 +4269,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-4",
+                  "key": "pk:1;2:idt7:thr-105",
                   "title": "thr-105",
                   "subtitle": "",
                   "meta": "",
@@ -4070,9 +4281,12 @@
                   "cells": [
                     "thr-105",
                     "Hanna Berg",
-                    "Zoom-out overview ergonomics on desktop & touch",
-                    "unread",
-                    "Mon"
+                    "Zoom-out overview ergonomics on desktop & touch"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -4081,7 +4295,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@subject:",
+                "@status:",
+                "@id:",
+                "@sender:",
+                "@time:"
+              ]
             }
           }
         ]
@@ -4092,8 +4312,8 @@
         "arg": "mail_threads:0",
         "kindLabel": "Row",
         "eyebrow": "ROW",
-        "title": "mail_threads #1",
-        "about": "Record #1 from mail_threads",
+        "title": "mail_threads · #1",
+        "about": "Record #1 from mail_threads (5/5 populated)",
         "widthUnits": 5,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -4101,8 +4321,24 @@
           {
             "type": "header",
             "eyebrow": "MAIL_THREADS",
-            "title": "row #1",
-            "stats": []
+            "title": "#1",
+            "stats": [
+              {
+                "label": "populated",
+                "value": "5/5",
+                "tone": "neutral"
+              },
+              {
+                "label": "id",
+                "value": "thr-101",
+                "tone": "strong"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
           },
           {
             "type": "meta",
@@ -4131,18 +4367,6 @@
                 "key": "TIME",
                 "value": "16:42",
                 "link": null
-              }
-            ]
-          },
-          {
-            "type": "text",
-            "blocks": [
-              {
-                "kind": "code",
-                "language": "SQL",
-                "caption": "SCHEMA",
-                "tone": null,
-                "content": "CREATE TABLE mail_threads (\n  id TEXT PRIMARY KEY,\n  subject TEXT NOT NULL,\n  sender_id TEXT NOT NULL,\n  unread INTEGER NOT NULL,\n  starred INTEGER NOT NULL,\n  updated_at TEXT NOT NULL\n);"
               }
             ]
           }
@@ -4183,6 +4407,7 @@
               "id": "accounts",
               "placeholder": "Filter accounts...",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -4203,6 +4428,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -4220,6 +4446,7 @@
     },
     "focusedPanelId": 14,
     "previewPanelId": null,
+    "fullscreenPanelId": null,
     "footer": {
       "focusedActions": [
         {
@@ -4472,6 +4699,7 @@
               "id": "inbox",
               "placeholder": "Filter (@unread @from:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "@unread",
               "filterFocused": true,
               "filterErrors": [],
@@ -4498,6 +4726,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": true,
@@ -4514,6 +4743,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -4530,6 +4760,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -4576,6 +4807,7 @@
               "id": "effects",
               "placeholder": "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -4634,6 +4866,7 @@
               "id": "history",
               "placeholder": "Filter (@current @past @future @kind: @locus:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -4654,6 +4887,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -5012,7 +5246,7 @@
         "kindLabel": "SQL Tables",
         "eyebrow": "SQL",
         "title": "tables",
-        "about": "Local SQLite tables",
+        "about": "Local SQLite tables (3 visible, 11 total rows, 64.0 KB on disk)",
         "widthUnits": 4,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -5026,6 +5260,16 @@
                 "label": "tables",
                 "value": "3",
                 "tone": "neutral"
+              },
+              {
+                "label": "db",
+                "value": "64.0 KB",
+                "tone": "strong"
+              },
+              {
+                "label": "rows",
+                "value": "11",
+                "tone": "neutral"
               }
             ]
           },
@@ -5033,8 +5277,9 @@
             "type": "listView",
             "model": {
               "id": "sql-tables",
-              "placeholder": "Filter tables",
+              "placeholder": "Filter tables (@app: @large @wide @empty @virtual)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -5045,16 +5290,17 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "mail_threads",
-                  "title": "mail_threads",
-                  "subtitle": "Normalized email threads synced across local devices.",
-                  "meta": "42 KB",
-                  "badgeLabel": "5 rows",
+                  "key": "effects_log",
+                  "title": "effects_log",
+                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "20.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -5064,29 +5310,31 @@
                   "key": "loci_state",
                   "title": "loci_state",
                   "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
-                  "meta": "12 KB",
-                  "badgeLabel": "3 rows",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "12.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
                   "isRetained": false
                 },
                 {
-                  "key": "effects_log",
-                  "title": "effects_log",
-                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
-                  "meta": "4 KB",
-                  "badgeLabel": "6 rows",
+                  "key": "mail_threads",
+                  "title": "mail_threads",
+                  "subtitle": "Normalized email threads synced across local devices.",
+                  "meta": "mail · 5 cols · 5 rows",
+                  "badgeLabel": "32.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -5094,7 +5342,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@app:",
+                "@large",
+                "@wide",
+                "@empty",
+                "@virtual"
+              ]
             }
           }
         ]
@@ -5103,22 +5357,37 @@
         "id": 7,
         "kind": "sql.query",
         "arg": "mail_threads",
-        "kindLabel": "SQL Query",
-        "eyebrow": "QUERY",
+        "kindLabel": "SQL Table",
+        "eyebrow": "TABLE",
         "title": "mail_threads",
-        "about": "Query on 'mail_threads' (5 rows)",
+        "about": "mail_threads (5 rows, 5 cols, 32.0 KB) — Normalized email threads synced across local devices.",
         "widthUnits": 7,
         "supportsLocalUndo": false,
         "isEditable": false,
         "bricks": [
           {
             "type": "header",
-            "eyebrow": "SQL QUERY",
+            "eyebrow": "SQL TABLE",
             "title": "mail_threads",
             "stats": [
               {
                 "label": "rows",
                 "value": "5",
+                "tone": "neutral"
+              },
+              {
+                "label": "cols",
+                "value": "1–3/5",
+                "tone": "strong"
+              },
+              {
+                "label": "size",
+                "value": "32.0 KB",
+                "tone": "neutral"
+              },
+              {
+                "label": "",
+                "value": "Mail",
                 "tone": "neutral"
               }
             ]
@@ -5127,11 +5396,11 @@
             "type": "text",
             "blocks": [
               {
-                "kind": "code",
-                "language": "SQL",
+                "kind": "body",
+                "language": null,
                 "caption": null,
                 "tone": null,
-                "content": "SELECT * FROM mail_threads LIMIT 50;"
+                "content": "Normalized email threads synced across local devices."
               }
             ]
           },
@@ -5139,13 +5408,16 @@
             "type": "listView",
             "model": {
               "id": "sql-mail_threads",
-              "placeholder": "Filter rows",
+              "placeholder": "Filter rows (text or @col:value)",
               "columns": [
                 "id",
                 "sender",
-                "subject",
-                "status",
-                "time"
+                "subject"
+              ],
+              "columnWeights": [
+                95,
+                150,
+                220
               ],
               "filterText": "",
               "filterFocused": false,
@@ -5157,7 +5429,7 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "row-0",
+                  "key": "pk:1;2:idt7:thr-101",
                   "title": "thr-101",
                   "subtitle": "",
                   "meta": "",
@@ -5169,9 +5441,12 @@
                   "cells": [
                     "thr-101",
                     "Elena Rostova",
-                    "v2 UI Language & Windows Phone typography",
-                    "unread · ★",
-                    "16:42"
+                    "v2 UI Language & Windows Phone typography"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": true,
@@ -5179,7 +5454,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-1",
+                  "key": "pk:1;2:idt7:thr-102",
                   "title": "thr-102",
                   "subtitle": "",
                   "meta": "",
@@ -5191,9 +5466,12 @@
                   "cells": [
                     "thr-102",
                     "Marcus Chen",
-                    "GPUI 0.2.2 Metal rendering & selectable prose",
-                    "unread",
-                    "14:15"
+                    "GPUI 0.2.2 Metal rendering & selectable prose"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -5201,7 +5479,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-2",
+                  "key": "pk:1;2:idt7:thr-103",
                   "title": "thr-103",
                   "subtitle": "",
                   "meta": "",
@@ -5213,9 +5491,12 @@
                   "cells": [
                     "thr-103",
                     "Soren Lindqvist",
-                    "Linear Locus hierarchies vs freeform grids",
-                    "read · ★",
-                    "11:08"
+                    "Linear Locus hierarchies vs freeform grids"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -5223,7 +5504,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-3",
+                  "key": "pk:1;2:idt7:thr-104",
                   "title": "thr-104",
                   "subtitle": "",
                   "meta": "",
@@ -5235,9 +5516,12 @@
                   "cells": [
                     "thr-104",
                     "Nadia Okafor",
-                    "SQLite provenance queries for Panel Context",
-                    "read",
-                    "Yesterday"
+                    "SQLite provenance queries for Panel Context"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -5245,7 +5529,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-4",
+                  "key": "pk:1;2:idt7:thr-105",
                   "title": "thr-105",
                   "subtitle": "",
                   "meta": "",
@@ -5257,9 +5541,12 @@
                   "cells": [
                     "thr-105",
                     "Hanna Berg",
-                    "Zoom-out overview ergonomics on desktop & touch",
-                    "unread",
-                    "Mon"
+                    "Zoom-out overview ergonomics on desktop & touch"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -5268,7 +5555,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@subject:",
+                "@status:",
+                "@id:",
+                "@sender:",
+                "@time:"
+              ]
             }
           }
         ]
@@ -5279,8 +5572,8 @@
         "arg": "mail_threads:0",
         "kindLabel": "Row",
         "eyebrow": "ROW",
-        "title": "mail_threads #1",
-        "about": "Record #1 from mail_threads",
+        "title": "mail_threads · #1",
+        "about": "Record #1 from mail_threads (5/5 populated)",
         "widthUnits": 5,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -5288,8 +5581,24 @@
           {
             "type": "header",
             "eyebrow": "MAIL_THREADS",
-            "title": "row #1",
-            "stats": []
+            "title": "#1",
+            "stats": [
+              {
+                "label": "populated",
+                "value": "5/5",
+                "tone": "neutral"
+              },
+              {
+                "label": "id",
+                "value": "thr-101",
+                "tone": "strong"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
           },
           {
             "type": "meta",
@@ -5318,18 +5627,6 @@
                 "key": "TIME",
                 "value": "16:42",
                 "link": null
-              }
-            ]
-          },
-          {
-            "type": "text",
-            "blocks": [
-              {
-                "kind": "code",
-                "language": "SQL",
-                "caption": "SCHEMA",
-                "tone": null,
-                "content": "CREATE TABLE mail_threads (\n  id TEXT PRIMARY KEY,\n  subject TEXT NOT NULL,\n  sender_id TEXT NOT NULL,\n  unread INTEGER NOT NULL,\n  starred INTEGER NOT NULL,\n  updated_at TEXT NOT NULL\n);"
               }
             ]
           }
@@ -5377,6 +5674,7 @@
               "id": "accounts",
               "placeholder": "Filter accounts...",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -5397,6 +5695,7 @@
     },
     "focusedPanelId": 1,
     "previewPanelId": 2,
+    "fullscreenPanelId": null,
     "footer": {
       "focusedActions": [
         {
@@ -5652,6 +5951,7 @@
               "id": "inbox",
               "placeholder": "Filter (@unread @from:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -5672,6 +5972,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -5721,6 +6022,7 @@
               "id": "effects",
               "placeholder": "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -5741,6 +6043,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -5757,6 +6060,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -5773,6 +6077,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -5828,6 +6133,7 @@
               "id": "history",
               "placeholder": "Filter (@current @past @future @kind: @locus:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -5848,6 +6154,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -5864,6 +6171,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": false,
                   "isMarked": false,
@@ -5880,6 +6188,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": false,
                   "isMarked": false,
@@ -5896,6 +6205,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": false,
                   "isMarked": false,
@@ -6484,7 +6794,7 @@
         "kindLabel": "SQL Tables",
         "eyebrow": "SQL",
         "title": "tables",
-        "about": "Local SQLite tables",
+        "about": "Local SQLite tables (3 visible, 11 total rows, 64.0 KB on disk)",
         "widthUnits": 4,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -6498,6 +6808,16 @@
                 "label": "tables",
                 "value": "3",
                 "tone": "neutral"
+              },
+              {
+                "label": "db",
+                "value": "64.0 KB",
+                "tone": "strong"
+              },
+              {
+                "label": "rows",
+                "value": "11",
+                "tone": "neutral"
               }
             ]
           },
@@ -6505,8 +6825,9 @@
             "type": "listView",
             "model": {
               "id": "sql-tables",
-              "placeholder": "Filter tables",
+              "placeholder": "Filter tables (@app: @large @wide @empty @virtual)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -6517,16 +6838,17 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "mail_threads",
-                  "title": "mail_threads",
-                  "subtitle": "Normalized email threads synced across local devices.",
-                  "meta": "42 KB",
-                  "badgeLabel": "5 rows",
+                  "key": "effects_log",
+                  "title": "effects_log",
+                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "20.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -6536,29 +6858,31 @@
                   "key": "loci_state",
                   "title": "loci_state",
                   "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
-                  "meta": "12 KB",
-                  "badgeLabel": "3 rows",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "12.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
                   "isRetained": false
                 },
                 {
-                  "key": "effects_log",
-                  "title": "effects_log",
-                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
-                  "meta": "4 KB",
-                  "badgeLabel": "6 rows",
+                  "key": "mail_threads",
+                  "title": "mail_threads",
+                  "subtitle": "Normalized email threads synced across local devices.",
+                  "meta": "mail · 5 cols · 5 rows",
+                  "badgeLabel": "32.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -6566,7 +6890,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@app:",
+                "@large",
+                "@wide",
+                "@empty",
+                "@virtual"
+              ]
             }
           }
         ]
@@ -6575,22 +6905,37 @@
         "id": 7,
         "kind": "sql.query",
         "arg": "mail_threads",
-        "kindLabel": "SQL Query",
-        "eyebrow": "QUERY",
+        "kindLabel": "SQL Table",
+        "eyebrow": "TABLE",
         "title": "mail_threads",
-        "about": "Query on 'mail_threads' (5 rows)",
+        "about": "mail_threads (5 rows, 5 cols, 32.0 KB) — Normalized email threads synced across local devices.",
         "widthUnits": 7,
         "supportsLocalUndo": false,
         "isEditable": false,
         "bricks": [
           {
             "type": "header",
-            "eyebrow": "SQL QUERY",
+            "eyebrow": "SQL TABLE",
             "title": "mail_threads",
             "stats": [
               {
                 "label": "rows",
                 "value": "5",
+                "tone": "neutral"
+              },
+              {
+                "label": "cols",
+                "value": "1–3/5",
+                "tone": "strong"
+              },
+              {
+                "label": "size",
+                "value": "32.0 KB",
+                "tone": "neutral"
+              },
+              {
+                "label": "",
+                "value": "Mail",
                 "tone": "neutral"
               }
             ]
@@ -6599,11 +6944,11 @@
             "type": "text",
             "blocks": [
               {
-                "kind": "code",
-                "language": "SQL",
+                "kind": "body",
+                "language": null,
                 "caption": null,
                 "tone": null,
-                "content": "SELECT * FROM mail_threads LIMIT 50;"
+                "content": "Normalized email threads synced across local devices."
               }
             ]
           },
@@ -6611,13 +6956,16 @@
             "type": "listView",
             "model": {
               "id": "sql-mail_threads",
-              "placeholder": "Filter rows",
+              "placeholder": "Filter rows (text or @col:value)",
               "columns": [
                 "id",
                 "sender",
-                "subject",
-                "status",
-                "time"
+                "subject"
+              ],
+              "columnWeights": [
+                95,
+                150,
+                220
               ],
               "filterText": "",
               "filterFocused": false,
@@ -6629,7 +6977,7 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "row-0",
+                  "key": "pk:1;2:idt7:thr-101",
                   "title": "thr-101",
                   "subtitle": "",
                   "meta": "",
@@ -6641,9 +6989,12 @@
                   "cells": [
                     "thr-101",
                     "Elena Rostova",
-                    "v2 UI Language & Windows Phone typography",
-                    "unread · ★",
-                    "16:42"
+                    "v2 UI Language & Windows Phone typography"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": true,
@@ -6651,7 +7002,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-1",
+                  "key": "pk:1;2:idt7:thr-102",
                   "title": "thr-102",
                   "subtitle": "",
                   "meta": "",
@@ -6663,9 +7014,12 @@
                   "cells": [
                     "thr-102",
                     "Marcus Chen",
-                    "GPUI 0.2.2 Metal rendering & selectable prose",
-                    "unread",
-                    "14:15"
+                    "GPUI 0.2.2 Metal rendering & selectable prose"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -6673,7 +7027,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-2",
+                  "key": "pk:1;2:idt7:thr-103",
                   "title": "thr-103",
                   "subtitle": "",
                   "meta": "",
@@ -6685,9 +7039,12 @@
                   "cells": [
                     "thr-103",
                     "Soren Lindqvist",
-                    "Linear Locus hierarchies vs freeform grids",
-                    "read · ★",
-                    "11:08"
+                    "Linear Locus hierarchies vs freeform grids"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -6695,7 +7052,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-3",
+                  "key": "pk:1;2:idt7:thr-104",
                   "title": "thr-104",
                   "subtitle": "",
                   "meta": "",
@@ -6707,9 +7064,12 @@
                   "cells": [
                     "thr-104",
                     "Nadia Okafor",
-                    "SQLite provenance queries for Panel Context",
-                    "read",
-                    "Yesterday"
+                    "SQLite provenance queries for Panel Context"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -6717,7 +7077,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-4",
+                  "key": "pk:1;2:idt7:thr-105",
                   "title": "thr-105",
                   "subtitle": "",
                   "meta": "",
@@ -6729,9 +7089,12 @@
                   "cells": [
                     "thr-105",
                     "Hanna Berg",
-                    "Zoom-out overview ergonomics on desktop & touch",
-                    "unread",
-                    "Mon"
+                    "Zoom-out overview ergonomics on desktop & touch"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -6740,7 +7103,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@subject:",
+                "@status:",
+                "@id:",
+                "@sender:",
+                "@time:"
+              ]
             }
           }
         ]
@@ -6751,8 +7120,8 @@
         "arg": "mail_threads:0",
         "kindLabel": "Row",
         "eyebrow": "ROW",
-        "title": "mail_threads #1",
-        "about": "Record #1 from mail_threads",
+        "title": "mail_threads · #1",
+        "about": "Record #1 from mail_threads (5/5 populated)",
         "widthUnits": 5,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -6760,8 +7129,24 @@
           {
             "type": "header",
             "eyebrow": "MAIL_THREADS",
-            "title": "row #1",
-            "stats": []
+            "title": "#1",
+            "stats": [
+              {
+                "label": "populated",
+                "value": "5/5",
+                "tone": "neutral"
+              },
+              {
+                "label": "id",
+                "value": "thr-101",
+                "tone": "strong"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
           },
           {
             "type": "meta",
@@ -6790,18 +7175,6 @@
                 "key": "TIME",
                 "value": "16:42",
                 "link": null
-              }
-            ]
-          },
-          {
-            "type": "text",
-            "blocks": [
-              {
-                "kind": "code",
-                "language": "SQL",
-                "caption": "SCHEMA",
-                "tone": null,
-                "content": "CREATE TABLE mail_threads (\n  id TEXT PRIMARY KEY,\n  subject TEXT NOT NULL,\n  sender_id TEXT NOT NULL,\n  unread INTEGER NOT NULL,\n  starred INTEGER NOT NULL,\n  updated_at TEXT NOT NULL\n);"
               }
             ]
           }
@@ -6842,6 +7215,7 @@
               "id": "accounts",
               "placeholder": "Filter accounts...",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -6862,6 +7236,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -6879,6 +7254,7 @@
     },
     "focusedPanelId": 13,
     "previewPanelId": null,
+    "fullscreenPanelId": null,
     "footer": {
       "focusedActions": [
         {
@@ -7195,9 +7571,9 @@
       {
         "kind": "sql.query",
         "arg": "mail_threads",
-        "title": "SELECT * FROM mail_threads",
-        "kindLabel": "Query",
-        "subtitle": "Normalized email threads synced across local devices.",
+        "title": "SQL · mail_threads",
+        "kindLabel": "Table",
+        "subtitle": "mail · 5 cols · 5 rows · 32.0 KB — Normalized email threads synced across local devices.",
         "existing": {
           "panelId": 7,
           "locusId": 2,
@@ -7209,17 +7585,17 @@
       {
         "kind": "sql.query",
         "arg": "loci_state",
-        "title": "SELECT * FROM loci_state",
-        "kindLabel": "Query",
-        "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
+        "title": "SQL · loci_state",
+        "kindLabel": "Table",
+        "subtitle": "shell · 5 cols · 3 rows · 12.0 KB — Persistent Locus main chain and sidebar hierarchies.",
         "existing": null
       },
       {
         "kind": "sql.query",
         "arg": "effects_log",
-        "title": "SELECT * FROM effects_log",
-        "kindLabel": "Query",
-        "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+        "title": "SQL · effects_log",
+        "kindLabel": "Table",
+        "subtitle": "shell · 5 cols · 3 rows · 20.0 KB — Isolated side-effect stream emitted by pure core transitions.",
         "existing": null
       }
     ],
@@ -7387,6 +7763,7 @@
               "id": "inbox",
               "placeholder": "Filter (@unread @from:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -7407,6 +7784,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -7423,6 +7801,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -7439,6 +7818,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -7455,6 +7835,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -7471,6 +7852,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -7517,6 +7899,7 @@
               "id": "effects",
               "placeholder": "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -7575,6 +7958,7 @@
               "id": "history",
               "placeholder": "Filter (@current @past @future @kind: @locus:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -7595,6 +7979,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -7953,7 +8338,7 @@
         "kindLabel": "SQL Tables",
         "eyebrow": "SQL",
         "title": "tables",
-        "about": "Local SQLite tables",
+        "about": "Local SQLite tables (3 visible, 11 total rows, 64.0 KB on disk)",
         "widthUnits": 4,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -7967,6 +8352,16 @@
                 "label": "tables",
                 "value": "3",
                 "tone": "neutral"
+              },
+              {
+                "label": "db",
+                "value": "64.0 KB",
+                "tone": "strong"
+              },
+              {
+                "label": "rows",
+                "value": "11",
+                "tone": "neutral"
               }
             ]
           },
@@ -7974,8 +8369,9 @@
             "type": "listView",
             "model": {
               "id": "sql-tables",
-              "placeholder": "Filter tables",
+              "placeholder": "Filter tables (@app: @large @wide @empty @virtual)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -7986,16 +8382,17 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "mail_threads",
-                  "title": "mail_threads",
-                  "subtitle": "Normalized email threads synced across local devices.",
-                  "meta": "42 KB",
-                  "badgeLabel": "5 rows",
+                  "key": "effects_log",
+                  "title": "effects_log",
+                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "20.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -8005,29 +8402,31 @@
                   "key": "loci_state",
                   "title": "loci_state",
                   "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
-                  "meta": "12 KB",
-                  "badgeLabel": "3 rows",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "12.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
                   "isRetained": false
                 },
                 {
-                  "key": "effects_log",
-                  "title": "effects_log",
-                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
-                  "meta": "4 KB",
-                  "badgeLabel": "6 rows",
+                  "key": "mail_threads",
+                  "title": "mail_threads",
+                  "subtitle": "Normalized email threads synced across local devices.",
+                  "meta": "mail · 5 cols · 5 rows",
+                  "badgeLabel": "32.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -8035,7 +8434,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@app:",
+                "@large",
+                "@wide",
+                "@empty",
+                "@virtual"
+              ]
             }
           }
         ]
@@ -8044,22 +8449,37 @@
         "id": 7,
         "kind": "sql.query",
         "arg": "mail_threads",
-        "kindLabel": "SQL Query",
-        "eyebrow": "QUERY",
+        "kindLabel": "SQL Table",
+        "eyebrow": "TABLE",
         "title": "mail_threads",
-        "about": "Query on 'mail_threads' (5 rows)",
+        "about": "mail_threads (5 rows, 5 cols, 32.0 KB) — Normalized email threads synced across local devices.",
         "widthUnits": 7,
         "supportsLocalUndo": false,
         "isEditable": false,
         "bricks": [
           {
             "type": "header",
-            "eyebrow": "SQL QUERY",
+            "eyebrow": "SQL TABLE",
             "title": "mail_threads",
             "stats": [
               {
                 "label": "rows",
                 "value": "5",
+                "tone": "neutral"
+              },
+              {
+                "label": "cols",
+                "value": "1–3/5",
+                "tone": "strong"
+              },
+              {
+                "label": "size",
+                "value": "32.0 KB",
+                "tone": "neutral"
+              },
+              {
+                "label": "",
+                "value": "Mail",
                 "tone": "neutral"
               }
             ]
@@ -8068,11 +8488,11 @@
             "type": "text",
             "blocks": [
               {
-                "kind": "code",
-                "language": "SQL",
+                "kind": "body",
+                "language": null,
                 "caption": null,
                 "tone": null,
-                "content": "SELECT * FROM mail_threads LIMIT 50;"
+                "content": "Normalized email threads synced across local devices."
               }
             ]
           },
@@ -8080,13 +8500,16 @@
             "type": "listView",
             "model": {
               "id": "sql-mail_threads",
-              "placeholder": "Filter rows",
+              "placeholder": "Filter rows (text or @col:value)",
               "columns": [
                 "id",
                 "sender",
-                "subject",
-                "status",
-                "time"
+                "subject"
+              ],
+              "columnWeights": [
+                95,
+                150,
+                220
               ],
               "filterText": "",
               "filterFocused": false,
@@ -8098,7 +8521,7 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "row-0",
+                  "key": "pk:1;2:idt7:thr-101",
                   "title": "thr-101",
                   "subtitle": "",
                   "meta": "",
@@ -8110,9 +8533,12 @@
                   "cells": [
                     "thr-101",
                     "Elena Rostova",
-                    "v2 UI Language & Windows Phone typography",
-                    "unread · ★",
-                    "16:42"
+                    "v2 UI Language & Windows Phone typography"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": true,
@@ -8120,7 +8546,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-1",
+                  "key": "pk:1;2:idt7:thr-102",
                   "title": "thr-102",
                   "subtitle": "",
                   "meta": "",
@@ -8132,9 +8558,12 @@
                   "cells": [
                     "thr-102",
                     "Marcus Chen",
-                    "GPUI 0.2.2 Metal rendering & selectable prose",
-                    "unread",
-                    "14:15"
+                    "GPUI 0.2.2 Metal rendering & selectable prose"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -8142,7 +8571,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-2",
+                  "key": "pk:1;2:idt7:thr-103",
                   "title": "thr-103",
                   "subtitle": "",
                   "meta": "",
@@ -8154,9 +8583,12 @@
                   "cells": [
                     "thr-103",
                     "Soren Lindqvist",
-                    "Linear Locus hierarchies vs freeform grids",
-                    "read · ★",
-                    "11:08"
+                    "Linear Locus hierarchies vs freeform grids"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -8164,7 +8596,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-3",
+                  "key": "pk:1;2:idt7:thr-104",
                   "title": "thr-104",
                   "subtitle": "",
                   "meta": "",
@@ -8176,9 +8608,12 @@
                   "cells": [
                     "thr-104",
                     "Nadia Okafor",
-                    "SQLite provenance queries for Panel Context",
-                    "read",
-                    "Yesterday"
+                    "SQLite provenance queries for Panel Context"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -8186,7 +8621,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-4",
+                  "key": "pk:1;2:idt7:thr-105",
                   "title": "thr-105",
                   "subtitle": "",
                   "meta": "",
@@ -8198,9 +8633,12 @@
                   "cells": [
                     "thr-105",
                     "Hanna Berg",
-                    "Zoom-out overview ergonomics on desktop & touch",
-                    "unread",
-                    "Mon"
+                    "Zoom-out overview ergonomics on desktop & touch"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -8209,7 +8647,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@subject:",
+                "@status:",
+                "@id:",
+                "@sender:",
+                "@time:"
+              ]
             }
           }
         ]
@@ -8220,8 +8664,8 @@
         "arg": "mail_threads:0",
         "kindLabel": "Row",
         "eyebrow": "ROW",
-        "title": "mail_threads #1",
-        "about": "Record #1 from mail_threads",
+        "title": "mail_threads · #1",
+        "about": "Record #1 from mail_threads (5/5 populated)",
         "widthUnits": 5,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -8229,8 +8673,24 @@
           {
             "type": "header",
             "eyebrow": "MAIL_THREADS",
-            "title": "row #1",
-            "stats": []
+            "title": "#1",
+            "stats": [
+              {
+                "label": "populated",
+                "value": "5/5",
+                "tone": "neutral"
+              },
+              {
+                "label": "id",
+                "value": "thr-101",
+                "tone": "strong"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
           },
           {
             "type": "meta",
@@ -8259,18 +8719,6 @@
                 "key": "TIME",
                 "value": "16:42",
                 "link": null
-              }
-            ]
-          },
-          {
-            "type": "text",
-            "blocks": [
-              {
-                "kind": "code",
-                "language": "SQL",
-                "caption": "SCHEMA",
-                "tone": null,
-                "content": "CREATE TABLE mail_threads (\n  id TEXT PRIMARY KEY,\n  subject TEXT NOT NULL,\n  sender_id TEXT NOT NULL,\n  unread INTEGER NOT NULL,\n  starred INTEGER NOT NULL,\n  updated_at TEXT NOT NULL\n);"
               }
             ]
           }
@@ -8318,6 +8766,7 @@
               "id": "accounts",
               "placeholder": "Filter accounts...",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -8338,6 +8787,7 @@
     },
     "focusedPanelId": 1,
     "previewPanelId": 2,
+    "fullscreenPanelId": null,
     "footer": {
       "focusedActions": [
         {
@@ -8576,6 +9026,7 @@
               "id": "inbox",
               "placeholder": "Filter (@unread @from:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -8596,6 +9047,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -8612,6 +9064,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -8628,6 +9081,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -8644,6 +9098,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -8660,6 +9115,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -8706,6 +9162,7 @@
               "id": "effects",
               "placeholder": "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -8764,6 +9221,7 @@
               "id": "history",
               "placeholder": "Filter (@current @past @future @kind: @locus:)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -8784,6 +9242,7 @@
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": false,
                   "isCursor": true,
                   "isMarked": false,
@@ -9142,7 +9601,7 @@
         "kindLabel": "SQL Tables",
         "eyebrow": "SQL",
         "title": "tables",
-        "about": "Local SQLite tables",
+        "about": "Local SQLite tables (3 visible, 11 total rows, 64.0 KB on disk)",
         "widthUnits": 4,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -9156,6 +9615,16 @@
                 "label": "tables",
                 "value": "3",
                 "tone": "neutral"
+              },
+              {
+                "label": "db",
+                "value": "64.0 KB",
+                "tone": "strong"
+              },
+              {
+                "label": "rows",
+                "value": "11",
+                "tone": "neutral"
               }
             ]
           },
@@ -9163,8 +9632,9 @@
             "type": "listView",
             "model": {
               "id": "sql-tables",
-              "placeholder": "Filter tables",
+              "placeholder": "Filter tables (@app: @large @wide @empty @virtual)",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -9175,16 +9645,17 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "mail_threads",
-                  "title": "mail_threads",
-                  "subtitle": "Normalized email threads synced across local devices.",
-                  "meta": "42 KB",
-                  "badgeLabel": "5 rows",
+                  "key": "effects_log",
+                  "title": "effects_log",
+                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "20.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": true,
                   "isMarked": false,
@@ -9194,29 +9665,31 @@
                   "key": "loci_state",
                   "title": "loci_state",
                   "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
-                  "meta": "12 KB",
-                  "badgeLabel": "3 rows",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "12.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
                   "isRetained": false
                 },
                 {
-                  "key": "effects_log",
-                  "title": "effects_log",
-                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
-                  "meta": "4 KB",
-                  "badgeLabel": "6 rows",
+                  "key": "mail_threads",
+                  "title": "mail_threads",
+                  "subtitle": "Normalized email threads synced across local devices.",
+                  "meta": "mail · 5 cols · 5 rows",
+                  "badgeLabel": "32.0 KB",
                   "badgeTone": "neutral",
                   "unread": false,
                   "starred": false,
                   "checked": null,
                   "cells": [],
+                  "cellNulls": [],
                   "hasTarget": true,
                   "isCursor": false,
                   "isMarked": false,
@@ -9224,7 +9697,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@app:",
+                "@large",
+                "@wide",
+                "@empty",
+                "@virtual"
+              ]
             }
           }
         ]
@@ -9233,22 +9712,37 @@
         "id": 7,
         "kind": "sql.query",
         "arg": "mail_threads",
-        "kindLabel": "SQL Query",
-        "eyebrow": "QUERY",
+        "kindLabel": "SQL Table",
+        "eyebrow": "TABLE",
         "title": "mail_threads",
-        "about": "Query on 'mail_threads' (5 rows)",
+        "about": "mail_threads (5 rows, 5 cols, 32.0 KB) — Normalized email threads synced across local devices.",
         "widthUnits": 7,
         "supportsLocalUndo": false,
         "isEditable": false,
         "bricks": [
           {
             "type": "header",
-            "eyebrow": "SQL QUERY",
+            "eyebrow": "SQL TABLE",
             "title": "mail_threads",
             "stats": [
               {
                 "label": "rows",
                 "value": "5",
+                "tone": "neutral"
+              },
+              {
+                "label": "cols",
+                "value": "1–3/5",
+                "tone": "strong"
+              },
+              {
+                "label": "size",
+                "value": "32.0 KB",
+                "tone": "neutral"
+              },
+              {
+                "label": "",
+                "value": "Mail",
                 "tone": "neutral"
               }
             ]
@@ -9257,11 +9751,11 @@
             "type": "text",
             "blocks": [
               {
-                "kind": "code",
-                "language": "SQL",
+                "kind": "body",
+                "language": null,
                 "caption": null,
                 "tone": null,
-                "content": "SELECT * FROM mail_threads LIMIT 50;"
+                "content": "Normalized email threads synced across local devices."
               }
             ]
           },
@@ -9269,13 +9763,16 @@
             "type": "listView",
             "model": {
               "id": "sql-mail_threads",
-              "placeholder": "Filter rows",
+              "placeholder": "Filter rows (text or @col:value)",
               "columns": [
                 "id",
                 "sender",
-                "subject",
-                "status",
-                "time"
+                "subject"
+              ],
+              "columnWeights": [
+                95,
+                150,
+                220
               ],
               "filterText": "",
               "filterFocused": false,
@@ -9287,7 +9784,7 @@
               "markedCount": 0,
               "rows": [
                 {
-                  "key": "row-0",
+                  "key": "pk:1;2:idt7:thr-101",
                   "title": "thr-101",
                   "subtitle": "",
                   "meta": "",
@@ -9299,9 +9796,12 @@
                   "cells": [
                     "thr-101",
                     "Elena Rostova",
-                    "v2 UI Language & Windows Phone typography",
-                    "unread · ★",
-                    "16:42"
+                    "v2 UI Language & Windows Phone typography"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": true,
@@ -9309,7 +9809,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-1",
+                  "key": "pk:1;2:idt7:thr-102",
                   "title": "thr-102",
                   "subtitle": "",
                   "meta": "",
@@ -9321,9 +9821,12 @@
                   "cells": [
                     "thr-102",
                     "Marcus Chen",
-                    "GPUI 0.2.2 Metal rendering & selectable prose",
-                    "unread",
-                    "14:15"
+                    "GPUI 0.2.2 Metal rendering & selectable prose"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -9331,7 +9834,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-2",
+                  "key": "pk:1;2:idt7:thr-103",
                   "title": "thr-103",
                   "subtitle": "",
                   "meta": "",
@@ -9343,9 +9846,12 @@
                   "cells": [
                     "thr-103",
                     "Soren Lindqvist",
-                    "Linear Locus hierarchies vs freeform grids",
-                    "read · ★",
-                    "11:08"
+                    "Linear Locus hierarchies vs freeform grids"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -9353,7 +9859,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-3",
+                  "key": "pk:1;2:idt7:thr-104",
                   "title": "thr-104",
                   "subtitle": "",
                   "meta": "",
@@ -9365,9 +9871,12 @@
                   "cells": [
                     "thr-104",
                     "Nadia Okafor",
-                    "SQLite provenance queries for Panel Context",
-                    "read",
-                    "Yesterday"
+                    "SQLite provenance queries for Panel Context"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -9375,7 +9884,7 @@
                   "isRetained": false
                 },
                 {
-                  "key": "row-4",
+                  "key": "pk:1;2:idt7:thr-105",
                   "title": "thr-105",
                   "subtitle": "",
                   "meta": "",
@@ -9387,9 +9896,12 @@
                   "cells": [
                     "thr-105",
                     "Hanna Berg",
-                    "Zoom-out overview ergonomics on desktop & touch",
-                    "unread",
-                    "Mon"
+                    "Zoom-out overview ergonomics on desktop & touch"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
                   ],
                   "hasTarget": true,
                   "isCursor": false,
@@ -9398,7 +9910,13 @@
                 }
               ],
               "hiddenMarked": [],
-              "availableTags": []
+              "availableTags": [
+                "@subject:",
+                "@status:",
+                "@id:",
+                "@sender:",
+                "@time:"
+              ]
             }
           }
         ]
@@ -9409,8 +9927,8 @@
         "arg": "mail_threads:0",
         "kindLabel": "Row",
         "eyebrow": "ROW",
-        "title": "mail_threads #1",
-        "about": "Record #1 from mail_threads",
+        "title": "mail_threads · #1",
+        "about": "Record #1 from mail_threads (5/5 populated)",
         "widthUnits": 5,
         "supportsLocalUndo": false,
         "isEditable": false,
@@ -9418,8 +9936,24 @@
           {
             "type": "header",
             "eyebrow": "MAIL_THREADS",
-            "title": "row #1",
-            "stats": []
+            "title": "#1",
+            "stats": [
+              {
+                "label": "populated",
+                "value": "5/5",
+                "tone": "neutral"
+              },
+              {
+                "label": "id",
+                "value": "thr-101",
+                "tone": "strong"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
           },
           {
             "type": "meta",
@@ -9448,18 +9982,6 @@
                 "key": "TIME",
                 "value": "16:42",
                 "link": null
-              }
-            ]
-          },
-          {
-            "type": "text",
-            "blocks": [
-              {
-                "kind": "code",
-                "language": "SQL",
-                "caption": "SCHEMA",
-                "tone": null,
-                "content": "CREATE TABLE mail_threads (\n  id TEXT PRIMARY KEY,\n  subject TEXT NOT NULL,\n  sender_id TEXT NOT NULL,\n  unread INTEGER NOT NULL,\n  starred INTEGER NOT NULL,\n  updated_at TEXT NOT NULL\n);"
               }
             ]
           }
@@ -9507,6 +10029,7 @@
               "id": "accounts",
               "placeholder": "Filter accounts...",
               "columns": [],
+              "columnWeights": [],
               "filterText": "",
               "filterFocused": false,
               "filterErrors": [],
@@ -9527,6 +10050,7 @@
     },
     "focusedPanelId": 1,
     "previewPanelId": 2,
+    "fullscreenPanelId": null,
     "footer": {
       "focusedActions": [
         {

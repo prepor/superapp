@@ -14,6 +14,9 @@ impl ShellState {
         self.overview_open = !self.overview_open;
         if self.overview_open {
             self.overlay = OverlayMode::None;
+            self.fullscreen_panel = None;
+        } else {
+            self.reconcile_visible_panels_hydration();
         }
     }
 
@@ -24,6 +27,7 @@ impl ShellState {
 
     pub fn set_sidebar_open(&mut self, open: bool) {
         self.blur_all_list_filters(None);
+        self.fullscreen_panel = None;
         let l = self.current_locus_mut();
         if !open && l.main.is_empty() && !l.sidebar.is_empty() {
             // Locus survival invariant: never trap the user on an empty blank stage.
@@ -37,10 +41,12 @@ impl ShellState {
         } else if l.main.is_empty() && !l.sidebar.is_empty() {
             l.focus_region = FocusRegion::Sidebar;
         }
+        self.reconcile_visible_panels_hydration();
     }
 
     pub fn toggle_sidebar_focus(&mut self) {
         self.blur_all_list_filters(None);
+        self.fullscreen_panel = None;
         let l = self.current_locus_mut();
         if !l.sidebar_open || l.sidebar.is_empty() {
             l.focus_region = FocusRegion::Main;
@@ -62,6 +68,7 @@ impl ShellState {
         let can = self.current_locus().sidebar_open && !self.current_locus().sidebar.is_empty();
         if can {
             self.blur_all_list_filters(None);
+            self.fullscreen_panel = None;
             self.current_locus_mut().focus_region = FocusRegion::Sidebar;
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
@@ -80,6 +87,7 @@ impl ShellState {
             }
         };
         if activated {
+            self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedHierarchy);
@@ -98,6 +106,7 @@ impl ShellState {
             }
         };
         if activated {
+            self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedHierarchy);
@@ -106,6 +115,7 @@ impl ShellState {
 
     pub fn cycle_sidebar_hierarchy(&mut self, delta: isize) {
         if self.current_locus_mut().cycle_sidebar_hierarchy(delta) {
+            self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
             self.current_locus_mut().sidebar_open = true;
             self.current_locus_mut().focus_region = FocusRegion::Sidebar;
@@ -172,6 +182,9 @@ impl ShellState {
         let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
             return;
         };
+        if self.fullscreen_panel != Some(panel_id) {
+            self.fullscreen_panel = None;
+        }
         self.blur_all_list_filters(Some(panel_id));
         self.active_locus = l_idx;
         let locus = &mut self.loci[l_idx];
@@ -194,6 +207,11 @@ impl ShellState {
             let tid = thread_id.clone();
             self.request_thread_load_if_needed(&tid);
             self.ensure_thread_images_requested(&tid);
+        } else if matches!(
+            self.panels.get(&panel_id).map(|p| &p.state),
+            Some(crate::apps::PanelState::SqlRowInspector { .. })
+        ) {
+            self.request_sql_row_detail_for_panel(panel_id);
         }
         if record_nav {
             self.mark_focused_thread_read_if_mail();
@@ -209,20 +227,26 @@ impl ShellState {
                 .and_then(|h| h.focus_left())
                 .is_some();
             if stepped {
+                self.fullscreen_panel = None;
                 self.blur_all_list_filters(None);
+                self.reconcile_visible_panels_hydration();
                 self.mark_focused_thread_read_if_mail();
                 self.record_current_nav(NavEventKind::FocusedPanel);
             } else if !self.current_locus().main.is_empty() {
                 // At leftmost root of sidebar -> cross back into Main Stage.
+                self.fullscreen_panel = None;
                 self.blur_all_list_filters(None);
                 self.current_locus_mut().focus_region = FocusRegion::Main;
+                self.reconcile_visible_panels_hydration();
                 self.mark_focused_thread_read_if_mail();
                 self.record_current_nav(NavEventKind::FocusedPanel);
             }
             return;
         }
         if self.current_locus_mut().main.focus_left().is_some() {
+            self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
+            self.reconcile_visible_panels_hydration();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
@@ -236,7 +260,9 @@ impl ShellState {
                 .and_then(|h| h.focus_right())
                 .is_some()
             {
+                self.fullscreen_panel = None;
                 self.blur_all_list_filters(None);
+                self.reconcile_visible_panels_hydration();
                 self.mark_focused_thread_read_if_mail();
                 self.record_current_nav(NavEventKind::FocusedPanel);
             }
@@ -245,7 +271,9 @@ impl ShellState {
 
         let was_preview = self.main_hierarchy().preview_active;
         if self.current_locus_mut().main.focus_right().is_some() {
+            self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
+            self.reconcile_visible_panels_hydration();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(if was_preview {
                 NavEventKind::PromotedPreview
@@ -254,8 +282,10 @@ impl ShellState {
             });
         } else if self.current_locus().sidebar_open && !self.current_locus().sidebar.is_empty() {
             // Past rightmost panel of Main -> enter Sidebar.
+            self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
             self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.reconcile_visible_panels_hydration();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
@@ -266,7 +296,9 @@ impl ShellState {
             return false;
         }
         if self.current_locus_mut().main.promote_preview().is_some() {
+            self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
+            self.reconcile_visible_panels_hydration();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::PromotedPreview);
             return true;
@@ -298,14 +330,23 @@ impl ShellState {
 
         if let Some((cid, is_prev)) = existing_match {
             if target.kind == "mail.thread" {
-                self.request_thread_load_if_needed(&target.arg);
+                let preview_hidden = effective_preview && self.is_fullscreen();
+                if !preview_hidden {
+                    self.request_thread_load_if_needed(&target.arg);
+                }
                 if effective_preview {
-                    self.ensure_thread_images_requested(&target.arg);
+                    if !preview_hidden {
+                        self.ensure_thread_images_requested(&target.arg);
+                    }
                 } else {
                     self.ensure_thread_images_requested_on_open(&target.arg);
                 }
+            } else if target.kind == "sql.row" {
+                self.request_sql_row_detail_for_panel(cid);
             }
             if !effective_preview {
+                // Option A: explicitly opening a child panel exits Fullscreen back to side-by-side view.
+                self.fullscreen_panel = None;
                 self.blur_all_list_filters(None);
                 self.active_locus = l_idx;
                 let promoted = if is_prev && side.is_none() {
@@ -335,10 +376,13 @@ impl ShellState {
         }
 
         if !effective_preview {
+            // Option A: explicitly opening a child panel exits Fullscreen back to side-by-side view.
+            self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
         }
 
         let thread_to_load = (target.kind == "mail.thread").then(|| target.arg.clone());
+        let is_sql_row = target.kind == "sql.row";
         let child_id = self.spawn_panel(PanelKey::new(target.kind, target.arg));
         let replaced = match side {
             None => {
@@ -361,17 +405,30 @@ impl ShellState {
         };
 
         for dead in replaced {
+            if self.fullscreen_panel == Some(dead) {
+                self.fullscreen_panel = None;
+            }
             self.flush_closing_panel_draft(dead);
             self.panels.remove(&dead);
+            self.store.sql_panel_pages.remove(&dead.0);
+            self.store.sql_panel_desired.remove(&dead.0);
         }
 
         if let Some(tid) = thread_to_load {
-            self.request_thread_load_if_needed(&tid);
+            let preview_hidden = effective_preview && self.is_fullscreen();
+            if !preview_hidden {
+                self.request_thread_load_if_needed(&tid);
+            }
             if effective_preview {
-                self.ensure_thread_images_requested(&tid);
+                if !preview_hidden {
+                    self.ensure_thread_images_requested(&tid);
+                }
             } else {
                 self.ensure_thread_images_requested_on_open(&tid);
             }
+        }
+        if is_sql_row {
+            self.request_sql_row_detail_for_panel(child_id);
         }
 
         if effective_preview {
@@ -411,8 +468,13 @@ impl ShellState {
                     return;
                 };
                 for id in detached {
+                    if self.fullscreen_panel == Some(id) {
+                        self.fullscreen_panel = None;
+                    }
                     self.flush_closing_panel_draft(id);
                     self.panels.remove(&id);
+                    self.store.sql_panel_pages.remove(&id.0);
+                    self.store.sql_panel_desired.remove(&id.0);
                 }
                 if !survives {
                     let hid = self.loci[l_idx].sidebar[s_idx].id;
@@ -425,8 +487,13 @@ impl ShellState {
                     return;
                 };
                 for id in detached {
+                    if self.fullscreen_panel == Some(id) {
+                        self.fullscreen_panel = None;
+                    }
                     self.flush_closing_panel_draft(id);
                     self.panels.remove(&id);
+                    self.store.sql_panel_pages.remove(&id.0);
+                    self.store.sql_panel_desired.remove(&id.0);
                 }
             }
         }

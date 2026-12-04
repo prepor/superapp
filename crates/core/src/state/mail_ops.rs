@@ -599,10 +599,12 @@ impl ShellState {
         if !self.store.mail_live_mode {
             return;
         }
+        let fs_pid = self.active_fullscreen_panel();
         let open_tids: Vec<String> = self
             .panels
-            .values()
-            .filter_map(|p| match &p.state {
+            .iter()
+            .filter(|&(&pid, _)| fs_pid.is_none() || fs_pid == Some(pid))
+            .filter_map(|(_, p)| match &p.state {
                 PanelState::MailThread { thread_id, .. } => Some(thread_id.clone()),
                 _ => None,
             })

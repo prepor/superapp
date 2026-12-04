@@ -101,6 +101,113 @@ pub(super) fn parse_filter(input: &str, tags: &[FilterTagDef], is_typing: bool) 
     ParsedFilter { terms, errors }
 }
 
+/// Returns `true` if `needle` occurs in `haystack_lc` at the start or immediately after any
+/// non-alphanumeric delimiter (space, `_`, `-`, `.`, `/`, `:`, etc.). Both arguments must already
+/// be lowercased.
+fn contains_at_boundary(haystack_lc: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut search_start = 0;
+    while let Some(rel) = haystack_lc[search_start..].find(needle) {
+        let idx = search_start + rel;
+        if idx == 0 {
+            return true;
+        }
+        if let Some(prev) = haystack_lc[..idx].chars().next_back()
+            && !prev.is_alphanumeric()
+        {
+            return true;
+        }
+        let step = haystack_lc[idx..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        search_start = idx + step;
+    }
+    false
+}
+
+/// Relevance tier (lower = better match) for client-side plain-text filtering across ALL
+/// `ListView` panels. Used with a stable sort so rows within the same relevance tier preserve
+/// their natural panel ordering (chronological, alphabetical, size-sorted, etc.).
+///
+/// Tiers:
+/// - `0`: Exact `title` match
+/// - `1`: `title` prefix match
+/// - `2`: All plain terms match at word/segment boundaries in `title`
+/// - `3`: All plain terms appear anywhere in `title`
+/// - `4`: Exact match on `subtitle`, a visible `cells` entry, or a structured `field_tags` value
+/// - `5`: All plain terms match at word/segment boundaries across visible/structured fields
+/// - `6`: All plain terms appear anywhere across visible/structured fields (`title`, `subtitle`,
+///   `meta`, `cells`, `field_tags`)
+/// - `7`: Match relies on `search_blob` (incidental body / DDL / description mentions)
+pub(super) fn plain_text_relevance(row: &ListRow, terms: &[&str]) -> u8 {
+    if terms.is_empty() {
+        return 0;
+    }
+
+    let title_lc = row.title.to_lowercase();
+    let joined_owned;
+    let joined: &str = if terms.len() == 1 {
+        terms[0]
+    } else {
+        joined_owned = terms.join(" ");
+        &joined_owned
+    };
+
+    if title_lc == joined {
+        return 0;
+    }
+    if title_lc.starts_with(joined) {
+        return 1;
+    }
+    if terms.iter().all(|q| contains_at_boundary(&title_lc, q)) {
+        return 2;
+    }
+    if terms.iter().all(|q| title_lc.contains(q)) {
+        return 3;
+    }
+
+    let subtitle_lc = row.subtitle.to_lowercase();
+    let cells_lc: Vec<String> = row.cells.iter().map(|c| c.to_lowercase()).collect();
+    let field_vals_lc: Vec<String> = row
+        .field_tags
+        .values()
+        .flat_map(|vs| vs.iter())
+        .map(|v| v.to_lowercase())
+        .collect();
+
+    if subtitle_lc == joined
+        || cells_lc.iter().any(|c| c == joined)
+        || field_vals_lc.iter().any(|v| v == joined)
+    {
+        return 4;
+    }
+
+    if terms.iter().all(|q| {
+        contains_at_boundary(&title_lc, q)
+            || contains_at_boundary(&subtitle_lc, q)
+            || cells_lc.iter().any(|c| contains_at_boundary(c, q))
+            || field_vals_lc.iter().any(|v| contains_at_boundary(v, q))
+    }) {
+        return 5;
+    }
+
+    let meta_lc = row.meta.to_lowercase();
+    if terms.iter().all(|q| {
+        title_lc.contains(q)
+            || subtitle_lc.contains(q)
+            || meta_lc.contains(q)
+            || cells_lc.iter().any(|c| c.contains(q))
+            || field_vals_lc.iter().any(|v| v.contains(q))
+    }) {
+        return 6;
+    }
+
+    7
+}
+
 fn parse_tag_expr(
     expr: &str,
     negated: bool,

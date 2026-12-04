@@ -98,6 +98,7 @@ impl ShellState {
 
     pub fn launch_into_main(&mut self, key: PanelKey) {
         self.blur_all_list_filters(None);
+        self.fullscreen_panel = None;
         let pid = self.spawn_panel(key);
         let h_id = self.alloc_hierarchy_id();
         let h = Hierarchy::new(h_id, pid);
@@ -106,11 +107,13 @@ impl ShellState {
         locus.focus_region = FocusRegion::Main;
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
+        self.request_sql_row_detail_for_panel(pid);
         self.record_current_nav(NavEventKind::OpenedPanel);
     }
 
     pub(super) fn launch_into_sidebar_id(&mut self, key: PanelKey, focus_sidebar: bool) -> PanelId {
         self.blur_all_list_filters(None);
+        self.fullscreen_panel = None;
         let pid = self.spawn_panel(key);
         let h_id = self.alloc_hierarchy_id();
         let h = Hierarchy::new(h_id, pid);
@@ -126,6 +129,7 @@ impl ShellState {
         }
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
+        self.request_sql_row_detail_for_panel(pid);
         if focus_sidebar {
             self.record_current_nav(NavEventKind::OpenedPanel);
         }
@@ -138,6 +142,7 @@ impl ShellState {
 
     pub(super) fn launch_into_new_locus_id(&mut self, key: PanelKey) -> PanelId {
         self.blur_all_list_filters(None);
+        self.fullscreen_panel = None;
         let pid = self.spawn_panel(key);
         let h_id = self.alloc_hierarchy_id();
         let l_id = self.alloc_locus_id();
@@ -147,6 +152,7 @@ impl ShellState {
         self.touch_active_locus_mru();
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
+        self.request_sql_row_detail_for_panel(pid);
         self.record_current_nav(NavEventKind::ExtractedToLocus);
         pid
     }

@@ -87,6 +87,7 @@ impl ShellState {
         }
 
         self.blur_all_list_filters(None);
+        self.fullscreen_panel = None;
 
         // Guard no-op relocations so we never churn IDs or remove a locus on an identity drop.
         match dest {

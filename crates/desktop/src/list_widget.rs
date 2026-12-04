@@ -260,12 +260,16 @@ where
                                 }),
                         ),
                 )
-                // Tag chips (visible when filter is focused or active, keeping resting state ultra-clean)
+                // Tag chips (visible when filter is focused or active, hidden while `@` autocomplete
+                // is open, and capped to 8 chips so 20+ column SQL tables never crowd the list!)
                 .when(
                     interactive
                         && !vm.available_tags.is_empty()
+                        && vm.autocomplete.is_empty()
                         && ((vm.filter_focused && is_panel_focused) || !vm.filter_text.is_empty()),
                     |this| {
+                        const MAX_QUICK_TAGS: usize = 8;
+                        let overflow = vm.available_tags.len().saturating_sub(MAX_QUICK_TAGS);
                         this.child(
                             div()
                                 .flex()
@@ -273,32 +277,53 @@ where
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(4.0))
-                                .children(vm.available_tags.iter().enumerate().map(|(ti, tag)| {
-                                    let cb = on_event.clone();
-                                    let tag_clone = tag.clone();
-                                    div()
-                                        .id(SharedString::from(format!("{}-qt-{}", bid, ti)))
-                                        .px(px(6.0))
-                                        .py(px(1.5))
-                                        .rounded(px(5.0))
-                                        .bg(theme.inset_bg)
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(10.0))
-                                        .text_color(theme.ink_secondary)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.cursor_bg).text_color(theme.ink))
-                                        .on_click(move |_, window, cx| {
-                                            cb(
-                                                ListWidgetEvent::InsertTag {
-                                                    panel_id,
-                                                    tag: tag_clone.clone(),
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .child(tag.clone())
-                                })),
+                                .children(
+                                    vm.available_tags
+                                        .iter()
+                                        .take(MAX_QUICK_TAGS)
+                                        .enumerate()
+                                        .map(|(ti, tag)| {
+                                            let cb = on_event.clone();
+                                            let tag_clone = tag.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "{}-qt-{}",
+                                                    bid, ti
+                                                )))
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(5.0))
+                                                .bg(theme.inset_bg)
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.ink_secondary)
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(theme.cursor_bg).text_color(theme.ink)
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    cb(
+                                                        ListWidgetEvent::InsertTag {
+                                                            panel_id,
+                                                            tag: tag_clone.clone(),
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .child(tag.clone())
+                                        }),
+                                )
+                                .when(overflow > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(4.0))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.ink_muted)
+                                            .child(format!("+{overflow} via @")),
+                                    )
+                                }),
                         )
                     },
                 )
@@ -490,16 +515,25 @@ where
                     .py(px(6.0))
                     .border_b_1()
                     .border_color(theme.border)
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .children(vm.columns.iter().enumerate().map(|(c_idx, col)| {
-                        div()
-                            .when(c_idx == 2, |c| c.flex_grow().flex_basis(px(120.0)).min_w_0())
-                            .when(c_idx != 2, |c| c.flex_1().min_w_0())
+                        let weight = vm
+                            .column_weights
+                            .get(c_idx)
+                            .map(|&w| (w.max(30) as f32) / 100.0)
+                            .unwrap_or(1.0);
+                        let mut cell = div()
+                            .min_w_0()
                             .truncate()
+                            .font_family(FONT_MONO)
                             .text_size(px(9.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.ink_muted)
-                            .child(col.to_uppercase())
+                            .child(col.to_uppercase());
+                        cell.style().flex_grow = Some(weight);
+                        cell.style().flex_shrink = Some(1.0);
+                        cell.style().flex_basis = Some(px(0.0).into());
+                        cell
                     })),
             )
         })
@@ -535,6 +569,7 @@ where
                                 render_tabular_row(
                                     panel_id,
                                     &bid_c,
+                                    &vm.column_weights,
                                     row,
                                     is_panel_focused,
                                     true,
@@ -616,6 +651,7 @@ where
                         render_tabular_row(
                             panel_id,
                             &bid,
+                            &vm.column_weights,
                             row,
                             is_panel_focused,
                             false,
@@ -884,6 +920,7 @@ where
 fn render_tabular_row<F>(
     panel_id: PanelId,
     bid: &str,
+    column_weights: &[u16],
     row: &ProjectedRow,
     is_panel_focused: bool,
     interactive: bool,
@@ -968,20 +1005,38 @@ where
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .children(row.cells.iter().enumerate().map(|(c_idx, cell)| {
-                    div()
-                        .when(c_idx == 2, |c| c.flex_grow().flex_basis(px(120.0)).min_w_0())
-                        .when(c_idx != 2, |c| c.flex_1().min_w_0())
+                    let weight = column_weights
+                        .get(c_idx)
+                        .map(|&w| (w.max(30) as f32) / 100.0)
+                        .unwrap_or(1.0);
+                    let is_null = row
+                        .cell_nulls
+                        .get(c_idx)
+                        .copied()
+                        .unwrap_or_else(|| cell == "NULL");
+                    let mut el = div()
+                        .min_w_0()
                         .truncate()
-                        .font_family(if c_idx == 0 { FONT_MONO } else { FONT_SANS })
-                        .text_size(px(12.0))
-                        .text_color(if c_idx == 0 {
+                        .font_family(if c_idx == 0 || is_null {
+                            FONT_MONO
+                        } else {
+                            FONT_SANS
+                        })
+                        .text_size(px(if is_null { 11.0 } else { 12.0 }))
+                        .text_color(if is_null {
+                            theme.ink_muted
+                        } else if c_idx == 0 {
                             theme.ink
                         } else {
                             theme.ink_secondary
                         })
-                        .child(cell.clone())
+                        .child(cell.clone());
+                    el.style().flex_grow = Some(weight);
+                    el.style().flex_shrink = Some(1.0);
+                    el.style().flex_basis = Some(px(0.0).into());
+                    el
                 })),
         )
         .into_any_element()

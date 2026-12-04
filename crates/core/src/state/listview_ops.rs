@@ -58,20 +58,24 @@ impl ShellState {
     }
 
     pub fn list_filter_type(&mut self, text: &str) {
-        if let Some(pid) = self.focused_panel_id()
-            && let Some(p) = self.panels.get_mut(&pid)
-            && let Some(ls) = p.list_state_mut()
-        {
-            ls.push_filter_str(text);
+        if let Some(pid) = self.focused_panel_id() {
+            if let Some(p) = self.panels.get_mut(&pid)
+                && let Some(ls) = p.list_state_mut()
+            {
+                ls.push_filter_str(text);
+            }
+            self.request_sql_live_filter_if_needed(pid);
         }
     }
 
     pub fn list_filter_backspace(&mut self) {
-        if let Some(pid) = self.focused_panel_id()
-            && let Some(p) = self.panels.get_mut(&pid)
-            && let Some(ls) = p.list_state_mut()
-        {
-            ls.pop_filter_char();
+        if let Some(pid) = self.focused_panel_id() {
+            if let Some(p) = self.panels.get_mut(&pid)
+                && let Some(ls) = p.list_state_mut()
+            {
+                ls.pop_filter_char();
+            }
+            self.request_sql_live_filter_if_needed(pid);
         }
     }
 
@@ -83,6 +87,7 @@ impl ShellState {
             ls.set_filter(text);
             ls.filter_focused = true;
         }
+        self.request_sql_live_filter_if_needed(panel_id);
     }
 
     pub fn list_filter_clear(&mut self, panel_id: PanelId) {
@@ -92,6 +97,7 @@ impl ShellState {
             ls.clear_filter();
             ls.blur_filter();
         }
+        self.request_sql_live_filter_if_needed(panel_id);
     }
 
     pub fn list_filter_insert_tag(&mut self, panel_id: PanelId, tag: &str) {
@@ -108,6 +114,7 @@ impl ShellState {
                 ls.push_filter_str(" ");
             }
         }
+        self.request_sql_live_filter_if_needed(panel_id);
     }
 
     pub fn list_autocomplete_step(&mut self, delta: isize) -> bool {
@@ -133,10 +140,15 @@ impl ShellState {
             .and_then(|p| p.list_source(&self.store, &self.effects, &self.history))
             .map(|(_, tags)| tags)
             .unwrap_or_default();
-        self.panels
+        let accepted = self
+            .panels
             .get_mut(&panel_id)
             .and_then(|p| p.list_state_mut())
-            .is_some_and(|ls| ls.accept_autocomplete(index, &tags))
+            .is_some_and(|ls| ls.accept_autocomplete(index, &tags));
+        if accepted {
+            self.request_sql_live_filter_if_needed(panel_id);
+        }
+        accepted
     }
 
     pub fn move_focused_selection(&mut self, delta: isize, extend_marks: bool) {
@@ -165,6 +177,7 @@ impl ShellState {
             }
             self.open_child_from(pid, target, true);
             if !extend_marks
+                && !self.is_fullscreen()
                 && let Some(ref tid) = mail_tid
             {
                 self.mark_thread_read(tid);
@@ -204,7 +217,9 @@ impl ShellState {
             } else {
                 self.open_child_from(panel_id, target, !open_focused);
             }
-            if let Some(ref tid) = mail_tid {
+            if !self.is_fullscreen()
+                && let Some(ref tid) = mail_tid
+            {
                 self.mark_thread_read(tid);
             }
         } else if open_focused {
@@ -223,10 +238,16 @@ impl ShellState {
     pub fn toggle_listview_mark_key(&mut self, panel_id: PanelId, row_key: &str) {
         self.blur_all_list_filters(None);
         self.focus_panel(panel_id);
+        let rows = self
+            .panels
+            .get(&panel_id)
+            .and_then(|p| p.list_source(&self.store, &self.effects, &self.history))
+            .map(|(r, _)| r)
+            .unwrap_or_default();
         if let Some(p) = self.panels.get_mut(&panel_id)
             && let Some(ls) = p.list_state_mut()
         {
-            ls.toggle_mark_key(row_key);
+            ls.toggle_mark_key_in_rows(row_key, &rows);
         }
     }
 
@@ -335,6 +356,13 @@ impl ShellState {
             self.toggle_composer_picker(panel_id, None);
             return;
         }
+        // Preserve the panel's original pre-fullscreen width while maximized so exiting
+        // Fullscreen always restores its exact saved width.
+        if (action_id == "width.narrow" || action_id == "width.widen")
+            && self.active_fullscreen_panel() == Some(panel_id)
+        {
+            return;
+        }
 
         // Snapshot parent list rows BEFORE mutating store so child-side archive/delete actions
         // (e.g. `thread.archive`) can advance the parent list & preview in `last_move_dir`.
@@ -379,14 +407,28 @@ impl ShellState {
             }
         }
 
+        let eff_w = self.effective_panel_width_units(panel_id);
         let outcome = if let Some(panel) = self.panels.get_mut(&panel_id) {
-            panel.execute_action(action_id, &mut self.store, &self.effects, &self.history)
+            panel.execute_action_with_width(
+                action_id,
+                &mut self.store,
+                &self.effects,
+                &self.history,
+                eff_w,
+            )
         } else {
             return;
         };
 
         let mut discarded_draft_ids: Vec<String> = Vec::new();
         for eff in outcome.emitted {
+            if matches!(
+                eff,
+                Effect::SqlLoadTablePage { .. } | Effect::SqlLoadRowDetail { .. }
+            ) {
+                self.effects.push_ephemeral(eff);
+                continue;
+            }
             let opt_unread = match &eff {
                 Effect::MailSetFlags {
                     thread_ids,

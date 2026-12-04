@@ -53,6 +53,7 @@ impl ShellState {
     /// (preserving forward history cleanly even after panels have moved between chains/Loci).
     fn restore_nav_entry(&mut self, entry: NavEntry) {
         self.blur_all_list_filters(None);
+        self.fullscreen_panel = None;
 
         // 1. Live panel still attached: restore directly (preserving Preview mode if applicable).
         if let Some((l_idx, side, p_idx)) = self.locate_panel(entry.panel_id) {

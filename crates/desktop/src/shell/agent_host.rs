@@ -159,18 +159,20 @@ impl SuperappShell {
         }
     }
 
+    fn sql_db_path(&self) -> Option<std::path::PathBuf> {
+        self.agent_engine
+            .as_ref()
+            .map(|e| e.db_path().to_path_buf())
+            .or_else(|| self.mail_engine.as_ref().map(|e| e.db_path().to_path_buf()))
+    }
+
     /// Loads the unified `superapp.db` SQL Explorer snapshot off the UI thread (coalesced so
     /// typing, scrolling, and agent streaming NEVER stall on database table scans).
     pub(super) fn refresh_sql_explorer_snapshot_async(&mut self, cx: &mut Context<Self>) {
         if self.sql_refresh_in_flight {
             return;
         }
-        let db_path = self
-            .agent_engine
-            .as_ref()
-            .map(|e| e.db_path().to_path_buf())
-            .or_else(|| self.mail_engine.as_ref().map(|e| e.db_path().to_path_buf()));
-        let Some(path) = db_path else {
+        let Some(path) = self.sql_db_path() else {
             return;
         };
         self.sql_refresh_in_flight = true;
@@ -181,12 +183,174 @@ impl SuperappShell {
             let res = bg.await;
             let _ = this.update(cx, |shell, cx| {
                 shell.sql_refresh_in_flight = false;
-                if let Ok(tables) = res {
-                    shell.state.apply_sql_explorer_snapshot(tables);
+                if let Ok(snapshot) = res {
+                    shell.state.apply_sql_explorer_snapshot(snapshot);
+                    shell.flush_effects(cx);
                     shell.invalidate_view_caches();
                     cx.notify();
                 }
             });
         }));
+    }
+
+    /// Loads a paginated / sorted / live-filtered page for ONE SQL Explorer panel off the UI
+    /// thread without cancelling sibling panels, debouncing rapid filter keystrokes and
+    /// cooperatively cancelling any superseded SQLite scan via `progress_handler`.
+    pub(super) fn load_sql_table_page_async(
+        &mut self,
+        mut req: superapp_storage::SqlPageRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.sql_db_path() else {
+            return;
+        };
+        let panel_key = req.panel_id.unwrap_or(0);
+        let req_id = req.request_id;
+        let debounce = req.offset == 0 && !req.filter_text.is_empty();
+
+        // Immediately cancel any previous in-flight SQLite scan for this panel!
+        if let Some((_, prev_cancel, _)) = self.sql_page_tasks.get(&panel_key) {
+            prev_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Prune entries for closed panels (cancelling their in-flight scans too).
+        self.sql_page_tasks.retain(|&pid, (_, cancel, _)| {
+            let keep = pid == panel_key
+                || self.state.panels.contains_key(&superapp_core::PanelId(pid));
+            if !keep {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            keep
+        });
+
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        req.cancel = Some(std::sync::Arc::clone(&cancel));
+
+        let req_fallback_table = req.table_name.clone();
+        let req_fallback_offset = req.offset;
+        let req_fallback_limit = req.limit;
+        let req_fallback_ob = req.order_by.clone();
+        let req_fallback_od = req.order_desc;
+        let req_fallback_filter = req.filter_text.clone();
+        let req_fallback_pid = req.panel_id;
+
+        let task = cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(90))
+                    .await;
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+            }
+            let bg = cx
+                .background_executor()
+                .spawn(async move { superapp_storage::load_sql_table_page(&path, &req) });
+            let res = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell
+                    .sql_page_tasks
+                    .get(&panel_key)
+                    .is_some_and(|(cur, _, _)| *cur != req_id)
+                {
+                    return;
+                }
+                let page = match res {
+                    Ok(Some(p)) => p,
+                    Ok(None) => superapp_core::SqlTablePageData {
+                        panel_id: req_fallback_pid,
+                        request_id: req_id,
+                        table_name: req_fallback_table,
+                        row_offset: req_fallback_offset,
+                        page_size: req_fallback_limit,
+                        order_by: req_fallback_ob,
+                        order_desc: req_fallback_od,
+                        active_filter: req_fallback_filter,
+                        error: Some("Table is no longer available.".into()),
+                        ..Default::default()
+                    },
+                    Err(e) => superapp_core::SqlTablePageData {
+                        panel_id: req_fallback_pid,
+                        request_id: req_id,
+                        table_name: req_fallback_table,
+                        row_offset: req_fallback_offset,
+                        page_size: req_fallback_limit,
+                        order_by: req_fallback_ob,
+                        order_desc: req_fallback_od,
+                        active_filter: req_fallback_filter,
+                        error: Some(format!("SQLite error: {e}")),
+                        ..Default::default()
+                    },
+                };
+                shell.state.apply_sql_table_page(page);
+                shell.flush_effects(cx);
+                shell.invalidate_view_caches();
+                cx.notify();
+            });
+        });
+        self.sql_page_tasks.insert(panel_key, (req_id, cancel, task));
+    }
+
+    /// Loads an unclipped single-row record for `sql.row` off the UI thread, keyed per
+    /// `(table_name, row_key)` so hydrating multiple inspectors never cancels earlier loads and
+    /// every request always resolves to a terminal success or error state.
+    pub(super) fn load_sql_row_detail_async(
+        &mut self,
+        req: superapp_storage::SqlRowDetailRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.sql_db_path() else {
+            return;
+        };
+        self.sql_row_gen = self.sql_row_gen.wrapping_add(1);
+        let gen_id = self.sql_row_gen;
+        let map_key = (req.table_name.clone(), req.row_key.clone());
+        let map_key_cb = map_key.clone();
+        let req_id = req.request_id;
+        let fallback_table = req.table_name.clone();
+        let fallback_row_key = req.row_key.clone();
+        let fallback_loc = req.locator.clone();
+
+        let bg = cx
+            .background_executor()
+            .spawn(async move { superapp_storage::load_sql_row_detail(&path, &req) });
+        let task = cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell
+                    .sql_row_tasks
+                    .get(&map_key_cb)
+                    .is_some_and(|(cur, _)| *cur != gen_id)
+                {
+                    return;
+                }
+                shell.sql_row_tasks.remove(&map_key_cb);
+                let detail = match res {
+                    Ok(Some(d)) => d,
+                    Ok(None) => superapp_core::SqlRowDetail {
+                        table_name: fallback_table,
+                        row_key: fallback_row_key,
+                        request_id: req_id,
+                        locator: Some(fallback_loc),
+                        fields: Vec::new(),
+                        provenance_sql: None,
+                        error: Some("Row no longer exists (deleted or primary key changed).".into()),
+                    },
+                    Err(e) => superapp_core::SqlRowDetail {
+                        table_name: fallback_table,
+                        row_key: fallback_row_key,
+                        request_id: req_id,
+                        locator: Some(fallback_loc),
+                        fields: Vec::new(),
+                        provenance_sql: None,
+                        error: Some(format!("SQLite error: {e}")),
+                    },
+                };
+                shell.state.apply_sql_row_detail(detail);
+                shell.invalidate_view_caches();
+                cx.notify();
+            });
+        });
+        self.sql_row_tasks.insert(map_key, (gen_id, task));
     }
 }

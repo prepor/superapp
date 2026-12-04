@@ -52,7 +52,8 @@ where
                 ("⌘[ / ⌘]", "Navigational History Back / Forward"),
                 ("⌘Y", "Open Navigational History"),
                 ("⌘W", "Close focused panel"),
-                ("- / +", "Narrow / widen panel (4..12u)"),
+                ("⌘- / ⌘+", "Narrow / widen panel (4..12u)"),
+                ("⇧⌘F", "Toggle panel fullscreen (Esc or opening child exits)"),
             ],
         ),
         (
