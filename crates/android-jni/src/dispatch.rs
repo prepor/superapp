@@ -777,5 +777,6 @@ pub fn apply_command_at(state: &mut ShellState, cmd: CoreCommand, now_ms: u64) {
         CoreCommand::FilesDropPaths { panel_id, paths } => {
             state.handle_external_files_dropped(PanelId(panel_id), paths);
         }
+        CoreCommand::SaveWorkspaceState { .. } | CoreCommand::ConsumeRestoredScroll { .. } => {}
     }
 }

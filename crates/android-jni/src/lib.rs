@@ -18,11 +18,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-use jni::sys::{jbyteArray, jint, jlong, jstring};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jbyteArray, jint, jlong, jstring};
 use superapp_accounts::GoogleTokenManager;
 use superapp_agents::{
     AgentEngine, AgentEngineConfig, AgentEvent, CallbackAgentCredentialStore,
@@ -31,7 +31,9 @@ use superapp_agents::{
 use superapp_calendar::{CalendarEngine, CalendarEvent};
 use superapp_core::{
     AttachmentChip, CustomPanelMountSpec, Effect, FileCardAttachmentMeta, GlobalAlertAction,
-    PanelId, PanelState, ShellState, Tone, display_basename, fmt_file_size,
+    HostWorkspaceCapture, LiveEnginesExpected, LocusId, PanelId, PanelState, RestoredHostState,
+    SavedListScroll, SavedPanelScroll, ShellState, Tone, WorkspaceSnapshot, display_basename,
+    fmt_file_size,
 };
 use superapp_custom_panels::{CustomPanelConfig, CustomPanelEngine, CustomPanelEvent};
 use superapp_files::{FilesEngine, FilesEvent};
@@ -146,6 +148,24 @@ pub struct BridgeRuntime {
     pub(crate) latest_sql_row_reqs: Arc<Mutex<LatestSqlRowReqMap>>,
     pub(crate) pending_live_preview: Arc<Mutex<Option<(u64, superapp_core::PanelKey, String)>>>,
     pub(crate) inspect_preview_gen: u64,
+    pub(crate) workspace_state_db: Option<PathBuf>,
+    /// True when initial workspace load failed with a real SQLite/IO error so neither startup nor
+    /// `nativeInitMail` re-enables saves that would clobber the user's persisted layout.
+    pub(crate) workspace_save_disabled: bool,
+    /// Unconsumed pending restored scroll positions (cold start or Activity recreation only).
+    /// Never repopulated by normal `onPause` saves.
+    pub(crate) restored_scrolls: HashMap<PanelId, SavedPanelScroll>,
+    /// Latest persisted scroll positions kept in RAM solely to re-seed a brand-new
+    /// `PanelScrollStore` if Android recreates `MainActivity` while this process stays alive.
+    pub(crate) last_saved_scrolls: HashMap<PanelId, SavedPanelScroll>,
+    pub(crate) restored_editor_cursors: HashMap<PanelId, (usize, usize)>,
+    pub(crate) last_saved_editor_cursors: HashMap<PanelId, (usize, usize)>,
+    /// Restored Fold Inner horizontal camera_x (dp) keyed by `LocusId`, paired with the locus
+    /// `(focused_index, preview_index, main_panel_count)` at restore time so navigating on Cover
+    /// before unfolding invalidates stale camera offsets cleanly.
+    pub(crate) restored_camera_x: HashMap<LocusId, (f32, usize, Option<usize>, usize)>,
+    pub(crate) last_saved_camera_x: HashMap<LocusId, f32>,
+    pub(crate) expect_live_engines: bool,
     #[cfg(feature = "test-harness")]
     pub(crate) test_clock_ms: Option<u64>,
 }
@@ -193,9 +213,372 @@ impl BridgeRuntime {
             latest_sql_row_reqs: Arc::new(Mutex::new(HashMap::new())),
             pending_live_preview: Arc::new(Mutex::new(None)),
             inspect_preview_gen: 0,
+            workspace_state_db: None,
+            workspace_save_disabled: false,
+            restored_scrolls: HashMap::new(),
+            last_saved_scrolls: HashMap::new(),
+            restored_editor_cursors: HashMap::new(),
+            last_saved_editor_cursors: HashMap::new(),
+            restored_camera_x: HashMap::new(),
+            last_saved_camera_x: HashMap::new(),
+            expect_live_engines: false,
             #[cfg(feature = "test-harness")]
             test_clock_ms: None,
         }
+    }
+
+    /// Initializes production Android runtime from `data_dir/superapp.db`, restoring the saved
+    /// workspace layout & scroll positions if present or starting with a clean 1-Locus fresh start.
+    ///
+    /// Uses `load_workspace_snapshot_fast` (no legacy migration, short busy timeout) so calling
+    /// from `CoreStore.init` on the Android main thread never risks ANR. On real SQLite/IO load
+    /// errors, disables workspace saving for this session so the user's persisted layout is never
+    /// clobbered by a 1-Locus fallback.
+    pub fn fresh_for_android_dir(
+        data_dir: PathBuf,
+        revision: u64,
+        wake_seq: Arc<AtomicU64>,
+    ) -> Self {
+        let db_path = superapp_storage::unified_db_path(&data_dir);
+        let (state, restored_host, ws_db, save_disabled) =
+            match superapp_storage::load_workspace_snapshot_fast(&db_path) {
+                Ok(Some(snap)) => {
+                    let (st, host) = ShellState::from_workspace_snapshot(snap, false, true);
+                    (st, host, Some(db_path), false)
+                }
+                Ok(None) => (
+                    ShellState::fresh_start(false, true),
+                    RestoredHostState::default(),
+                    Some(db_path),
+                    false,
+                ),
+                Err(err) => {
+                    eprintln!(
+                        "[superapp-android] failed to load workspace_state (disabling saves for this session): {err}"
+                    );
+                    (
+                        ShellState::fresh_start(false, true),
+                        RestoredHostState::default(),
+                        None,
+                        true,
+                    )
+                }
+            };
+        let mut rt = Self::fresh_with_wake(revision, wake_seq);
+        rt.state = state;
+        rt.workspace_state_db = ws_db;
+        rt.workspace_save_disabled = save_disabled;
+        rt.restored_scrolls = restored_host.panel_scrolls;
+        rt.restored_editor_cursors = restored_host.editor_cursors;
+        if rt.state.is_restored_from_snapshot() {
+            rt.seed_restored_cameras_from_state();
+        }
+        rt.expect_live_engines = true;
+        rt
+    }
+
+    pub(crate) fn seed_restored_cameras_from_state(&mut self) {
+        self.restored_camera_x.clear();
+        for locus in &self.state.loci {
+            if locus.camera_x.is_finite() && locus.camera_x >= 0.0 {
+                self.restored_camera_x.insert(
+                    locus.id,
+                    (
+                        locus.camera_x,
+                        locus.main.focused_index,
+                        locus.main.preview_index(),
+                        locus.main.panels.len(),
+                    ),
+                );
+                self.last_saved_camera_x.insert(locus.id, locus.camera_x);
+            }
+        }
+    }
+
+    /// Re-seeds pending restore maps when Android recreates `MainActivity` (creating a fresh
+    /// empty `PanelScrollStore`) while the Rust `RUNTIME` singleton survived in process RAM.
+    pub(crate) fn promote_last_saved_for_activity_recreation(&mut self) {
+        for (&pid, saved) in &self.last_saved_scrolls {
+            if !self.state.panels.contains_key(&pid) || saved.is_default() {
+                continue;
+            }
+            let entry = self.restored_scrolls.entry(pid).or_default();
+            let has_pending_body =
+                entry.body_y > 0.5 || entry.body_x > 0.5 || entry.at_bottom.is_some();
+            if !has_pending_body {
+                entry.body_y = saved.body_y;
+                entry.body_x = saved.body_x;
+                entry.at_bottom = saved.at_bottom;
+            }
+            for (lid, ls) in &saved.lists {
+                if !ls.is_default() && !entry.lists.iter().any(|(k, _)| k == lid) {
+                    entry.lists.push((lid.clone(), ls.clone()));
+                }
+            }
+        }
+        for (&pid, &cur) in &self.last_saved_editor_cursors {
+            if self.state.panels.contains_key(&pid) {
+                self.restored_editor_cursors.entry(pid).or_insert(cur);
+            }
+        }
+        for locus in &self.state.loci {
+            if let Some(&cam_dp) = self.last_saved_camera_x.get(&locus.id)
+                && cam_dp.is_finite()
+                && cam_dp >= 0.0
+            {
+                // Always overwrite any stale boot-time camera entry with the latest persisted
+                // manual pan position so Activity recreation restores where the user actually was.
+                self.restored_camera_x.insert(
+                    locus.id,
+                    (
+                        cam_dp,
+                        locus.main.focused_index,
+                        locus.main.preview_index(),
+                        locus.main.panels.len(),
+                    ),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn expected_live_engines(&self) -> LiveEnginesExpected {
+        if self.expect_live_engines {
+            LiveEnginesExpected {
+                mail: true,
+                notes: true,
+                calendar: true,
+                rss: true,
+                agents: true,
+                custom_panels: true,
+                files: true,
+                sql: true,
+            }
+        } else {
+            LiveEnginesExpected {
+                mail: self.engine.is_some(),
+                notes: self.notes_engine.is_some(),
+                calendar: self.calendar_engine.is_some(),
+                rss: self.rss_engine.is_some(),
+                agents: self.agent_engine.is_some(),
+                custom_panels: self.custom_panel_engine.is_some(),
+                files: self.files_engine.is_some(),
+                sql: self.engine.is_some()
+                    || self.agent_engine.is_some()
+                    || self.rss_engine.is_some(),
+            }
+        }
+    }
+
+    pub(crate) fn consume_restored_scroll(
+        &mut self,
+        panel_id: PanelId,
+        body: bool,
+        list_id: Option<&str>,
+    ) {
+        let Some(entry) = self.restored_scrolls.get_mut(&panel_id) else {
+            return;
+        };
+        if body {
+            entry.body_y = 0.0;
+            entry.body_x = 0.0;
+            entry.at_bottom = None;
+        }
+        if let Some(lid) = list_id {
+            entry.lists.retain(|(k, _)| k != lid);
+        }
+        if entry.is_default() {
+            self.restored_scrolls.remove(&panel_id);
+        }
+    }
+
+    /// Captures and exports the current workspace snapshot purely in memory (zero SQLite I/O under
+    /// the runtime lock!) and returns `(db_path, snapshot)` for serialized background persistence.
+    ///
+    /// Preserves unconsumed pending restored scroll offsets even if Compose reports a loading
+    /// placeholder (`0` / `at_bottom = true`), and NEVER copies live measured scrolls back into
+    /// `self.restored_scrolls` (preventing stale scroll jumps on resume / locus switch).
+    pub(crate) fn save_workspace_state(
+        &mut self,
+        panel_scrolls: HashMap<String, command::HostPanelScrollInput>,
+        locus_camera_dp: HashMap<String, f32>,
+        editor_cursors: HashMap<String, (usize, usize)>,
+    ) -> Option<(PathBuf, WorkspaceSnapshot)> {
+        if let Some(ref notes) = self.notes_engine {
+            notes.flush_all();
+        }
+        let mut flushed_drafts = false;
+        if self.state.has_dirty_live_drafts() && self.state.enqueue_dirty_draft_autosaves() > 0 {
+            flushed_drafts = true;
+        }
+        if self.state.enqueue_dirty_calendar_draft_saves() > 0 {
+            flushed_drafts = true;
+        }
+        if flushed_drafts {
+            self.forward_mail_effects();
+        }
+
+        // Apply host-measured Fold Inner horizontal camera_x (dp) to matching loci, preserving
+        // previously saved offsets for loci not currently mounted on Inner screen.
+        let mut cam_map: HashMap<LocusId, f32> = HashMap::new();
+        for locus in &self.state.loci {
+            if let Some(&prev) = self.last_saved_camera_x.get(&locus.id)
+                && prev.is_finite()
+                && prev >= 0.0
+            {
+                cam_map.insert(locus.id, prev);
+            }
+        }
+        for (lid_str, cam_dp) in locus_camera_dp {
+            if let Ok(raw_id) = lid_str.parse::<u64>()
+                && cam_dp.is_finite()
+                && cam_dp >= 0.0
+            {
+                let lid = LocusId(raw_id);
+                cam_map.insert(lid, cam_dp);
+                self.restored_camera_x.remove(&lid);
+                if let Some(locus) = self.state.loci.iter_mut().find(|l| l.id == lid) {
+                    locus.camera_x = cam_dp;
+                }
+            }
+        }
+        self.last_saved_camera_x = cam_map.clone();
+
+        let mut parsed_scrolls: HashMap<PanelId, command::HostPanelScrollInput> = HashMap::new();
+        for (pid_str, input) in panel_scrolls {
+            if let Ok(raw_id) = pid_str.parse::<u64>() {
+                parsed_scrolls.insert(PanelId(raw_id), input);
+            }
+        }
+        let mut parsed_cursors: HashMap<PanelId, (usize, usize)> = HashMap::new();
+        for (pid_str, cur) in editor_cursors {
+            if let Ok(raw_id) = pid_str.parse::<u64>() {
+                parsed_cursors.insert(PanelId(raw_id), cur);
+            }
+        }
+
+        // Merge host-measured scroll positions with unconsumed pending restored offsets (and last
+        // saved positions for unvisited panels) WITHOUT clobbering unconsumed loading panels or
+        // polluting `self.restored_scrolls`.
+        let mut merged_scrolls: HashMap<PanelId, SavedPanelScroll> = HashMap::new();
+        let mut merged_cursors: HashMap<PanelId, (usize, usize)> = HashMap::new();
+        let live_pids: Vec<PanelId> = self.state.panels.keys().copied().collect();
+        for pid in live_pids {
+            let pending = self.restored_scrolls.get(&pid);
+            let prev_saved = self.last_saved_scrolls.get(&pid);
+            let measured = parsed_scrolls.get(&pid);
+            let mut out = SavedPanelScroll::default();
+
+            let body_still_pending = pending
+                .is_some_and(|p| p.body_y > 0.5 || p.body_x > 0.5 || p.at_bottom.is_some());
+            let measured_moved_body =
+                measured.is_some_and(|m| m.body_measured && m.body_y_dp > 0.5);
+
+            if body_still_pending && !measured_moved_body {
+                if let Some(p) = pending {
+                    out.body_y = p.body_y;
+                    out.body_x = p.body_x;
+                    out.at_bottom = p.at_bottom;
+                }
+            } else if let Some(m) = measured
+                && m.body_measured
+            {
+                out.body_y = if m.body_y_dp.is_finite() && m.body_y_dp > 0.0 {
+                    m.body_y_dp
+                } else {
+                    0.0
+                };
+                out.body_x = pending
+                    .map(|p| p.body_x)
+                    .or_else(|| prev_saved.map(|s| s.body_x))
+                    .unwrap_or(0.0);
+                out.at_bottom = m.at_bottom;
+            } else if let Some(p) = pending {
+                out.body_y = p.body_y;
+                out.body_x = p.body_x;
+                out.at_bottom = p.at_bottom;
+            } else if let Some(prev) = prev_saved {
+                out.body_y = prev.body_y;
+                out.body_x = prev.body_x;
+                out.at_bottom = prev.at_bottom;
+            }
+
+            let mut list_map: HashMap<String, SavedListScroll> = HashMap::new();
+            if let Some(prev) = prev_saved {
+                for (lid, ls) in &prev.lists {
+                    if !ls.is_default() {
+                        list_map.insert(lid.clone(), ls.clone());
+                    }
+                }
+            }
+            if let Some(p) = pending {
+                for (lid, ls) in &p.lists {
+                    if !ls.is_default() {
+                        list_map.insert(lid.clone(), ls.clone());
+                    }
+                }
+            }
+            if let Some(m) = measured {
+                for (lid, ls) in &m.lists {
+                    let s = SavedListScroll {
+                        offset_y: ls.offset_y_dp,
+                        first_item_index: ls.first_item_index,
+                        first_item_offset: ls.first_item_offset_dp,
+                    }
+                    .sanitized();
+                    let list_still_pending = pending.is_some_and(|p| {
+                        p.lists.iter().any(|(k, pls)| k == lid && !pls.is_default())
+                    });
+                    // Never let an unhydrated/loading list at index 0 overwrite an unconsumed
+                    // pending restored list offset.
+                    if list_still_pending && s.is_default() {
+                        continue;
+                    }
+                    if s.is_default() {
+                        list_map.remove(lid);
+                    } else {
+                        list_map.insert(lid.clone(), s);
+                    }
+                }
+            }
+            let mut list_pairs: Vec<(String, SavedListScroll)> = list_map.into_iter().collect();
+            list_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            out.lists = list_pairs;
+
+            let sanitized = out.sanitized();
+            if !sanitized.is_default() {
+                merged_scrolls.insert(pid, sanitized);
+            }
+
+            if let Some(&cur) = parsed_cursors
+                .get(&pid)
+                .or_else(|| self.restored_editor_cursors.get(&pid))
+                .or_else(|| self.last_saved_editor_cursors.get(&pid))
+            {
+                merged_cursors.insert(pid, cur);
+            }
+        }
+
+        // Prune dead panels from pending restores WITHOUT copying live measured scrolls into
+        // `self.restored_scrolls`; keep `last_saved_*` solely for Activity recreation.
+        self.restored_scrolls
+            .retain(|pid, _| self.state.panels.contains_key(pid));
+        self.restored_editor_cursors
+            .retain(|pid, _| self.state.panels.contains_key(pid));
+        self.last_saved_scrolls = merged_scrolls.clone();
+        self.last_saved_editor_cursors = merged_cursors.clone();
+
+        let host = HostWorkspaceCapture {
+            panel_scrolls: merged_scrolls,
+            locus_camera_x: cam_map,
+            terminal_cwds: HashMap::new(),
+            editor_cursors: merged_cursors,
+        };
+        if self.workspace_save_disabled {
+            return None;
+        }
+        self.workspace_state_db
+            .clone()
+            .map(|db_path| (db_path, self.state.export_workspace_snapshot(&host)))
     }
 
     fn sql_db_path(&self) -> Option<PathBuf> {
@@ -482,9 +865,28 @@ impl BridgeRuntime {
             for ev in engine.drain_events() {
                 match ev {
                     MailEvent::Hydrated(hydration) => {
+                        let was_live = self.state.store.mail_live_mode;
                         self.state.apply_mail_hydration(hydration);
                         if let Some(ref cp) = self.custom_panel_engine {
                             cp.notify_table_slice_changed(superapp_core::MAIL_REACTIVE_TABLES);
+                        }
+                        if !was_live {
+                            let inbox_pids: Vec<PanelId> = self
+                                .state
+                                .panels
+                                .iter()
+                                .filter_map(|(&pid, p)| match &p.state {
+                                    PanelState::MailInbox { list, .. }
+                                        if !list.filter_text.trim().is_empty() =>
+                                    {
+                                        Some(pid)
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            for pid in inbox_pids {
+                                refresh_mail_fts(&mut self.state, Some(&engine), pid);
+                            }
                         }
                         changed = true;
                     }
@@ -632,9 +1034,34 @@ impl BridgeRuntime {
             for ev in cal_engine.drain_events() {
                 match ev {
                     CalendarEvent::Hydrated(hydration) => {
+                        let was_live = self.state.store.calendar.live_mode;
                         self.state.apply_calendar_hydration(*hydration);
                         if let Some(ref cp) = self.custom_panel_engine {
                             cp.notify_table_slice_changed(superapp_core::CALENDAR_REACTIVE_TABLES);
+                        }
+                        if !was_live && self.state.store.calendar.live_mode {
+                            let cal_pids: Vec<PanelId> = self
+                                .state
+                                .panels
+                                .iter()
+                                .filter_map(|(&pid, p)| match &p.state {
+                                    PanelState::CalendarGrid { filter_text, .. }
+                                    | PanelState::CalendarMonth { filter_text, .. }
+                                        if !filter_text.trim().is_empty() =>
+                                    {
+                                        Some(pid)
+                                    }
+                                    PanelState::CalendarAgenda { list, .. }
+                                        if !list.filter_text.trim().is_empty() =>
+                                    {
+                                        Some(pid)
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            for pid in cal_pids {
+                                refresh_calendar_fts(&mut self.state, Some(&cal_engine), pid);
+                            }
                         }
                         changed = true;
                     }
@@ -2355,7 +2782,39 @@ pub(crate) fn lock_runtime_with(
             let prev_sync_events = Arc::clone(&guard.sync_events);
             let prev_bridge = guard.android_creds_bridge.clone();
             let prev_wake = Arc::clone(&guard.wake_seq);
+            let prev_ws_db = guard.workspace_state_db.clone();
+            let prev_ws_disabled = guard.workspace_save_disabled;
+            let prev_expect_live = guard.expect_live_engines;
             let mut fresh = BridgeRuntime::fresh_with_wake(next_rev, prev_wake);
+            // Never reset a production persisted Android workspace to `ShellState::demo()` on
+            // mutex poison (which would overwrite the user's saved layout on the next `onPause`!).
+            if let Some(db_path) = prev_ws_db {
+                match superapp_storage::load_workspace_snapshot_fast(&db_path) {
+                    Ok(Some(snap)) => {
+                        let (st, host) = ShellState::from_workspace_snapshot(snap, false, true);
+                        fresh.state = st;
+                        fresh.restored_scrolls = host.panel_scrolls;
+                        fresh.restored_editor_cursors = host.editor_cursors;
+                        fresh.seed_restored_cameras_from_state();
+                        fresh.workspace_state_db = Some(db_path);
+                        fresh.workspace_save_disabled = prev_ws_disabled;
+                    }
+                    Ok(None) => {
+                        fresh.state = ShellState::fresh_start(false, true);
+                        fresh.workspace_state_db = (!prev_ws_disabled).then_some(db_path);
+                        fresh.workspace_save_disabled = prev_ws_disabled;
+                    }
+                    Err(_) => {
+                        fresh.state = ShellState::fresh_start(false, true);
+                        fresh.workspace_state_db = None;
+                        fresh.workspace_save_disabled = true;
+                    }
+                }
+            } else {
+                fresh.workspace_state_db = None;
+                fresh.workspace_save_disabled = prev_ws_disabled;
+            }
+            fresh.expect_live_engines = prev_expect_live;
             fresh.engine = prev_engine;
             fresh.notes_engine = prev_notes;
             fresh.notes_events = prev_notes_events;
@@ -2416,6 +2875,63 @@ pub(crate) fn serialize_and_clear_pending(
         timer_delay,
         last_error,
     );
+    rt.restored_scrolls
+        .retain(|pid, _| rt.state.panels.contains_key(pid));
+    rt.restored_editor_cursors
+        .retain(|pid, _| rt.state.panels.contains_key(pid));
+    let mut stale_camera_lids = Vec::new();
+    for (idx, locus) in rt.state.loci.iter().enumerate() {
+        if let Some(&(cam_dp, saved_focused, saved_preview, saved_len)) =
+            rt.restored_camera_x.get(&locus.id)
+        {
+            if locus.main.focused_index == saved_focused
+                && locus.main.preview_index() == saved_preview
+                && locus.main.panels.len() == saved_len
+            {
+                if let Some(dto_locus) = snap.loci.get_mut(idx) {
+                    dto_locus.camera_x_dp = Some(cam_dp);
+                }
+            } else {
+                stale_camera_lids.push(locus.id);
+            }
+        }
+    }
+    for lid in stale_camera_lids {
+        rt.restored_camera_x.remove(&lid);
+    }
+    rt.restored_camera_x
+        .retain(|lid, _| rt.state.loci.iter().any(|l| l.id == *lid));
+    if !rt.restored_scrolls.is_empty() {
+        let expected = rt.expected_live_engines();
+        for (&pid, saved) in &rt.restored_scrolls {
+            if saved.is_default() {
+                continue;
+            }
+            let lists = saved
+                .lists
+                .iter()
+                .map(|(lid, ls)| {
+                    (
+                        lid.clone(),
+                        RestoredListScrollDto {
+                            offset_y_dp: ls.offset_y,
+                            first_item_index: ls.first_item_index,
+                            first_item_offset_dp: ls.first_item_offset,
+                        },
+                    )
+                })
+                .collect();
+            snap.restored_scrolls.insert(
+                pid.0.to_string(),
+                RestoredPanelScrollDto {
+                    body_y_dp: saved.body_y,
+                    at_bottom: saved.at_bottom,
+                    lists,
+                    content_ready: rt.state.is_panel_content_ready(pid, &expected),
+                },
+            );
+        }
+    }
     if !rt.host_effects.is_empty() {
         snap.pending_effects.extend(rt.host_effects.iter().cloned());
     }
@@ -2435,6 +2951,61 @@ pub fn init_json() -> Result<String, String> {
     serialize_and_clear_pending(&mut rt, recovery_err)
 }
 
+/// Initializes the Android runtime against `data_dir/superapp.db`, loading the persisted
+/// workspace layout & scroll positions on cold start (or a clean 1-Locus Mail Inbox on first run).
+/// If `RUNTIME` is already live in this process (e.g. Activity recreation on fold/unfold), returns
+/// the existing live workspace untouched.
+pub fn init_workspace_json(data_dir: PathBuf) -> Result<String, String> {
+    let mut created_fresh = false;
+    let mutex = RUNTIME.get_or_init(|| {
+        created_fresh = true;
+        Mutex::new(BridgeRuntime::fresh_for_android_dir(
+            data_dir.clone(),
+            1,
+            Arc::clone(&GLOBAL_MAIL_WAKE_SEQ),
+        ))
+    });
+    let (mut rt, recovery_err) = lock_runtime_with(mutex);
+    if !created_fresh {
+        rt.promote_last_saved_for_activity_recreation();
+    }
+    if rt.drain_mail_into_state() {
+        rt.revision = rt.revision.wrapping_add(1);
+    }
+    serialize_and_clear_pending(&mut rt, recovery_err)
+}
+
+/// Persists workspace layout/scrolls directly without running `serialize_and_clear_pending` (so
+/// queued `host_effects` / `last_error` are NEVER dropped) and writes to SQLite off the runtime
+/// mutex via the serialized background writer so Android `onPause`/`onDestroy` never ANRs.
+pub fn save_workspace_state_json(cmd_json: &str, flush: bool) -> Result<bool, String> {
+    let cmd = serde_json::from_str::<CoreCommand>(cmd_json)
+        .map_err(|e| format!("invalid SaveWorkspaceState payload: {e}"))?;
+    let CoreCommand::SaveWorkspaceState {
+        panel_scrolls,
+        locus_camera_dp,
+        editor_cursors,
+    } = cmd
+    else {
+        return Err("save_workspace_state_json requires SaveWorkspaceState command".into());
+    };
+    let job = {
+        let (mut rt, _) = lock_runtime_with(runtime());
+        rt.save_workspace_state(panel_scrolls, locus_camera_dp, editor_cursors)
+    };
+    if let Some((db_path, snap)) = job {
+        let writer = superapp_storage::global_workspace_writer();
+        if flush {
+            Ok(writer.save_and_wait(db_path, snap, Some(Duration::from_millis(150))))
+        } else {
+            writer.enqueue(db_path, snap);
+            Ok(true)
+        }
+    } else {
+        Ok(false)
+    }
+}
+
 pub fn dispatch_on_runtime(
     rt: &mut BridgeRuntime,
     cmd_json: &str,
@@ -2448,6 +3019,29 @@ pub fn dispatch_on_runtime(
             if rt.drain_mail_into_state() {
                 rt.revision = rt.revision.wrapping_add(1);
             }
+        }
+        Ok(CoreCommand::SaveWorkspaceState {
+            panel_scrolls,
+            locus_camera_dp,
+            editor_cursors,
+        }) => {
+            if let Some((db_path, snap)) =
+                rt.save_workspace_state(panel_scrolls, locus_camera_dp, editor_cursors)
+            {
+                superapp_storage::global_workspace_writer().save_and_wait(
+                    db_path,
+                    snap,
+                    Some(Duration::from_secs(5)),
+                );
+            }
+        }
+        Ok(CoreCommand::ConsumeRestoredScroll {
+            panel_id,
+            body,
+            list_id,
+        }) => {
+            rt.consume_restored_scroll(PanelId(panel_id), body, list_id.as_deref());
+            rt.revision = rt.revision.wrapping_add(1);
         }
         Ok(CoreCommand::PollMailEvents) => {
             if rt.drain_mail_into_state() {
@@ -3076,6 +3670,31 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInit(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitWorkspace(
+    mut env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+) -> jstring {
+    match catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let data: String = env
+            .get_string(&data_dir)
+            .map_err(|e| format!("bad data_dir: {e}"))?
+            .into();
+        init_workspace_json(PathBuf::from(data))
+    })) {
+        Ok(res) => return_jstring_or_throw(&mut env, res),
+        Err(payload) => {
+            let msg = format!(
+                "nativeInitWorkspace panicked: {}",
+                panic_payload_message(payload)
+            );
+            jni_throw_runtime_exception(&mut env, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
     mut env: JNIEnv,
     _class: JClass,
@@ -3174,10 +3793,29 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             rt.files_engine.clone()
         };
 
+        // Always clear `expect_live_engines` when `nativeInitMail` exits (success OR error) so any
+        // engine that failed to start cannot deadlock `content_ready` / ListView cursor-follow.
+        struct ClearExpectLiveOnExit;
+        impl Drop for ClearExpectLiveOnExit {
+            fn drop(&mut self) {
+                if let Some(mutex) = RUNTIME.get() {
+                    let (mut rt, _) = lock_runtime_with(mutex);
+                    rt.expect_live_engines = false;
+                }
+            }
+        }
+        let clear_expect_guard = ClearExpectLiveOnExit;
+
         // 1) Synchronous startup barrier: ensure unified superapp.db & lossless v2 -> v3 migration
         //    STRICTLY BEFORE starting SyncEngine or AgentEngine!
         let db_path = superapp_storage::ensure_unified_db(&data_path)
             .map_err(|e| format!("ensure_unified_db failed: {e}"))?;
+        {
+            let (mut rt, _) = lock_runtime_with(runtime());
+            if rt.workspace_state_db.is_none() && !rt.workspace_save_disabled {
+                rt.workspace_state_db = Some(db_path.clone());
+            }
+        }
         migrate_agents_schema_at_startup(&db_path, &data_path)
             .map_err(|e| format!("agents v3 migration failed: {e}"))?;
 
@@ -3383,7 +4021,11 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             (None, None)
         };
 
+        // Disarm drop guard right before acquiring the final lock and clear `expect_live_engines`
+        // directly under the lock so we never recursively re-lock on drop.
+        std::mem::forget(clear_expect_guard);
         let (mut rt, recovery_err) = lock_runtime_with(runtime());
+        rt.expect_live_engines = false;
         if let Some(err) = sync_init_err {
             rt.state.apply_sync_effect_outcome(None, false, err);
         }
@@ -3454,6 +4096,29 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeMailWakeSeq(
     _class: JClass,
 ) -> jlong {
     GLOBAL_MAIL_WAKE_SEQ.load(Ordering::Acquire) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeSaveWorkspaceState(
+    mut env: JNIEnv,
+    _class: JClass,
+    payload_json: JString,
+    flush: jboolean,
+) -> jboolean {
+    if payload_json.is_null() {
+        return JNI_FALSE;
+    }
+    let payload: String = match env.get_string(&payload_json) {
+        Ok(s) => s.into(),
+        Err(_) => return JNI_FALSE,
+    };
+    let should_flush = flush != JNI_FALSE;
+    match catch_unwind(AssertUnwindSafe(|| {
+        save_workspace_state_json(&payload, should_flush)
+    })) {
+        Ok(Ok(true)) => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
 }
 
 #[unsafe(no_mangle)]

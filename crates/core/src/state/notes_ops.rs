@@ -39,6 +39,7 @@ impl ShellState {
             return;
         }
         self.store.notes_live_mode = true;
+        self.store.notes_hydrated = false;
         self.store.notes = NotesHydration::default();
         self.store.notes_committed_revs.clear();
         self.store.notes_save_seqs.clear();
@@ -62,6 +63,17 @@ impl ShellState {
             }
         }
         self.reconcile_visible_panels_hydration();
+        let list_pids: Vec<PanelId> = self
+            .panels
+            .iter()
+            .filter_map(|(&pid, p)| {
+                matches!(&p.state, PanelState::NotesList { list, .. } if !list.filter_text.trim().is_empty())
+                    .then_some(pid)
+            })
+            .collect();
+        for pid in list_pids {
+            self.request_notes_search_if_needed(pid);
+        }
     }
 
     /// Reconciles a freshly spawned `NotesEditor` panel against any already-open live peer
@@ -841,6 +853,7 @@ impl ShellState {
         if !self.store.notes_in_flight_mutations.is_empty() {
             return;
         }
+        self.store.notes_hydrated = true;
 
         let dirty_edits: HashMap<String, String> = self
             .panels

@@ -670,4 +670,38 @@ class SuperappContractTest {
             ),
         )
     }
+
+    @Test
+    fun workspacePersistenceCommandsEncodeCleanly() {
+        val saveJson = SnapshotCodec.encodeCommand(
+            CoreCommand.SaveWorkspaceState(
+                panelScrolls = mapOf(
+                    "1" to HostPanelScrollInputDto(
+                        bodyYDp = 240.5f,
+                        bodyMeasured = true,
+                        atBottom = false,
+                        lists = mapOf(
+                            "primary" to HostListScrollInputDto(
+                                offsetYDp = 120f,
+                                firstItemIndex = 6,
+                                firstItemOffsetDp = 14f,
+                            ),
+                        ),
+                    ),
+                ),
+                locusCameraDp = mapOf("1" to 96f),
+                editorCursors = mapOf("2" to listOf(10, 18)),
+            ),
+        )
+        assertTrue(saveJson.contains("\"type\":\"saveWorkspaceState\""))
+        assertTrue(saveJson.contains("\"bodyYDp\":240.5"))
+        assertTrue(saveJson.contains("\"firstItemIndex\":6"))
+        assertTrue(saveJson.contains("\"locusCameraDp\":{\"1\":96.0}"))
+
+        val consumeJson = SnapshotCodec.encodeCommand(
+            CoreCommand.ConsumeRestoredScroll(panelId = 4L, body = true, listId = "primary"),
+        )
+        assertTrue(consumeJson.contains("\"type\":\"consumeRestoredScroll\""))
+        assertTrue(consumeJson.contains("\"panelId\":4"))
+    }
 }

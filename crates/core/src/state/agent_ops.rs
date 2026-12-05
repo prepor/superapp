@@ -1926,13 +1926,18 @@ impl ShellState {
                 // Sync any open MailDraft panel editing this draft.
                 for panel in self.panels.values_mut() {
                     if let PanelState::MailDraft {
-                        draft, body, dirty, ..
+                        draft,
+                        body,
+                        dirty,
+                        restore_state,
+                        ..
                     } = &mut panel.state
                         && draft.id == draft_id
                     {
                         **draft = updated.clone();
                         body.commit(updated.body_plain.clone());
                         *dirty = false;
+                        *restore_state = crate::apps::DraftRestoreState::Ready;
                     }
                 }
                 let save_eid = self.effects.push(Effect::MailSaveDraft {

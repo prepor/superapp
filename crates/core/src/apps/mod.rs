@@ -57,6 +57,19 @@ pub struct CustomInputDraft {
     pub pending_echoes: std::collections::VecDeque<String>,
 }
 
+/// Lifecycle state for a persisted `MailDraft` / `CalendarDraft` panel restored from
+/// `workspace_state` before its live domain engine hydrates canonical draft records from SQLite.
+///
+/// Prevents restored draft panels from displaying demo stubs, accepting edits before hydration,
+/// or overwriting canonical DB drafts with placeholder fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftRestoreState {
+    #[default]
+    Ready,
+    Loading,
+    Missing,
+}
+
 #[derive(Clone, Debug)]
 pub enum PanelState {
     MailInbox {
@@ -75,6 +88,7 @@ pub enum PanelState {
         dirty: bool,
         quote_expanded: bool,
         undo_requested: bool,
+        restore_state: DraftRestoreState,
     },
     MailAccounts {
         list: ListState,
@@ -124,6 +138,7 @@ pub enum PanelState {
         notes: LocalUndoStack<String>,
         dirty: bool,
         validation_error: Option<String>,
+        restore_state: DraftRestoreState,
     },
     CalendarAvailability {
         draft_id: String,
@@ -757,7 +772,11 @@ impl PanelInstance {
 
     pub fn is_editable(&self) -> bool {
         match &self.state {
-            PanelState::MailDraft { sent: false, .. }
+            PanelState::MailDraft {
+                sent: false,
+                restore_state: DraftRestoreState::Ready,
+                ..
+            }
             | PanelState::AgentConversation { .. }
             | PanelState::NotesEditor {
                 loaded: true,
@@ -767,7 +786,11 @@ impl PanelInstance {
                 not_found_transient: false,
                 ..
             } => true,
-            PanelState::CalendarDraft { draft, .. } => !draft.is_locked(),
+            PanelState::CalendarDraft {
+                draft,
+                restore_state,
+                ..
+            } => *restore_state == DraftRestoreState::Ready && !draft.is_locked(),
             PanelState::FilesDir { path_bar, .. } | PanelState::FilesCard { path_bar, .. } => {
                 !matches!(path_bar, PathBarMode::Breadcrumbs)
             }
@@ -777,7 +800,11 @@ impl PanelInstance {
 
     pub fn supports_local_undo(&self) -> bool {
         match &self.state {
-            PanelState::MailDraft { sent: false, .. }
+            PanelState::MailDraft {
+                sent: false,
+                restore_state: DraftRestoreState::Ready,
+                ..
+            }
             | PanelState::AgentConversation { .. }
             | PanelState::NotesEditor {
                 loaded: true,
@@ -796,7 +823,11 @@ impl PanelInstance {
                 attachment: None,
                 ..
             } => true,
-            PanelState::CalendarDraft { draft, .. } => !draft.is_locked(),
+            PanelState::CalendarDraft {
+                draft,
+                restore_state,
+                ..
+            } => *restore_state == DraftRestoreState::Ready && !draft.is_locked(),
             _ => false,
         }
     }
@@ -818,8 +849,9 @@ impl PanelInstance {
                 body,
                 sent,
                 dirty,
+                restore_state,
                 ..
-            } if !*sent => {
+            } if !*sent && *restore_state == DraftRestoreState::Ready => {
                 body.commit(next);
                 draft.body_plain = body.current().clone();
                 *dirty = true;
@@ -829,8 +861,9 @@ impl PanelInstance {
                 draft,
                 notes,
                 dirty,
+                restore_state,
                 ..
-            } if !draft.is_locked() => {
+            } if *restore_state == DraftRestoreState::Ready && !draft.is_locked() => {
                 notes.commit(next);
                 draft.form.notes = notes.current().clone();
                 *dirty = true;
@@ -852,8 +885,9 @@ impl PanelInstance {
                 draft,
                 sent,
                 dirty,
+                restore_state,
                 ..
-            } if !*sent => match field_id {
+            } if !*sent && *restore_state == DraftRestoreState::Ready => match field_id {
                 "to" => {
                     draft.to = value;
                     *dirty = true;
@@ -1081,9 +1115,11 @@ impl PanelInstance {
             draft,
             sent,
             dirty,
+            restore_state,
             ..
         } = &mut self.state
             && !*sent
+            && *restore_state == DraftRestoreState::Ready
             && let Some(alias) = store.mail.all_aliases().find(|a| a.id == value)
         {
             let mut orphan_effect = None;
@@ -1116,9 +1152,11 @@ impl PanelInstance {
             draft,
             sent,
             dirty,
+            restore_state,
             ..
         } = &mut self.state
             && !*sent
+            && *restore_state == DraftRestoreState::Ready
         {
             let before = draft.attachments.len();
             draft.attachments.retain(|a| a.id != attachment_id);
@@ -1139,9 +1177,11 @@ impl PanelInstance {
             draft,
             sent,
             dirty,
+            restore_state,
             ..
         } = &mut self.state
             && !*sent
+            && *restore_state == DraftRestoreState::Ready
         {
             draft.attachments.push(chip);
             *dirty = true;
@@ -1191,8 +1231,9 @@ impl PanelInstance {
                 body,
                 sent,
                 dirty,
+                restore_state,
                 ..
-            } if !*sent => {
+            } if !*sent && *restore_state == DraftRestoreState::Ready => {
                 if body.undo() {
                     draft.body_plain = body.current().clone();
                     *dirty = true;
@@ -1205,8 +1246,9 @@ impl PanelInstance {
                 draft,
                 notes,
                 dirty,
+                restore_state,
                 ..
-            } if !draft.is_locked() => {
+            } if *restore_state == DraftRestoreState::Ready && !draft.is_locked() => {
                 if notes.undo() {
                     draft.form.notes = notes.current().clone();
                     *dirty = true;
@@ -1227,8 +1269,9 @@ impl PanelInstance {
                 body,
                 sent,
                 dirty,
+                restore_state,
                 ..
-            } if !*sent => {
+            } if !*sent && *restore_state == DraftRestoreState::Ready => {
                 if body.redo() {
                     draft.body_plain = body.current().clone();
                     *dirty = true;
@@ -1241,8 +1284,9 @@ impl PanelInstance {
                 draft,
                 notes,
                 dirty,
+                restore_state,
                 ..
-            } if !draft.is_locked() => {
+            } if *restore_state == DraftRestoreState::Ready && !draft.is_locked() => {
                 if notes.redo() {
                     draft.form.notes = notes.current().clone();
                     *dirty = true;

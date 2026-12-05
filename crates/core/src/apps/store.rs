@@ -697,6 +697,10 @@ pub struct DemoStore {
     pub sync: SyncHydration,
     pub notes: NotesHydration,
     pub notes_live_mode: bool,
+    /// True once at least one authoritative `apply_notes_hydration` has landed in live mode
+    /// (prevents `enter_notes_live_mode`'s initial empty `NotesHydration` from prematurely
+    /// declaring unfiltered `NotesList` panels ready before async DB hydration completes).
+    pub notes_hydrated: bool,
     pub notes_search_results: HashMap<u64, (NotesScope, String, Vec<String>)>,
     pub notes_search_desired: HashMap<u64, (NotesScope, String, u64)>,
     pub notes_next_seq: u64,
@@ -724,6 +728,52 @@ impl DemoStore {
     pub fn next_sql_request_id(&mut self) -> u64 {
         self.sql_next_request_id = self.sql_next_request_id.wrapping_add(1).max(1);
         self.sql_next_request_id
+    }
+
+    /// Clean empty store for live production startup (fresh start or restored workspace) so zero
+    /// demo threads, demo chats, demo notes, or demo files ever flash before live engines hydrate.
+    pub fn empty_for_live() -> Self {
+        Self {
+            threads: Vec::new(),
+            mail: MailHydration::default(),
+            mail_live_mode: false,
+            mail_fts_matches: None,
+            calendar: CalendarHydration::default(),
+            calendar_fts_matches: None,
+            sql_tables: Vec::new(),
+            sql_live_mode: false,
+            sql_db_total_bytes: None,
+            sql_db_freelist_bytes: None,
+            sql_dbstat_available: false,
+            sql_panel_pages: HashMap::new(),
+            sql_panel_desired: HashMap::new(),
+            sql_row_details: HashMap::new(),
+            sql_row_desired: HashMap::new(),
+            sql_next_request_id: 0,
+            agent_sessions: Vec::new(),
+            agents: AgentHydration::default(),
+            agents_live_mode: false,
+            custom_panels: CustomPanelsHydration::default(),
+            transient_custom_panels: HashMap::new(),
+            custom_snapshots: HashMap::new(),
+            rss: RssHydration::default(),
+            rss_live_mode: false,
+            rss_article_cache: HashMap::new(),
+            sync: SyncHydration::default(),
+            notes: NotesHydration::default(),
+            notes_live_mode: false,
+            notes_hydrated: false,
+            notes_search_results: HashMap::new(),
+            notes_search_desired: HashMap::new(),
+            notes_next_seq: 0,
+            notes_save_seqs: HashMap::new(),
+            notes_committed_revs: HashMap::new(),
+            notes_in_flight_mutations: std::collections::HashSet::new(),
+            terminal_supported: true,
+            home_dir: None,
+            terminals: HashMap::new(),
+            files: FilesHydration::default(),
+        }
     }
 
     pub fn seeded() -> Self {
@@ -1194,6 +1244,7 @@ impl DemoStore {
             sync: SyncHydration::default(),
             notes,
             notes_live_mode: false,
+            notes_hydrated: true,
             notes_search_results: HashMap::new(),
             notes_search_desired: HashMap::new(),
             notes_next_seq: 0,

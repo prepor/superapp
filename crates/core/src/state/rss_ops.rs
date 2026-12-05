@@ -120,8 +120,9 @@ impl ShellState {
         self.store.rss = hydration;
 
         // On first hydration after startup, sync any root `rss.articles` panel with persisted filter
-        // (without triggering auto-mark seen!).
-        if first_sync {
+        // (without triggering auto-mark seen!), unless the panel's filter was explicitly restored
+        // from a saved workspace layout snapshot.
+        if first_sync && !self.restored_from_snapshot {
             for panel in self.panels.values_mut() {
                 if let PanelState::RssArticles {
                     is_root_queue: true,

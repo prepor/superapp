@@ -195,6 +195,7 @@ pub(super) fn from_key(key: &PanelKey, store: &DemoStore) -> (PanelWidth, PanelS
                     notes: LocalUndoStack::new(notes),
                     dirty: false,
                     validation_error: None,
+                    restore_state: super::DraftRestoreState::Ready,
                 },
             )
         }
@@ -275,15 +276,23 @@ pub(super) fn panel_title(state: &PanelState, store: &DemoStore) -> String {
                 }
             })
             .unwrap_or_else(|| "event".into()),
-        PanelState::CalendarDraft { draft, .. } => {
-            if !draft.form.title.trim().is_empty() {
-                draft.form.title.clone()
-            } else if draft.event_id.is_some() {
-                "edit event".into()
-            } else {
-                "new event".into()
+        PanelState::CalendarDraft {
+            draft,
+            restore_state,
+            ..
+        } => match restore_state {
+            super::DraftRestoreState::Loading => "loading draft".into(),
+            super::DraftRestoreState::Missing => "draft unavailable".into(),
+            super::DraftRestoreState::Ready => {
+                if !draft.form.title.trim().is_empty() {
+                    draft.form.title.clone()
+                } else if draft.event_id.is_some() {
+                    "edit event".into()
+                } else {
+                    "new event".into()
+                }
             }
-        }
+        },
         PanelState::CalendarAvailability { date, .. } => format!("find a time · {date}"),
         PanelState::CalendarSources { .. } => "calendars".into(),
         _ => "calendar".into(),
@@ -1648,7 +1657,19 @@ pub(super) fn run_action(
             notes,
             dirty,
             validation_error,
+            restore_state,
         } => {
+            match *restore_state {
+                super::DraftRestoreState::Loading => return ActionOutcome::none(),
+                super::DraftRestoreState::Missing => {
+                    return if action_id == "cal_draft.close_missing" {
+                        ActionOutcome::close_self()
+                    } else {
+                        ActionOutcome::none()
+                    };
+                }
+                super::DraftRestoreState::Ready => {}
+            }
             draft.form.notes = notes.current().clone();
             match action_id {
                 "cal_draft.save" => {
@@ -2994,7 +3015,71 @@ pub(super) fn view(
             notes,
             dirty,
             validation_error,
+            restore_state,
         } => {
+            if *restore_state != super::DraftRestoreState::Ready {
+                let is_missing = *restore_state == super::DraftRestoreState::Missing;
+                let bricks = vec![
+                    Brick::Header {
+                        eyebrow: Some("CALENDAR DRAFT".into()),
+                        title: if is_missing {
+                            "Event draft unavailable".into()
+                        } else {
+                            "Loading event draft...".into()
+                        },
+                        stats: vec![InlineStat {
+                            label: "state".into(),
+                            value: if is_missing {
+                                "unavailable".into()
+                            } else {
+                                "loading".into()
+                            },
+                            tone: Tone::Neutral,
+                        }],
+                    },
+                    Brick::Text(vec![TextRunBlock {
+                        kind: if is_missing {
+                            TextKind::Callout(Tone::Neutral)
+                        } else {
+                            TextKind::Body
+                        },
+                        content: if is_missing {
+                            "This event draft is no longer available — it may have been saved or discarded."
+                                .into()
+                        } else {
+                            "Waiting for Calendar sync to load this draft...".into()
+                        },
+                    }]),
+                ];
+                let actions = if is_missing {
+                    vec![PanelAction::new("cal_draft.close_missing", "Close")]
+                } else {
+                    Vec::new()
+                };
+                return PanelView {
+                    id: panel.id,
+                    key: panel.key.clone(),
+                    kind_label: "Event Draft".into(),
+                    eyebrow: "DRAFT".into(),
+                    title: if is_missing {
+                        "draft unavailable".into()
+                    } else {
+                        "loading draft".into()
+                    },
+                    about: if is_missing {
+                        "Calendar draft unavailable".into()
+                    } else {
+                        "Loading restored calendar draft".into()
+                    },
+                    max_width: panel.max_width,
+                    document: UiDocument::new(bricks),
+                    actions,
+                    sql_queries: Vec::new(),
+                    supports_local_undo: false,
+                    is_editable: false,
+                    custom_panel_generation: 0,
+                };
+            }
             let is_edit = draft.event_id.is_some();
             let title = if is_edit {
                 "edit event".to_string()
@@ -3614,9 +3699,10 @@ pub(super) fn set_form_field(state: &mut PanelState, field_id: &str, value: Stri
             draft,
             dirty,
             validation_error,
+            restore_state,
             ..
         } => {
-            if draft.is_locked() {
+            if *restore_state != super::DraftRestoreState::Ready || draft.is_locked() {
                 return false;
             }
             *validation_error = None;
@@ -3712,9 +3798,10 @@ pub(super) fn select_form_option(state: &mut PanelState, field_id: &str, value: 
             draft,
             dirty,
             validation_error,
+            restore_state,
             ..
         } => {
-            if draft.is_locked() {
+            if *restore_state != super::DraftRestoreState::Ready || draft.is_locked() {
                 return false;
             }
             *validation_error = None;
@@ -3780,9 +3867,10 @@ pub(super) fn toggle_form_field(state: &mut PanelState, field_id: &str) -> bool 
             draft,
             dirty,
             validation_error,
+            restore_state,
             ..
         } => {
-            if draft.is_locked() {
+            if *restore_state != super::DraftRestoreState::Ready || draft.is_locked() {
                 return false;
             }
             *validation_error = None;

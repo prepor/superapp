@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use superapp_agents::AgentEngine;
 use superapp_calendar::CalendarEngine;
-use superapp_core::ShellState;
+use superapp_core::{RestoredHostState, ShellState};
 use superapp_custom_panels::CustomPanelEngine;
 use superapp_files::FilesEngine;
 use superapp_mail::MailEngine;
@@ -270,6 +270,10 @@ impl OsHooks for RecordingOsHooks {
 /// Complete dependency bundle injected into `SuperappShell::new_with_deps`.
 pub struct ShellDeps {
     pub initial_state: ShellState,
+    pub restored_host: RestoredHostState,
+    pub workspace_state_db: Option<PathBuf>,
+    #[cfg(feature = "test-harness")]
+    pub test_expected_live_engines: Option<superapp_core::LiveEnginesExpected>,
     pub mail_mode: MailRuntimeMode,
     pub notes_mode: NotesRuntimeMode,
     pub calendar_mode: CalendarRuntimeMode,
@@ -288,16 +292,59 @@ pub struct ShellDeps {
 
 impl ShellDeps {
     pub fn production(bench_overview: bool, bench_sidebar: bool, perf_log: bool) -> Self {
-        let mut initial_state = ShellState::demo();
-        if bench_overview {
-            // Include a live Demo Terminal panel in Overview zoom benchmarks.
-            initial_state.launch_into_sidebar(
-                superapp_core::PanelKey::new("terminal.session", "new"),
-                false,
-            );
-        }
+        let (initial_state, restored_host, workspace_state_db) = if bench_overview || bench_sidebar
+        {
+            let mut demo = ShellState::demo();
+            if bench_overview {
+                // Include a live Demo Terminal panel in Overview zoom benchmarks.
+                demo.launch_into_sidebar(
+                    superapp_core::PanelKey::new("terminal.session", "new"),
+                    false,
+                );
+            }
+            (demo, RestoredHostState::default(), None)
+        } else {
+            let data_dir = superapp_storage::default_macos_data_dir();
+            match superapp_storage::ensure_unified_db(&data_dir) {
+                Ok(db_path) => match superapp_storage::load_workspace_snapshot(&db_path) {
+                    Ok(Some(snap)) => {
+                        let (state, host) = ShellState::from_workspace_snapshot(snap, true, false);
+                        (state, host, Some(db_path))
+                    }
+                    Ok(None) => (
+                        ShellState::fresh_start(true, false),
+                        RestoredHostState::default(),
+                        Some(db_path),
+                    ),
+                    Err(err) => {
+                        eprintln!(
+                            "[superapp-desktop] failed to load workspace_state (disabling saves for this session): {err}"
+                        );
+                        (
+                            ShellState::fresh_start(true, false),
+                            RestoredHostState::default(),
+                            None,
+                        )
+                    }
+                },
+                Err(err) => {
+                    eprintln!(
+                        "[superapp-desktop] failed to open superapp.db for workspace restore (disabling saves for this session): {err}"
+                    );
+                    (
+                        ShellState::fresh_start(true, false),
+                        RestoredHostState::default(),
+                        None,
+                    )
+                }
+            }
+        };
         Self {
             initial_state,
+            restored_host,
+            workspace_state_db,
+            #[cfg(feature = "test-harness")]
+            test_expected_live_engines: None,
             mail_mode: if bench_overview || bench_sidebar {
                 MailRuntimeMode::Disabled
             } else {
@@ -355,6 +402,10 @@ impl ShellDeps {
     pub fn for_test(initial_state: ShellState, mail_mode: MailRuntimeMode) -> Self {
         Self {
             initial_state,
+            restored_host: RestoredHostState::default(),
+            workspace_state_db: None,
+            #[cfg(feature = "test-harness")]
+            test_expected_live_engines: None,
             mail_mode,
             notes_mode: NotesRuntimeMode::Disabled,
             calendar_mode: CalendarRuntimeMode::Disabled,
@@ -417,6 +468,27 @@ impl ShellDeps {
     #[cfg(feature = "test-harness")]
     pub fn with_files_mode(mut self, files_mode: FilesRuntimeMode) -> Self {
         self.files_mode = files_mode;
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_workspace_state_db(mut self, db_path: PathBuf) -> Self {
+        self.workspace_state_db = Some(db_path);
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_test_expected_live_engines(
+        mut self,
+        expected: superapp_core::LiveEnginesExpected,
+    ) -> Self {
+        self.test_expected_live_engines = Some(expected);
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_restored_host(mut self, restored_host: RestoredHostState) -> Self {
+        self.restored_host = restored_host;
         self
     }
 }

@@ -29,10 +29,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,6 +49,7 @@ import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -58,8 +61,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 internal val LocalOpenPanelMenu = compositionLocalOf<((Long) -> Unit)?> { null }
 
@@ -104,12 +109,68 @@ fun PanelCard(
     }
     val convBrick = bodyBricks.firstOrNull { it is BrickDto.Conversation } as? BrickDto.Conversation
     val scrollStore = LocalPanelScrollStore.current
+    val restoredScroll = if (interactive) {
+        store.snapshot.value.restoredScrolls[panel.id.toString()]
+    } else {
+        null
+    }
+    val density = LocalDensity.current
     val scrollState: ScrollState? =
         if (interactive && ((!hasListView && !hasPdfViewer) || hasCompositeList)) {
             scrollStore.bodyScrollFor(panel.id)
         } else {
             null
         }
+    val bodyReadyGen = remember(panel.id) { mutableIntStateOf(0) }
+    val bodyLaidOutGen = remember(panel.id) { mutableIntStateOf(0) }
+    val readyRestoredKey = if (interactive && restoredScroll?.contentReady == true) restoredScroll else null
+    remember(panel.id, readyRestoredKey) {
+        if (readyRestoredKey != null) {
+            bodyReadyGen.intValue += 1
+        }
+        0
+    }
+
+    // Deferred body scroll restoration for non-chat scrollable panels (MailThread, NotesEditor,
+    // RssArticle, CalendarGrid, FilesCard, etc.) strictly AFTER hydrated content has been measured
+    // and laid out (never clamping/consuming against a stale pre-hydration loading frame!).
+    if (interactive && scrollState != null && convBrick == null && restoredScroll != null) {
+        val latestRestored by rememberUpdatedState(restoredScroll)
+        LaunchedEffect(panel.id, scrollState) {
+            snapshotFlow {
+                val r = latestRestored
+                Triple(
+                    evaluateRestoredBodyGate(
+                        contentReady = r.contentReady,
+                        readyComposeGen = bodyReadyGen.intValue,
+                        laidOutGen = bodyLaidOutGen.intValue,
+                        maxValue = scrollState.maxValue,
+                        isScrollInProgress = scrollState.isScrollInProgress,
+                    ),
+                    scrollState.maxValue,
+                    r.bodyYDp,
+                )
+            }.first { (action, maxV, pendingBodyYDp) ->
+                when (action) {
+                    RestoredScrollAction.Wait -> false
+                    RestoredScrollAction.CancelUserScrolled -> {
+                        store.consumeRestoredScroll(panelId = panel.id, body = true, listId = null)
+                        true
+                    }
+                    RestoredScrollAction.Apply -> {
+                        if (pendingBodyYDp > 0.5f && scrollState.value == 0 && !scrollState.isScrollInProgress && maxV > 0) {
+                            val targetPx = (pendingBodyYDp * density.density).roundToInt().coerceIn(0, maxV)
+                            if (targetPx > 0) {
+                                scrollState.scrollTo(targetPx)
+                            }
+                        }
+                        store.consumeRestoredScroll(panelId = panel.id, body = true, listId = null)
+                        true
+                    }
+                }
+            }
+        }
+    }
 
     if (interactive && scrollState != null && convBrick != null) {
         val scrollKeys = remember(convBrick.conversation, pinnedComposer?.composer) {
@@ -121,6 +182,10 @@ fun PanelCard(
             contentKey = scrollKeys.contentKey,
             disclosureKey = scrollKeys.disclosureKey,
             isInitiallyEmpty = scrollKeys.isEmpty,
+            restoredScroll = restoredScroll,
+            bodyReadyGen = bodyReadyGen,
+            bodyLaidOutGen = bodyLaidOutGen,
+            store = store,
         )
     }
     val listViewIds = remember(panel.bricks) {
@@ -219,7 +284,24 @@ fun PanelCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .then(if (scrollState != null) Modifier.verticalScroll(scrollState) else Modifier)
+                    .then(
+                        if (scrollState != null) {
+                            Modifier
+                                .layout { measurable, constraints ->
+                                    val g = bodyReadyGen.intValue
+                                    val placeable = measurable.measure(constraints)
+                                    layout(placeable.width, placeable.height) {
+                                        placeable.place(0, 0)
+                                        if (bodyLaidOutGen.intValue != g) {
+                                            bodyLaidOutGen.intValue = g
+                                        }
+                                    }
+                                }
+                                .verticalScroll(scrollState)
+                        } else {
+                            Modifier
+                        }
+                    )
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
@@ -248,6 +330,8 @@ fun PanelCard(
                                 interactive = interactive,
                                 panelScrollState = if (hasCompositeList) null else scrollState,
                                 lazyListState = listStates[brick.model.id],
+                                restoredListScroll = restoredScroll?.lists?.get(brick.model.id),
+                                restoredContentReady = restoredScroll?.contentReady ?: true,
                                 store = store,
                                 modifier = listModifier,
                             )
@@ -671,6 +755,20 @@ internal class AgentAutoScrollTracker(
         get() = atBottom
 
     /**
+     * Overrides the tracker state immediately after applying a persisted scrolled-up offset so
+     * subsequent layout frames stay anchored at [value] instead of jumping to bottom.
+     */
+    fun applyRestoredPosition(value: Int, maxValue: Int, contentKey: Int, disclosureKey: Int, pinnedAtBottom: Boolean) {
+        atBottom = pinnedAtBottom
+        lastMeasuredMax = maxValue
+        lastScrollValue = value
+        lastContentKey = contentKey
+        lastDisclosureKey = disclosureKey
+        pendingAutoscroll = false
+        suppressDisclosureGrowth = false
+    }
+
+    /**
      * Advances the bottom-anchor tracker for one scroll/layout sample and returns `true` when the
      * caller should scroll straight to `maxValue`.
      */
@@ -771,12 +869,54 @@ internal class AgentAutoScrollTracker(
     }
 }
 
+/**
+ * Pure post-hydration layout gate shared across non-chat body, Agent chat,
+ * and `ListViewBrick` deferred scroll restoration. Prevents consuming a pending scroll target on
+ * a stale pre-layout loading frame (e.g. `maxValue == 0` before hydrated children are measured).
+ */
+internal enum class RestoredScrollAction {
+    Wait,
+    Apply,
+    CancelUserScrolled,
+}
+
+internal fun evaluateRestoredBodyGate(
+    contentReady: Boolean,
+    readyComposeGen: Int,
+    laidOutGen: Int,
+    maxValue: Int,
+    isScrollInProgress: Boolean,
+): RestoredScrollAction {
+    if (isScrollInProgress) return RestoredScrollAction.CancelUserScrolled
+    if (!contentReady) return RestoredScrollAction.Wait
+    if (readyComposeGen <= 0 || laidOutGen < readyComposeGen) return RestoredScrollAction.Wait
+    if (maxValue == Int.MAX_VALUE) return RestoredScrollAction.Wait
+    return RestoredScrollAction.Apply
+}
+
+internal fun evaluateRestoredListGate(
+    contentReady: Boolean,
+    expectedItemCount: Int,
+    laidOutItemCount: Int,
+    isScrollInProgress: Boolean,
+): RestoredScrollAction {
+    if (isScrollInProgress) return RestoredScrollAction.CancelUserScrolled
+    if (!contentReady) return RestoredScrollAction.Wait
+    if (expectedItemCount > 0 && laidOutItemCount < expectedItemCount) {
+        return RestoredScrollAction.Wait
+    }
+    return RestoredScrollAction.Apply
+}
+
 private data class AgentScrollSample(
     val value: Int,
     val maxValue: Int,
     val contentKey: Int,
     val disclosureKey: Int,
     val isScrollInProgress: Boolean,
+    val restoredReady: Boolean,
+    val readyComposeGen: Int,
+    val laidOutGen: Int,
 )
 
 @Composable
@@ -786,17 +926,25 @@ private fun AgentChatAutoScrollEffect(
     contentKey: Int,
     disclosureKey: Int,
     isInitiallyEmpty: Boolean,
+    restoredScroll: RestoredPanelScrollDto? = null,
+    bodyReadyGen: MutableIntState,
+    bodyLaidOutGen: MutableIntState,
+    store: CoreStore,
 ) {
     val latestContentKey by rememberUpdatedState(contentKey)
     val latestDisclosureKey by rememberUpdatedState(disclosureKey)
-    val bottomTolerancePx = with(LocalDensity.current) { 4.dp.roundToPx().coerceAtLeast(4) }
-    val exactBottomPx = with(LocalDensity.current) { 2.dp.roundToPx().coerceAtLeast(2) }
+    val latestRestored by rememberUpdatedState(restoredScroll)
+    val density = LocalDensity.current
+    val bottomTolerancePx = with(density) { 4.dp.roundToPx().coerceAtLeast(4) }
+    val exactBottomPx = with(density) { 2.dp.roundToPx().coerceAtLeast(2) }
 
     LaunchedEffect(panelId, scrollState) {
+        val initialRestoredScrolledUp = latestRestored?.atBottom == false
+        var restoredApplied = latestRestored == null
         val tracker = AgentAutoScrollTracker(
             initialContentKey = latestContentKey,
             initialDisclosureKey = latestDisclosureKey,
-            isInitiallyEmpty = isInitiallyEmpty,
+            isInitiallyEmpty = if (initialRestoredScrolledUp) false else isInitiallyEmpty,
             bottomTolerancePx = bottomTolerancePx,
             exactBottomPx = exactBottomPx,
         )
@@ -807,8 +955,64 @@ private fun AgentChatAutoScrollEffect(
                 contentKey = latestContentKey,
                 disclosureKey = latestDisclosureKey,
                 isScrollInProgress = scrollState.isScrollInProgress,
+                restoredReady = latestRestored?.contentReady == true,
+                readyComposeGen = bodyReadyGen.intValue,
+                laidOutGen = bodyLaidOutGen.intValue,
             )
         }.collect { sample ->
+            val pending = latestRestored
+            if (!restoredApplied) {
+                if (pending == null) {
+                    restoredApplied = true
+                } else {
+                    when (
+                        evaluateRestoredBodyGate(
+                            contentReady = sample.restoredReady,
+                            readyComposeGen = sample.readyComposeGen,
+                            laidOutGen = sample.laidOutGen,
+                            maxValue = sample.maxValue,
+                            isScrollInProgress = sample.isScrollInProgress,
+                        )
+                    ) {
+                        RestoredScrollAction.Wait -> return@collect
+                        RestoredScrollAction.CancelUserScrolled -> {
+                            restoredApplied = true
+                            store.consumeRestoredScroll(panelId = panelId, body = true, listId = null)
+                        }
+                        RestoredScrollAction.Apply -> {
+                            restoredApplied = true
+                            if (pending.atBottom == true) {
+                                if (sample.maxValue > 0 && !sample.isScrollInProgress) {
+                                    scrollState.scrollTo(sample.maxValue)
+                                }
+                                tracker.applyRestoredPosition(
+                                    value = scrollState.value,
+                                    maxValue = sample.maxValue,
+                                    contentKey = sample.contentKey,
+                                    disclosureKey = sample.disclosureKey,
+                                    pinnedAtBottom = true,
+                                )
+                            } else {
+                                val targetPx = (pending.bodyYDp * density.density)
+                                    .roundToInt()
+                                    .coerceIn(0, sample.maxValue.coerceAtLeast(0))
+                                if (sample.value == 0 && !sample.isScrollInProgress && targetPx > 0) {
+                                    scrollState.scrollTo(targetPx)
+                                }
+                                tracker.applyRestoredPosition(
+                                    value = scrollState.value,
+                                    maxValue = sample.maxValue,
+                                    contentKey = sample.contentKey,
+                                    disclosureKey = sample.disclosureKey,
+                                    pinnedAtBottom = false,
+                                )
+                            }
+                            store.consumeRestoredScroll(panelId = panelId, body = true, listId = null)
+                            return@collect
+                        }
+                    }
+                }
+            }
             if (tracker.onSample(
                     value = sample.value,
                     maxValue = sample.maxValue,

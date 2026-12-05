@@ -117,4 +117,128 @@ class AgentAutoScrollTest {
         assertFalse(tracker.onSample(value = 900, maxValue = 1150, contentKey = 10, disclosureKey = 2, isScrollInProgress = false))
         assertFalse(tracker.isAtBottom)
     }
+
+    @Test
+    fun `restored scrolled-up chat position stays anchored until user scrolls back to bottom`() {
+        val tracker = AgentAutoScrollTracker(
+            initialContentKey = 1,
+            initialDisclosureKey = 1,
+            isInitiallyEmpty = false,
+            bottomTolerancePx = 12,
+            exactBottomPx = 4,
+        )
+        // Restored scrolled up at 320px out of 1200px max.
+        tracker.applyRestoredPosition(
+            value = 320,
+            maxValue = 1200,
+            contentKey = 2,
+            disclosureKey = 1,
+            pinnedAtBottom = false,
+        )
+        assertFalse(tracker.isAtBottom)
+
+        // New streamed tokens grow content to 1500px -> MUST NOT jump back to bottom.
+        assertFalse(tracker.onSample(value = 320, maxValue = 1500, contentKey = 3, disclosureKey = 1, isScrollInProgress = false))
+        assertFalse(tracker.isAtBottom)
+
+        // User scrolls down to bottom (1500) -> re-engages autoscroll.
+        assertFalse(tracker.onSample(value = 1500, maxValue = 1500, contentKey = 3, disclosureKey = 1, isScrollInProgress = false))
+        assertTrue(tracker.isAtBottom)
+        assertTrue(tracker.onSample(value = 1500, maxValue = 1720, contentKey = 4, disclosureKey = 1, isScrollInProgress = false))
+    }
+
+    @Test
+    fun `restored scroll gates wait for post-hydration layout instead of consuming stale loading maxValue`() {
+        // 1. Mounted loading panel: contentReady=false, maxValue=0 (measured loading placeholder).
+        assertEquals(
+            RestoredScrollAction.Wait,
+            evaluateRestoredBodyGate(
+                contentReady = false,
+                readyComposeGen = 0,
+                laidOutGen = 0,
+                maxValue = 0,
+                isScrollInProgress = false,
+            ),
+        )
+
+        // 2. Hydration commits: contentReady=true and readyComposeGen advances to 1, but layout
+        //    has NOT yet measured the hydrated content (`laidOutGen == 0`, stale `maxValue == 0`).
+        //    MUST return Wait (never clamp to 0 or consume prematurely!).
+        assertEquals(
+            RestoredScrollAction.Wait,
+            evaluateRestoredBodyGate(
+                contentReady = true,
+                readyComposeGen = 1,
+                laidOutGen = 0,
+                maxValue = 0,
+                isScrollInProgress = false,
+            ),
+        )
+
+        // 3. Hydrated Measure & Layout finishes: `laidOutGen == 1`, `maxValue == 1800` -> Apply!
+        assertEquals(
+            RestoredScrollAction.Apply,
+            evaluateRestoredBodyGate(
+                contentReady = true,
+                readyComposeGen = 1,
+                laidOutGen = 1,
+                maxValue = 1800,
+                isScrollInProgress = false,
+            ),
+        )
+
+        // 4. Active user touch scroll during loading immediately cancels pending restore.
+        assertEquals(
+            RestoredScrollAction.CancelUserScrolled,
+            evaluateRestoredBodyGate(
+                contentReady = false,
+                readyComposeGen = 0,
+                laidOutGen = 0,
+                maxValue = 0,
+                isScrollInProgress = true,
+            ),
+        )
+
+        // 5. ListView gate waits until LazyColumn lays out hydrated rows (never consuming at 0 items).
+        assertEquals(
+            RestoredScrollAction.Wait,
+            evaluateRestoredListGate(
+                contentReady = true,
+                expectedItemCount = 60,
+                laidOutItemCount = 0,
+                isScrollInProgress = false,
+            ),
+        )
+        assertEquals(
+            RestoredScrollAction.Apply,
+            evaluateRestoredListGate(
+                contentReady = true,
+                expectedItemCount = 60,
+                laidOutItemCount = 60,
+                isScrollInProgress = false,
+            ),
+        )
+        // Hydrated empty list (0 rows) still consumes cleanly so cursor-follow never deadlocks.
+        assertEquals(
+            RestoredScrollAction.Apply,
+            evaluateRestoredListGate(
+                contentReady = true,
+                expectedItemCount = 0,
+                laidOutItemCount = 0,
+                isScrollInProgress = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `editor restored selection epoch applies initial restored cursor once and ignores remounts`() {
+        val scrollStore = PanelScrollStore()
+        assertFalse(scrollStore.consumeEditorRestoreEpoch(panelId = 42L, epoch = 0L))
+        // Cold-start restored NotesEditor mounts with epoch = 1 -> MUST apply on first mount!
+        assertTrue(scrollStore.consumeEditorRestoreEpoch(panelId = 42L, epoch = 1L))
+        // Remount (e.g. locus switch away and back) with same epoch = 1 -> MUST NOT re-apply!
+        assertFalse(scrollStore.consumeEditorRestoreEpoch(panelId = 42L, epoch = 1L))
+        // Subsequent Undo/Redo advances epoch to 2 -> MUST apply!
+        assertTrue(scrollStore.consumeEditorRestoreEpoch(panelId = 42L, epoch = 2L))
+    }
 }

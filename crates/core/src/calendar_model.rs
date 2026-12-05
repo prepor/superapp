@@ -647,6 +647,30 @@ pub struct CalendarDraftRecord {
 }
 
 impl CalendarDraftRecord {
+    /// Blank non-demo placeholder used while a persisted `calendar.draft` panel awaits initial
+    /// live `CalendarHydration`.
+    pub fn blank_placeholder(id: String) -> Self {
+        Self {
+            id,
+            event_id: None,
+            revision: 0,
+            form: CalendarDraftForm::default(),
+            initial_notes: String::new(),
+            initial_form: None,
+            client_event_id: None,
+            base_etag: String::new(),
+            conflict_remote_etag: None,
+            pending_zone_conversion: false,
+            lifecycle: CalendarDraftLifecycle::Draft,
+            last_error: None,
+            last_op_id: None,
+            can_retry_op: false,
+            is_recurring_event: false,
+            meet_status_label: None,
+            updated_at_ms: 0,
+        }
+    }
+
     /// True when the draft must reject edits and commits (saving, already saved, or awaiting
     /// exact cross-timezone conversion from `CalendarEngine`).
     pub fn is_locked(&self) -> bool {

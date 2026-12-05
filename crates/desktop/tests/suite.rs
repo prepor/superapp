@@ -25,3 +25,5 @@ mod rss_e2e_desktop;
 mod scroll_matrix;
 #[path = "suite/terminal_e2e_desktop.rs"]
 mod terminal_e2e_desktop;
+#[path = "suite/workspace_persistence_e2e_desktop.rs"]
+mod workspace_persistence_e2e_desktop;

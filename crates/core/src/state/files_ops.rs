@@ -321,17 +321,24 @@ impl ShellState {
     fn resolve_picker_errand(&self, asker_id: PanelId) -> Option<PickerErrand> {
         let asker = self.panels.get(&asker_id)?;
         match &asker.state {
-            PanelState::MailDraft { draft, sent, .. } if !*sent => Some(PickerErrand {
-                target: PickerTarget::MailDraft {
-                    panel_id: asker_id.0,
-                    draft_id: draft.id.clone(),
-                },
-                verb_label: "Attach".into(),
-                allow_files: true,
-                allow_dirs: false,
-                allow_multiple: true,
-                max_file_bytes: Some(MAIL_ATTACH_MAX_BYTES),
-            }),
+            PanelState::MailDraft {
+                draft,
+                sent,
+                restore_state,
+                ..
+            } if !*sent && *restore_state == crate::apps::DraftRestoreState::Ready => {
+                Some(PickerErrand {
+                    target: PickerTarget::MailDraft {
+                        panel_id: asker_id.0,
+                        draft_id: draft.id.clone(),
+                    },
+                    verb_label: "Attach".into(),
+                    allow_files: true,
+                    allow_dirs: false,
+                    allow_multiple: true,
+                    max_file_bytes: Some(MAIL_ATTACH_MAX_BYTES),
+                })
+            }
             _ => None,
         }
     }
@@ -998,12 +1005,16 @@ impl ShellState {
         if clip.paths.is_empty() {
             return false;
         }
-        let Some(PanelState::MailDraft { draft, sent, .. }) =
-            self.panels.get(&draft_panel_id).map(|p| &p.state)
+        let Some(PanelState::MailDraft {
+            draft,
+            sent,
+            restore_state,
+            ..
+        }) = self.panels.get(&draft_panel_id).map(|p| &p.state)
         else {
             return false;
         };
-        if *sent {
+        if *sent || *restore_state != crate::apps::DraftRestoreState::Ready {
             return false;
         }
         self.effects.push(Effect::FilesAttachPathsToDraft {
@@ -1089,7 +1100,12 @@ impl ShellState {
             return false;
         };
         match state {
-            PanelState::MailDraft { draft, sent, .. } if !*sent => {
+            PanelState::MailDraft {
+                draft,
+                sent,
+                restore_state,
+                ..
+            } if !*sent && *restore_state == crate::apps::DraftRestoreState::Ready => {
                 self.effects.push(Effect::FilesAttachPathsToDraft {
                     panel_id: target_panel_id.0,
                     draft_id: draft.id.clone(),

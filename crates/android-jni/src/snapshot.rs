@@ -1588,6 +1588,7 @@ pub fn build_snapshot_with_timer(
             sidebar_count: locus.sidebar.len(),
             focus_in_sidebar: locus.is_focus_in_sidebar(),
             sidebar_info: sb_info,
+            camera_x_dp: None,
         });
     }
 
@@ -1681,5 +1682,6 @@ pub fn build_snapshot_with_timer(
         mail_wake_seq,
         next_timer_delay_ms,
         last_error,
+        restored_scrolls: BTreeMap::new(),
     }
 }

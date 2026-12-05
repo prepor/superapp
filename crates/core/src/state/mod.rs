@@ -130,6 +130,13 @@ pub struct ShellState {
     pub(super) last_clock_ms: u64,
     /// Pending `Y` (`rss.article.toggle_media`) request for host media coordinator (macOS / Android).
     pub(super) pending_media_toggle_panel: Option<PanelId>,
+    /// True only when booted via [`ShellState::fresh_start`] (no saved layout on disk) so the
+    /// first live `MailHydration` opens the first live inbox thread (or `mail.accounts`) as Preview
+    /// if the user has not already altered the workspace.
+    pub(crate) needs_initial_mail_preview: bool,
+    /// True when booted via [`ShellState::from_workspace_snapshot`] so startup hydrations (e.g.
+    /// RSS persisted filter) preserve restored per-panel state rather than overwriting it.
+    pub(crate) restored_from_snapshot: bool,
 }
 
 impl Default for ShellState {
@@ -186,6 +193,8 @@ impl ShellState {
             rss_undo_deadlines: Vec::new(),
             last_clock_ms: 0,
             pending_media_toggle_panel: None,
+            needs_initial_mail_preview: false,
+            restored_from_snapshot: false,
         };
 
         // --- Locus 1: Mail ---
@@ -250,19 +259,96 @@ impl ShellState {
         s
     }
 
-    pub(super) fn alloc_panel_id(&mut self) -> PanelId {
+    /// Clean blank `ShellState` constructor used internally by [`ShellState::fresh_start`] and
+    /// [`ShellState::from_workspace_snapshot`].
+    pub(crate) fn new_blank_for_restore(
+        terminal_supported: bool,
+        mobile_compact_slots: bool,
+    ) -> Self {
+        let mut store = DemoStore::empty_for_live();
+        store.terminal_supported = terminal_supported;
+        Self {
+            store,
+            panels: HashMap::new(),
+            loci: Vec::new(),
+            active_locus: 0,
+            locus_mru: Vec::new(),
+            locus_switcher: None,
+            history: NavHistory::new(),
+            overview_open: false,
+            fullscreen_panel: None,
+            overlay: OverlayMode::None,
+            inspected_context: None,
+            launcher_query: String::new(),
+            launcher_selected: 0,
+            global_alerts: Vec::new(),
+            effects: EffectLog::default(),
+            next_panel_id: 1,
+            next_hierarchy_id: 1,
+            next_locus_id: 1,
+            next_alert_id: 1,
+            next_terminal_session_id: 1,
+            closed_terminal_cwds: HashMap::new(),
+            manual_unread_thread: None,
+            has_user_interacted: false,
+            pending_auto_read: None,
+            last_draft_edit_ms: None,
+            logical_now_ms: 0,
+            requested_image_urls: HashSet::new(),
+            requested_cid_threads: HashSet::new(),
+            pending_thread_loads: HashSet::new(),
+            optimistic_unread: HashMap::new(),
+            optimistic_folder: HashMap::new(),
+            optimistic_deleted: HashMap::new(),
+            optimistic_discarded_drafts: HashMap::new(),
+            optimistic_saved_drafts: HashMap::new(),
+            pending_agent_sends: HashMap::new(),
+            pending_approval_calls: HashMap::new(),
+            dismissed_panel_approval_alerts: HashSet::new(),
+            last_watched_file_dirs: Vec::new(),
+            pending_attachment_panels: HashMap::new(),
+            mobile_compact_slots,
+            manual_unread_rss_article: None,
+            pending_rss_auto_read: None,
+            rss_undo_deadlines: Vec::new(),
+            last_clock_ms: 0,
+            pending_media_toggle_panel: None,
+            needs_initial_mail_preview: false,
+            restored_from_snapshot: false,
+        }
+    }
+
+    /// Clean minimal workspace for a brand-new production launch when no saved workspace layout
+    /// exists yet: a single Locus containing `mail.inbox` (`primary`), which automatically opens
+    /// the first live Inbox thread (or `mail.accounts` when no accounts are connected) as Preview
+    /// once `MailEngine` finishes its initial hydration.
+    pub fn fresh_start(terminal_supported: bool, mobile_compact_slots: bool) -> Self {
+        let mut s = Self::new_blank_for_restore(terminal_supported, mobile_compact_slots);
+        let p_inbox = s.spawn_panel(PanelKey::new("mail.inbox", "primary"));
+        let h_inbox = Hierarchy::new(s.alloc_hierarchy_id(), p_inbox);
+        let l_mail = Locus::new(s.alloc_locus_id(), h_inbox);
+        let lid = l_mail.id;
+        s.loci = vec![l_mail];
+        s.active_locus = 0;
+        s.locus_mru = vec![lid];
+        s.needs_initial_mail_preview = true;
+        s.record_current_nav(NavEventKind::Boot);
+        s
+    }
+
+    pub(crate) fn alloc_panel_id(&mut self) -> PanelId {
         let id = PanelId(self.next_panel_id);
         self.next_panel_id += 1;
         id
     }
 
-    pub(super) fn alloc_hierarchy_id(&mut self) -> HierarchyId {
+    pub(crate) fn alloc_hierarchy_id(&mut self) -> HierarchyId {
         let id = HierarchyId(self.next_hierarchy_id);
         self.next_hierarchy_id += 1;
         id
     }
 
-    pub(super) fn alloc_locus_id(&mut self) -> LocusId {
+    pub(crate) fn alloc_locus_id(&mut self) -> LocusId {
         let id = LocusId(self.next_locus_id);
         self.next_locus_id += 1;
         id
@@ -354,6 +440,14 @@ impl ShellState {
     /// Pops any pending `rss.article.toggle_media` (`Y`) panel target for the host media coordinator.
     pub fn take_pending_media_toggle(&mut self) -> Option<PanelId> {
         self.pending_media_toggle_panel.take()
+    }
+
+    pub fn is_restored_from_snapshot(&self) -> bool {
+        self.restored_from_snapshot
+    }
+
+    pub fn is_fresh_start_pending_preview(&self) -> bool {
+        self.needs_initial_mail_preview
     }
 
     pub fn push_global_alert(

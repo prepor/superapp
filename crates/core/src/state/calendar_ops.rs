@@ -22,8 +22,62 @@ impl ShellState {
     /// keeping open `CalendarDraft` panels synchronized with server conflict/save outcomes
     /// without clobbering actively edited dirty text.
     pub fn apply_calendar_hydration(&mut self, hydration: CalendarHydration) {
+        let was_live = self.store.calendar.live_mode;
         self.store.calendar = hydration;
         self.sync_calendar_draft_panels_from_store();
+        if !was_live && self.store.calendar.live_mode {
+            self.ensure_calendar_ranges_for_open_panels();
+        }
+    }
+
+    fn ensure_calendar_ranges_for_open_panels(&mut self) {
+        let win_start = self.store.calendar.sync.window_start_date.clone();
+        let win_end = self.store.calendar.sync.window_end_date.clone();
+        let mut ranges: Vec<(String, String)> = Vec::new();
+        for panel in self.panels.values() {
+            match &panel.state {
+                PanelState::CalendarGrid { anchor_date, .. } => {
+                    if let Some(d) = CivilDate::parse(anchor_date) {
+                        let start = d.add_days(-7).format();
+                        let end = d.add_days(14).format();
+                        if win_start.is_empty() || start < win_start || end > win_end {
+                            ranges.push((start, end));
+                        }
+                    }
+                }
+                PanelState::CalendarMonth { year, month, .. } => {
+                    let first = CivilDate {
+                        year: *year,
+                        month: *month,
+                        day: 1,
+                    };
+                    let start = first.monday_of_week().format();
+                    let end = first.monday_of_week().add_days(42).format();
+                    if win_start.is_empty() || start < win_start || end > win_end {
+                        ranges.push((start, end));
+                    }
+                }
+                PanelState::CalendarAgenda {
+                    day_scope: Some(day),
+                    ..
+                } => {
+                    if let Some(d) = CivilDate::parse(day) {
+                        let start = d.add_days(-1).format();
+                        let end = d.add_days(7).format();
+                        if win_start.is_empty() || start < win_start || end > win_end {
+                            ranges.push((start, end));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (start_date, end_date) in ranges {
+            self.effects.push_ephemeral(Effect::CalendarEnsureRange {
+                start_date,
+                end_date,
+            });
+        }
     }
 
     pub fn set_calendar_fts_matches(&mut self, hits: Option<HashSet<String>>) {
@@ -38,11 +92,32 @@ impl ShellState {
                 draft,
                 notes,
                 dirty,
-                ..
+                validation_error,
+                restore_state,
             } = &mut panel.state
             else {
                 continue;
             };
+            if *restore_state != crate::apps::DraftRestoreState::Ready {
+                if let Some(latest) = self
+                    .store
+                    .calendar
+                    .drafts
+                    .iter()
+                    .find(|d| d.id == draft.id)
+                {
+                    **draft = latest.clone();
+                    *notes = crate::panel::LocalUndoStack::new(latest.form.notes.clone());
+                    *dirty = false;
+                    *validation_error = None;
+                    *restore_state = crate::apps::DraftRestoreState::Ready;
+                } else if self.store.calendar.live_mode {
+                    *dirty = false;
+                    *validation_error = None;
+                    *restore_state = crate::apps::DraftRestoreState::Missing;
+                }
+                continue;
+            }
             if let Some(latest) = self
                 .store
                 .calendar
@@ -124,8 +199,10 @@ impl ShellState {
                 draft,
                 notes,
                 dirty,
+                restore_state,
                 ..
             } = &mut panel.state
+                && *restore_state == crate::apps::DraftRestoreState::Ready
                 && *dirty
                 && !draft.is_locked()
             {

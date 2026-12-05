@@ -4,6 +4,23 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredListScrollDto {
+    pub offset_y_dp: f32,
+    pub first_item_index: usize,
+    pub first_item_offset_dp: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredPanelScrollDto {
+    pub body_y_dp: f32,
+    pub at_bottom: Option<bool>,
+    pub lists: BTreeMap<String, RestoredListScrollDto>,
+    pub content_ready: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
@@ -35,6 +52,7 @@ pub struct AppSnapshot {
     pub next_timer_delay_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    pub restored_scrolls: BTreeMap<String, RestoredPanelScrollDto>,
 }
 
 #[derive(Serialize)]
@@ -50,6 +68,7 @@ pub struct LocusDto {
     pub sidebar_count: usize,
     pub focus_in_sidebar: bool,
     pub sidebar_info: Option<SidebarViewInfoDto>,
+    pub camera_x_dp: Option<f32>,
 }
 
 #[derive(Serialize)]

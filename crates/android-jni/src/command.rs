@@ -1,6 +1,32 @@
 //! Strongly typed JSON command contract sent from Android Kotlin UI into `superapp-core`.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostListScrollInput {
+    #[serde(default)]
+    pub offset_y_dp: f32,
+    #[serde(default)]
+    pub first_item_index: usize,
+    #[serde(default)]
+    pub first_item_offset_dp: f32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPanelScrollInput {
+    #[serde(default)]
+    pub body_y_dp: f32,
+    #[serde(default)]
+    pub body_measured: bool,
+    #[serde(default)]
+    pub at_bottom: Option<bool>,
+    #[serde(default)]
+    pub lists: HashMap<String, HostListScrollInput>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum RelocateDestination {
@@ -556,6 +582,28 @@ pub enum CoreCommand {
     FilesDropPaths {
         panel_id: u64,
         paths: Vec<String>,
+    },
+    /// Persists the current Android workspace layout, per-panel UI state, and measured scroll
+    /// offsets to local `superapp.db` (`workspace_state`), merging with unconsumed restored
+    /// scrolls for unvisited panels.
+    #[serde(rename_all = "camelCase")]
+    SaveWorkspaceState {
+        #[serde(default)]
+        panel_scrolls: HashMap<String, HostPanelScrollInput>,
+        #[serde(default)]
+        locus_camera_dp: HashMap<String, f32>,
+        #[serde(default)]
+        editor_cursors: HashMap<String, (usize, usize)>,
+    },
+    /// Marks a panel's restored body or list scroll offset as consumed once Jetpack Compose
+    /// has applied it (or the user interacted with that panel).
+    #[serde(rename_all = "camelCase")]
+    ConsumeRestoredScroll {
+        panel_id: u64,
+        #[serde(default)]
+        body: bool,
+        #[serde(default)]
+        list_id: Option<String>,
     },
 }
 

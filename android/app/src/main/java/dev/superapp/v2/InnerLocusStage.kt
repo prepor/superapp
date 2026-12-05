@@ -154,7 +154,14 @@ internal fun InnerLocusStage(
                 // NEVER steals focus when user drags right-to-left across 3+ columns, and NEVER snaps back!
                 key(locus.id) {
                     val scrollStore = LocalPanelScrollStore.current
-                    val initialTarget = remember(locus.id) { computeFocusVisibleScrollPx(0f) }
+                    val initialTarget = remember(locus.id) {
+                        val savedCam = locus.cameraXDp
+                        if (savedCam != null && savedCam >= 0f) {
+                            (savedCam * density.density).roundToInt().coerceAtLeast(0)
+                        } else {
+                            computeFocusVisibleScrollPx(0f)
+                        }
+                    }
                     val mainScrollState = scrollStore.locusMainScrollFor(locus.id, initialTarget)
                     val latestScrollCallback by rememberUpdatedState(onInnerScrollColsChanged)
 
@@ -193,6 +200,9 @@ internal fun InnerLocusStage(
                         mainViewportOpenPx.roundToInt(),
                     )
                     LaunchedEffect(locus.id, cameraKey) {
+                        if (locus.cameraXDp != null) {
+                            scrollStore.seedCameraKeyIfAbsent(locus.id, cameraKey)
+                        }
                         if (scrollStore.consumeCameraKeyChange(locus.id, cameraKey)) {
                             val nextPx = computeFocusVisibleScrollPx(mainScrollState.value.toFloat())
                             if (abs(nextPx - mainScrollState.value) > 2) {

@@ -24,6 +24,7 @@ pub mod state;
 pub mod sync_model;
 pub mod terminal_model;
 pub mod ui;
+pub mod workspace_state;
 
 pub use agent_model::{
     AGENT_MODELS, AgentCallStatus, AgentChatDetail, AgentChatSummary, AgentHydration,
@@ -33,10 +34,11 @@ pub use agent_model::{
     mail_draft_fingerprint,
 };
 pub use apps::{
-    CustomInputDraft, DemoStore, LaunchTemplate, PanelInstance, PanelState, SqlColumnInfo,
-    SqlDesiredQuery, SqlExplorerSnapshot, SqlForeignKeyInfo, SqlIndexInfo, SqlRowDetail,
-    SqlRowFieldDetail, SqlRowLocator, SqlScalar, SqlTableData, SqlTableLayout, SqlTablePageData,
-    SqlTablesSort, SqlTriggerInfo, SqlValueType, format_bytes, parse_sql_row_panel_arg,
+    CustomInputDraft, DemoStore, DraftRestoreState, LaunchTemplate, PanelInstance, PanelState,
+    SqlColumnInfo, SqlDesiredQuery, SqlExplorerSnapshot, SqlForeignKeyInfo, SqlIndexInfo,
+    SqlRowDetail, SqlRowFieldDetail, SqlRowLocator, SqlScalar, SqlTableData, SqlTableLayout,
+    SqlTablePageData, SqlTablesSort, SqlTriggerInfo, SqlValueType, format_bytes,
+    parse_sql_row_panel_arg,
 };
 pub use calendar_model::{
     AvailabilityTrack, CalendarAccessRole, CalendarAttendee, CalendarAvailabilityRecord,
@@ -135,6 +137,11 @@ pub use ui::{
     ConversationView, DocBlock, DocMode, FeedEntry, FormField, InlineSpan, InlineStat, MediaKind,
     MetaEntry, NavTarget, PanelApprovalCard, RichDoc, SelectOption, TextKind, TextRunBlock, Tone,
     ToolCallCardView, UiDocument,
+};
+pub use workspace_state::{
+    HostWorkspaceCapture, LiveEnginesExpected, RestoredHostState, SavedHierarchy, SavedListScroll,
+    SavedListState, SavedLocus, SavedPanel, SavedPanelScroll, SavedPanelState,
+    WORKSPACE_SNAPSHOT_VERSION, WorkspaceSnapshot,
 };
 
 #[cfg(test)]

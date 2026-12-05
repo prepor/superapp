@@ -518,7 +518,11 @@ impl ShellState {
         if action_id == "draft.attach"
             && matches!(
                 self.panels.get(&panel_id).map(|p| &p.state),
-                Some(PanelState::MailDraft { sent: false, .. })
+                Some(PanelState::MailDraft {
+                    sent: false,
+                    restore_state: crate::apps::DraftRestoreState::Ready,
+                    ..
+                })
             )
         {
             self.open_files_picker(panel_id);

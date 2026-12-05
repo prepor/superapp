@@ -90,6 +90,9 @@ impl SuperappShell {
                     if !self.flush_notes_on_quit() {
                         continue;
                     }
+                    self.flush_dirty_drafts_for_save(cx);
+                    self.save_workspace_state_now();
+                    self.workspace_saved_on_quit = true;
                     if let Some(ref engine) = self.custom_panel_engine {
                         engine.shutdown();
                     }
