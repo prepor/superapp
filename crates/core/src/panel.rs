@@ -558,6 +558,108 @@ pub fn parse_superapp_panel_link(url: &str) -> Option<(String, String)> {
     Some((kind, arg))
 }
 
+/// Maximum unique panel links auto-resolved from a single custom panel `ai.ask()` prompt.
+pub const MAX_EXTRACTED_PANEL_LINKS: usize = 6;
+
+/// Sensitive configuration/credential panel kinds that must NEVER be auto-attached from inline
+/// `superapp://panel/...` links inside `ai.ask()` prompts.
+fn is_blocked_ai_panel_link_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "agent.settings" | "mail.accounts" | "system.sync" | "system.accounts"
+    )
+}
+
+/// Extracts unique, validated [`PanelKey`] references from `superapp://panel/...` and `panel://...`
+/// links inside a prompt string (both bare URLs and Markdown `[Label](superapp://panel/...)`).
+///
+/// Security & hygiene rules:
+/// - Ignores links inside fenced code blocks (```` ```...``` ````) and inline code spans (`` `...` ``).
+/// - Strips trailing sentence/Markdown punctuation (`.`, `,`, `;`, `:`, `)`, `]`, `}`, `'`, `"`, `>`).
+/// - Deduplicates in appearance order and caps at [`MAX_EXTRACTED_PANEL_LINKS`] (6).
+/// - Excludes sensitive settings/account panel kinds (`agent.settings`, `mail.accounts`, `system.sync`, `system.accounts`).
+pub fn extract_superapp_panel_links(text: &str) -> Vec<PanelKey> {
+    let mut out: Vec<PanelKey> = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_fence = false;
+    let mut in_inline_code = false;
+
+    while i < len {
+        // Toggle triple-backtick fenced code blocks (not inside inline code).
+        if !in_inline_code && i + 3 <= len && &bytes[i..i + 3] == b"```" {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if in_fence {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            in_inline_code = !in_inline_code;
+            i += 1;
+            continue;
+        }
+        if in_inline_code {
+            i += 1;
+            continue;
+        }
+
+        // Check for `superapp://panel/` or `panel://` at a token boundary using byte slices
+        // (UTF-8 safe: never slices `&str` at arbitrary offsets that may split multibyte chars).
+        let is_superapp = bytes[i..]
+            .get(..17)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"superapp://panel/"));
+        let is_short = !is_superapp
+            && bytes[i..]
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"panel://"));
+        let prev_ok = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[i - 1], b'_' | b'-' | b'/' | b':'));
+
+        if (is_superapp || is_short) && prev_ok {
+            let start = i;
+            let mut end = i + if is_superapp { 17 } else { 8 };
+            while end < len {
+                let b = bytes[end];
+                if b.is_ascii_whitespace() || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`' | b')' | b']')
+                {
+                    break;
+                }
+                end += 1;
+            }
+            if let Some(slice) = text.get(start..end) {
+                let raw =
+                    slice.trim_end_matches(['.', ',', ';', ':', '!', '?', '}', ')', ']']);
+                if let Some((kind, arg)) = parse_superapp_panel_link(raw)
+                    && !is_blocked_ai_panel_link_kind(&kind)
+                {
+                    let key = PanelKey::new(kind, arg);
+                    if !out.contains(&key) {
+                        out.push(key);
+                        if out.len() >= MAX_EXTRACTED_PANEL_LINKS {
+                            break;
+                        }
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        if let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) {
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,5 +783,44 @@ mod tests {
         ] {
             assert_eq!(parse_superapp_panel_link(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn extract_superapp_panel_links_resolves_bare_and_markdown_and_skips_code_and_sensitive() {
+        let prompt = "Summarize [Thread A](superapp://panel/mail.thread/thr-1) and panel://notes.editor/note-2.\n\
+                      Ignore `superapp://panel/mail.thread/in-code` and\n\
+                      ```\nsuperapp://panel/notes.editor/in-fence\n```\n\
+                      Also block superapp://panel/agent.settings and superapp://panel/mail.accounts and superapp://panel/system.sync.\n\
+                      Duplicate superapp://panel/mail.thread/thr-1 and custom superapp://panel/custom.inbox-dash!";
+        let keys = extract_superapp_panel_links(prompt);
+        assert_eq!(
+            keys,
+            vec![
+                PanelKey::new("mail.thread", "thr-1"),
+                PanelKey::new("notes.editor", "note-2"),
+                PanelKey::new("custom.inbox-dash", ""),
+            ]
+        );
+
+        let many: String = (1..=10)
+            .map(|n| format!("superapp://panel/notes.editor/n-{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            extract_superapp_panel_links(&many).len(),
+            MAX_EXTRACTED_PANEL_LINKS
+        );
+
+        // Multibyte UTF-8 prompts (CJK, Cyrillic, emoji) must never panic when slicing!
+        assert!(extract_superapp_panel_links("总结今天的邮件").is_empty());
+        assert_eq!(
+            extract_superapp_panel_links(
+                "总结一下 superapp://panel/mail.inbox/all 和 🚀 panel://notes.editor/n-1 Привет"
+            ),
+            vec![
+                PanelKey::new("mail.inbox", "all"),
+                PanelKey::new("notes.editor", "n-1"),
+            ]
+        );
     }
 }

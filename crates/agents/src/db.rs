@@ -13,7 +13,7 @@ use serde_json::Value;
 use superapp_core::{
     ActionGate, AgentCallStatus, AgentChatDetail, AgentChatSummary, AgentHydration,
     AgentRunStatus, AgentToolCallRecord, AgentTurnRecord, DEFAULT_AGENT_MODEL, FrozenContextPill,
-    PanelKey, SqlQuery, default_registry, mail_draft_fingerprint,
+    PanelApprovalItem, PanelKey, SqlQuery, default_registry, mail_draft_fingerprint,
 };
 use superapp_storage::sync_meta::{
     MonotonicUuidV7Gen, SyncTx, causal_next_hlc, hlc_pack, init_sync_schema, load_sync_self,
@@ -21,8 +21,9 @@ use superapp_storage::sync_meta::{
 };
 use thiserror::Error;
 
-/// Current Agents schema migration version (`v3` = UUIDv7 + multi-device sync).
-pub const AGENTS_SCHEMA_VERSION: i64 = 3;
+/// Current Agents schema migration version (`v4` = UUIDv7 + multi-device sync + local `agent_panel_origins`).
+pub const AGENTS_SCHEMA_VERSION: i64 = 4;
+const MAX_RETAINED_PANEL_CHATS_PER_SLUG: i64 = 50;
 
 /// Pre-commit size bounds (`docs/SYNC_SPEC.md` §3.3).
 pub const MAX_USER_TEXT_BYTES: usize = 256 * 1024;
@@ -295,9 +296,12 @@ impl AgentDb {
                    AND (
                        r.status IN ('streaming', 'pending', 'waiting_tools')
                        OR (r.status = 'waiting_approval'
-                           AND NOT EXISTS (
-                               SELECT 1 FROM agent_calls cl
-                               WHERE cl.run_id = r.id AND cl.status = 'awaiting_approval'
+                           AND (
+                               EXISTS (SELECT 1 FROM agent_panel_origins o WHERE o.chat_id = r.chat_id)
+                               OR NOT EXISTS (
+                                   SELECT 1 FROM agent_calls cl
+                                   WHERE cl.run_id = r.id AND cl.status = 'awaiting_approval'
+                               )
                            ))
                    )",
             )?;
@@ -315,7 +319,7 @@ impl AgentDb {
             let open_calls: Vec<String> = {
                 let mut cstmt = stx.conn().prepare(
                     "SELECT id FROM agent_calls
-                     WHERE run_id = ?1 AND status IN ('running', 'pending')",
+                     WHERE run_id = ?1 AND status IN ('running', 'pending', 'awaiting_approval')",
                 )?;
                 cstmt
                     .query_map(params![&run_id], |r| r.get::<_, String>(0))?
@@ -512,6 +516,126 @@ impl AgentDb {
         insert_fts_entry(stx.conn(), &id, "", &clean_title, "")?;
         stx.commit()?;
         Ok(id)
+    }
+
+    /// Creates a local-only, sync-excluded agent chat originating from a custom panel's `ai.ask()`
+    /// call, records its provenance in `agent_panel_origins`, and prunes old completed chats for
+    /// that slug beyond `MAX_RETAINED_PANEL_CHATS_PER_SLUG`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_panel_ai_chat(
+        &self,
+        panel_id: u64,
+        panel_slug: &str,
+        panel_title: &str,
+        transient: bool,
+        from_user_gesture: bool,
+        prompt_preview: &str,
+        model: &str,
+        open_chat_ids: &HashSet<String>,
+    ) -> AgentDbResult<String> {
+        let now = Utc::now().timestamp_millis();
+        let id = new_uuidv7();
+        let clean_slug = panel_slug.trim();
+        let clean_panel_title = if panel_title.trim().is_empty() {
+            format!("custom.{clean_slug}")
+        } else {
+            panel_title.trim().to_string()
+        };
+        let chat_title = format!(
+            "{} · {}",
+            clean_panel_title,
+            derive_chat_title(prompt_preview)
+        );
+        let clean_prompt: String = prompt_preview
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        let model = if model.trim().is_empty() {
+            DEFAULT_AGENT_MODEL
+        } else {
+            model.trim()
+        };
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO agent_chats (id, title, model, created_ms, updated_ms, deleted_ms)
+             VALUES (?1, ?2, ?3, ?4, ?4, NULL)",
+            params![&id, &chat_title, model, now],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_chat_sync_scope (chat_id, sync_excluded) VALUES (?1, 1)
+             ON CONFLICT(chat_id) DO UPDATE SET sync_excluded = 1",
+            params![&id],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_panel_origins
+                (chat_id, panel_id, panel_slug, panel_title, transient, from_user_gesture, prompt_preview, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &id,
+                panel_id as i64,
+                clean_slug,
+                &clean_panel_title,
+                i64::from(transient),
+                i64::from(from_user_gesture),
+                &clean_prompt,
+                now
+            ],
+        )?;
+        // Prune old completed local-only panel runs beyond retention cap (never pruning live/waiting
+        // runs or chats currently open via Inspect Run, and cleaning `agent_turns_fts` cleanly).
+        let prune_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT o.chat_id
+                 FROM agent_panel_origins o
+                 WHERE o.panel_slug = ?1
+                   AND o.chat_id != ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_runs r
+                       WHERE r.chat_id = o.chat_id
+                         AND r.status IN ('pending', 'streaming', 'waiting_tools', 'waiting_approval')
+                   )
+                 ORDER BY o.created_ms DESC, o.chat_id DESC
+                 LIMIT -1 OFFSET ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![clean_slug, &id, MAX_RETAINED_PANEL_CHATS_PER_SLUG],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for cid in prune_ids {
+            if open_chat_ids.contains(&cid) {
+                continue;
+            }
+            let _ = tx.execute(
+                "DELETE FROM agent_turns_fts
+                 WHERE rowid IN (SELECT fts_rowid FROM agent_turns_fts_map WHERE chat_id = ?1)",
+                params![&cid],
+            );
+            let _ = tx.execute(
+                "DELETE FROM agent_turns_fts_map WHERE chat_id = ?1",
+                params![&cid],
+            );
+            let _ = tx.execute("DELETE FROM agent_chats WHERE id = ?1", params![&cid]);
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn is_panel_origin_chat(&self, chat_id: &str) -> AgentDbResult<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM agent_panel_origins WHERE chat_id = ?1 LIMIT 1",
+                params![chat_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     pub fn get_chat_model(&self, chat_id: &str) -> AgentDbResult<Option<String>> {
@@ -2848,7 +2972,9 @@ impl AgentDb {
                               ORDER BY COALESCE(r.created_hlc, t.created_hlc) DESC, COALESCE(t.run_id, '') DESC, t.seq DESC, t.id DESC
                               LIMIT 1), ''),
                     (SELECT COUNT(*) FROM agent_turns t WHERE t.chat_id = c.id AND t.role IN ('user','assistant')),
-                    COALESCE((SELECT s.sync_excluded FROM agent_chat_sync_scope s WHERE s.chat_id = c.id), 0)
+                    COALESCE((SELECT s.sync_excluded FROM agent_chat_sync_scope s WHERE s.chat_id = c.id), 0),
+                    (SELECT o.panel_slug FROM agent_panel_origins o WHERE o.chat_id = c.id),
+                    (SELECT o.panel_id FROM agent_panel_origins o WHERE o.chat_id = c.id)
              FROM agent_chats c
              WHERE c.deleted_ms IS NULL
              ORDER BY c.updated_ms DESC, c.id DESC",
@@ -2863,6 +2989,9 @@ impl AgentDb {
                 let origin_dev: String = r.get(7)?;
                 let updated_ms: i64 = r.get(3)?;
                 let sync_excluded = r.get::<_, i64>(10)? != 0;
+                let panel_origin_slug: Option<String> = r.get(11)?;
+                let panel_origin_id: Option<u64> =
+                    r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64);
 
                 let is_remote = !origin_dev.is_empty() && origin_dev != local_device_id;
                 // Read-only UI projection while startup catch-up barrier defers durable sweep (§5.5).
@@ -2905,6 +3034,8 @@ impl AgentDb {
                     last_error,
                     sync_excluded,
                     active_origin_label,
+                    panel_origin_slug,
+                    panel_origin_id,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2922,15 +3053,65 @@ impl AgentDb {
             }
         }
 
+        let panel_approvals = self.load_pending_panel_approvals(&local_device_id)?;
+
         Ok(AgentHydration {
             chats,
             chat_details,
+            panel_approvals,
             api_key_configured,
             api_key_source,
             default_model,
             settings_status,
             local_device_id,
         })
+    }
+
+    fn load_pending_panel_approvals(
+        &self,
+        local_device_id: &str,
+    ) -> AgentDbResult<Vec<PanelApprovalItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.panel_id, o.panel_slug, o.panel_title, o.transient, o.from_user_gesture,
+                    o.prompt_preview, r.chat_id, cl.run_id, cl.id, cl.action_name,
+                    cl.summary_label, cl.input_json, cl.approval_meta_json, r.origin_device_id
+             FROM agent_calls cl
+             JOIN agent_runs r ON r.id = cl.run_id
+             JOIN agent_panel_origins o ON o.chat_id = r.chat_id
+             JOIN agent_chats c ON c.id = r.chat_id AND c.deleted_ms IS NULL
+             WHERE cl.status = 'awaiting_approval'
+               AND r.status = 'waiting_approval'
+             ORDER BY cl.created_ms ASC, cl.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let meta_json: Option<String> = r.get(12)?;
+                let input_fields = meta_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ApprovalMeta>(s).ok())
+                    .map(|m| m.fields)
+                    .unwrap_or_default();
+                let origin_dev: String = r.get(13)?;
+                let allow_enabled = origin_dev.is_empty() || origin_dev == local_device_id;
+                Ok(PanelApprovalItem {
+                    panel_id: r.get::<_, i64>(0)?.max(0) as u64,
+                    panel_slug: r.get(1)?,
+                    panel_title: r.get(2)?,
+                    transient: r.get::<_, i64>(3)? != 0,
+                    from_user_gesture: r.get::<_, i64>(4)? != 0,
+                    prompt_preview: r.get(5)?,
+                    chat_id: r.get(6)?,
+                    run_id: r.get(7)?,
+                    call_id: r.get(8)?,
+                    action_name: r.get(9)?,
+                    summary_label: r.get(10)?,
+                    input_fields,
+                    input_json: r.get(11)?,
+                    allow_enabled,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn load_chat_detail(&self, chat_id: &str) -> AgentDbResult<Option<AgentChatDetail>> {
@@ -3263,6 +3444,21 @@ impl AgentDb {
             })
             .unwrap_or_default();
 
+        let (panel_origin_slug, panel_origin_id): (Option<String>, Option<u64>) = self
+            .conn
+            .query_row(
+                "SELECT panel_slug, panel_id FROM agent_panel_origins WHERE chat_id = ?1",
+                params![&id],
+                |r| {
+                    Ok((
+                        Some(r.get::<_, String>(0)?),
+                        Some(r.get::<_, i64>(1)?.max(0) as u64),
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or((None, None));
+
         let summary = AgentChatSummary {
             id,
             title,
@@ -3280,6 +3476,8 @@ impl AgentDb {
             } else {
                 None
             },
+            panel_origin_slug,
+            panel_origin_id,
         };
 
         Ok(Some(AgentChatDetail {
@@ -3345,8 +3543,31 @@ fn ensure_v3_schema_on_conn(
         return Ok(());
     }
 
-    // Lossless `v1/v2 -> v3` migration (`INTEGER AUTOINCREMENT -> UUIDv7 TEXT`).
-    migrate_agents_v2_to_v3_on_conn(conn, legacy_prefs_path)
+    if ver < 3 {
+        // Lossless `v1/v2 -> v3` migration (`INTEGER AUTOINCREMENT -> UUIDv7 TEXT`).
+        migrate_agents_v2_to_v3_on_conn(conn, legacy_prefs_path)?;
+    }
+
+    // `v3 -> v4`: add local-only `agent_panel_origins` table for custom panel `ai.ask()` provenance.
+    ensure_v4_panel_origins_table(conn)?;
+    superapp_storage::set_app_migration_version(conn, "agents", AGENTS_SCHEMA_VERSION)?;
+    Ok(())
+}
+
+fn ensure_v4_panel_origins_table(conn: &Connection) -> AgentDbResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_panel_origins (
+            chat_id           TEXT PRIMARY KEY REFERENCES agent_chats(id) ON DELETE CASCADE,
+            panel_id          INTEGER NOT NULL DEFAULT 0,
+            panel_slug        TEXT NOT NULL DEFAULT '',
+            panel_title       TEXT NOT NULL DEFAULT '',
+            transient         INTEGER NOT NULL DEFAULT 0,
+            from_user_gesture INTEGER NOT NULL DEFAULT 0,
+            prompt_preview    TEXT NOT NULL DEFAULT '',
+            created_ms        INTEGER NOT NULL DEFAULT 0
+        );",
+    )?;
+    Ok(())
 }
 
 fn create_fresh_v3_tables(conn: &Connection) -> AgentDbResult<()> {
@@ -3455,6 +3676,17 @@ fn create_fresh_v3_tables(conn: &Connection) -> AgentDbResult<()> {
         CREATE TABLE IF NOT EXISTS agent_chat_sync_scope (
             chat_id       TEXT PRIMARY KEY REFERENCES agent_chats(id) ON DELETE CASCADE,
             sync_excluded INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_panel_origins (
+            chat_id           TEXT PRIMARY KEY REFERENCES agent_chats(id) ON DELETE CASCADE,
+            panel_id          INTEGER NOT NULL DEFAULT 0,
+            panel_slug        TEXT NOT NULL DEFAULT '',
+            panel_title       TEXT NOT NULL DEFAULT '',
+            transient         INTEGER NOT NULL DEFAULT 0,
+            from_user_gesture INTEGER NOT NULL DEFAULT 0,
+            prompt_preview    TEXT NOT NULL DEFAULT '',
+            created_ms        INTEGER NOT NULL DEFAULT 0
         );",
     )?;
     Ok(())
@@ -3480,7 +3712,9 @@ pub fn migrate_agents_v2_to_v3_on_conn(
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         // Step 2: Idempotent re-check inside transaction.
         let ver = superapp_storage::app_migration_version(&tx, "agents")?;
-        if ver >= AGENTS_SCHEMA_VERSION {
+        if ver >= 3 {
+            ensure_v4_panel_origins_table(&tx)?;
+            superapp_storage::set_app_migration_version(&tx, "agents", AGENTS_SCHEMA_VERSION)?;
             tx.commit()?;
             return Ok(());
         }
@@ -3984,6 +4218,17 @@ pub fn migrate_agents_v2_to_v3_on_conn(
              CREATE TABLE IF NOT EXISTS agent_chat_sync_scope (
                 chat_id       TEXT PRIMARY KEY REFERENCES agent_chats(id) ON DELETE CASCADE,
                 sync_excluded INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS agent_panel_origins (
+                chat_id           TEXT PRIMARY KEY REFERENCES agent_chats(id) ON DELETE CASCADE,
+                panel_id          INTEGER NOT NULL DEFAULT 0,
+                panel_slug        TEXT NOT NULL DEFAULT '',
+                panel_title       TEXT NOT NULL DEFAULT '',
+                transient         INTEGER NOT NULL DEFAULT 0,
+                from_user_gesture INTEGER NOT NULL DEFAULT 0,
+                prompt_preview    TEXT NOT NULL DEFAULT '',
+                created_ms        INTEGER NOT NULL DEFAULT 0
              );",
         )?;
 

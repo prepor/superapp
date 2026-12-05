@@ -2526,6 +2526,8 @@ fn multiline_list_row_preview_never_overflows_or_clips_title(cx: &mut TestAppCon
                 last_error: None,
                 active_origin_label: None,
                 sync_excluded: false,
+                panel_origin_slug: None,
+                panel_origin_id: None,
             },
             AgentChatSummary {
                 id: "2".into(),
@@ -2542,6 +2544,8 @@ fn multiline_list_row_preview_never_overflows_or_clips_title(cx: &mut TestAppCon
                 last_error: None,
                 active_origin_label: None,
                 sync_excluded: false,
+                panel_origin_slug: None,
+                panel_origin_id: None,
             },
         ],
         chat_details: Vec::new(),
@@ -2550,6 +2554,7 @@ fn multiline_list_row_preview_never_overflows_or_clips_title(cx: &mut TestAppCon
         default_model: DEFAULT_AGENT_MODEL.into(),
         settings_status: None,
         local_device_id: String::new(),
+        panel_approvals: Vec::new(),
     });
     state.launch_into_new_locus(PanelKey::new("agent.sessions", "all"));
     let agents_pid = state.focused_panel_id().expect("agent.sessions panel focused");

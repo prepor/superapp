@@ -79,7 +79,7 @@ pub fn panel_has_composite_list(view: &PanelView) -> bool {
     for b in &view.document.bricks {
         match b {
             Brick::ListView(_) => list_count += 1,
-            Brick::Custom(_) => has_custom = true,
+            Brick::Custom(_) | Brick::PanelApprovals(_) => has_custom = true,
             _ => {}
         }
     }

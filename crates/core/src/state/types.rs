@@ -27,6 +27,11 @@ pub enum GlobalAlertAction {
     UndoRssUnsubscribe { feed_ids: Vec<String> },
     UndoRssOpmlImport { feed_ids: Vec<String> },
     CancelFilesRun { run_id: u64 },
+    FocusPanelOrOpen {
+        panel_id: u64,
+        call_id: String,
+        target: NavTarget,
+    },
 }
 
 /// Global error or actionable global notification shown on the right of the single footer bar.

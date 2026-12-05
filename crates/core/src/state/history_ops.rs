@@ -8,6 +8,7 @@ use super::{OverlayMode, ShellState};
 
 impl ShellState {
     pub(super) fn record_current_nav(&mut self, kind: NavEventKind) {
+        self.reconcile_panel_approval_alerts();
         let locus_idx = self.safe_active_locus_idx();
         let Some(locus) = self.loci.get(locus_idx) else {
             return;

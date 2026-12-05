@@ -596,6 +596,25 @@ pub struct ComposerView {
     pub busy: bool,
 }
 
+/// Rust-owned native Approval Card rendered directly at the top of a custom panel whenever an
+/// AI call initiated by that panel pauses on an `AskApproval` tool. Strictly outside JS control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PanelApprovalCard {
+    pub chat_id: String,
+    pub run_id: String,
+    pub call_id: String,
+    pub action_name: String,
+    pub summary_label: String,
+    /// Provenance badge (e.g. `"custom.inbox-triage · reactive trigger"` or `"custom.inbox-triage · user action"`).
+    pub origin_label: String,
+    /// Sanitized excerpt of the prompt that triggered this AI call.
+    pub prompt_preview: String,
+    pub input_fields: Vec<(String, String)>,
+    pub input_json: String,
+    pub allow_enabled: bool,
+}
+
 /// Semantic, composable bricks of the Superapp v2 Universal UI Language.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -661,6 +680,8 @@ pub enum Brick {
     /// 17. Universal native file viewer (Text/Code, Image fit/zoom, PDF continuous pages + text
     ///     selection + links, Video/Audio inline player, Archive peek).
     FileViewer(FileViewerModel),
+    /// 18. Native Rust-owned AI approval cards injected above a custom panel's JS tree.
+    PanelApprovals(Vec<PanelApprovalCard>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -180,6 +180,8 @@ fn format_cap_labels(caps: &[CustomPanelCapability]) -> String {
         .map(|c| match c {
             CustomPanelCapability::Exec => "exec (LOCAL SHELL COMMANDS)",
             CustomPanelCapability::Net => "net (OUTBOUND HTTP/HTTPS FETCH incl. LAN/localhost)",
+            CustomPanelCapability::Ai => "ai (ANTHROPIC AI CALLS + READ-ONLY AGENT TOOLS)",
+            CustomPanelCapability::AiActions => "ai_actions (ANTHROPIC AI CALLS + FULL AGENT TOOLS)",
             other => other.as_str(),
         })
         .collect::<Vec<_>>()
@@ -439,7 +441,7 @@ impl CustomPanelAuthSnapshot {
             match auth {
                 CustomPanelExecAuth::AutoRun => {
                     return Err(format!(
-                        "Action '{action_name}' requires interactive user approval for elevated capabilities (exec/net) or destructive delete"
+                        "Action '{action_name}' requires interactive user approval for elevated capabilities (exec/net/ai/ai_actions) or destructive delete"
                     ));
                 }
                 CustomPanelExecAuth::Approved {

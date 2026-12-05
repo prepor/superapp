@@ -25,6 +25,10 @@ pub enum CustomPanelCapability {
     Net,
     /// Local argv subprocess execution via `exec(program, args, opts)` (macOS desktop only).
     Exec,
+    /// Invoke Anthropic Claude AI (`ai.ask`) with pure inference or read-only agent tools.
+    Ai,
+    /// Invoke Anthropic Claude AI (`ai.ask`) with full agent tools (subject to approval gates).
+    AiActions,
 }
 
 impl CustomPanelCapability {
@@ -41,6 +45,8 @@ impl CustomPanelCapability {
             Self::Actions => "actions",
             Self::Net => "net",
             Self::Exec => "exec",
+            Self::Ai => "ai",
+            Self::AiActions => "ai_actions",
         }
     }
 
@@ -51,14 +57,16 @@ impl CustomPanelCapability {
             "actions" => Some(Self::Actions),
             "net" | "fetch" => Some(Self::Net),
             "exec" | "shell" => Some(Self::Exec),
+            "ai" => Some(Self::Ai),
+            "ai_actions" => Some(Self::AiActions),
             _ => None,
         }
     }
 
-    /// Capabilities that allow network egress or host command execution ALWAYS trigger the
-    /// inline Allow / Refuse approval card when created, updated, or restored by an agent.
+    /// Capabilities that allow network egress, host command execution, or paid/agentic AI calls
+    /// ALWAYS trigger the inline Allow / Refuse approval card when created, updated, or restored.
     pub fn requires_approval(self) -> bool {
-        matches!(self, Self::Net | Self::Exec)
+        matches!(self, Self::Net | Self::Exec | Self::Ai | Self::AiActions)
     }
 
     pub fn is_desktop_only(self) -> bool {
@@ -244,6 +252,101 @@ pub struct CustomPanelMountSpec {
     pub transient: bool,
     pub arg: String,
     pub viewport: CustomViewport,
+}
+
+// =============================================================================
+// Panel-Initiated AI Request / Outcome Models (shared across core, custom-panels, agents, hosts)
+// =============================================================================
+
+/// Tool access level requested by a custom panel's `ai.ask(...)` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum CustomPanelAiToolMode {
+    /// Pure LLM inference — zero tools exposed to the model.
+    None,
+    /// Read-only workspace tools only (still honoring `AskApproval` on sensitive `files.read`/`files.list`).
+    ReadOnly,
+    /// Full agent tools (excluding blocked recursive `custom_panels.*` mutations; non-user-gesture
+    /// calls automatically elevate all mutating tools to `AskApproval`).
+    Full,
+}
+
+/// Expected output format for a custom panel's `ai.ask(...)` call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "type", rename_all = "snake_case"))]
+pub enum CustomPanelAiFormat {
+    /// Human-readable text / Markdown.
+    Text,
+    /// Structured JSON validated against `schema_json`.
+    Json {
+        #[cfg_attr(feature = "serde", serde(default))]
+        name: Option<String>,
+        schema_json: String,
+    },
+}
+
+/// Validated `ai.ask(...)` request emitted by a custom panel instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CustomPanelAiRequest {
+    pub prompt: String,
+    /// Optional untrusted data block passed separately (panel links inside `content` are never expanded).
+    pub content: Option<String>,
+    /// Optional supplemental task instruction appended to the system prompt.
+    pub system: Option<String>,
+    pub format: CustomPanelAiFormat,
+    pub tools: CustomPanelAiToolMode,
+    /// Optional model shorthand (`"haiku" | "sonnet" | "opus"`) or full Anthropic model ID.
+    pub model: Option<String>,
+    /// Maximum agent tool rounds (`1..=15`).
+    pub max_rounds: u8,
+}
+
+/// Token usage stats returned from a panel-initiated AI run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CustomPanelAiUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+}
+
+/// Terminal outcome delivered back to `CustomPanelEngine` when a panel AI run completes or fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CustomPanelAiOutcome {
+    pub ok: bool,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub text: String,
+    /// Canonical JSON string parsed into `result.data` on the JS side when `format` is `Json`.
+    pub data_json: Option<String>,
+    pub model: String,
+    pub chat_id: String,
+    pub run_id: String,
+    pub run_link: String,
+    pub tool_calls: usize,
+    pub usage: CustomPanelAiUsage,
+}
+
+impl CustomPanelAiOutcome {
+    pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error_code: Some(code.into()),
+            error_message: Some(message.into()),
+            text: String::new(),
+            data_json: None,
+            model: String::new(),
+            chat_id: String::new(),
+            run_id: String::new(),
+            run_link: String::new(),
+            tool_calls: 0,
+            usage: CustomPanelAiUsage::default(),
+        }
+    }
 }
 
 // =============================================================================

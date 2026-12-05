@@ -17,7 +17,8 @@ use crate::effects::Effect;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::panel::{PanelAction, PanelKey, PanelView, PanelWidth, SqlQuery};
 use crate::ui::{
-    Brick, InlineStat, MetaEntry, NavTarget, TextKind, TextRunBlock, Tone, UiDocument,
+    Brick, InlineStat, MetaEntry, NavTarget, PanelApprovalCard, TextKind, TextRunBlock, Tone,
+    UiDocument,
 };
 
 use super::store::DemoStore;
@@ -125,13 +126,15 @@ pub fn panels_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<FilterTagDef>
         FilterTagDef::boolean("error", "Panels with latest load/runtime error"),
         FilterTagDef::valued(
             "cap",
-            "Declared capability (sql_read, kv, actions, net, exec)",
+            "Declared capability (sql_read, kv, actions, net, exec, ai, ai_actions)",
             vec![
                 "sql_read".into(),
                 "kv".into(),
                 "actions".into(),
                 "net".into(),
                 "exec".into(),
+                "ai".into(),
+                "ai_actions".into(),
             ],
         ),
     ];
@@ -954,6 +957,49 @@ pub fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
                     title: snap.title.clone(),
                     stats: vec![],
                 });
+            }
+
+            // Inject Rust-owned native AI Approval Cards strictly outside JS's render tree so
+            // custom panel code can never spoof, obscure parameters, or auto-click approvals.
+            let pending_approvals: Vec<PanelApprovalCard> = store
+                .agents
+                .panel_approvals
+                .iter()
+                .filter(|a| {
+                    a.panel_id == panel.id.0 && a.panel_slug == *slug && a.transient == transient
+                })
+                .map(|a| {
+                    let kind_prefix = if a.transient {
+                        "custom.transient"
+                    } else {
+                        "custom"
+                    };
+                    let trigger = if a.from_user_gesture {
+                        "user action"
+                    } else {
+                        "reactive / automatic"
+                    };
+                    PanelApprovalCard {
+                        chat_id: a.chat_id.clone(),
+                        run_id: a.run_id.clone(),
+                        call_id: a.call_id.clone(),
+                        action_name: a.action_name.clone(),
+                        summary_label: a.summary_label.clone(),
+                        origin_label: format!("{kind_prefix}.{} · {trigger}", a.panel_slug),
+                        prompt_preview: a.prompt_preview.clone(),
+                        input_fields: a.input_fields.clone(),
+                        input_json: a.input_json.clone(),
+                        allow_enabled: a.allow_enabled,
+                    }
+                })
+                .collect();
+            if !pending_approvals.is_empty() {
+                let insert_pos = if matches!(bricks.first(), Some(Brick::Header { .. })) {
+                    1
+                } else {
+                    0
+                };
+                bricks.insert(insert_pos, Brick::PanelApprovals(pending_approvals));
             }
 
             let mut actions: Vec<PanelAction> = snap

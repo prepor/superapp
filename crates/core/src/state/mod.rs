@@ -110,6 +110,9 @@ pub struct ShellState {
     /// and duplicate/conflicting approval resolutions (`call_id -> allow`) before hydration lands.
     pub(super) pending_agent_sends: HashMap<PanelId, u64>,
     pub(super) pending_approval_calls: HashMap<String, bool>,
+    /// Panel approval `call_id`s whose `GlobalAlert` banner was explicitly dismissed (`×`) by the
+    /// user so subsequent focus/overview transitions do not re-pop the dismissed banner.
+    pub(super) dismissed_panel_approval_alerts: HashSet<String>,
     /// Last watched directory set emitted via `Effect::FilesWatchDirs` to avoid duplicate watches.
     pub(super) last_watched_file_dirs: Vec<String>,
     /// Tracks originating panel (`(message_id, attachment_id) -> origin PanelId`) for async
@@ -174,6 +177,7 @@ impl ShellState {
             optimistic_saved_drafts: HashMap::new(),
             pending_agent_sends: HashMap::new(),
             pending_approval_calls: HashMap::new(),
+            dismissed_panel_approval_alerts: HashSet::new(),
             last_watched_file_dirs: Vec::new(),
             pending_attachment_panels: HashMap::new(),
             mobile_compact_slots: false,
@@ -378,6 +382,11 @@ impl ShellState {
     }
 
     pub fn dismiss_global_alert(&mut self, alert_id: u64) {
+        if let Some(alert) = self.global_alerts.iter().find(|a| a.id == alert_id)
+            && let GlobalAlertAction::FocusPanelOrOpen { call_id, .. } = &alert.action
+        {
+            self.dismissed_panel_approval_alerts.insert(call_id.clone());
+        }
         self.global_alerts.retain(|a| a.id != alert_id);
     }
 
@@ -434,6 +443,21 @@ impl ShellState {
             }
             GlobalAlertAction::CancelFilesRun { run_id } => {
                 self.effects.push(Effect::FilesCancelRun { run_id });
+            }
+            GlobalAlertAction::FocusPanelOrOpen {
+                panel_id, target, ..
+            } => {
+                self.overlay = OverlayMode::None;
+                self.inspected_context = None;
+                self.overview_open = false;
+                self.fullscreen_panel = None;
+                let pid = PanelId(panel_id);
+                if self.panels.contains_key(&pid) {
+                    self.focus_panel(pid);
+                } else {
+                    self.launch_into_sidebar(PanelKey::new(target.kind, target.arg), true);
+                }
+                self.reconcile_panel_approval_alerts();
             }
         }
     }
@@ -500,6 +524,7 @@ impl ShellState {
         if clamped != self.active_locus {
             self.pause_all_files_media(None);
             self.active_locus = clamped;
+            self.reconcile_panel_approval_alerts();
         }
     }
 
@@ -665,6 +690,7 @@ impl ShellState {
     pub fn close_overlay(&mut self) {
         self.overlay = OverlayMode::None;
         self.inspected_context = None;
+        self.reconcile_panel_approval_alerts();
     }
 
     /// Toggles the focused panel's Context Inspector (`⇧⌘I`), clearing any previous pill override.
@@ -675,6 +701,7 @@ impl ShellState {
             self.inspected_context = None;
             self.overlay = OverlayMode::ContextInspector;
         }
+        self.reconcile_panel_approval_alerts();
     }
 
     /// Effective render width (in 12-unit stage space) for `panel_id`, accounting for Fullscreen

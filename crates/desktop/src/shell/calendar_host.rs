@@ -106,6 +106,9 @@ impl SuperappShell {
                 match ev {
                     CalendarEvent::Hydrated(hydration) => {
                         self.state.apply_calendar_hydration(*hydration);
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_table_slice_changed(superapp_core::CALENDAR_REACTIVE_TABLES);
+                        }
                         changed = true;
                     }
                     CalendarEvent::EffectOutcome {
@@ -118,6 +121,9 @@ impl SuperappShell {
                         changed = true;
                     }
                     CalendarEvent::AvailabilityUpdated { .. } => {
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_table_slice_changed(&["calendar_availability"]);
+                        }
                         changed = true;
                     }
                 }

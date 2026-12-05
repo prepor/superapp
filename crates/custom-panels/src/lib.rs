@@ -1075,4 +1075,711 @@ export default class TempDashboard extends View {
         );
         eng.shutdown();
     }
+
+    #[test]
+    fn reactive_sql_live_use_and_watch_react_to_db_changes_and_suppress_noop_writes() {
+        let dir = TempDir::new().unwrap();
+        let eng = CustomPanelEngine::start(
+            CustomPanelConfig::for_test(dir.path().to_path_buf(), true),
+            || {},
+        )
+        .unwrap();
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let _ = eng.drain_events();
+
+        // Seed two tables (`items` watched by panel, `other` unwatched).
+        {
+            let conn = superapp_storage::open_rw(eng.db_path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL, active INTEGER NOT NULL);
+                 CREATE TABLE other (id INTEGER PRIMARY KEY, note TEXT NOT NULL);
+                 INSERT INTO items VALUES (1, 'alpha', 1);
+                 INSERT INTO other VALUES (1, 'unrelated');",
+            )
+            .unwrap();
+        }
+
+        let db = CustomPanelsDb::open(eng.db_path()).unwrap();
+        db.create_panel(CreateCustomPanelInput {
+            slug: "reactive-test".into(),
+            title: "Reactive".into(),
+            subtitle: "".into(),
+            description: "".into(),
+            kind_label: "Custom".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: vec![CustomPanelCapability::SqlRead, CustomPanelCapability::Kv],
+            code_js: r#"
+import { View, header, metric, button } from "superapp/ui";
+
+export default class ReactivePanel extends View {
+  init(_props, cx) {
+    this.watchFires = 0;
+    this.lastDelta = "none";
+    this.mode = "active";
+    this.liveCount = cx.sql.live(
+      "SELECT COUNT(*) AS n FROM items WHERE active = 1",
+      [],
+      { debounceMs: 50 }
+    );
+    cx.sql.watch(
+      "SELECT COUNT(*) AS n FROM items WHERE active = 1",
+      (cx, next, prev) => {
+        this.watchFires += 1;
+        this.lastDelta = `${prev ? prev.rows[0].n : "init"}->${next.rows[0].n}`;
+        cx.notify();
+      },
+      { debounceMs: 50, fireImmediately: true }
+    );
+  }
+  render(cx) {
+    const activeVal = this.mode === "active" ? 1 : 0;
+    const listRes = cx.sql.use(
+      "SELECT label FROM items WHERE active = ? ORDER BY id ASC",
+      [activeVal],
+      { debounceMs: 50 }
+    );
+    const labels = listRes.rows.map((r) => String(r.label)).join(",");
+    return [
+      header("Reactive"),
+      metric({ label: "LiveCount", value: String(this.liveCount.rows[0]?.n ?? 0) }),
+      metric({ label: "UseLabels", value: labels }),
+      metric({ label: "Watch", value: `${this.watchFires}:${this.lastDelta}` }),
+      button("ToggleMode", {
+        onClick: (cx) => {
+          this.mode = this.mode === "active" ? "inactive" : "active";
+          cx.notify();
+        },
+      }),
+    ];
+  }
+}
+"#
+            .into(),
+            note: "v1".into(),
+        })
+        .unwrap();
+
+        eng.sync_mounts(vec![CustomPanelMountSpec {
+            panel_id: 41,
+            slug: "reactive-test".into(),
+            transient: false,
+            arg: String::new(),
+            viewport: CustomViewport::default(),
+        }]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+
+        let metric_by_label = |snap: &superapp_core::CustomPanelSnapshot, wanted: &str| {
+            snap.bricks.iter().find_map(|b| match b {
+                CustomPanelBrick::Custom(n) => match &n.kind {
+                    CustomNodeKind::Metric { label, value, .. } if label == wanted => {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+
+        let evs1 = eng.drain_events();
+        let snap1 = evs1
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("initial snapshot missing");
+        assert_eq!(metric_by_label(&snap1, "LiveCount").as_deref(), Some("1"));
+        assert_eq!(metric_by_label(&snap1, "UseLabels").as_deref(), Some("alpha"));
+        assert_eq!(metric_by_label(&snap1, "Watch").as_deref(), Some("1:init->1"));
+        assert!(!snap1.sql_queries.is_empty(), "active reactive queries should populate context");
+
+        // 1. Writing to an unrelated table (`other`) produces ZERO snapshots!
+        {
+            let conn = superapp_storage::open_rw(eng.db_path()).unwrap();
+            conn.execute("INSERT INTO other VALUES (2, 'still-unrelated')", [])
+                .unwrap();
+        }
+        eng.notify_table_slice_changed(&["other"]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        assert!(
+            eng.drain_events().is_empty(),
+            "unrelated table change must NOT re-render or fire watch callbacks"
+        );
+
+        // 2. Writing an inactive row to `items` does NOT change `WHERE active = 1` output hash -> ZERO snapshots!
+        {
+            let conn = superapp_storage::open_rw(eng.db_path()).unwrap();
+            conn.execute("INSERT INTO items VALUES (2, 'hidden', 0)", [])
+                .unwrap();
+        }
+        eng.notify_table_slice_changed(&["items"]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        assert!(
+            eng.drain_events().is_empty(),
+            "identical query result hash must suppress JS notification and re-render"
+        );
+
+        // 3. Writing an active row to `items` triggers BOTH live UI re-render AND watch callback!
+        {
+            let conn = superapp_storage::open_rw(eng.db_path()).unwrap();
+            conn.execute("INSERT INTO items VALUES (3, 'beta', 1)", [])
+                .unwrap();
+        }
+        eng.notify_table_slice_changed(&["items"]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs3 = eng.drain_events();
+        let snap3 = evs3
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("reactive update snapshot missing");
+        assert_eq!(metric_by_label(&snap3, "LiveCount").as_deref(), Some("2"));
+        assert_eq!(metric_by_label(&snap3, "UseLabels").as_deref(), Some("alpha,beta"));
+        assert_eq!(metric_by_label(&snap3, "Watch").as_deref(), Some("2:1->2"));
+
+        // 4. Switching `cx.sql.use` params via button switches to inactive rows cleanly!
+        let toggle_cb = snap3
+            .bricks
+            .iter()
+            .find_map(|b| match b {
+                CustomPanelBrick::Custom(n) => match n.kind {
+                    CustomNodeKind::Button { on_click, .. } => Some(on_click),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("toggle button missing");
+        eng.dispatch_effect(
+            None,
+            Effect::CustomPanelEvent {
+                panel_id: 41,
+                slug: "reactive-test".into(),
+                generation: snap3.generation,
+                callback_id: toggle_cb,
+                payload_json: "{}".into(),
+            },
+        );
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs4 = eng.drain_events();
+        let snap4 = evs4
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("switched mode snapshot missing");
+        assert_eq!(metric_by_label(&snap4, "UseLabels").as_deref(), Some("hidden"));
+
+        eng.shutdown();
+    }
+
+    #[test]
+    fn panel_ai_enforces_capabilities_gesture_provenance_render_guard_and_unmount_cancel() {
+        use superapp_core::{
+            CustomPanelAiFormat, CustomPanelAiOutcome, CustomPanelAiToolMode, CustomPanelAiUsage,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let eng = CustomPanelEngine::start(
+            CustomPanelConfig::for_test(dir.path().to_path_buf(), true),
+            || {},
+        )
+        .unwrap();
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let _ = eng.drain_events();
+
+        // Seed `items` so a reactive watch callback can trigger a non-gesture AI call.
+        {
+            let conn = superapp_storage::open_rw(eng.db_path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
+                 INSERT INTO items VALUES (1, 'v1');",
+            )
+            .unwrap();
+        }
+
+        let db = CustomPanelsDb::open(eng.db_path()).unwrap();
+        // Panel with `ai` only (NOT `ai_actions`): can call `tools: "read"`/`"none"`, denied `"full"`!
+        db.create_panel(CreateCustomPanelInput {
+            slug: "ai-reader".into(),
+            title: "AI Reader".into(),
+            subtitle: "".into(),
+            description: "".into(),
+            kind_label: "Custom".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: vec![CustomPanelCapability::SqlRead, CustomPanelCapability::Ai],
+            code_js: r#"
+import { View, header, metric, button } from "superapp/ui";
+import { ai } from "superapp";
+
+export default class AiReader extends View {
+  init(_props, cx) {
+    this.status = "idle";
+    this.fullErr = "";
+    this.renderErr = "";
+    cx.sql.watch(
+      "SELECT val FROM items WHERE id = 1",
+      (cx, next) => {
+        cx.spawn(async (cx) => {
+          const r = await ai.ask("Auto summarize " + next.rows[0].val, { model: "haiku", tools: "read" });
+          this.status = "auto:" + r.text;
+          cx.notify();
+        });
+      },
+      { debounceMs: 50 }
+    );
+  }
+  render(_cx) {
+    if (!this.renderErr) {
+      try {
+        ai.ask("illegal in render").catch((e) => { this.renderErr = e.code || e.message; });
+      } catch (e) {
+        this.renderErr = e.code || e.message;
+      }
+    }
+    return [
+      header("AI Reader"),
+      metric({ label: "Status", value: this.status }),
+      metric({ label: "FullErr", value: this.fullErr }),
+      metric({ label: "RenderErr", value: this.renderErr }),
+      button("AskJson", {
+        onClick: (cx) => {
+          cx.spawn(async (cx) => {
+            try {
+              await ai.ask("try full", { tools: "full" });
+            } catch (e) {
+              this.fullErr = e.code || e.message;
+            }
+            const res = await ai.ask("Summarize superapp://panel/mail.inbox", {
+              model: "haiku",
+              format: {
+                type: "json",
+                schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+              },
+            });
+            this.status = "json:" + String(res.data && res.data.ok) + ":" + res.runLink;
+            cx.notify();
+          });
+        },
+      }),
+    ];
+  }
+}
+"#
+            .into(),
+            note: "v1".into(),
+        })
+        .unwrap();
+
+        eng.sync_mounts(vec![CustomPanelMountSpec {
+            panel_id: 51,
+            slug: "ai-reader".into(),
+            transient: false,
+            arg: String::new(),
+            viewport: CustomViewport::default(),
+        }]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+
+        let metric_by_label = |snap: &superapp_core::CustomPanelSnapshot, wanted: &str| {
+            snap.bricks.iter().find_map(|b| match b {
+                CustomPanelBrick::Custom(n) => match &n.kind {
+                    CustomNodeKind::Metric { label, value, .. } if label == wanted => {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+
+        let evs1 = eng.drain_events();
+        let snap1 = evs1
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("initial AI snapshot missing");
+        let ask_btn = snap1
+            .bricks
+            .iter()
+            .find_map(|b| match b {
+                CustomPanelBrick::Custom(n) => match n.kind {
+                    CustomNodeKind::Button { on_click, .. } => Some(on_click),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("ask button missing");
+
+        // 1. User-gesture button click -> `tools: "full"` rejected (`capability_denied`), valid JSON
+        //    request emitted with `from_user_gesture == true` and resolved model `claude-haiku-5-5`!
+        eng.dispatch_effect(
+            None,
+            Effect::CustomPanelEvent {
+                panel_id: 51,
+                slug: "ai-reader".into(),
+                generation: snap1.generation,
+                callback_id: ask_btn,
+                payload_json: "{}".into(),
+            },
+        );
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs2 = eng.drain_events();
+        let (req_id, from_gesture, req) = evs2
+            .iter()
+            .find_map(|e| match e {
+                CustomPanelEvent::RunAi {
+                    request_id,
+                    from_user_gesture,
+                    request,
+                    ..
+                } => Some((*request_id, *from_user_gesture, request.clone())),
+                _ => None,
+            })
+            .expect("expected RunAi event on button click");
+        assert!(from_gesture, "button click AI call must carry from_user_gesture = true");
+        assert_eq!(req.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(req.tools, CustomPanelAiToolMode::ReadOnly);
+        assert!(matches!(req.format, CustomPanelAiFormat::Json { .. }));
+
+        // Resolve the AI call -> JS receives parsed `res.data` and updates UI!
+        eng.resolve_ai_request(
+            req_id,
+            CustomPanelAiOutcome {
+                ok: true,
+                error_code: None,
+                error_message: None,
+                text: r#"{"ok":true}"#.into(),
+                data_json: Some(r#"{"ok":true}"#.into()),
+                model: "claude-haiku-5-5".into(),
+                chat_id: "chat-9".into(),
+                run_id: "run-9".into(),
+                run_link: "superapp://panel/agent.session/chat:chat-9".into(),
+                tool_calls: 1,
+                usage: CustomPanelAiUsage::default(),
+            },
+        );
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs3 = eng.drain_events();
+        let snap3 = evs3
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("post-AI snapshot missing");
+        assert_eq!(
+            metric_by_label(&snap3, "Status").as_deref(),
+            Some("json:true:superapp://panel/agent.session/chat:chat-9")
+        );
+        assert_eq!(metric_by_label(&snap3, "FullErr").as_deref(), Some("capability_denied"));
+        assert_eq!(metric_by_label(&snap3, "RenderErr").as_deref(), Some("invalid_phase"));
+
+        // 2. Reactive SQL callback triggers AI call with `from_user_gesture == false`!
+        {
+            let conn = superapp_storage::open_rw(eng.db_path()).unwrap();
+            conn.execute("UPDATE items SET val = 'v2' WHERE id = 1", [])
+                .unwrap();
+        }
+        eng.notify_table_slice_changed(&["items"]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs4 = eng.drain_events();
+        let from_gesture_reactive = evs4
+            .iter()
+            .find_map(|e| match e {
+                CustomPanelEvent::RunAi {
+                    from_user_gesture, ..
+                } => Some(*from_user_gesture),
+                _ => None,
+            })
+            .expect("expected RunAi event from reactive SQL callback");
+        assert!(
+            !from_gesture_reactive,
+            "reactive SQL callback MUST set from_user_gesture = false"
+        );
+
+        // 3. Unmounting panel while AI call is still pending immediately emits CancelPanelAi!
+        eng.sync_mounts(vec![]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs5 = eng.drain_events();
+        assert!(
+            evs5.iter().any(|e| matches!(
+                e,
+                CustomPanelEvent::CancelPanelAi { panel_id: 51, .. }
+            )),
+            "unmounting panel with in-flight AI call must emit CancelPanelAi"
+        );
+
+        eng.shutdown();
+    }
+
+    #[test]
+    fn reactive_sql_use_16_replacement_data_version_fallback_and_async_gesture_expiry() {
+        fn metric_by_label(snap: &superapp_core::CustomPanelSnapshot, label: &str) -> Option<String> {
+            fn walk(n: &superapp_core::CustomUiNode, label: &str) -> Option<String> {
+                if let CustomNodeKind::Metric {
+                    label: l, value, ..
+                } = &n.kind
+                    && l == label
+                {
+                    return Some(value.clone());
+                }
+                for c in &n.children {
+                    if let Some(v) = walk(c, label) {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            for b in &snap.bricks {
+                if let CustomPanelBrick::Custom(n) = b
+                    && let Some(v) = walk(n, label)
+                {
+                    return Some(v);
+                }
+            }
+            None
+        }
+        fn find_btn_cb(snap: &superapp_core::CustomPanelSnapshot, label: &str) -> Option<u64> {
+            fn walk(n: &superapp_core::CustomUiNode, label: &str) -> Option<u64> {
+                if let CustomNodeKind::Button {
+                    label: l, on_click, ..
+                } = &n.kind
+                    && l == label
+                {
+                    return Some(*on_click);
+                }
+                for c in &n.children {
+                    if let Some(id) = walk(c, label) {
+                        return Some(id);
+                    }
+                }
+                None
+            }
+            for b in &snap.bricks {
+                if let CustomPanelBrick::Custom(n) = b
+                    && let Some(id) = walk(n, label)
+                {
+                    return Some(id);
+                }
+            }
+            None
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = superapp_storage::ensure_unified_db(dir.path()).unwrap();
+        {
+            let conn = superapp_storage::open_rw(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rev_items (id INTEGER PRIMARY KEY, bucket INTEGER, val TEXT);
+                 CREATE TABLE rev_other (id INTEGER PRIMARY KEY, note TEXT);
+                 INSERT INTO rev_items VALUES (1, 1, 'a0'), (2, 2, 'b0');
+                 INSERT INTO rev_other VALUES (1, 'init');",
+            )
+            .unwrap();
+        }
+
+        // Panel creates 16 `cx.sql.use()` subs, then replaces ALL 16 with new params in one render!
+        // Also tests that `await actions.call(...)` inside an onClick clears `from_user_gesture`!
+        let code = r#"
+import { ai, actions } from "superapp";
+import { View, header, metric, button } from "superapp/ui";
+export default class CapAndGesture extends View {
+  init() {
+    this.epoch = 1;
+    this.shouldThrow = false;
+  }
+  render(cx) {
+    if (this.shouldThrow) {
+      cx.sql.use("SELECT val FROM rev_items WHERE id = ?", [999]);
+      throw new Error("boom");
+    }
+    let lastVal = "";
+    for (let i = 0; i < 16; i++) {
+      const q = cx.sql.use("SELECT val FROM rev_items WHERE bucket = ? AND ? >= 0", [this.epoch, i], { debounceMs: 50 });
+      if (i === 15) lastVal = q.rows[0] ? String(q.rows[0].val) : "empty";
+    }
+    return [
+      header("CapTest"),
+      metric({ label: "Epoch", value: String(this.epoch) }),
+      metric({ label: "Last16", value: lastVal }),
+      button("Switch16", {
+        onClick: (cx) => {
+          this.epoch = 2;
+          cx.notify();
+        },
+      }),
+      button("ActionThenAi", {
+        onClick: async () => {
+          await actions.call("panels.list", {});
+          await ai.ask({ prompt: "after action", tools: "read" });
+        },
+      }),
+    ];
+  }
+}
+"#;
+        let db = CustomPanelsDb::open(&db_path).unwrap();
+        db.create_panel(CreateCustomPanelInput {
+            slug: "cap-gesture".into(),
+            title: "Cap Gesture".into(),
+            subtitle: String::new(),
+            description: String::new(),
+            kind_label: "Custom".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: vec![
+                CustomPanelCapability::SqlRead,
+                CustomPanelCapability::Actions,
+                CustomPanelCapability::Ai,
+            ],
+            code_js: code.into(),
+            note: "v1".into(),
+        })
+        .unwrap();
+
+        let eng = CustomPanelEngine::start(
+            CustomPanelConfig::for_test(dir.path().to_path_buf(), false),
+            || {},
+        )
+        .unwrap();
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let _ = eng.drain_events();
+
+        eng.sync_mounts(vec![CustomPanelMountSpec {
+            panel_id: 71,
+            slug: "cap-gesture".into(),
+            transient: false,
+            arg: String::new(),
+            viewport: CustomViewport::default(),
+        }]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs0 = eng.drain_events();
+        let snap0 = evs0
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("initial snapshot");
+        assert_eq!(metric_by_label(&snap0, "Last16").as_deref(), Some("a0"));
+
+        // 1. Replace ALL 16 `cx.sql.use()` queries in one render -> ALL 16 replacements stay live!
+        let switch_cb = find_btn_cb(&snap0, "Switch16").expect("Switch16 btn");
+        eng.dispatch_effect(
+            None,
+            Effect::CustomPanelEvent {
+                panel_id: 71,
+                slug: "cap-gesture".into(),
+                generation: snap0.generation,
+                callback_id: switch_cb,
+                payload_json: "{}".into(),
+            },
+        );
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let evs1 = eng.drain_events();
+        let snap1 = evs1
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                CustomPanelEvent::Snapshot(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("post-switch snapshot");
+        assert_eq!(metric_by_label(&snap1, "Last16").as_deref(), Some("b0"));
+
+        // 2. External commit to `rev_items` WITHOUT notifying `rev_items`, followed immediately
+        //    by an unrelated partial notification `TablesChanged(["rev_other"])` BEFORE the 750ms
+        //    `DataVersionPoll`! Must NOT swallow the external commit to `rev_items`, AND sub #16
+        //    (the replacement!) MUST refresh to `"b1"`!
+        {
+            let conn = superapp_storage::open_rw(&db_path).unwrap();
+            conn.execute("UPDATE rev_items SET val = 'b1' WHERE bucket = 2", [])
+                .unwrap();
+        }
+        eng.notify_table_slice_changed(&["rev_other"]);
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let _ = eng.drain_events();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_b1 = false;
+        while std::time::Instant::now() < deadline {
+            for ev in eng.drain_events() {
+                if let CustomPanelEvent::Snapshot(s) = ev
+                    && metric_by_label(&s, "Last16").as_deref() == Some("b1")
+                {
+                    saw_b1 = true;
+                }
+            }
+            if saw_b1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            saw_b1,
+            "16th replaced cx.sql.use() subscription must remain reactive AND un-notified external commit must NOT be swallowed by partial TablesChanged"
+        );
+
+        // 3. Clicking `ActionThenAi` awaits `actions.call` then invokes `ai.ask`:
+        //    gesture privilege MUST expire across async continuation (`from_user_gesture == false`)!
+        let action_ai_cb = find_btn_cb(&snap1, "ActionThenAi").expect("ActionThenAi btn");
+        eng.dispatch_effect(
+            None,
+            Effect::CustomPanelEvent {
+                panel_id: 71,
+                slug: "cap-gesture".into(),
+                generation: snap1.generation,
+                callback_id: action_ai_cb,
+                payload_json: "{}".into(),
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let core_req_id = loop {
+            if let Some(id) = eng.drain_events().into_iter().find_map(|e| match e {
+                CustomPanelEvent::ExecuteCoreAction { request_id, .. } => Some(request_id),
+                _ => None,
+            }) {
+                break id;
+            }
+            assert!(std::time::Instant::now() < deadline, "expected ExecuteCoreAction");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        eng.dispatch_effect(
+            None,
+            Effect::CustomPanelCoreActionResult {
+                request_id: core_req_id,
+                ok: true,
+                output_json: "{}".into(),
+            },
+        );
+        eng.wait_idle(Duration::from_secs(5)).unwrap();
+        let run_ai_gesture = eng
+            .drain_events()
+            .into_iter()
+            .find_map(|e| match e {
+                CustomPanelEvent::RunAi {
+                    from_user_gesture, ..
+                } => Some(from_user_gesture),
+                _ => None,
+            })
+            .expect("expected RunAi after action completion");
+        assert!(
+            !run_ai_gesture,
+            "from_user_gesture MUST NOT survive across async actions.call/fetch/exec continuations"
+        );
+
+        eng.shutdown();
+    }
 }

@@ -29,14 +29,15 @@ pub use explorer::{
     load_sql_row_detail, load_sql_table_page, verify_schema_parity,
 };
 pub use query::{
-    ReadOnlyQueryOpts, SqlQueryOutput, execute_readonly_sql, format_query_markdown_table,
+    ReadOnlyQueryOpts, SqlQueryOutput, SqlQueryWithDeps, execute_readonly_sql,
+    execute_readonly_sql_with_deps, format_query_markdown_table, read_data_version,
 };
 pub use sync_meta::{
     ApplyBatchInput, ApplyBatchOutcome, ApplyReport, BackfillStep, CommitOutcome, LwwCell,
     MAX_VALID_HLC, MonotonicUuidV7Gen, RelayPresenceSet, SyncBatch, SyncOp, SyncSelfRow, SyncTx,
     init_sync_schema, load_sync_self, new_uuidv7,
 };
-pub use validator::validate_json_schema;
+pub use validator::{validate_json_schema, validate_supported_json_schema};
 pub use vault::{
     LegacySecretBridge, MasterKeyStore, NoopLegacyBridge, SecretVault, VAULT_FILENAME,
     VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE, Zeroizing, default_macos_data_dir,

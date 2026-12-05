@@ -718,7 +718,9 @@ impl PanelInstance {
                 *col_offset,
                 store,
             )),
-            PanelState::AgentSessions { .. } => Some(agents::sessions_list_source(store)),
+            PanelState::AgentSessions { list } => {
+                Some(agents::sessions_list_source(store, &list.filter_text))
+            }
             PanelState::EffectsLog { .. } => Some(system::effects_list_source(effects)),
             PanelState::NavHistoryLog { .. } => Some(system::history_list_source(history)),
             PanelState::CustomPanelList { .. } => Some(custom_panels::panels_list_source(store)),

@@ -282,6 +282,13 @@ sealed interface BrickDto {
     data class FileViewer(
         val model: FileViewerModelDto,
     ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("panelApprovals")
+    data class PanelApprovals(
+        val cards: List<PanelApprovalCardDto>,
+    ) : BrickDto
 }
 
 @Immutable
@@ -713,6 +720,21 @@ data class ToolCallCardViewDto(
     val expanded: Boolean = false,
     val allowEnabled: Boolean = true,
     val remoteDecisionNote: String? = null,
+)
+
+@Immutable
+@Serializable
+data class PanelApprovalCardDto(
+    val chatId: String,
+    val runId: String,
+    val callId: String,
+    val actionName: String,
+    val summaryLabel: String,
+    val originLabel: String,
+    val promptPreview: String,
+    val inputFields: List<ToolCallFieldDto> = emptyList(),
+    val inputJson: String,
+    val allowEnabled: Boolean = true,
 )
 
 @Immutable

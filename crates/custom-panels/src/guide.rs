@@ -23,9 +23,16 @@ There is NO DOM, NO HTML/CSS, and NO WebView. Your `render(cx)` method returns a
 6. **True Monochrome Light Only**: use semantic tokens (`surface`: `transparent|surface|inset|cursor`; `ink`: `default|secondary|muted|inverse`; `tone`: `neutral|strong|signal|alert`). Reserve `alert` (Vermilion) for errors/destructive actions and `signal` (Blue) for unread/attention markers.
 7. **Capabilities**:
    - Default (auto-run): `["sql_read", "kv", "actions"]`.
-   - Opt-in (triggers user approval card): `"net"` (`fetch`) and `"exec"` (macOS desktop subprocesses; on Android Fold 8 `exec.available === false` — always render a clean fallback!).
-8. **Verify before finishing**: `custom_panels.open_transient`, `custom_panels.create`, and `custom_panels.update` run `custom_panels.check` automatically and reject syntax/render errors immediately.
-9. **Panel Links in Replies & `richDoc()`**: Link to any panel with `[Label](superapp://panel/<kind>/<arg>)` (or `[Label](superapp://panel/<kind>)` when `arg` is empty, e.g. `[Inbox Dashboard](superapp://panel/custom.inbox-dashboard)` or `[Transient View](superapp://panel/custom.transient.<slug>)`). Clicking focuses it if already open or opens it beside chat.
+   - Opt-in (triggers user approval card on create/update/rollback/open_transient):
+     - `"net"` (`fetch`)
+     - `"exec"` (macOS desktop subprocesses; on Android Fold 8 `exec.available === false` — always render a clean fallback!)
+     - `"ai"` (`ai.ask` with `tools: "none" | "read"` — Claude inference + read-only agent tools)
+     - `"ai_actions"` (`ai.ask` with `tools: "none" | "read" | "full"` — full agent capabilities; `AskApproval` tools surface a native Allow/Refuse card on the panel, and automatic/reactive AI calls elevate ALL mutating tools to approval).
+8. **Prefer Reactive SQL over polling timers**:
+   - Use `cx.sql.live(sql, params?)` in `init()` or `cx.sql.use(sql, params?)` inside `render(cx)` for live auto-updating UI (zero polling, re-renders only when query results change).
+   - Use `cx.sql.watch(sql, params?, (cx, next, prev) => ...)` to react imperatively when `superapp.db` rows change.
+9. **Verify before finishing**: `custom_panels.open_transient`, `custom_panels.create`, and `custom_panels.update` run `custom_panels.check` automatically and reject syntax/render errors immediately.
+10. **Panel Links in Replies, `richDoc()`, & `ai.ask()`**: Link to any panel with `[Label](superapp://panel/<kind>/<arg>)` (or `[Label](superapp://panel/<kind>)` when `arg` is empty, e.g. `[Inbox Dashboard](superapp://panel/custom.inbox-dashboard)` or `[Transient View](superapp://panel/custom.transient.<slug>)`). Inside `ai.ask(prompt)`, any `superapp://panel/...` links in `prompt` are automatically resolved into live panel context snapshots (for both open and closed panels)!
 
 ---
 
@@ -110,14 +117,99 @@ declare module "superapp" {
   }
   /** Async HTTP fetch via Rust reqwest (works on macOS + Fold 8, max 2 MiB response). Requires `net`. */
   export function fetch(url: string, opts?: FetchOptions): Promise<FetchResponse>;
+
+  export type AiModel = "haiku" | "sonnet" | "opus" | "claude-haiku-5-5" | "claude-sonnet-5-5" | "claude-opus-5-5";
+  export type AiToolMode = "none" | "read" | "full";
+  export type AiFormat =
+    | "text"
+    | { type: "json"; schema: Record<string, unknown>; name?: string };
+
+  export interface AiAskOptions {
+    /** Prompt text; `superapp://panel/<kind>/<arg>` links are automatically resolved into live panel context! */
+    prompt: string;
+    /** Optional untrusted content passed separately (panel links inside `content` are NOT auto-expanded). */
+    content?: string;
+    /** Optional supplemental task guidance appended to the system prompt. */
+    system?: string;
+    /** Expected result format: `"text"` (default Markdown) or `{ type: "json", schema }`. */
+    format?: AiFormat;
+    /** Tool access: `"none"` | `"read"` (requires `ai`) | `"full"` (requires `ai_actions`). */
+    tools?: AiToolMode;
+    /** Model choice (defaults to user's configured default model; prefer `"haiku"` or `"sonnet"` for fast summaries). */
+    model?: AiModel;
+    /** Max tool rounds (1..=15, default 8). */
+    maxRounds?: number;
+  }
+
+  export interface AiAskResult<T = unknown> {
+    text: string;
+    /** Parsed JSON object matching `format.schema` when `format.type === "json"`, else `null`. */
+    data: T | null;
+    model: string;
+    chatId: string;
+    runId: string;
+    /** Clickable `superapp://panel/agent.session/chat:<id>` link to inspect the full transcript. */
+    runLink: string;
+    toolCalls: number;
+    usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number };
+  }
+
+  /** Invoke Superapp's Claude 5.5 agent runtime. Requires `ai` (for none/read) or `ai_actions` (for full tools). */
+  export const ai: {
+    ask<T = unknown>(prompt: string, opts?: Omit<AiAskOptions, "prompt">): Promise<AiAskResult<T>>;
+    ask<T = unknown>(opts: AiAskOptions): Promise<AiAskResult<T>>;
+    readonly available: boolean;
+    readonly actionsAvailable: boolean;
+  };
 }
 
 declare module "superapp/ui" {
   export type Tone = "neutral" | "strong" | "signal" | "alert";
 
+  export interface LiveSqlOptions {
+    /** Debounce DB write bursts in ms (default 150, min 50, max 10000). */
+    debounceMs?: number;
+  }
+
+  export interface WatchSqlOptions extends LiveSqlOptions {
+    /** Fire callback once on registration with `(cx, initial, null)` (default false). */
+    fireImmediately?: boolean;
+  }
+
+  export interface LiveSqlHandle {
+    readonly columns: string[];
+    readonly rows: Array<Record<string, unknown>>;
+    readonly rowsReturned: number;
+    readonly truncated: boolean;
+    readonly loading: boolean;
+    readonly error: string | null;
+    readonly revision: number;
+    setParams(params: unknown[]): void;
+    setQuery(sql: string, params?: unknown[]): void;
+    refresh(): void;
+    close(): void;
+  }
+
+  export interface WatchSqlHandle {
+    setParams(params: unknown[]): void;
+    setQuery(sql: string, params?: unknown[]): void;
+    refresh(): void;
+    close(): void;
+  }
+
   export interface Context {
     notify(): void;
     spawn(fn: (cx: Context) => Promise<void> | void): void;
+    /** Reactive SQL queries scoped to this mounted panel instance (requires `sql_read`, max 16 active). */
+    sql: {
+      /** Live UI query handle (typically created in `init()`): auto re-renders `render(cx)` when rows change. */
+      live(sql: string, params?: unknown[], opts?: LiveSqlOptions): LiveSqlHandle;
+      /** Declarative live UI query usable directly inside `render(cx)` (auto-deduped & auto-cleaned up). */
+      use(sql: string, params?: unknown[], opts?: LiveSqlOptions): Readonly<Omit<LiveSqlHandle, "setParams" | "setQuery" | "refresh" | "close">>;
+      /** Reactive callback subscription: invokes `cb(cx, next, prev)` whenever query results change. */
+      watch(sql: string, cb: (cx: Context, next: SqlResult & { error: string | null }, prev: (SqlResult & { error: string | null }) | null) => void, opts?: WatchSqlOptions): WatchSqlHandle;
+      watch(sql: string, params: unknown[], cb: (cx: Context, next: SqlResult & { error: string | null }, prev: (SqlResult & { error: string | null }) | null) => void, opts?: WatchSqlOptions): WatchSqlHandle;
+    };
     timer: {
       after(ms: number, fn: (cx: Context) => void): number;
       every(ms: number, fn: (cx: Context) => void): number; // min 500ms, max 8 timers
@@ -326,6 +418,80 @@ export default class SystemUptime extends View {
             button("Refresh", { onClick: (cx) => this.refresh(cx) }),
           ], { gap: 8 }),
     ];
+  }
+}
+```
+## Worked Example 3 — Reactive SQL + Panel AI Summarizer (`capabilities: ["sql_read", "kv", "ai"]`)
+
+```js
+import { View, header, col, card, text, button, richDoc, spinner } from "superapp/ui";
+import { ai, checking } from "superapp";
+
+export default class LiveTriage extends View {
+  init(_props, cx) {
+    this.summary = "";
+    this.busy = false;
+    // Live UI query — automatically updates whenever Mail syncs new threads!
+    this.unread = cx.sql.live(
+      "SELECT id, subject, from_name FROM threads WHERE folder = 'inbox' AND unread = 1 ORDER BY last_message_ms DESC LIMIT 5"
+    );
+    // Reactive callback — react to changes cleanly without polling timers
+    if (!checking()) {
+      cx.sql.watch(
+        "SELECT COUNT(*) AS n FROM threads WHERE folder = 'inbox' AND unread = 1",
+        (cx, next, prev) => {
+          this.delta = Number(next.rows[0]?.n || 0) - Number(prev?.rows[0]?.n || 0);
+          cx.notify();
+        }
+      );
+    }
+  }
+
+  summarizeThread(cx, threadId) {
+    if (!ai.available || this.busy) return;
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await ai.ask(
+          `Summarize superapp://panel/mail.thread/${threadId} into concise action bullets`,
+          {
+            model: "haiku",
+            tools: "read",
+            format: {
+              type: "json",
+              schema: {
+                type: "object",
+                properties: {
+                  headline: { type: "string" },
+                  bullets: { type: "array", items: { type: "string" } },
+                },
+                required: ["headline", "bullets"],
+                additionalProperties: false,
+              },
+            },
+          }
+        );
+        this.summary = `### ${res.data.headline}\n` + res.data.bullets.map((b) => `- ${b}`).join("\n");
+      } catch (e) {
+        this.summary = `Error: ${e.message}`;
+      }
+      this.busy = false;
+      cx.notify();
+    });
+  }
+
+  render(_cx) {
+    return [
+      header("Live Triage", { stats: [{ label: "unread", value: String(this.unread.rows.length), tone: "signal" }] }),
+      this.busy ? spinner({ label: "Summarizing with Claude Haiku…" }) : null,
+      this.summary ? richDoc(this.summary) : null,
+      col(this.unread.rows.map((r) => card([
+        text(String(r.subject || "(no subject)"), { weight: "semibold" }),
+        text(String(r.from_name || ""), { size: "sm", ink: "secondary" }),
+        button("Summarize", { onClick: (cx) => this.summarizeThread(cx, String(r.id)) }),
+      ], { gap: 4 })), { gap: 8 }),
+    ].filter(Boolean);
   }
 }
 ```

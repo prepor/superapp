@@ -19,6 +19,7 @@ impl ShellState {
         } else {
             self.reconcile_visible_panels_hydration();
         }
+        self.reconcile_panel_approval_alerts();
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -44,6 +45,7 @@ impl ShellState {
         }
         self.pause_hidden_files_media();
         self.reconcile_visible_panels_hydration();
+        self.reconcile_panel_approval_alerts();
     }
 
     pub fn toggle_sidebar_focus(&mut self) {
@@ -234,6 +236,7 @@ impl ShellState {
         if auto_preview_files {
             self.ensure_focused_files_dir_preview();
         }
+        self.reconcile_panel_approval_alerts();
     }
 
     pub fn focus_left(&mut self) {

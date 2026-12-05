@@ -7,7 +7,7 @@ use crate::agent_model::{
     AGENT_MODELS, AgentCallStatus, AgentRunStatus, DEFAULT_AGENT_MODEL, agent_model_label,
 };
 use crate::effects::Effect;
-use crate::listview::{FilterTagDef, ListRow, ListState};
+use crate::listview::{FilterTagDef, ListRow, ListState, filter_mentions_tag};
 use crate::panel::{LocalUndoStack, PanelAction, PanelKey, PanelView, PanelWidth, SqlQuery};
 use crate::ui::{
     Brick, ComposerView, ConversationTurnView, ConversationView, FormField, InlineStat, MetaEntry,
@@ -98,14 +98,20 @@ pub(super) fn panel_title(state: &PanelState, store: &DemoStore) -> String {
     }
 }
 
-pub(super) fn sessions_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<FilterTagDef>) {
+pub(crate) fn sessions_list_source(
+    store: &DemoStore,
+    filter_text: &str,
+) -> (Vec<ListRow>, Vec<FilterTagDef>) {
     if store.agents_live_mode {
+        let include_panel_runs = filter_mentions_tag(filter_text, "panel");
         let rows = store
             .agents
             .chats
             .iter()
+            .filter(|c| include_panel_runs || c.panel_origin_slug.is_none())
             .map(|c| {
                 let model_lbl = agent_model_label(&c.model);
+                let is_panel_run = c.panel_origin_slug.is_some();
                 let mut row = ListRow::new(format!("chat:{}", c.id), &c.title)
                     .subtitle(if c.last_preview.is_empty() {
                         format!("{model_lbl} · {} turns", c.turn_count)
@@ -118,9 +124,16 @@ pub(super) fn sessions_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<Filt
                         format!("chat:{}", c.id),
                         &c.title,
                     ))
-                    .search_blob(format!("{} {} {}", c.title, c.last_preview, model_lbl))
+                    .search_blob(format!(
+                        "{} {} {} {}",
+                        c.title,
+                        c.last_preview,
+                        model_lbl,
+                        c.panel_origin_slug.as_deref().unwrap_or("")
+                    ))
                     .with_bool_tag("waiting", c.awaiting_approval)
                     .with_bool_tag("failed", c.status == AgentRunStatus::Failed)
+                    .with_bool_tag("panel", is_panel_run)
                     .with_field_tag("model", &model_lbl);
                 if let Some(badge) = c.status.badge_label() {
                     let label = if c.status.is_live()
@@ -139,6 +152,8 @@ pub(super) fn sessions_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<Filt
                         _ => Tone::Neutral,
                     };
                     row = row.badge(label, tone);
+                } else if is_panel_run {
+                    row = row.badge("panel", Tone::Neutral);
                 } else if c.sync_excluded {
                     row = row.badge("local only", Tone::Neutral);
                 }
@@ -149,6 +164,7 @@ pub(super) fn sessions_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<Filt
         let tags = vec![
             FilterTagDef::boolean("waiting", "Chats awaiting approval"),
             FilterTagDef::boolean("failed", "Chats whose last run failed"),
+            FilterTagDef::boolean("panel", "Hidden AI runs initiated by custom panels"),
             FilterTagDef::valued("model", "Claude model", models),
         ];
         return (rows, tags);
@@ -181,8 +197,9 @@ pub(super) fn execute_action(
     store: &mut DemoStore,
 ) -> ActionOutcome {
     match &mut panel.state {
-        PanelState::AgentSessions { .. } => {
-            let (rows, tags) = sessions_list_source(store);
+        PanelState::AgentSessions { list } => {
+            let filter_text = list.filter_text.clone();
+            let (rows, tags) = sessions_list_source(store, &filter_text);
             let targets = panel
                 .list_state()
                 .map(|ls| ls.action_target_keys(&rows, &tags))
@@ -405,7 +422,7 @@ fn find_awaiting_approval_call(
 pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView {
     match &panel.state {
         PanelState::AgentSessions { list } => {
-            let (rows, tags) = sessions_list_source(store);
+            let (rows, tags) = sessions_list_source(store, &list.filter_text);
             let vm = list.project(&rows, &tags);
             let has_visible = !vm.rows.is_empty();
             let marks = vm.marked_count;
@@ -444,7 +461,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 .agents
                 .chats
                 .iter()
-                .filter(|c| c.awaiting_approval)
+                .filter(|c| c.panel_origin_slug.is_none() && c.awaiting_approval)
                 .count();
             let mut stats = vec![InlineStat {
                 label: "chats".into(),

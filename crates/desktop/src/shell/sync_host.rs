@@ -161,6 +161,9 @@ impl SuperappShell {
                 {
                     rss.notify_remote_sync();
                 }
+                if let Some(ref cp) = self.custom_panel_engine {
+                    cp.notify_tables_changed(Some(touched_tables.clone()));
+                }
                 if let Some(ref agent) = self.agent_engine {
                     agent.notify_external_db_change(touched_tables, touched_chat_ids);
                 }
