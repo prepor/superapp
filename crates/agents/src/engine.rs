@@ -349,6 +349,7 @@ struct SharedState {
     notes_engine: Mutex<Option<Arc<superapp_notes::NotesEngine>>>,
     terminal_reader: Mutex<Option<Arc<dyn TerminalReadBridge>>>,
     rss_engine: Mutex<Option<Arc<superapp_rss::RssEngine>>>,
+    files_engine: Mutex<Option<Arc<superapp_files::FilesEngine>>>,
     defer_startup_sweep: AtomicBool,
     fts_drain_running: AtomicBool,
     open_chats: Mutex<HashSet<String>>,
@@ -796,6 +797,7 @@ impl AgentEngine {
             notes_engine: Mutex::new(None),
             terminal_reader: Mutex::new(None),
             rss_engine: Mutex::new(None),
+            files_engine: Mutex::new(None),
             defer_startup_sweep: AtomicBool::new(config.defer_startup_sweep),
             fts_drain_running: AtomicBool::new(false),
             open_chats: Mutex::new(HashSet::new()),
@@ -875,6 +877,16 @@ impl AgentEngine {
             .unwrap_or_else(|e| e.into_inner()) = Some(engine);
     }
 
+    /// Mounts the host's `FilesEngine` so `files.*` agent tools execute through the same
+    /// atomic `Disk` capability and immediately refresh open Files panels.
+    pub fn set_files_engine(&self, engine: Arc<superapp_files::FilesEngine>) {
+        *self
+            .shared
+            .files_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(engine);
+    }
+
     /// Attaches the live [`superapp_rss::RssEngine`] so `rss.*` agent tools serialize through its
     /// single actor, push UI hydration, and trigger background refreshes + sync immediately.
     pub fn set_rss_engine(&self, rss: Arc<superapp_rss::RssEngine>) {
@@ -884,7 +896,6 @@ impl AgentEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(rss);
     }
-
     /// Returns `true` iff `call_id` is still actively awaited by an uncancelled, non-deleted `run_id`
     /// (verifying both in-memory waiters/cancels AND durable SQLite `cancel_requested_hlc == 0`).
     pub fn is_call_live(&self, run_id: &str, call_id: &str) -> bool {
@@ -2427,12 +2438,40 @@ async fn run_call_with_gate(
             .action(&effective_call.action_name)
             .map(|a| a.gate)
             .unwrap_or(ActionGate::AutoRun);
-        let live_gate = crate::custom_panel_tools::resolve_effective_action_gate(
+        let mut live_gate = crate::custom_panel_tools::resolve_effective_action_gate(
             &shared.db_path,
             &effective_call.action_name,
             &parsed,
             default_gate,
         );
+        // Escalate `files.read` / `files.list` from AutoRun -> AskApproval whenever the target
+        // resolves outside home or hits sensitive locations (~/.ssh, ~/.aws, .env, superapp.db, etc.).
+        if live_gate == ActionGate::AutoRun
+            && matches!(effective_call.action_name.as_str(), "files.read" | "files.list")
+        {
+            let files_home = shared
+                .files_engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|e| e.disk().home_dir())
+                .unwrap_or_else(superapp_files::default_home_dir);
+            let key = if effective_call.action_name == "files.list" {
+                "dir"
+            } else {
+                "path"
+            };
+            let raw_target = parsed.get(key).and_then(Value::as_str).unwrap_or("");
+            if superapp_files::classify_sensitive_read_path(
+                &files_home,
+                raw_target,
+                shared.db_path.parent(),
+            )
+            .is_some()
+            {
+                live_gate = ActionGate::AskApproval;
+            }
+        }
         if live_gate == ActionGate::AskApproval && effective_call.gate != ActionGate::AskApproval {
             effective_call.gate = ActionGate::AskApproval;
             if let Ok(db) = AgentDb::open(&shared.db_path) {
@@ -2614,9 +2653,21 @@ async fn run_call_with_gate(
                 }
             }
         }
+        let files_home = shared
+            .files_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|e| e.disk().home_dir())
+            .unwrap_or_else(superapp_files::default_home_dir);
         if let Ok(db) = AgentDb::open(&shared.db_path) {
             let mut meta = precomputed_approval_meta.unwrap_or_else(|| {
-                db.build_approval_meta(&effective_call.action_name, &effective_call.input_json)
+                db.build_approval_meta_with_context(
+                    &effective_call.action_name,
+                    &effective_call.input_json,
+                    &files_home,
+                    shared.db_path.parent(),
+                )
             });
             if let Some(err) = notes_flush_err {
                 meta.draft_fingerprint = None;
@@ -3572,6 +3623,71 @@ async fn execute_single_call(
                             &out_str,
                             Some(&summary),
                             &[],
+                        );
+                    }
+                    Err(e) => {
+                        record_call_outcome(shared, chat_id, &call.id, false, &e, None, &[]);
+                    }
+                }
+            }
+            name if name.starts_with("files.") => {
+                let files_eng = shared
+                    .files_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some(files_eng) = files_eng else {
+                    record_call_outcome(
+                        shared,
+                        chat_id,
+                        &call.id,
+                        false,
+                        "Files engine is not mounted on this host",
+                        None,
+                        &[],
+                    );
+                    return;
+                };
+                let action_name = name.to_string();
+                let input_owned = input.clone();
+                let require_non_sensitive = call.gate == ActionGate::AutoRun;
+                let app_data_dir = shared.db_path.parent().map(PathBuf::from);
+                let res = tokio::task::spawn_blocking(move || {
+                    superapp_files::execute_files_tool_with_policy(
+                        &files_eng,
+                        &action_name,
+                        &input_owned,
+                        require_non_sensitive,
+                        app_data_dir.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("Files worker error: {e}"))
+                .and_then(|r| r);
+                match res {
+                    Ok(outcome) => {
+                        let out_str = serde_json::to_string(&outcome.json_output)
+                            .unwrap_or_else(|_| "{}".into());
+                        let media_refs: Vec<StoredMediaRef> = outcome
+                            .media_refs
+                            .into_iter()
+                            .map(|m| StoredMediaRef {
+                                path: m.path,
+                                mime_type: m.mime_type,
+                                filename: m.filename,
+                                block_kind: m.block_kind,
+                                message_id: None,
+                                attachment_id: None,
+                            })
+                            .collect();
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            true,
+                            &out_str,
+                            Some(&outcome.summary_label),
+                            &media_refs,
                         );
                     }
                     Err(e) => {

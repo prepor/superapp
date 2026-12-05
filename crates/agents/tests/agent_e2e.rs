@@ -2738,3 +2738,138 @@ async fn terminal_exec_approval_refusal_guards_toctou_and_android_e2e() {
         assert!(bridge.state.lock().unwrap().executed.is_empty());
     }
 }
+
+#[test]
+fn files_agent_tools_autorun_reads_and_approval_gated_writes() {
+    let disk = superapp_files::build_demo_disk(true);
+    let files_engine = superapp_files::FilesEngine::start_with_disk(
+        disk,
+        false,
+        Arc::new(|| {}),
+    );
+
+    // 1. Verify registry gates: reads AutoRun, all 6 writes AskApproval!
+    let reg = superapp_core::default_registry();
+    for read_action in ["files.list", "files.read"] {
+        let spec = reg
+            .action(read_action)
+            .unwrap_or_else(|| panic!("missing {read_action}"));
+        assert_eq!(spec.gate, superapp_core::ActionGate::AutoRun);
+    }
+    for write_action in [
+        "files.mkdir",
+        "files.rename",
+        "files.move",
+        "files.copy",
+        "files.trash",
+        "files.write",
+    ] {
+        let spec = reg
+            .action(write_action)
+            .unwrap_or_else(|| panic!("missing {write_action}"));
+        assert_eq!(spec.gate, superapp_core::ActionGate::AskApproval);
+    }
+
+    // 2. End-to-end tool execution through `FilesEngine`: list, read text, read PDF (native document media_ref), write (refuses overwrite by default), trash.
+    let list_out = superapp_files::execute_files_tool(
+        &files_engine,
+        "files.list",
+        &json!({ "dir": "~" }),
+    )
+    .expect("files.list");
+    let entries = list_out.json_output["entries"].as_array().expect("entries");
+    assert!(entries.iter().any(|e| e["name"] == "README.md"));
+
+    let pdf_out = superapp_files::execute_files_tool(
+        &files_engine,
+        "files.read",
+        &json!({ "path": "~/Downloads/spec.pdf" }),
+    )
+    .expect("files.read pdf on MemDisk");
+    // On MemDisk (no OS file path for Anthropic to read from disk), falls back to hayro text extraction!
+    assert_eq!(pdf_out.json_output["format"].as_str(), Some("pdf_text"));
+    assert!(
+        pdf_out.json_output["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Superapp Files PDF Demo")
+    );
+
+    // On RealDisk (real temp directory, zero touch to $HOME), PDF <=15 MiB and PNG emit native Anthropic media_refs!
+    let real_tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        real_tmp.path().join("real.pdf"),
+        superapp_files::demo::sample_pdf_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        real_tmp.path().join("real.png"),
+        superapp_files::demo::sample_png_bytes(),
+    )
+    .unwrap();
+    let real_engine = superapp_files::FilesEngine::start_with_disk(
+        Arc::new(superapp_files::RealDisk::with_home(
+            real_tmp.path().to_path_buf(),
+        )),
+        false,
+        Arc::new(|| {}),
+    );
+    let real_pdf = superapp_files::execute_files_tool(
+        &real_engine,
+        "files.read",
+        &json!({ "path": "~/real.pdf" }),
+    )
+    .expect("files.read real pdf");
+    assert_eq!(real_pdf.media_refs.len(), 1);
+    assert_eq!(real_pdf.media_refs[0].block_kind, "document");
+    assert_eq!(real_pdf.media_refs[0].mime_type, "application/pdf");
+
+    let real_png = superapp_files::execute_files_tool(
+        &real_engine,
+        "files.read",
+        &json!({ "path": "~/real.png" }),
+    )
+    .expect("files.read real png");
+    assert_eq!(real_png.media_refs.len(), 1);
+    assert_eq!(real_png.media_refs[0].block_kind, "image");
+    real_engine.shutdown();
+
+    let write_out = superapp_files::execute_files_tool(
+        &files_engine,
+        "files.write",
+        &json!({ "path": "~/agent_note.txt", "text": "hello from agent\n", "create_only": true }),
+    )
+    .expect("files.write create");
+    assert_eq!(write_out.json_output["bytes_written"].as_u64(), Some(17));
+
+    // Refuses overwrite when create_only: true
+    let dup_err = superapp_files::execute_files_tool(
+        &files_engine,
+        "files.write",
+        &json!({ "path": "~/agent_note.txt", "text": "clobber", "create_only": true }),
+    );
+    assert!(dup_err.is_err(), "files.write with create_only=true must refuse overwrite");
+
+    // Verify `AgentMutated` event emitted for UI refresh!
+    let evs = files_engine.drain_events();
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, superapp_files::FilesEvent::AgentMutated { .. })),
+        "files.write must emit FilesEvent::AgentMutated"
+    );
+
+    // Verify `AgentDb::build_approval_meta` produces clear approval fields for `files.trash` & `files.write`.
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = superapp_storage::ensure_unified_db(tmp.path()).unwrap();
+    let db = AgentDb::open(&db_path).unwrap();
+    let trash_meta = db.build_approval_meta("files.trash", r#"{"path":"~/agent_note.txt"}"#);
+    assert!(!trash_meta.fields.is_empty());
+    let write_meta = db.build_approval_meta(
+        "files.write",
+        r#"{"path":"~/agent_note.txt","text":"abc","create_only":true}"#,
+    );
+    assert!(write_meta.fields.iter().any(|(k, v)| k == "Mode" && v.contains("Create new file")));
+    assert!(write_meta.fields.iter().any(|(k, v)| k == "Content" && v.contains("abc")));
+
+    files_engine.shutdown();
+}

@@ -41,9 +41,9 @@ enum PanelScrollClass {
     SpatialGrid,
 }
 
-const PANEL_STATE_VARIANT_SLOTS: [usize; 34] = [
+const PANEL_STATE_VARIANT_SLOTS: [usize; 36] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27, 28, 29, 30, 31, 32, 33,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
 ];
 
 fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
@@ -82,6 +82,8 @@ fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
         PanelState::RssArticle { .. } => (PanelScrollClass::ScrollableDocument, 31),
         PanelState::RssAddFeed { .. } => (PanelScrollClass::ScrollableDocument, 32),
         PanelState::RssImport { .. } => (PanelScrollClass::ScrollableDocument, 33),
+        PanelState::FilesDir { .. } => (PanelScrollClass::ListView, 34),
+        PanelState::FilesCard { .. } => (PanelScrollClass::ScrollableDocument, 35),
     }
 }
 
@@ -541,6 +543,57 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
             has_body: true,
             reader_doc: superapp_core::RichDoc::plain_text(&long_text("RSS Article paragraph", 50)),
             original_doc: None,
+        },
+    );
+
+    // Seed 35 directory entries + a long text file card so `files.dir` & `files.card` overflow!
+    let mut file_entries = Vec::new();
+    for i in 0..35 {
+        file_entries.push(superapp_core::FileEntry {
+            path: format!("~/scroll_dir/file_{i:02}.txt"),
+            name: format!("file_{i:02}.txt"),
+            kind: superapp_core::FileKind::Text,
+            is_dir: false,
+            is_symlink: false,
+            symlink_target: None,
+            broken_symlink: false,
+            hidden: false,
+            size_bytes: 1024 + (i as u64) * 128,
+            modified_secs: 1_730_000_000 - (i as i64) * 60,
+            modified_label: "Nov 14".into(),
+            modified_ymd: 2024_1114,
+            read_only: false,
+        });
+    }
+    state.store.files.dirs.insert(
+        "~/scroll_dir".into(),
+        superapp_core::FilesDirListing {
+            dir_path: "~/scroll_dir".into(),
+            real_path: "/home/demo/scroll_dir".into(),
+            entries: file_entries.clone(),
+            loading: false,
+            error: None,
+            storage_permission_required: false,
+            revision: 1,
+        },
+    );
+    state.store.files.cards.insert(
+        "~/scroll_dir/file_00.txt".into(),
+        superapp_core::FileCardData {
+            display_path: "~/scroll_dir/file_00.txt".into(),
+            real_path: "/home/demo/scroll_dir/file_00.txt".into(),
+            entry: Some(file_entries[0].clone()),
+            mime_type: "text/plain".into(),
+            is_markdown: false,
+            markdown_rich: None,
+            viewer: superapp_core::FileViewerContent::Text {
+                content: long_text("Files card scroll line", 45),
+                monospace: false,
+                truncated_at: None,
+                total_bytes: 4096,
+            },
+            revision: 1,
+            fingerprint: None,
         },
     );
 
@@ -1033,6 +1086,7 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("notes.list", "active"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("rss.articles", ""), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("rss.feeds", ""), PanelScrollClass::ListView, 640.0),
+        (PanelKey::new("files.dir", "~/scroll_dir"), PanelScrollClass::ListView, 640.0),
         // ScrollableDocument variants
         (PanelKey::new("mail.thread", "fm:test:t:0000"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.draft", "draft:draft-scroll-00"), PanelScrollClass::ScrollableDocument, 640.0),
@@ -1060,6 +1114,7 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("rss.article", "rss-art-00"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("rss.add_feed", ""), PanelScrollClass::ScrollableDocument, 280.0),
         (PanelKey::new("rss.import", ""), PanelScrollClass::ScrollableDocument, 280.0),
+        (PanelKey::new("files.card", "~/scroll_dir/file_00.txt"), PanelScrollClass::ScrollableDocument, 420.0),
     ];
 
     let mut seen_slots = HashSet::new();

@@ -22,4 +22,5 @@ pub use model::{
     sanitize_single_line,
 };
 pub(crate) use query::{FilterTerm, parse_filter};
+pub use query::filter_mentions_tag;
 pub use state::ListState;

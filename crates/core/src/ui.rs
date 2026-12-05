@@ -16,6 +16,7 @@ use crate::agent_model::{
 };
 use crate::calendar_model::{MonthGridModel, TimeGridModel, TimeTracksModel};
 use crate::custom_panel_model::CustomUiNode;
+use crate::files_model::{FileViewerModel, PathBarModel};
 use crate::listview::ListViewModel;
 use crate::notes_model::{EditorPresentation, EditorSyntax, SourceStyleSpan};
 use crate::registry::ActionGate;
@@ -613,6 +614,12 @@ pub enum Brick {
     MonthGrid(MonthGridModel),
     /// 15. Horizontal-time × vertical-participant/resource availability tracks (Find a Time).
     TimeTracks(TimeTracksModel),
+    /// 16. Hierarchical path bar (breadcrumbs, inline Go To autocomplete, New Dir / Rename /
+    ///     Android permanent-delete confirm, and storage-permission prompt).
+    PathBar(PathBarModel),
+    /// 17. Universal native file viewer (Text/Code, Image fit/zoom, PDF continuous pages + text
+    ///     selection + links, Video/Audio inline player, Archive peek).
+    FileViewer(FileViewerModel),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

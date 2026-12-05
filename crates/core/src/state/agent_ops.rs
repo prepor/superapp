@@ -2422,6 +2422,7 @@ impl ShellState {
             k if k.starts_with("calendar.") => "Calendar",
             k if k.starts_with("accounts.") => "Accounts",
             k if k.starts_with("rss.") => "RSS",
+            k if k.starts_with("files.") => "Files",
             k if k.starts_with("agent.") => "Agents",
             k if k.starts_with("sql.") => "Data",
             k if k.starts_with("system.") => "System",
@@ -2456,7 +2457,11 @@ impl ShellState {
             && let Some(ctx) = self.build_panel_context(pid)
         {
             let locus_index = self.locate_panel(pid).map(|(l_idx, _, _)| l_idx);
-            let fallback_md = ctx.to_markdown();
+            let mut fallback_md = ctx.to_markdown();
+            if let Some(extra) = self.files_context_snapshot(pid) {
+                fallback_md.push_str("\n\n");
+                fallback_md.push_str(&extra);
+            }
             return AgentSendPill {
                 key: ctx.key,
                 title: ctx.title,

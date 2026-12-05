@@ -1318,8 +1318,22 @@ fn golden_snapshots_match_or_update() {
         .launch_into_new_locus(superapp_core::PanelKey::new("rss.article", "demo-art-5"));
     goldens.insert("rss_article_media", build_snapshot(&rt_rss.state, 14, None));
 
-    // Compile-time exhaustive variant coverage check across all 52 polymorphic DTO variants
-    // (15 BrickDto + 4 FormFieldDto + 3 InlineSpanDto + 12 DocBlockDto + 18 CustomNodeKindDto).
+    // 13. Files browser (`files.dir` with `PathBar`) + Universal File Viewer (`files.card` with `FileViewer`)
+    let mut rt_files = BridgeRuntime::fresh(15);
+    rt_files
+        .state
+        .launch_into_new_locus(superapp_core::PanelKey::new("files.dir", "~"));
+    if let Some(dir_pid) = rt_files.state.focused_panel_id() {
+        rt_files.state.open_child_from(
+            dir_pid,
+            superapp_core::NavTarget::new("files.card", "~/notes.txt", "notes.txt"),
+            false,
+        );
+    }
+    goldens.insert("files_browser", build_snapshot(&rt_files.state, 15, None));
+
+    // Compile-time exhaustive variant coverage check across all 54 polymorphic DTO variants
+    // (17 BrickDto + 4 FormFieldDto + 3 InlineSpanDto + 12 DocBlockDto + 18 CustomNodeKindDto).
     let mut seen_bricks = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_forms = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_spans = std::collections::BTreeSet::<&'static str>::new();
@@ -1526,11 +1540,17 @@ fn golden_snapshots_match_or_update() {
                     BrickDto::TimeTracks { .. } => {
                         seen_bricks.insert("TimeTracks");
                     }
+                    BrickDto::PathBar { .. } => {
+                        seen_bricks.insert("PathBar");
+                    }
+                    BrickDto::FileViewer { .. } => {
+                        seen_bricks.insert("FileViewer");
+                    }
                 }
             }
         }
     }
-    assert_eq!(seen_bricks.len(), 15, "missing BrickDto variants: {seen_bricks:?}");
+    assert_eq!(seen_bricks.len(), 17, "missing BrickDto variants: {seen_bricks:?}");
     assert_eq!(seen_forms.len(), 4, "missing FormFieldDto variants: {seen_forms:?}");
     assert_eq!(seen_spans.len(), 3, "missing InlineSpanDto variants: {seen_spans:?}");
     assert_eq!(seen_blocks.len(), 12, "missing DocBlockDto variants: {seen_blocks:?}");

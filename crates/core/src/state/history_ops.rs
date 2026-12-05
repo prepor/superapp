@@ -58,21 +58,21 @@ impl ShellState {
         // 1. Live panel still attached: restore directly (preserving Preview mode if applicable).
         if let Some((l_idx, side, p_idx)) = self.locate_panel(entry.panel_id) {
             if entry.kind == NavEventKind::PreviewedPanel && side.is_none() && p_idx > 0 {
-                self.active_locus = l_idx;
+                self.set_active_locus(l_idx);
                 let locus = &mut self.loci[l_idx];
                 locus.focus_region = FocusRegion::Main;
                 locus.main.focused_index = p_idx - 1;
                 locus.main.preview_active = true;
                 self.touch_active_locus_mru();
             } else {
-                self.focus_panel_internal(entry.panel_id, false);
+                self.focus_panel_internal(entry.panel_id, false, true);
             }
             return;
         }
 
         // 2. Closed panel, but an equivalent open panel exists by PanelKey: reuse it and update entry.
         if let Some(existing) = self.find_existing_by_key(&entry.panel_key) {
-            self.focus_panel_internal(existing.panel_id, false);
+            self.focus_panel_internal(existing.panel_id, false, true);
             self.history.update_current_location(
                 existing.locus_id,
                 existing.locus_index,
@@ -85,7 +85,7 @@ impl ShellState {
         // 3. Reopen once into the original Locus's Sidebar (or current Locus) and bind entry's PanelId
         //    so stepping Back/Forward over this slot never respawns duplicate panels.
         if let Some(l_idx) = self.loci.iter().position(|l| l.id == entry.locus_id) {
-            self.active_locus = l_idx;
+            self.set_active_locus(l_idx);
         }
         let note_to_load = (entry.panel_key.kind == "notes.editor").then(|| entry.panel_key.arg.clone());
         let reopen_key = if entry.panel_key.kind == "terminal.session" {

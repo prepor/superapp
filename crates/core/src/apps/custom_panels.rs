@@ -199,6 +199,8 @@ pub fn panels_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<FilterTagDef>
                 cell_nulls: vec![],
                 bool_tags,
                 field_tags,
+                numeric_tags: HashMap::new(),
+                date_tags: HashMap::new(),
                 search_blob: format!(
                     "{} {} {} {} {}",
                     p.slug,
@@ -255,6 +257,8 @@ fn project_custom_list_rows(def: &CustomListDef) -> (Vec<ListRow>, Vec<FilterTag
             cell_nulls: Vec::new(),
             bool_tags: r.bool_tags.clone(),
             field_tags: r.field_tags.clone(),
+            numeric_tags: HashMap::new(),
+            date_tags: HashMap::new(),
             search_blob: if r.search_blob.is_empty() {
                 format!("{} {} {} {}", r.title, r.subtitle, r.meta, r.cells.join(" "))
             } else {

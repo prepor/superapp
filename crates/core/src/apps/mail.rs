@@ -1582,6 +1582,10 @@ pub(super) fn execute_action(
                     panel_id: panel.id.0,
                     draft_id: draft.id.clone(),
                 }),
+                "draft.attach_system" => ActionOutcome::none().with_effect(Effect::PickAttachment {
+                    panel_id: panel.id.0,
+                    draft_id: draft.id.clone(),
+                }),
                 "draft.drop_quote" => {
                     draft.include_quoted = false;
                     draft.quoted = QuotedRichContent::default();
@@ -2855,6 +2859,26 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 actions.push(
                     PanelAction::new("draft.attach", "Attach")
                         .shortcut("⇧⌘A")
+                        .enabled(!*sent),
+                );
+                if let Some(ref clip) = store.files.clipboard
+                    && !clip.paths.is_empty()
+                {
+                    let n = clip.paths.len();
+                    actions.push(
+                        PanelAction::new(
+                            "draft.attach_clipboard",
+                            if n == 1 {
+                                "Attach from Files".into()
+                            } else {
+                                format!("Attach {n} from Files")
+                            },
+                        )
+                        .enabled(!*sent),
+                    );
+                }
+                actions.push(
+                    PanelAction::new("draft.attach_system", "System Picker")
                         .enabled(!*sent),
                 );
                 actions.push(

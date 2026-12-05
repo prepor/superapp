@@ -159,6 +159,9 @@ run_fast_gate() {
   run_step "Layer 1: superapp-storage unit tests (unified SQLite, read-only guard, schema validator)" \
     run_cargo_test_nonempty "superapp-storage" -p superapp-storage
 
+  run_step "Layer 1: superapp-files unit tests (safe disk ops, hayro PDF, preview, watcher, undo)" \
+    run_cargo_test_nonempty "superapp-files" -p superapp-files
+
   run_step "Layer 1/2: superapp-sync unit & adversarial convergence suite" \
     run_cargo_test_nonempty "superapp-sync" -p superapp-sync
 
@@ -211,12 +214,12 @@ run_fast_gate() {
     run_cargo_test_nonempty "superapp-desktop --test suite" -p superapp-desktop --test suite --features test-harness
 
   run_step "Static gate: cargo clippy (production non-test-harness default)" \
-    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-accounts -p superapp-rich-html -p superapp-mail -p superapp-notes -p superapp-calendar -p superapp-rss -p superapp-custom-panels -p superapp-agents -p superapp-terminal -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
+    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-files -p superapp-sync -p superapp-accounts -p superapp-rich-html -p superapp-mail -p superapp-notes -p superapp-calendar -p superapp-rss -p superapp-custom-panels -p superapp-agents -p superapp-terminal -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
 
   run_step "Static gate: cargo clippy (all targets + test-harness + test-support)" \
     bash -c '
       set -euo pipefail
-      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-notes -p superapp-agents -p superapp-terminal -p mail-test-support -p calendar-test-support --all-targets --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-files -p superapp-sync -p superapp-notes -p superapp-agents -p superapp-terminal -p mail-test-support -p calendar-test-support --all-targets --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-accounts --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-rich-html --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-rss --all-targets --features test-harness --offline --locked -- -D warnings

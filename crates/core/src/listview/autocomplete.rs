@@ -51,9 +51,14 @@ pub(super) fn compute_autocomplete_items(
         for def in tags {
             if def.name.to_lowercase().starts_with(&needle) {
                 let (display, insert_text) = match &def.kind {
-                    TagKind::Bool => (format!("@not:{}", def.name), format!("@not:{} ", def.name)),
+                    TagKind::Bool | TagKind::Switch => {
+                        (format!("@not:{}", def.name), format!("@not:{} ", def.name))
+                    }
                     TagKind::Valued { .. } | TagKind::Date => {
                         (format!("@not:{}:", def.name), format!("@not:{}:", def.name))
+                    }
+                    TagKind::Numeric => {
+                        (format!("@not:{}>", def.name), format!("@not:{}>", def.name))
                     }
                 };
                 out.push(AutocompleteItem {
@@ -76,10 +81,13 @@ pub(super) fn compute_autocomplete_items(
     for def in tags {
         if needle.is_empty() || def.name.to_lowercase().starts_with(&needle) {
             let (display, insert) = match &def.kind {
-                TagKind::Bool => (format!("@{}", def.name), format!("@{} ", def.name)),
+                TagKind::Bool | TagKind::Switch => {
+                    (format!("@{}", def.name), format!("@{} ", def.name))
+                }
                 TagKind::Valued { .. } | TagKind::Date => {
                     (format!("@{}:", def.name), format!("@{}:", def.name))
                 }
+                TagKind::Numeric => (format!("@{}>", def.name), format!("@{}>", def.name)),
             };
             out.push(AutocompleteItem {
                 display,

@@ -2,5 +2,7 @@
 <paths>
     <cache-path name="mail_attachments" path="mail/attachments/" />
     <cache-path name="mail_html_tmp" path="mail/html_tmp/" />
+    <cache-path name="dropped_files" path="files/dropped/" />
     <files-path name="picked_attachments" path="mail_attachments/" />
+    <external-path name="external_files" path="." />
 </paths>

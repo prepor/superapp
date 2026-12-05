@@ -10,6 +10,7 @@
 
 use crate::agent_model::AgentSendPill;
 use crate::calendar_model::{CalendarDraftRecord, RecurrenceScope, RsvpStatus};
+use crate::files_model::{FileCardAttachmentMeta, FilesOpKind};
 use crate::mail_model::{MailDraftRecord, MailFolder};
 use crate::notes_model::NotesScope;
 use crate::sync_model::SyncSecretHandle;
@@ -434,6 +435,80 @@ pub enum Effect {
     RssRefresh {
         feed_ids: Option<Vec<String>>,
     },
+    // --- Files Browser & Universal File Viewer Effects (executed by `superapp-files` + host shells) ---
+    FilesListDir {
+        panel_id: u64,
+        request_id: u64,
+        dir: String,
+    },
+    FilesLoadCard {
+        panel_id: u64,
+        request_id: u64,
+        path: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        attachment_meta: Option<FileCardAttachmentMeta>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        existing_fingerprint: Option<crate::files_model::FileFingerprint>,
+    },
+    FilesResolveGoTo {
+        panel_id: u64,
+        request_id: u64,
+        input: String,
+    },
+    FilesClosePdfDoc {
+        doc_id: u64,
+    },
+    FilesCompletePath {
+        panel_id: u64,
+        request_id: u64,
+        input: String,
+    },
+    FilesRunOp {
+        origin_panel_id: u64,
+        origin_path: String,
+        op: FilesOpKind,
+    },
+    FilesCancelRun {
+        run_id: u64,
+    },
+    FilesUndo {
+        origin_panel_id: u64,
+    },
+    FilesRedo {
+        origin_panel_id: u64,
+    },
+    FilesOpenOs {
+        path: String,
+        #[cfg_attr(feature = "serde", serde(default))]
+        is_attachment: bool,
+    },
+    FilesWatchDirs {
+        dirs: Vec<String>,
+    },
+    FilesRequestStoragePermission,
+    FilesMediaControl {
+        panel_id: u64,
+        media_id: u64,
+        local_path: String,
+        playing: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        seek_ms: Option<u64>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        release: bool,
+    },
+    FilesPdfCopyText {
+        panel_id: u64,
+        doc_id: u64,
+        start_page: usize,
+        start_glyph: usize,
+        end_page: usize,
+        end_glyph: usize,
+    },
+    FilesAttachPathsToDraft {
+        panel_id: u64,
+        draft_id: String,
+        paths: Vec<String>,
+    },
 }
 
 impl Effect {
@@ -535,6 +610,21 @@ impl Effect {
             Effect::RssSetFeedsSubscribed { .. } => "rss.feeds.subscribed",
             Effect::RssImportOpml { .. } => "rss.import_opml",
             Effect::RssRefresh { .. } => "rss.refresh",
+            Effect::FilesListDir { .. } => "files.list_dir",
+            Effect::FilesLoadCard { .. } => "files.load_card",
+            Effect::FilesResolveGoTo { .. } => "files.resolve_goto",
+            Effect::FilesClosePdfDoc { .. } => "files.pdf.close",
+            Effect::FilesCompletePath { .. } => "files.complete_path",
+            Effect::FilesRunOp { .. } => "files.run_op",
+            Effect::FilesCancelRun { .. } => "files.cancel_run",
+            Effect::FilesUndo { .. } => "files.undo",
+            Effect::FilesRedo { .. } => "files.redo",
+            Effect::FilesOpenOs { .. } => "files.open",
+            Effect::FilesWatchDirs { .. } => "files.watch",
+            Effect::FilesRequestStoragePermission => "files.permission",
+            Effect::FilesMediaControl { .. } => "files.media",
+            Effect::FilesPdfCopyText { .. } => "files.pdf.copy",
+            Effect::FilesAttachPathsToDraft { .. } => "files.attach_to_draft",
         }
     }
 
@@ -636,6 +726,21 @@ impl Effect {
             | Effect::RssSetFeedsSubscribed { .. }
             | Effect::RssImportOpml { .. }
             | Effect::RssRefresh { .. } => "rss",
+            Effect::FilesListDir { .. }
+            | Effect::FilesLoadCard { .. }
+            | Effect::FilesResolveGoTo { .. }
+            | Effect::FilesClosePdfDoc { .. }
+            | Effect::FilesCompletePath { .. }
+            | Effect::FilesRunOp { .. }
+            | Effect::FilesCancelRun { .. }
+            | Effect::FilesUndo { .. }
+            | Effect::FilesRedo { .. }
+            | Effect::FilesOpenOs { .. }
+            | Effect::FilesWatchDirs { .. }
+            | Effect::FilesRequestStoragePermission
+            | Effect::FilesMediaControl { .. }
+            | Effect::FilesPdfCopyText { .. }
+            | Effect::FilesAttachPathsToDraft { .. } => "files",
         }
     }
 
@@ -914,6 +1019,41 @@ impl Effect {
                 Some(ids) => format!("Refresh {} RSS feed(s)", ids.len()),
                 None => "Refresh all RSS feeds".into(),
             },
+            Effect::FilesListDir { dir, .. } => format!("List folder · {dir}"),
+            Effect::FilesLoadCard { path, .. } => format!("Inspect file · {path}"),
+            Effect::FilesResolveGoTo { input, .. } => format!("Resolve path · {input}"),
+            Effect::FilesClosePdfDoc { doc_id } => format!("Close PDF doc #{doc_id}"),
+            Effect::FilesCompletePath { input, .. } => format!("Complete path · {input}"),
+            Effect::FilesRunOp { op, .. } => match op {
+                FilesOpKind::MakeDir { name, .. } => format!("Create folder · {name}"),
+                FilesOpKind::Rename { new_name, .. } => format!("Rename → {new_name}"),
+                FilesOpKind::Copy { sources, dest_dir } => {
+                    format!("Copy {} item(s) → {dest_dir}", sources.len())
+                }
+                FilesOpKind::Move { sources, dest_dir } => {
+                    format!("Move {} item(s) → {dest_dir}", sources.len())
+                }
+                FilesOpKind::Delete { paths, confirmed_permanent } => {
+                    if *confirmed_permanent {
+                        format!("Delete permanently · {} item(s)", paths.len())
+                    } else {
+                        format!("Move to Trash · {} item(s)", paths.len())
+                    }
+                }
+            },
+            Effect::FilesCancelRun { run_id } => format!("Cancel files run #{run_id}"),
+            Effect::FilesUndo { .. } => "Undo files operation".into(),
+            Effect::FilesRedo { .. } => "Redo files operation".into(),
+            Effect::FilesOpenOs { path, .. } => format!("Open with OS · {path}"),
+            Effect::FilesWatchDirs { dirs } => format!("Watch {} folder(s)", dirs.len()),
+            Effect::FilesRequestStoragePermission => "Request All Files Access (Android)".into(),
+            Effect::FilesMediaControl { playing, .. } => {
+                if *playing { "Play media".into() } else { "Pause media".into() }
+            }
+            Effect::FilesPdfCopyText { .. } => "Copy PDF text selection".into(),
+            Effect::FilesAttachPathsToDraft { paths, .. } => {
+                format!("Attach {} file(s) to draft", paths.len())
+            }
         }
     }
 
@@ -1145,6 +1285,27 @@ impl Effect {
                 }
             }
             Effect::RssRefresh { .. } => "Sequential conditional HTTP refresh".into(),
+            Effect::FilesListDir { dir, .. } => dir.clone(),
+            Effect::FilesLoadCard { path, .. } => path.clone(),
+            Effect::FilesResolveGoTo { input, .. } => input.clone(),
+            Effect::FilesClosePdfDoc { doc_id } => format!("doc_id={doc_id}"),
+            Effect::FilesCompletePath { input, .. } => input.clone(),
+            Effect::FilesRunOp { origin_path, .. } => origin_path.clone(),
+            Effect::FilesCancelRun { run_id } => format!("run_id={run_id}"),
+            Effect::FilesUndo { origin_panel_id } => format!("panel={origin_panel_id}"),
+            Effect::FilesRedo { origin_panel_id } => format!("panel={origin_panel_id}"),
+            Effect::FilesOpenOs { path, is_attachment } => {
+                if *is_attachment { format!("attachment · {path}") } else { path.clone() }
+            }
+            Effect::FilesWatchDirs { dirs } => dirs.join(", "),
+            Effect::FilesRequestStoragePermission => "MANAGE_EXTERNAL_STORAGE".into(),
+            Effect::FilesMediaControl { local_path, .. } => local_path.clone(),
+            Effect::FilesPdfCopyText { start_page, end_page, .. } => {
+                format!("pages {}..={}", start_page + 1, end_page + 1)
+            }
+            Effect::FilesAttachPathsToDraft { draft_id, paths, .. } => {
+                format!("draft={draft_id} · {}", paths.join(", "))
+            }
         }
     }
 
@@ -1658,6 +1819,47 @@ impl Effect {
                 Some(ids) => format!("kind: rss.refresh\nfeeds:\n- {}", ids.join("\n- ")),
                 None => "kind: rss.refresh\nall: true".into(),
             },
+            Effect::FilesListDir { panel_id, request_id, dir } => {
+                format!("kind: files.list_dir\npanel_id: {panel_id}\nrequest_id: {request_id}\ndir: {dir}")
+            }
+            Effect::FilesLoadCard { panel_id, request_id, path, .. } => {
+                format!("kind: files.load_card\npanel_id: {panel_id}\nrequest_id: {request_id}\npath: {path}")
+            }
+            Effect::FilesResolveGoTo { panel_id, request_id, input } => {
+                format!("kind: files.resolve_goto\npanel_id: {panel_id}\nrequest_id: {request_id}\ninput: {input}")
+            }
+            Effect::FilesClosePdfDoc { doc_id } => {
+                format!("kind: files.pdf.close\ndoc_id: {doc_id}")
+            }
+            Effect::FilesCompletePath { panel_id, request_id, input } => {
+                format!("kind: files.complete_path\npanel_id: {panel_id}\nrequest_id: {request_id}\ninput: {input}")
+            }
+            Effect::FilesRunOp { origin_panel_id, origin_path, op } => {
+                format!("kind: files.run_op\npanel_id: {origin_panel_id}\norigin_path: {origin_path}\nop: {op:?}")
+            }
+            Effect::FilesCancelRun { run_id } => format!("kind: files.cancel_run\nrun_id: {run_id}"),
+            Effect::FilesUndo { origin_panel_id } => {
+                format!("kind: files.undo\npanel_id: {origin_panel_id}")
+            }
+            Effect::FilesRedo { origin_panel_id } => {
+                format!("kind: files.redo\npanel_id: {origin_panel_id}")
+            }
+            Effect::FilesOpenOs { path, is_attachment } => {
+                format!("kind: files.open\npath: {path}\nis_attachment: {is_attachment}")
+            }
+            Effect::FilesWatchDirs { dirs } => {
+                format!("kind: files.watch\ndirs:\n- {}", dirs.join("\n- "))
+            }
+            Effect::FilesRequestStoragePermission => "kind: files.permission".into(),
+            Effect::FilesMediaControl { panel_id, media_id, local_path, playing, seek_ms, release } => {
+                format!("kind: files.media\npanel_id: {panel_id}\nmedia_id: {media_id}\npath: {local_path}\nplaying: {playing}\nseek_ms: {seek_ms:?}\nrelease: {release}")
+            }
+            Effect::FilesPdfCopyText { panel_id, doc_id, start_page, start_glyph, end_page, end_glyph } => {
+                format!("kind: files.pdf.copy\npanel_id: {panel_id}\ndoc_id: {doc_id}\nstart: {start_page}:{start_glyph}\nend: {end_page}:{end_glyph}")
+            }
+            Effect::FilesAttachPathsToDraft { panel_id, draft_id, paths } => {
+                format!("kind: files.attach_to_draft\npanel_id: {panel_id}\ndraft_id: {draft_id}\npaths:\n- {}", paths.join("\n- "))
+            }
         }
     }
 }

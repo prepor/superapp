@@ -8,25 +8,28 @@ use std::collections::{BTreeMap, HashMap};
 use superapp_core::{
     AgentStreamTail, Align, AttachmentChip, AutocompleteItem, Brick, ComposerView,
     ContextPillRef, ConversationTurnView, ConversationView, DocBlock, DocMode, EditorPresentation,
-    EditorSyntax, Effect, ExistingMatch, FeedEntry, FormField, FrozenContextPill, GlobalAlert,
-    InlineSpan, InlineStat, InspectedContext, LauncherItem, ListViewModel, MetaEntry, NavEntry,
-    NavTarget, OverlayMode, PanelAction, PanelContext, PanelId, PanelPickerOption, PanelView,
-    ProjectedRow, RichDoc, SelectOption, ShellState, SidebarHierarchyTab, SidebarViewInfo,
-    SqlQuery, TextKind, TextRunBlock, Tone, ToolCallCardView, utf8_spans_to_utf16,
+    EditorSyntax, Effect, ExistingMatch, FeedEntry, FileViewerContent, FileViewerModel, FormField,
+    FrozenContextPill, GlobalAlert, InlineSpan, InlineStat, InspectedContext, LauncherItem,
+    ListViewModel, MediaKind, MetaEntry, NavEntry, NavTarget, OverlayMode, PanelAction,
+    PanelContext, PanelId, PanelPickerOption, PanelView, PathBarMode, PathBarModel, ProjectedRow,
+    RichDoc, SelectOption, ShellState, SidebarHierarchyTab, SidebarViewInfo, SqlQuery, TextKind,
+    TextRunBlock, Tone, ToolCallCardView, ViewerFitMode, utf8_spans_to_utf16,
 };
 
 use crate::dto::{
-    AgentStreamTailDto, AppSnapshot, AttachmentChipDto, AutocompleteDto, AvailabilityTrackDto,
-    BrickDto, ComposerViewDto, ContextPillRefDto, ConversationTurnViewDto, ConversationViewDto,
-    CustomBarItemDto, CustomNodeKindDto, CustomStyleDto, CustomTabItemDto, CustomUiNodeDto,
-    DocBlockDto, EffectDto, ExistingMatchDto, FeedEntryDto, FooterSnapshotDto, FormFieldDto,
-    FrozenContextPillDto, GlobalAlertDto, InlineSpanDto, InlineStatDto, LauncherItemDto,
-    ListViewModelDto, LocusDto, MetaEntryDto, MonthDayCellDto, MonthEventChipDto,
-    MonthGridModelDto, NavEntryDto, NavTargetDto, PanelActionDto, PanelContextDto,
-    PanelPickerOptionDto, PanelViewDto, ProjectedRowDto, RichDocDto, SelectOptionDto,
-    SidebarTabDto, SidebarViewInfoDto, SourceStyleSpanDto, SqlQueryDto, SuggestedTimeSlotDto,
-    TextBlockDto, TimeGridAllDayItemDto, TimeGridBlockDto, TimeGridDayColDto, TimeGridModelDto,
-    TimeTracksModelDto, ToolCallCardViewDto, ToolCallFieldDto, TrackBusyBlockDto,
+    AgentStreamTailDto, AppSnapshot, ArchiveEntryRowDto, AttachmentChipDto, AutocompleteDto,
+    AvailabilityTrackDto, BrickDto, ComposerViewDto, ContextPillRefDto, ConversationTurnViewDto,
+    ConversationViewDto, CustomBarItemDto, CustomNodeKindDto, CustomStyleDto, CustomTabItemDto,
+    CustomUiNodeDto, DocBlockDto, EffectDto, ExistingMatchDto, FeedEntryDto, FileViewerContentDto,
+    FileViewerModelDto, FooterSnapshotDto, FormFieldDto, FrozenContextPillDto, GlobalAlertDto,
+    InlineSpanDto, InlineStatDto, LauncherItemDto, ListViewModelDto, LocusDto, MetaEntryDto,
+    MonthDayCellDto, MonthEventChipDto, MonthGridModelDto, NavEntryDto, NavTargetDto,
+    PanelActionDto, PanelContextDto, PanelPickerOptionDto, PanelViewDto, PathBarModeDto,
+    PathBarModelDto, PathCompletionItemDto, PathCrumbDto, PdfPageDimDto, ProjectedRowDto,
+    RichDocDto, SelectOptionDto, SidebarTabDto, SidebarViewInfoDto, SourceStyleSpanDto,
+    SqlQueryDto, SuggestedTimeSlotDto, TextBlockDto, TimeGridAllDayItemDto, TimeGridBlockDto,
+    TimeGridDayColDto, TimeGridModelDto, TimeTracksModelDto, ToolCallCardViewDto, ToolCallFieldDto,
+    TrackBusyBlockDto,
 };
 
 fn tone_str(t: Tone) -> String {
@@ -727,6 +730,178 @@ fn convert_brick(b: Brick) -> BrickDto {
                     .collect(),
             },
         },
+        Brick::PathBar(model) => BrickDto::PathBar {
+            model: convert_path_bar(model),
+        },
+        Brick::FileViewer(model) => BrickDto::FileViewer {
+            model: convert_file_viewer(model),
+        },
+    }
+}
+
+fn fit_mode_parts(mode: ViewerFitMode) -> (String, u16) {
+    match mode {
+        ViewerFitMode::FitPage => ("fitPage".into(), 100),
+        ViewerFitMode::FitWidth => ("fitWidth".into(), 100),
+        ViewerFitMode::ZoomPercent(pct) => ("zoom".into(), pct),
+    }
+}
+
+fn convert_path_bar(m: PathBarModel) -> PathBarModelDto {
+    let mode = match m.mode {
+        PathBarMode::Breadcrumbs => PathBarModeDto::Breadcrumbs,
+        PathBarMode::GoTo {
+            input,
+            completions,
+            selected,
+        } => PathBarModeDto::GoTo {
+            input,
+            completions: completions
+                .into_iter()
+                .map(|c| PathCompletionItemDto {
+                    label: c.label,
+                    detail: c.detail,
+                    value: c.value,
+                    is_dir: c.is_dir,
+                })
+                .collect(),
+            selected,
+        },
+        PathBarMode::NewDir { input } => PathBarModeDto::NewDir { input },
+        PathBarMode::Rename {
+            input,
+            select_all_once,
+        } => PathBarModeDto::Rename {
+            input,
+            select_all_once,
+        },
+        PathBarMode::ConfirmDelete { paths, summary } => {
+            PathBarModeDto::ConfirmDelete { paths, summary }
+        }
+    };
+    PathBarModelDto {
+        panel_id: m.panel_id,
+        crumbs: m
+            .crumbs
+            .into_iter()
+            .map(|c| PathCrumbDto {
+                label: c.label,
+                path: c.path,
+            })
+            .collect(),
+        sort_label: m.sort_label,
+        hidden_shown: m.hidden_shown,
+        mode,
+        status_message: m.status_message,
+        status_is_error: m.status_is_error,
+        permission_required: m.permission_required,
+    }
+}
+
+fn convert_file_viewer(m: FileViewerModel) -> FileViewerModelDto {
+    let content = match m.content {
+        FileViewerContent::Loading { label } => FileViewerContentDto::Loading { label },
+        FileViewerContent::Error { message } => FileViewerContentDto::Error { message },
+        FileViewerContent::Empty { message } => FileViewerContentDto::Empty { message },
+        FileViewerContent::Text {
+            content,
+            monospace,
+            truncated_at,
+            total_bytes,
+        } => FileViewerContentDto::Text {
+            content,
+            monospace,
+            truncated_at,
+            total_bytes,
+        },
+        FileViewerContent::Image {
+            local_path,
+            pixel_width,
+            pixel_height,
+            fit_mode,
+        } => {
+            let (fit_str, zoom_pct) = fit_mode_parts(fit_mode);
+            FileViewerContentDto::Image {
+                local_path,
+                pixel_width,
+                pixel_height,
+                fit_mode: fit_str,
+                zoom_percent: zoom_pct,
+            }
+        }
+        FileViewerContent::Pdf {
+            doc_id,
+            local_path,
+            page_count,
+            pages,
+            fit_mode,
+            current_page,
+            scroll_request_seq,
+            copy_progress,
+        } => {
+            let (fit_str, zoom_pct) = fit_mode_parts(fit_mode);
+            FileViewerContentDto::Pdf {
+                doc_id,
+                local_path,
+                page_count,
+                pages: pages
+                    .into_iter()
+                    .map(|p| PdfPageDimDto {
+                        width_pt: p.width_pt,
+                        height_pt: p.height_pt,
+                    })
+                    .collect(),
+                fit_mode: fit_str,
+                zoom_percent: zoom_pct,
+                current_page,
+                scroll_request_seq,
+                copy_progress,
+            }
+        }
+        FileViewerContent::Media {
+            media_id,
+            local_path,
+            kind,
+            aspect_ratio,
+            playing,
+            position_ms,
+            duration_ms,
+            error,
+        } => FileViewerContentDto::Media {
+            media_id,
+            local_path,
+            is_video: kind == MediaKind::Video,
+            aspect_w: aspect_ratio.map(|(w, _)| w),
+            aspect_h: aspect_ratio.map(|(_, h)| h),
+            playing,
+            position_ms,
+            duration_ms,
+            error,
+        },
+        FileViewerContent::Archive {
+            format_label,
+            total_entries,
+            truncated,
+            entries,
+        } => FileViewerContentDto::Archive {
+            format_label,
+            total_entries,
+            truncated,
+            entries: entries
+                .into_iter()
+                .map(|e| ArchiveEntryRowDto {
+                    path: e.path,
+                    is_dir: e.is_dir,
+                    size_bytes: e.size_bytes,
+                })
+                .collect(),
+        },
+    };
+    FileViewerModelDto {
+        panel_id: m.panel_id,
+        source_path: m.source_path,
+        is_attachment: m.is_attachment,
+        content,
     }
 }
 
@@ -1207,6 +1382,54 @@ fn convert_effect(e: &Effect) -> EffectDto {
             kind: "pickAttachment".into(),
             label: panel_id.to_string(),
             text: Some(draft_id.clone()),
+            extra: None,
+        },
+        Effect::FilesOpenOs {
+            path,
+            is_attachment,
+        } => EffectDto {
+            kind: "filesOpenOs".into(),
+            label: if *is_attachment {
+                "attachment".into()
+            } else {
+                "file".into()
+            },
+            text: Some(path.clone()),
+            extra: None,
+        },
+        Effect::FilesRequestStoragePermission => EffectDto {
+            kind: "filesRequestStoragePermission".into(),
+            label: "Grant All files access".into(),
+            text: None,
+            extra: None,
+        },
+        Effect::FilesMediaControl {
+            panel_id,
+            media_id,
+            local_path,
+            playing,
+            seek_ms,
+            release,
+        } => EffectDto {
+            kind: "filesMediaControl".into(),
+            label: panel_id.to_string(),
+            text: Some(local_path.clone()),
+            extra: Some(
+                serde_json::json!({
+                    "panelId": panel_id,
+                    "mediaId": media_id,
+                    "localPath": local_path,
+                    "playing": playing,
+                    "seekMs": seek_ms,
+                    "release": release,
+                })
+                .to_string(),
+            ),
+        },
+        Effect::FilesClosePdfDoc { doc_id } => EffectDto {
+            kind: "filesClosePdfDoc".into(),
+            label: doc_id.to_string(),
+            text: None,
             extra: None,
         },
         other => EffectDto {

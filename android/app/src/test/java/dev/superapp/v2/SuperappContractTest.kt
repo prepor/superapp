@@ -72,6 +72,7 @@ class SuperappContractTest {
             "calendar_draft",
             "calendar_availability",
             "rss_article_media",
+            "files_browser",
         )
         assertEquals(expectedKeys, suite.keys)
 
@@ -110,6 +111,8 @@ class SuperappContractTest {
         assertTrue(allBricks.any { it is BrickDto.TimeGrid })
         assertTrue(allBricks.any { it is BrickDto.MonthGrid })
         assertTrue(allBricks.any { it is BrickDto.TimeTracks })
+        assertTrue(allBricks.any { it is BrickDto.PathBar })
+        assertTrue(allBricks.any { it is BrickDto.FileViewer })
 
         val customKinds = mutableSetOf<String>()
         fun collectCustomKinds(n: CustomUiNodeDto) {
@@ -606,5 +609,59 @@ class SuperappContractTest {
         assertEquals(MediaPlaybackStatus.Failed, failState.value.status)
         assertEquals("native_setup allocation failed", failState.value.error)
         coord.releaseAll()
+    }
+
+    @Test
+    fun androidDropUriGuardBlocksFileSchemesAndUserQualifiedOwnFileProvider() {
+        // Direct own FileProvider authority -> BLOCKED
+        assertTrue(
+            FilesPlatformBridge.isBlockedDropUriParts(
+                scheme = "content",
+                userInfo = null,
+                authority = "dev.superapp.v2.fileprovider",
+                encodedAuthority = "dev.superapp.v2.fileprovider",
+                host = "dev.superapp.v2.fileprovider",
+            ),
+        )
+        // Android user-qualified authority `content://0@dev.superapp.v2.fileprovider/...` -> BLOCKED!
+        assertTrue(
+            FilesPlatformBridge.isBlockedDropUriParts(
+                scheme = "content",
+                userInfo = "0",
+                authority = "0@dev.superapp.v2.fileprovider",
+                encodedAuthority = "0@dev.superapp.v2.fileprovider",
+                host = "dev.superapp.v2.fileprovider",
+            ),
+        )
+        // Percent-encoded `@` (`%40`) or uppercase authority -> BLOCKED!
+        assertTrue(
+            FilesPlatformBridge.isBlockedDropUriParts(
+                scheme = "content",
+                userInfo = null,
+                authority = "10@DEV.SUPERAPP.V2.FILEPROVIDER",
+                encodedAuthority = "10%40DEV.SUPERAPP.V2.FILEPROVIDER",
+                host = "DEV.SUPERAPP.V2.FILEPROVIDER",
+            ),
+        )
+        // `file://` scheme -> BLOCKED!
+        assertTrue(
+            FilesPlatformBridge.isBlockedDropUriParts(
+                scheme = "file",
+                userInfo = null,
+                authority = "",
+                encodedAuthority = "",
+                host = "",
+            ),
+        )
+        // Legitimate external Samsung My Files `content://` URI -> ALLOWED!
+        assertTrue(
+            !FilesPlatformBridge.isBlockedDropUriParts(
+                scheme = "content",
+                userInfo = null,
+                authority = "com.sec.android.app.myfiles.FileProvider",
+                encodedAuthority = "com.sec.android.app.myfiles.FileProvider",
+                host = "com.sec.android.app.myfiles.FileProvider",
+            ),
+        )
     }
 }

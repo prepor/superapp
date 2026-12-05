@@ -10,6 +10,7 @@ members = [
     "crates/notes",
     "crates/calendar",
     "crates/rss",
+    "crates/files",
     "crates/agents",
     "crates/custom-panels",
     "crates/terminal",

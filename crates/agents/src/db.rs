@@ -1208,6 +1208,19 @@ impl AgentDb {
     /// Resolves human-readable approval preview fields (and a TOCTOU content fingerprint for
     /// `mail.send_draft`) directly from unified `superapp.db` so the user never approves opaque IDs.
     pub fn build_approval_meta(&self, action_name: &str, input_json: &str) -> ApprovalMeta {
+        let home = superapp_files::default_home_dir();
+        self.build_approval_meta_with_context(action_name, input_json, &home, None)
+    }
+
+    /// Resolves rich human-readable approval metadata including real resolved OS paths and
+    /// sensitive-path reasons for `files.*` tools (preventing approval UI path spoofing).
+    pub fn build_approval_meta_with_context(
+        &self,
+        action_name: &str,
+        input_json: &str,
+        files_home: &std::path::Path,
+        app_data_dir: Option<&std::path::Path>,
+    ) -> ApprovalMeta {
         let parsed: Value = serde_json::from_str(input_json).unwrap_or(Value::Null);
         match action_name {
             "mail.send_draft" => {
@@ -1808,6 +1821,110 @@ impl AgentDb {
                 }
                 ApprovalMeta {
                     fields,
+                    draft_fingerprint: None,
+                    ..Default::default()
+                }
+            }
+            "files.read" | "files.list" => {
+                let key = if action_name == "files.list" { "dir" } else { "path" };
+                let raw = parsed.get(key).and_then(Value::as_str).unwrap_or("");
+                let resolved = superapp_files::resolve_display_to_real_for_approval(files_home, raw);
+                let reason = superapp_files::classify_sensitive_read_path(files_home, raw, app_data_dir)
+                    .unwrap_or_else(|| "Sensitive filesystem read".into());
+                ApprovalMeta {
+                    fields: vec![
+                        ("Reason".into(), reason),
+                        ("Requested".into(), raw.to_string()),
+                        ("Resolved path".into(), resolved),
+                    ],
+                    draft_fingerprint: None,
+                    ..Default::default()
+                }
+            }
+            "files.mkdir" | "files.rename" | "files.move" | "files.copy" => {
+                let mut fields = Vec::new();
+                if let Some(raw_p) = parsed.get("path").and_then(Value::as_str) {
+                    fields.push((
+                        "Path".into(),
+                        superapp_files::resolve_display_to_real_for_approval(files_home, raw_p),
+                    ));
+                }
+                if let Some(raw_d) = parsed.get("dest_dir").and_then(Value::as_str) {
+                    fields.push((
+                        "Destination".into(),
+                        superapp_files::resolve_display_to_real_for_approval(files_home, raw_d),
+                    ));
+                }
+                if let Some(name) = parsed.get("name").and_then(Value::as_str) {
+                    fields.push(("New name".into(), name.to_string()));
+                }
+                if fields.is_empty() {
+                    fields = extract_input_fields(input_json);
+                }
+                ApprovalMeta {
+                    fields,
+                    draft_fingerprint: None,
+                    ..Default::default()
+                }
+            }
+            "files.trash" => {
+                let raw = parsed.get("path").and_then(Value::as_str).unwrap_or("");
+                let resolved = superapp_files::resolve_display_to_real_for_approval(files_home, raw);
+                let mut fields = vec![
+                    #[cfg(target_os = "android")]
+                    (
+                        "Warning".into(),
+                        "PERMANENT DELETE (Android has no Trash — cannot be undone)".into(),
+                    ),
+                    #[cfg(not(target_os = "android"))]
+                    ("Action".into(), "Move to OS Trash".into()),
+                    ("Resolved path".into(), resolved),
+                ];
+                if !raw.is_empty() {
+                    fields.push(("Requested".into(), raw.to_string()));
+                }
+                ApprovalMeta {
+                    fields,
+                    draft_fingerprint: None,
+                    ..Default::default()
+                }
+            }
+            "files.write" => {
+                let path = parsed
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let resolved = superapp_files::resolve_display_to_real_for_approval(files_home, &path);
+                let create_only = parsed
+                    .get("create_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let content = parsed
+                    .get("text")
+                    .or_else(|| parsed.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let preview: String = content.chars().take(160).collect();
+                let preview = if content.chars().count() > 160 {
+                    format!("{preview}… ({} bytes)", content.len())
+                } else {
+                    format!("{preview} ({} bytes)", content.len())
+                };
+                ApprovalMeta {
+                    fields: vec![
+                        ("Resolved path".into(), resolved),
+                        ("Requested".into(), path),
+                        (
+                            "Mode".into(),
+                            if create_only {
+                                "Create new file only (refuse if exists)".into()
+                            } else {
+                                "Create or replace file (atomic, refuses symlinks)".into()
+                            },
+                        ),
+                        ("Content".into(), preview),
+                    ],
                     draft_fingerprint: None,
                     ..Default::default()
                 }

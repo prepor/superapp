@@ -170,6 +170,13 @@ fn build_launch_catalog(
             default_width: PanelWidth::new(5),
         },
         LaunchTemplate {
+            key: PanelKey::new("files.dir", "~"),
+            title: "Files".into(),
+            kind_label: "Files".into(),
+            subtitle: "Browse local files, PDFs, images, media · @dir @hidden @kind: @size> @modified>=".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
             key: PanelKey::new("sql.tables", "local"),
             title: "SQL Explorer".into(),
             kind_label: "Data".into(),

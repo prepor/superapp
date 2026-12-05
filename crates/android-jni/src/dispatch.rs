@@ -713,5 +713,66 @@ pub fn apply_command_at(state: &mut ShellState, cmd: CoreCommand, now_ms: u64) {
         } => {
             state.calendar_tracks_select_slot(PanelId(panel_id), start_min);
         }
+        CoreCommand::FilesNavigateCrumb { panel_id, path } => {
+            state.files_navigate_dir(PanelId(panel_id), path);
+        }
+        CoreCommand::FilesSetPathBarInput { panel_id, input } => {
+            state.files_set_path_bar_input(PanelId(panel_id), input);
+        }
+        CoreCommand::FilesStepPathCompletion { panel_id, delta } => {
+            state.files_step_path_completion(PanelId(panel_id), delta);
+        }
+        CoreCommand::FilesAcceptPathCompletion { panel_id, index } => {
+            state.files_accept_path_completion(PanelId(panel_id), index);
+        }
+        CoreCommand::FilesSubmitPathBar { panel_id } => {
+            state.files_submit_path_bar(PanelId(panel_id));
+        }
+        CoreCommand::FilesCancelPathBar { panel_id } => {
+            state.files_cancel_path_bar(PanelId(panel_id));
+        }
+        CoreCommand::FilesSetPdfPage { panel_id, page } => {
+            state.files_set_pdf_page(PanelId(panel_id), page);
+        }
+        CoreCommand::FilesSyncPdfVisiblePage { panel_id, page } => {
+            state.files_sync_pdf_visible_page(PanelId(panel_id), page);
+        }
+        CoreCommand::FilesPauseMediaOffscreen { panel_id } => {
+            state.pause_files_media_if_panel_offscreen(PanelId(panel_id));
+        }
+        CoreCommand::FilesSeekMedia {
+            panel_id,
+            position_ms,
+        } => {
+            state.files_seek_media(PanelId(panel_id), position_ms);
+        }
+        CoreCommand::FilesMediaProgress {
+            panel_id,
+            playing,
+            position_ms,
+            duration_ms,
+            aspect_w,
+            aspect_h,
+            error,
+        } => {
+            let aspect = match (aspect_w, aspect_h) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+                _ => None,
+            };
+            state.apply_files_media_progress(
+                PanelId(panel_id),
+                playing,
+                position_ms,
+                duration_ms,
+                aspect,
+                error,
+            );
+        }
+        CoreCommand::FilesStoragePermissionChanged { granted } => {
+            state.set_files_storage_permission(granted);
+        }
+        CoreCommand::FilesDropPaths { panel_id, paths } => {
+            state.handle_external_files_dropped(PanelId(panel_id), paths);
+        }
     }
 }

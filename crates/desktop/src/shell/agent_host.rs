@@ -80,6 +80,9 @@ impl SuperappShell {
         if let Some(ref cal_eng) = self.calendar_engine {
             engine.set_calendar_engine(Arc::clone(cal_eng));
         }
+        if let Some(ref files_eng) = self.files_engine {
+            engine.set_files_engine(Arc::clone(files_eng));
+        }
         self.agent_engine = Some(engine);
         self.wire_agent_terminal_reader();
         self.sync_open_agent_chats();

@@ -7,7 +7,12 @@ use crate::calendar_model::{CalendarHydration, demo_calendar_hydration};
 use crate::custom_panel_model::{
     CustomPanelSnapshot, CustomPanelsHydration, TransientCustomPanelMeta,
 };
+use crate::files_model::{
+    FileCardData, FileEntry, FileKind, FileViewerContent, FilesDirListing, FilesHydration,
+    format_unix_date_utc,
+};
 use crate::mail_model::MailHydration;
+use crate::markdown::parse_markdown_to_rich_doc;
 use crate::notes_model::{
     NoteRecord, NotesHydration, NotesScope, compute_note_revision, derive_note_excerpt,
     derive_note_title,
@@ -706,6 +711,7 @@ pub struct DemoStore {
     pub home_dir: Option<String>,
     /// Live metadata hydrated from desktop `TerminalHost`, keyed by `session_id`.
     pub terminals: HashMap<String, crate::terminal_model::TerminalRuntimeMeta>,
+    pub files: FilesHydration,
 }
 
 impl Default for DemoStore {
@@ -1197,6 +1203,117 @@ impl DemoStore {
             terminal_supported: true,
             home_dir: None,
             terminals: HashMap::new(),
+            files: seeded_demo_files(),
         }
     }
+}
+
+fn seeded_demo_files() -> FilesHydration {
+    let mut files = FilesHydration::default();
+    let (d_recent, ymd_recent) = format_unix_date_utc(1_796_342_400);
+    let (d_older, ymd_older) = format_unix_date_utc(1_793_836_800);
+    let entry = |name: &str, path: &str, is_dir: bool, size: u64, secs: i64, lbl: &str, ymd: i32| {
+        FileEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir,
+            is_symlink: false,
+            symlink_target: None,
+            broken_symlink: false,
+            size_bytes: size,
+            modified_secs: secs,
+            modified_label: lbl.into(),
+            modified_ymd: ymd,
+            kind: FileKind::from_name(name, is_dir),
+            hidden: name.starts_with('.'),
+            read_only: false,
+        }
+    };
+    let home_entries = vec![
+        entry("Documents", "~/Documents", true, 0, 1_796_342_400, &d_recent, ymd_recent),
+        entry("Downloads", "~/Downloads", true, 0, 1_796_342_400, &d_recent, ymd_recent),
+        entry(".env", "~/.env", false, 34, 1_793_836_800, &d_older, ymd_older),
+        entry("README.md", "~/README.md", false, 180, 1_796_342_400, &d_recent, ymd_recent),
+        entry("notes.txt", "~/notes.txt", false, 96, 1_793_836_800, &d_older, ymd_older),
+    ];
+    let dl_entries = vec![
+        entry("report.pdf", "~/Downloads/report.pdf", false, 2_450_000, 1_796_342_400, &d_recent, ymd_recent),
+        entry("diagram.png", "~/Downloads/diagram.png", false, 184_000, 1_793_836_800, &d_older, ymd_older),
+    ];
+    files.dirs.insert(
+        "~".into(),
+        FilesDirListing {
+            dir_path: "~".into(),
+            real_path: "/Users/demo".into(),
+            entries: home_entries.clone(),
+            loading: false,
+            error: None,
+            storage_permission_required: false,
+            revision: 1,
+        },
+    );
+    files.dirs.insert(
+        "~/Downloads".into(),
+        FilesDirListing {
+            dir_path: "~/Downloads".into(),
+            real_path: "/Users/demo/Downloads".into(),
+            entries: dl_entries,
+            loading: false,
+            error: None,
+            storage_permission_required: false,
+            revision: 1,
+        },
+    );
+    files.dirs.insert(
+        "~/Documents".into(),
+        FilesDirListing {
+            dir_path: "~/Documents".into(),
+            real_path: "/Users/demo/Documents".into(),
+            entries: Vec::new(),
+            loading: false,
+            error: None,
+            storage_permission_required: false,
+            revision: 1,
+        },
+    );
+    let md_src = "# Superapp Files\n\nKeyboard-first file browser and **universal viewer**.\n\n- Press `V` to toggle raw Markdown\n";
+    files.cards.insert(
+        "~/README.md".into(),
+        FileCardData {
+            display_path: "~/README.md".into(),
+            real_path: "/Users/demo/README.md".into(),
+            entry: home_entries.iter().find(|e| e.name == "README.md").cloned(),
+            mime_type: "text/markdown".into(),
+            is_markdown: true,
+            markdown_rich: Some(parse_markdown_to_rich_doc(md_src)),
+            viewer: FileViewerContent::Text {
+                content: md_src.into(),
+                monospace: false,
+                truncated_at: None,
+                total_bytes: md_src.len() as u64,
+            },
+            revision: 1,
+            fingerprint: None,
+        },
+    );
+    files.cards.insert(
+        "~/notes.txt".into(),
+        FileCardData {
+            display_path: "~/notes.txt".into(),
+            real_path: "/Users/demo/notes.txt".into(),
+            entry: home_entries.iter().find(|e| e.name == "notes.txt").cloned(),
+            mime_type: "text/plain".into(),
+            is_markdown: false,
+            markdown_rich: None,
+            viewer: FileViewerContent::Text {
+                content: "Quarterly review checklist:\n1. Ship Files browser\n2. Verify 120 FPS Overview\n".into(),
+                monospace: false,
+                truncated_at: None,
+                total_bytes: 77,
+            },
+            revision: 1,
+            fingerprint: None,
+        },
+    );
+    files
 }

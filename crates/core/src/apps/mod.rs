@@ -8,6 +8,7 @@ pub(crate) mod agents;
 pub(crate) mod calendar;
 mod catalog;
 pub(crate) mod custom_panels;
+pub(crate) mod files;
 pub(crate) mod mail;
 pub(crate) mod notes;
 pub(crate) mod rss;
@@ -32,6 +33,9 @@ use std::collections::{HashMap, HashSet};
 use crate::agent_model::ContextPillRef;
 use crate::calendar_model::{CalendarDraftRecord, RecurrenceScope};
 use crate::effects::{Effect, EffectLog};
+use crate::files_model::{
+    FileCardAttachmentMeta, FileSort, PathBarMode, PickerErrand, ViewerFitMode,
+};
 use crate::history::NavHistory;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::mail_model::{MailDraftRecord, MailFolder, MailProviderKind};
@@ -263,6 +267,44 @@ pub enum PanelState {
         error: String,
         submitted: bool,
     },
+    /// Directory browser panel (`files.dir`).
+    FilesDir {
+        dir_path: String,
+        list: ListState,
+        sort: FileSort,
+        show_hidden: bool,
+        path_bar: PathBarMode,
+        status_message: Option<String>,
+        status_is_error: bool,
+        pick_asker_id: Option<u64>,
+        pick_errand: Option<PickerErrand>,
+        request_seq: u64,
+        path_bar_seq: u64,
+        loaded_rev: u64,
+        is_preview_child: bool,
+    },
+    /// Universal file inspector & viewer panel (`files.card` — disk files, picker preview, mail attachments).
+    FilesCard {
+        path: String,
+        attachment: Option<FileCardAttachmentMeta>,
+        raw_markdown: bool,
+        fit_mode: ViewerFitMode,
+        current_page: usize,
+        pdf_scroll_seq: u64,
+        path_bar: PathBarMode,
+        status_message: Option<String>,
+        status_is_error: bool,
+        pick_asker_id: Option<u64>,
+        pick_errand: Option<PickerErrand>,
+        playing: bool,
+        position_ms: u64,
+        duration_ms: Option<u64>,
+        aspect_ratio: Option<(u32, u32)>,
+        media_error: Option<String>,
+        copy_progress: Option<String>,
+        request_seq: u64,
+        loaded_rev: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -407,6 +449,7 @@ impl PanelInstance {
                 system::from_key(&key, store)
             }
             "terminal.session" => terminal::from_key(&key, store),
+            "files.dir" | "files.card" => files::from_key(&key, store),
             k if k.starts_with("custom.") => custom_panels::from_key(&key, store),
             _ => (
                 PanelWidth::new(5),
@@ -487,6 +530,9 @@ impl PanelInstance {
             | PanelState::CustomPanelDetail { .. }
             | PanelState::CustomPanel { .. } => custom_panels::panel_title(self, store),
             PanelState::Terminal { .. } => terminal::panel_title(&self.state, store),
+            PanelState::FilesDir { .. } | PanelState::FilesCard { .. } => {
+                files::panel_title(&self.state, store)
+            }
         }
     }
 
@@ -514,7 +560,8 @@ impl PanelInstance {
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
             | PanelState::NavHistoryLog { list }
-            | PanelState::CustomPanelList { list } => Some(list),
+            | PanelState::CustomPanelList { list }
+            | PanelState::FilesDir { list, .. } => Some(list),
             PanelState::RssAddFeed {
                 choices,
                 choices_list,
@@ -547,7 +594,8 @@ impl PanelInstance {
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
             | PanelState::NavHistoryLog { list }
-            | PanelState::CustomPanelList { list } => Some(list),
+            | PanelState::CustomPanelList { list }
+            | PanelState::FilesDir { list, .. } => Some(list),
             PanelState::RssAddFeed {
                 choices,
                 choices_list,
@@ -677,6 +725,21 @@ impl PanelInstance {
             PanelState::CustomPanel { active_list_id, .. } => {
                 custom_panels::custom_panel_list_source(self.id.0, active_list_id.as_deref(), store)
             }
+            PanelState::FilesDir {
+                dir_path,
+                list,
+                sort,
+                show_hidden,
+                pick_asker_id,
+                ..
+            } => Some(files::dir_list_source(
+                dir_path,
+                *sort,
+                *show_hidden,
+                &list.filter_text,
+                *pick_asker_id,
+                store,
+            )),
             _ => None,
         }
     }
@@ -703,6 +766,9 @@ impl PanelInstance {
                 ..
             } => true,
             PanelState::CalendarDraft { draft, .. } => !draft.is_locked(),
+            PanelState::FilesDir { path_bar, .. } | PanelState::FilesCard { path_bar, .. } => {
+                !matches!(path_bar, PathBarMode::Breadcrumbs)
+            }
             _ => false,
         }
     }
@@ -717,6 +783,15 @@ impl PanelInstance {
                 trashed: false,
                 permanently_deleted: false,
                 not_found_transient: false,
+                ..
+            }
+            | PanelState::FilesDir {
+                pick_asker_id: None,
+                ..
+            }
+            | PanelState::FilesCard {
+                pick_asker_id: None,
+                attachment: None,
                 ..
             } => true,
             PanelState::CalendarDraft { draft, .. } => !draft.is_locked(),
@@ -1328,6 +1403,9 @@ impl PanelInstance {
             | PanelState::RssFeeds { .. }
             | PanelState::RssAddFeed { .. }
             | PanelState::RssImport { .. } => rss::execute_action(self, action_id, store),
+            PanelState::FilesDir { .. } | PanelState::FilesCard { .. } => {
+                files::run_action(self, action_id, store)
+            }
         }
     }
 
@@ -1387,6 +1465,9 @@ impl PanelInstance {
             | PanelState::RssFeeds { .. }
             | PanelState::RssAddFeed { .. }
             | PanelState::RssImport { .. } => rss::render_view(self, store),
+            PanelState::FilesDir { .. } | PanelState::FilesCard { .. } => {
+                files::render(self, store)
+            }
         };
 
         // Ensure every ListView panel exposes `Clear (N)` (`Esc`) whenever live rows are marked

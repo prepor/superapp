@@ -22,15 +22,19 @@ use std::time::Instant;
 
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-use jni::sys::{jlong, jstring};
+use jni::sys::{jbyteArray, jint, jlong, jstring};
 use superapp_accounts::GoogleTokenManager;
 use superapp_agents::{
     AgentEngine, AgentEngineConfig, AgentEvent, CallbackAgentCredentialStore,
     migrate_agents_schema_at_startup,
 };
 use superapp_calendar::{CalendarEngine, CalendarEvent};
-use superapp_core::{CustomPanelMountSpec, Effect, PanelId, PanelState, ShellState};
+use superapp_core::{
+    AttachmentChip, CustomPanelMountSpec, Effect, FileCardAttachmentMeta, GlobalAlertAction,
+    PanelId, PanelState, ShellState, Tone, display_basename, fmt_file_size,
+};
 use superapp_custom_panels::{CustomPanelConfig, CustomPanelEngine, CustomPanelEvent};
+use superapp_files::{FilesEngine, FilesEvent};
 use superapp_mail::{CallbackCredentialStore, MailEngine, MailEngineConfig, MailEvent};
 use superapp_notes::{NotesEngine, NotesEvent};
 use superapp_rss::{RssEngine, RssEngineConfig, RssEvent};
@@ -117,6 +121,7 @@ pub struct BridgeRuntime {
     pub(crate) rss_engine: Option<Arc<RssEngine>>,
     pub(crate) agent_engine: Option<Arc<AgentEngine>>,
     pub(crate) custom_panel_engine: Option<Arc<CustomPanelEngine>>,
+    pub(crate) files_engine: Option<Arc<FilesEngine>>,
     pub(crate) sync_engine: Option<Arc<SyncEngine>>,
     pub(crate) sync_events: Arc<Mutex<Vec<SyncEvent>>>,
     pub(crate) sync_secret_vault: Arc<SyncSecretVault>,
@@ -165,6 +170,7 @@ impl BridgeRuntime {
             rss_engine: None,
             agent_engine: None,
             custom_panel_engine: None,
+            files_engine: None,
             sync_engine: None,
             sync_events: Arc::new(Mutex::new(Vec::new())),
             sync_secret_vault: Arc::new(SyncSecretVault::new()),
@@ -469,6 +475,7 @@ impl BridgeRuntime {
             || self.calendar_engine.is_some()
             || self.agent_engine.is_some()
             || self.custom_panel_engine.is_some()
+            || self.files_engine.is_some()
             || self.sync_engine.is_some();
 
         if let Some(engine) = self.engine.clone() {
@@ -547,21 +554,59 @@ impl BridgeRuntime {
                         changed = true;
                     }
                     MailEvent::AttachmentReady {
+                        message_id,
+                        attachment_id,
                         mime_type,
                         local_path,
-                        ..
                     } => {
-                        self.host_effects.push(EffectDto {
-                            kind: "openFile".into(),
-                            label: if mime_type.is_empty() {
-                                "*/*".into()
-                            } else {
-                                mime_type
-                            },
-                            text: Some(local_path.to_string_lossy().into_owned()),
-                            extra: None,
-                        });
-                        changed = true;
+                        let fallback_name = local_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("attachment")
+                            .to_string();
+                        let fallback_size =
+                            std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+                        let mut filename = fallback_name;
+                        let mut size_bytes = fallback_size;
+                        let mut resolved_mime = mime_type;
+                        'find_att: for thread in &self.state.store.mail.threads {
+                            for msg in &thread.messages {
+                                if msg.id == message_id
+                                    && let Some(att) =
+                                        msg.attachments.iter().find(|a| a.id == attachment_id)
+                                {
+                                    if !att.filename.is_empty() {
+                                        filename = att.filename.clone();
+                                    }
+                                    if att.size_bytes > 0 {
+                                        size_bytes = att.size_bytes;
+                                    }
+                                    if !att.mime_type.is_empty() {
+                                        resolved_mime = att.mime_type.clone();
+                                    }
+                                    break 'find_att;
+                                }
+                            }
+                        }
+                        let meta = FileCardAttachmentMeta {
+                            filename,
+                            mime_type: resolved_mime,
+                            size_bytes,
+                            message_id: Some(message_id.clone()),
+                            draft_id: None,
+                        };
+                        if self
+                            .state
+                            .open_downloaded_attachment_if_origin_live(
+                                &message_id,
+                                &attachment_id,
+                                local_path.to_string_lossy().into_owned(),
+                                meta,
+                            )
+                            .is_some()
+                        {
+                            changed = true;
+                        }
                     }
                     MailEvent::DraftCreated { draft } => {
                         self.state.open_prepared_draft(*draft);
@@ -1174,6 +1219,110 @@ impl BridgeRuntime {
             changed = true;
         }
 
+        if let Some(files_engine) = self.files_engine.clone() {
+            for ev in files_engine.drain_events() {
+                match ev {
+                    FilesEvent::DirLoaded {
+                        panel_id,
+                        request_id,
+                        listing,
+                    } => {
+                        self.state
+                            .apply_files_dir_loaded(PanelId(panel_id), request_id, listing);
+                        changed = true;
+                    }
+                    FilesEvent::CardLoaded {
+                        panel_id,
+                        request_id,
+                        card,
+                    } => {
+                        self.state
+                            .apply_files_card_loaded(PanelId(panel_id), request_id, card);
+                        changed = true;
+                    }
+                    FilesEvent::CardUnchanged {
+                        panel_id,
+                        request_id,
+                        path,
+                    } => {
+                        self.state
+                            .apply_files_card_unchanged(PanelId(panel_id), request_id, &path);
+                        changed = true;
+                    }
+                    FilesEvent::GoToResolved {
+                        panel_id,
+                        request_id,
+                        resolution,
+                    } => {
+                        self.state
+                            .apply_files_goto_resolved(PanelId(panel_id), request_id, resolution);
+                        changed = true;
+                    }
+                    FilesEvent::PathCompletions {
+                        panel_id,
+                        request_id,
+                        input,
+                        items,
+                    } => {
+                        self.state.apply_files_path_completions(
+                            PanelId(panel_id),
+                            request_id,
+                            input,
+                            items,
+                        );
+                        changed = true;
+                    }
+                    FilesEvent::RunProgress(progress) => {
+                        self.state.apply_files_run_progress(progress);
+                        changed = true;
+                    }
+                    FilesEvent::RunFinished(outcome) => {
+                        self.state.apply_files_run_finished(outcome);
+                        changed = true;
+                    }
+                    FilesEvent::UndoOutcome {
+                        origin_panel_id,
+                        is_redo: _,
+                        summary,
+                        errors,
+                        renamed,
+                        undo,
+                    } => {
+                        self.state.apply_files_undo_outcome(
+                            PanelId(origin_panel_id),
+                            summary,
+                            errors,
+                            renamed,
+                            undo,
+                        );
+                        changed = true;
+                    }
+                    FilesEvent::DirsChanged {
+                        display_dirs,
+                        write_counter,
+                    } => {
+                        self.state
+                            .apply_files_dirs_changed(display_dirs, write_counter);
+                        changed = true;
+                    }
+                    FilesEvent::AgentMutated {
+                        renamed,
+                        trashed,
+                        touched_dirs,
+                        write_counter,
+                    } => {
+                        self.state.apply_files_agent_mutated(
+                            renamed,
+                            trashed,
+                            touched_dirs,
+                            write_counter,
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         if drained_any_engine && seq_before_drain > self.last_drained_wake_seq {
             self.last_drained_wake_seq = seq_before_drain;
         }
@@ -1234,6 +1383,118 @@ impl BridgeRuntime {
         }
     }
 
+    fn resolve_files_real_path(&self, display_or_real: &str) -> Result<PathBuf, String> {
+        let home = self
+            .files_engine
+            .as_ref()
+            .map(|eng| eng.disk().home_dir())
+            .unwrap_or_else(superapp_files::path::default_home_dir);
+        superapp_files::path::try_real_path_with_home(&home, display_or_real)
+    }
+
+    fn attach_files_paths_to_draft(
+        &mut self,
+        panel_id: PanelId,
+        draft_id: &str,
+        paths: Vec<String>,
+    ) {
+        static NEXT_ANDROID_FILES_ATT_ID: AtomicU64 = AtomicU64::new(1);
+        const MAIL_ATTACH_MAX_BYTES: u64 = 25 * 1024 * 1024;
+        let mut attached = 0usize;
+        let mut skipped: Vec<String> = Vec::new();
+
+        let stage_root = self
+            .sql_db_path()
+            .and_then(|p| p.parent().map(|d| d.join("staged_attachments")))
+            .unwrap_or_else(|| std::env::temp_dir().join("superapp-staged-attachments"));
+
+        for raw_path in paths {
+            let real_path = match self.resolve_files_real_path(&raw_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    skipped.push(format!("{}: {err}", display_basename(&raw_path)));
+                    continue;
+                }
+            };
+            let name = real_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| display_basename(&raw_path).to_string());
+
+            let staged: Result<(PathBuf, u64), String> =
+                match superapp_files::stage_regular_file_bounded(
+                    &real_path,
+                    &stage_root,
+                    &name,
+                    MAIL_ATTACH_MAX_BYTES,
+                ) {
+                    Ok(v) => Ok(v),
+                    Err(os_err) => {
+                        // Fallback STRICTLY for the virtual in-memory `MemDisk` test backend
+                        // (NEVER `RealDisk`, so FIFOs / `/dev/zero` / devices always fail closed!).
+                        if let Some(ref eng) = self.files_engine
+                            && eng.disk().is_virtual_mem_disk()
+                            && let Ok(Some(entry)) = eng.disk().stat(&real_path)
+                        {
+                            if entry.is_dir {
+                                Err("folders cannot be attached".into())
+                            } else if entry.size_bytes > MAIL_ATTACH_MAX_BYTES {
+                                Err(format!(
+                                    "exceeds {} limit",
+                                    fmt_file_size(MAIL_ATTACH_MAX_BYTES)
+                                ))
+                            } else {
+                                Ok((real_path.clone(), entry.size_bytes))
+                            }
+                        } else {
+                            Err(os_err)
+                        }
+                    }
+                };
+
+            let (staged_path, size_bytes) = match staged {
+                Ok(v) => v,
+                Err(reason) => {
+                    skipped.push(format!("{name}: {reason}"));
+                    continue;
+                }
+            };
+            let mime_type = superapp_files::path::mime_of_name(&name).to_string();
+            let seq = NEXT_ANDROID_FILES_ATT_ID.fetch_add(1, Ordering::Relaxed);
+            let chip = AttachmentChip {
+                id: format!("files-att-{seq}"),
+                filename: name,
+                mime_type,
+                size_bytes,
+                downloaded: true,
+                local_path: Some(staged_path.to_string_lossy().into_owned()),
+                removable: true,
+            };
+            if self
+                .state
+                .add_draft_attachment(Some(panel_id), draft_id, chip)
+            {
+                attached += 1;
+            }
+        }
+        if attached > 0 {
+            let now_ms = self.current_now_ms();
+            self.state.note_draft_edited(now_ms);
+        }
+        if !skipped.is_empty() {
+            self.state.push_global_alert(
+                format!("Skipped attachment(s): {}", skipped.join("; ")),
+                Tone::Alert,
+                "Effects",
+                GlobalAlertAction::OpenEffects {
+                    focus_effect_id: None,
+                },
+                None,
+            );
+        }
+    }
+
     fn forward_mail_effects(&mut self) {
         let mail_engine = self.engine.clone();
         let notes_engine = self.notes_engine.clone();
@@ -1241,6 +1502,7 @@ impl BridgeRuntime {
         let rss_engine = self.rss_engine.clone();
         let agent_engine = self.agent_engine.clone();
         let custom_panel_engine = self.custom_panel_engine.clone();
+        let files_engine = self.files_engine.clone();
         let sync_engine = self.sync_engine.clone();
         if mail_engine.is_none()
             && notes_engine.is_none()
@@ -1248,6 +1510,7 @@ impl BridgeRuntime {
             && rss_engine.is_none()
             && agent_engine.is_none()
             && custom_panel_engine.is_none()
+            && files_engine.is_none()
             && sync_engine.is_none()
         {
             return;
@@ -1625,6 +1888,177 @@ impl BridgeRuntime {
                         );
                     }
                 }
+                Effect::FilesListDir {
+                    panel_id,
+                    request_id,
+                    dir,
+                } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.list_dir_async(panel_id, request_id, dir);
+                    }
+                }
+                Effect::FilesLoadCard {
+                    panel_id,
+                    request_id,
+                    path,
+                    attachment_meta,
+                    existing_fingerprint,
+                } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.load_card_async(
+                            panel_id,
+                            request_id,
+                            path,
+                            attachment_meta,
+                            existing_fingerprint,
+                        );
+                    }
+                }
+                Effect::FilesCompletePath {
+                    panel_id,
+                    request_id,
+                    input,
+                } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.complete_path_async(panel_id, request_id, input);
+                    }
+                }
+                Effect::FilesResolveGoTo {
+                    panel_id,
+                    request_id,
+                    input,
+                } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.resolve_goto_async(panel_id, request_id, input);
+                    }
+                }
+                Effect::FilesClosePdfDoc { doc_id } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.close_pdf_doc(doc_id);
+                    }
+                    remaining_host.push(EffectDto {
+                        kind: "filesClosePdfDoc".into(),
+                        label: doc_id.to_string(),
+                        text: None,
+                        extra: None,
+                    });
+                }
+                Effect::FilesRunOp {
+                    origin_panel_id,
+                    origin_path,
+                    op,
+                } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.enqueue_op(origin_panel_id, origin_path, op);
+                    }
+                }
+                Effect::FilesCancelRun { run_id } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.cancel_run(run_id);
+                    }
+                }
+                Effect::FilesUndo { origin_panel_id } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.undo_async(origin_panel_id);
+                    }
+                }
+                Effect::FilesRedo { origin_panel_id } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.redo_async(origin_panel_id);
+                    }
+                }
+                Effect::FilesWatchDirs { dirs } => {
+                    if let Some(ref eng) = files_engine {
+                        eng.set_watched_display_dirs(dirs);
+                    }
+                }
+                Effect::FilesOpenOs {
+                    path,
+                    is_attachment,
+                } => match self.resolve_files_real_path(&path) {
+                    Ok(real) => {
+                        let mime = superapp_files::path::mime_of_name(
+                            real.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("file"),
+                        );
+                        remaining_host.push(EffectDto {
+                            kind: "filesOpenOs".into(),
+                            label: mime.to_string(),
+                            text: Some(real.to_string_lossy().into_owned()),
+                            extra: Some(if is_attachment { "attachment" } else { "file" }.into()),
+                        });
+                    }
+                    Err(err) => {
+                        self.state.push_global_alert(
+                            format!("Cannot open path: {err}"),
+                            Tone::Alert,
+                            "Effects",
+                            GlobalAlertAction::OpenEffects {
+                                focus_effect_id: None,
+                            },
+                            None,
+                        );
+                    }
+                },
+                Effect::FilesRequestStoragePermission => {
+                    remaining_host.push(EffectDto {
+                        kind: "filesRequestStoragePermission".into(),
+                        label: "Grant All files access".into(),
+                        text: None,
+                        extra: None,
+                    });
+                }
+                Effect::FilesMediaControl {
+                    panel_id,
+                    media_id,
+                    local_path,
+                    playing,
+                    seek_ms,
+                    release,
+                } => {
+                    let real_str = if local_path.is_empty() {
+                        String::new()
+                    } else {
+                        match self.resolve_files_real_path(&local_path) {
+                            Ok(real) => real.to_string_lossy().into_owned(),
+                            Err(err) => {
+                                self.state.apply_files_media_progress(
+                                    PanelId(panel_id),
+                                    false,
+                                    0,
+                                    None,
+                                    None,
+                                    Some(format!("Invalid media path: {err}")),
+                                );
+                                continue;
+                            }
+                        }
+                    };
+                    remaining_host.push(EffectDto {
+                        kind: "filesMediaControl".into(),
+                        label: panel_id.to_string(),
+                        text: Some(real_str.clone()),
+                        extra: Some(
+                            serde_json::json!({
+                                "panelId": panel_id,
+                                "mediaId": media_id,
+                                "localPath": real_str,
+                                "playing": playing,
+                                "seekMs": seek_ms,
+                                "release": release,
+                            })
+                            .to_string(),
+                        ),
+                    });
+                }
+                Effect::FilesAttachPathsToDraft {
+                    panel_id,
+                    draft_id,
+                    paths,
+                } => {
+                    self.attach_files_paths_to_draft(PanelId(panel_id), &draft_id, paths);
+                }
                 _ => {}
             }
         }
@@ -1830,6 +2264,7 @@ pub(crate) fn lock_runtime_with(
             let prev_rss = guard.rss_engine.clone();
             let prev_agent = guard.agent_engine.clone();
             let prev_custom = guard.custom_panel_engine.clone();
+            let prev_files = guard.files_engine.clone();
             let prev_posture = guard.viewport_posture.clone();
             let prev_sync = guard.sync_engine.clone();
             let prev_sync_events = Arc::clone(&guard.sync_events);
@@ -1843,6 +2278,7 @@ pub(crate) fn lock_runtime_with(
             fresh.rss_engine = prev_rss;
             fresh.agent_engine = prev_agent;
             fresh.custom_panel_engine = prev_custom;
+            fresh.files_engine = prev_files;
             fresh.viewport_posture = prev_posture;
             fresh.sync_engine = prev_sync;
             fresh.sync_events = prev_sync_events;
@@ -1865,12 +2301,14 @@ pub(crate) fn serialize_and_clear_pending(
     rt.sync_open_rss_state();
     rt.sync_open_custom_panels();
     rt.sync_open_notes();
+    rt.state.sync_files_panels();
     if rt.engine.is_some()
         || rt.notes_engine.is_some()
         || rt.calendar_engine.is_some()
         || rt.rss_engine.is_some()
         || rt.agent_engine.is_some()
         || rt.custom_panel_engine.is_some()
+        || rt.files_engine.is_some()
         || rt.sync_engine.is_some()
     {
         rt.forward_mail_effects();
@@ -1943,6 +2381,13 @@ pub fn dispatch_on_runtime(
             if rt.drain_mail_into_state() {
                 rt.revision = rt.revision.wrapping_add(1);
             }
+        }
+        Ok(CoreCommand::FilesStoragePermissionChanged { granted }) => {
+            if let Some(ref eng) = rt.files_engine {
+                eng.set_storage_permission_granted(granted);
+            }
+            rt.state.set_files_storage_permission(granted);
+            rt.revision = rt.revision.wrapping_add(1);
         }
         Ok(CoreCommand::SetWindowActive { active }) => {
             let prev = rt.window_active;
@@ -2601,6 +3046,7 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             need_agent,
             need_notes,
             need_custom,
+            need_files,
             wake_seq,
             sync_events_q,
             notes_events_q,
@@ -2615,10 +3061,31 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                 rt.agent_engine.is_none(),
                 rt.notes_engine.is_none(),
                 rt.custom_panel_engine.is_none(),
+                rt.files_engine.is_none(),
                 Arc::clone(&rt.wake_seq),
                 Arc::clone(&rt.sync_events),
                 Arc::clone(&rt.notes_events),
             )
+        };
+
+        // 0) Start FilesEngine (pure Rust + inotify) BEFORE AgentEngine so `files.*` agent tools
+        //    share the exact same `Disk` & live UI refresh handle.
+        let active_files_engine: Option<Arc<FilesEngine>> = if need_files {
+            let ws = Arc::clone(&wake_seq);
+            let feng = FilesEngine::start_real(Arc::new(move || {
+                ws.fetch_add(1, Ordering::Release);
+            }));
+            let trash_ok = feng.disk().trash_supported();
+            let granted = feng.is_storage_permission_granted();
+            let (mut rt, _) = lock_runtime_with(runtime());
+            if rt.files_engine.is_none() {
+                rt.files_engine = Some(Arc::clone(&feng));
+                rt.state.set_files_live_mode(true, trash_ok, granted);
+            }
+            rt.files_engine.clone()
+        } else {
+            let (rt, _) = lock_runtime_with(runtime());
+            rt.files_engine.clone()
         };
 
         // 1) Synchronous startup barrier: ensure unified superapp.db & lossless v2 -> v3 migration
@@ -2742,6 +3209,9 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                     }
                     if let Some(ref ceng) = active_cal_engine {
                         aeng.set_calendar_engine(Arc::clone(ceng));
+                    }
+                    if let Some(ref feng) = active_files_engine {
+                        aeng.set_files_engine(Arc::clone(feng));
                     }
                     let aeng = Arc::new(aeng);
                     let adb_path = aeng.db_path().to_path_buf();
@@ -2989,4 +3459,97 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeRevokeMediaProxyUrl
             proxy.revoke_stream_url(&url_str);
         }
     }));
+}
+
+/// Renders one PDF page from `FilesEngine::pdf_cache()` into a compact big-endian binary buffer:
+/// `[width: u32 BE][height: u32 BE][links_json_len: u32 BE][links_json UTF-8][rgba: w*h*4]`
+/// so Android Compose builds a native `Bitmap` off the UI thread with ZERO Base64 in `AppSnapshot`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeRenderPdfPage(
+    mut env: JNIEnv,
+    _class: JClass,
+    doc_id: jlong,
+    page_index: jint,
+    target_width_px: jint,
+) -> jbyteArray {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Option<Vec<u8>> {
+        if doc_id <= 0 || page_index < 0 || target_width_px <= 0 {
+            return None;
+        }
+        let pdf_cache = {
+            let (rt, _) = lock_runtime_with(runtime());
+            rt.files_engine
+                .as_ref()
+                .map(|e| Arc::clone(e.pdf_cache()))?
+        };
+        let page = pdf_cache
+            .render_page(
+                doc_id as u64,
+                page_index as usize,
+                (target_width_px as u32).clamp(128, 2048),
+            )
+            .ok()?;
+        let links_json = serde_json::to_vec(&page.links).unwrap_or_else(|_| b"[]".to_vec());
+        let mut out = Vec::with_capacity(12 + links_json.len() + page.rgba.len());
+        out.extend_from_slice(&page.width.to_be_bytes());
+        out.extend_from_slice(&page.height.to_be_bytes());
+        out.extend_from_slice(&(links_json.len() as u32).to_be_bytes());
+        out.extend_from_slice(&links_json);
+        out.extend_from_slice(&page.rgba);
+        Some(out)
+    }));
+    match result {
+        Ok(Some(bytes)) => match env.byte_array_from_slice(&bytes) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Ok(None) => std::ptr::null_mut(),
+        Err(payload) => {
+            let msg = format!(
+                "nativeRenderPdfPage panicked: {}",
+                panic_payload_message(payload)
+            );
+            jni_throw_runtime_exception(&mut env, &msg);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Extracts selectable text from one PDF page (`FilesEngine::pdf_cache()`) for Android copy.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeCopyPdfPageText(
+    mut env: JNIEnv,
+    _class: JClass,
+    doc_id: jlong,
+    page_index: jint,
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        if doc_id <= 0 || page_index < 0 {
+            return Ok(String::new());
+        }
+        let pdf_cache = {
+            let (rt, _) = lock_runtime_with(runtime());
+            rt.files_engine
+                .as_ref()
+                .map(|e| Arc::clone(e.pdf_cache()))
+        };
+        let Some(pdf_cache) = pdf_cache else {
+            return Ok(String::new());
+        };
+        let tp = pdf_cache
+            .text_page(doc_id as u64, page_index as usize)
+            .map_err(|e| format!("PDF text error: {e}"))?;
+        Ok(tp.text.clone())
+    }));
+    match result {
+        Ok(res) => return_jstring_or_throw(&mut env, res),
+        Err(payload) => {
+            let msg = format!(
+                "nativeCopyPdfPageText panicked: {}",
+                panic_payload_message(payload)
+            );
+            jni_throw_runtime_exception(&mut env, &msg);
+            std::ptr::null_mut()
+        }
+    }
 }

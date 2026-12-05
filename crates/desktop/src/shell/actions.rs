@@ -92,6 +92,7 @@ impl SuperappShell {
                     if let Some(ref engine) = self.custom_panel_engine {
                         engine.shutdown();
                     }
+                    self.shutdown_files();
                     cx.quit();
                 }
                 Effect::OpenUrl { url } => {
@@ -406,6 +407,23 @@ impl SuperappShell {
                 | Effect::TerminalRestart { .. }
                 | Effect::TerminalClose { .. } => {
                     self.dispatch_terminal_effect(&eff);
+                }
+                Effect::FilesListDir { .. }
+                | Effect::FilesLoadCard { .. }
+                | Effect::FilesCompletePath { .. }
+                | Effect::FilesResolveGoTo { .. }
+                | Effect::FilesClosePdfDoc { .. }
+                | Effect::FilesRunOp { .. }
+                | Effect::FilesCancelRun { .. }
+                | Effect::FilesUndo { .. }
+                | Effect::FilesRedo { .. }
+                | Effect::FilesOpenOs { .. }
+                | Effect::FilesWatchDirs { .. }
+                | Effect::FilesMediaControl { .. }
+                | Effect::FilesPdfCopyText { .. }
+                | Effect::FilesAttachPathsToDraft { .. }
+                | Effect::FilesRequestStoragePermission => {
+                    self.handle_files_effect(eff, cx);
                 }
                 Effect::CustomPanelAudit { .. }
                 | Effect::SendMail { .. }
@@ -1127,6 +1145,99 @@ impl SuperappShell {
                 );
                 return;
             }
+            BlockEvent::FilesNavigateCrumb { panel_id, path } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+                self.state.files_navigate_dir(panel_id, path);
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::FilesFocusPathBar { panel_id } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+            }
+            BlockEvent::FilesAcceptPathCompletion { panel_id, index } => {
+                self.state.focus_panel(panel_id);
+                self.state
+                    .files_accept_path_completion(panel_id, Some(index));
+                if let Some(superapp_core::PanelState::FilesDir {
+                    path_bar: superapp_core::PathBarMode::GoTo { input, .. },
+                    ..
+                }) = self.state.panels.get(&panel_id).map(|p| &p.state)
+                {
+                    self.path_bar_cursor.borrow_mut().move_to_end(input);
+                }
+            }
+            BlockEvent::FilesSubmitPathBar { panel_id } => {
+                self.state.focus_panel(panel_id);
+                self.state.files_submit_path_bar(panel_id);
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::FilesCancelPathBar { panel_id } => {
+                self.state.focus_panel(panel_id);
+                self.state.files_cancel_path_bar(panel_id);
+            }
+            BlockEvent::FilesPdfSelectPage {
+                panel_id,
+                page_index,
+            } => {
+                self.state.focus_panel(panel_id);
+                self.state.files_set_pdf_page(panel_id, page_index);
+            }
+            BlockEvent::FilesPdfPointerDown {
+                panel_id,
+                doc_id,
+                page_index,
+                nx,
+                ny,
+                shift,
+                click_count,
+            } => {
+                self.handle_files_pdf_pointer_down(
+                    panel_id,
+                    doc_id,
+                    page_index,
+                    nx,
+                    ny,
+                    shift,
+                    click_count,
+                    cx,
+                );
+            }
+            BlockEvent::FilesPdfPointerUp {
+                panel_id,
+                doc_id,
+                page_index,
+                nx,
+                ny,
+            } => {
+                self.handle_files_pdf_pointer_up(panel_id, doc_id, page_index, nx, ny, cx);
+            }
+            BlockEvent::FilesSeekMedia {
+                panel_id,
+                position_ms,
+            } => {
+                self.state.focus_panel(panel_id);
+                self.state.files_seek_media(panel_id, position_ms);
+            }
+            BlockEvent::FilesMediaScrubStart {
+                panel_id,
+                track_left_x,
+                track_width,
+                duration_ms,
+                position_ms,
+            } => {
+                self.start_media_scrub(
+                    panel_id,
+                    track_left_x,
+                    track_width,
+                    duration_ms,
+                    position_ms,
+                    cx,
+                );
+                return;
+            }
             BlockEvent::MediaSeek {
                 panel_id,
                 media_id,
@@ -1141,6 +1252,28 @@ impl SuperappShell {
                 default_muted,
             } => {
                 self.toggle_media_mute(panel_id, media_id, default_muted, cx);
+                return;
+            }
+            BlockEvent::FilesViewerToggleZoom { panel_id, x, y } => {
+                self.state.focus_panel(panel_id);
+                self.toggle_viewer_zoom_at(panel_id, x, y, cx);
+                return;
+            }
+            BlockEvent::FilesImagePanStart {
+                panel_id,
+                start_x,
+                start_y,
+            } => {
+                self.state.focus_panel(panel_id);
+                let handle = self.viewer_cache.borrow().image_scroll_handle(panel_id.0);
+                let off = handle.offset();
+                self.active_image_pan = Some(super::ActiveImagePan {
+                    panel_id,
+                    start_x,
+                    start_y,
+                    origin_offset_x: f32::from(off.x),
+                    origin_offset_y: f32::from(off.y),
+                });
                 return;
             }
         }
