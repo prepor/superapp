@@ -369,6 +369,232 @@ internal fun ConversationBrick(
     }
 }
 
+/**
+ * Renders native Rust-owned AI approval cards injected above a custom panel's JS tree.
+ * Strictly outside custom-panel JS control: neither labels nor Allow/Refuse handlers can be
+ * altered or spoofed by panel scripts.
+ */
+@Composable
+internal fun PanelApprovalsBrick(
+    panelId: Long,
+    cards: List<PanelApprovalCardDto>,
+    interactive: Boolean,
+    store: CoreStore,
+) {
+    if (cards.isEmpty()) return
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        for (card in cards) {
+            if (!interactive) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(SuperappColors.Surface)
+                        .border(1.dp, SuperappColors.BorderFocused, RoundedCornerShape(9.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = "AI APPROVAL · ${card.actionName}",
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SuperappColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (card.originLabel.isNotBlank()) {
+                        Text(
+                            text = card.originLabel,
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 10.sp,
+                            color = SuperappColors.InkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                continue
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(SuperappColors.Surface)
+                    .border(1.5.dp, SuperappColors.BorderFocused, RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "AI APPROVAL · ${card.actionName}",
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SuperappColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .border(1.dp, SuperappColors.Border, RoundedCornerShape(5.dp))
+                            .clickable {
+                                val label = if (card.originLabel.isBlank()) {
+                                    "Panel AI Run"
+                                } else {
+                                    "AI · ${card.originLabel}"
+                                }
+                                store.openNavTarget(
+                                    panelId = panelId,
+                                    target = NavTargetDto(
+                                        kind = "agent.session",
+                                        arg = "chat:${card.chatId}",
+                                        label = label,
+                                    ),
+                                    asPreview = false,
+                                )
+                            }
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = "Inspect Run",
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 10.5.sp,
+                            color = SuperappColors.InkSecondary,
+                        )
+                    }
+                }
+
+                val metaParts = buildList {
+                    if (card.originLabel.isNotBlank()) add(card.originLabel)
+                    if (card.summaryLabel.isNotBlank() && card.summaryLabel != card.actionName) {
+                        add(card.summaryLabel)
+                    }
+                }
+                if (metaParts.isNotEmpty()) {
+                    Text(
+                        text = metaParts.joinToString(" · "),
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 10.5.sp,
+                        color = SuperappColors.InkMuted,
+                    )
+                }
+
+                if (card.promptPreview.isNotBlank()) {
+                    SelectionContainer {
+                        Text(
+                            text = card.promptPreview,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = SuperappColors.InkSecondary,
+                        )
+                    }
+                }
+
+                if (card.inputFields.isNotEmpty() || card.inputJson.isNotBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(SuperappColors.InsetBg)
+                            .padding(9.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (card.inputFields.isNotEmpty()) {
+                            for (field in card.inputFields) {
+                                val isLongCode = field.value.length > 240 || field.value.contains('\n')
+                                if (isLongCode) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 280.dp)
+                                            .verticalScroll(rememberScrollState()),
+                                    ) {
+                                        Text(
+                                            text = "${field.key}:\n${field.value}",
+                                            fontFamily = SuperappColors.Mono,
+                                            fontSize = 11.5.sp,
+                                            color = SuperappColors.Ink,
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = "${field.key}: ${field.value}",
+                                        fontFamily = SuperappColors.Mono,
+                                        fontSize = 11.5.sp,
+                                        color = SuperappColors.Ink,
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = card.inputJson,
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 11.5.sp,
+                                color = SuperappColors.Ink,
+                            )
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (card.allowEnabled) {
+                        AgentPillAction(
+                            label = "Allow",
+                            strong = true,
+                            onClick = {
+                                store.resolveAgentApproval(
+                                    chatId = card.chatId,
+                                    runId = card.runId,
+                                    callId = card.callId,
+                                    allow = true,
+                                )
+                            },
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(SuperappColors.InsetBg)
+                                .border(1.dp, SuperappColors.BorderSubtle, RoundedCornerShape(7.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = "Allow (origin device only)",
+                                fontSize = 11.5.sp,
+                                color = SuperappColors.InkMuted,
+                            )
+                        }
+                    }
+                    AgentPillAction(
+                        label = "Refuse",
+                        strong = false,
+                        alert = true,
+                        onClick = {
+                            store.resolveAgentApproval(
+                                chatId = card.chatId,
+                                runId = card.runId,
+                                callId = card.callId,
+                                allow = false,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ToolCallCardCompose(
     panelId: Long,

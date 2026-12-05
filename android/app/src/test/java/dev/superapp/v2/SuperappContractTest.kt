@@ -113,6 +113,7 @@ class SuperappContractTest {
         assertTrue(allBricks.any { it is BrickDto.TimeTracks })
         assertTrue(allBricks.any { it is BrickDto.PathBar })
         assertTrue(allBricks.any { it is BrickDto.FileViewer })
+        assertTrue(allBricks.any { it is BrickDto.PanelApprovals })
 
         val customKinds = mutableSetOf<String>()
         fun collectCustomKinds(n: CustomUiNodeDto) {

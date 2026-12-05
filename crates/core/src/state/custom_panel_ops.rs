@@ -1437,4 +1437,202 @@ mod tests {
             "6 launcher queries over 5,000 live mail threads took {elapsed:?} (should be fast even in debug builds)"
         );
     }
+
+    #[test]
+    fn custom_panel_ai_approvals_inject_native_brick_alert_when_unfocused_and_hide_panel_chats() {
+        use crate::agent_model::{
+            AgentChatSummary, AgentHydration, AgentRunStatus, PanelApprovalItem,
+        };
+        use crate::custom_panel_model::{
+            CustomPanelBrick, CustomPanelCapability, CustomPanelSnapshot, CustomPanelSummary,
+            CustomPanelsHydration,
+        };
+        use crate::ui::Brick;
+
+        let mut state = ShellState::demo();
+        state.apply_custom_panels_hydration(CustomPanelsHydration {
+            panels: vec![CustomPanelSummary {
+                slug: "triage".into(),
+                title: "Inbox Triage".into(),
+                subtitle: String::new(),
+                description: String::new(),
+                kind_label: "Custom".into(),
+                default_width: 6,
+                launcher_visible: true,
+                capabilities: vec![
+                    CustomPanelCapability::SqlRead,
+                    CustomPanelCapability::AiActions,
+                ],
+                version: 1,
+                enabled: true,
+                last_error: None,
+                created_ms: 1,
+                updated_ms: 1,
+            }],
+            details: vec![],
+        });
+
+        // Open custom panel in a new locus, hydrate its snapshot, then switch back to locus 0 so it is unfocused.
+        state.launch_into_new_locus(PanelKey::new("custom.triage", ""));
+        let cp_pid = state.focused_panel_id().unwrap();
+        state.apply_custom_panel_snapshot(CustomPanelSnapshot {
+            panel_id: cp_pid.0,
+            slug: "triage".into(),
+            arg: String::new(),
+            generation: 1,
+            version: 1,
+            title: "Inbox Triage".into(),
+            about: "Triage".into(),
+            width_units: 6,
+            bricks: vec![CustomPanelBrick::Header {
+                title: "Inbox Triage".into(),
+                stats: vec![],
+            }],
+            actions: vec![],
+            sql_queries: vec![],
+            error: None,
+        });
+        let locus0 = state.loci[0].id;
+        state.switch_locus_by_id(locus0);
+        assert_ne!(state.focused_panel_id(), Some(cp_pid));
+
+        // Hydrate an awaiting-approval AI run originating from `custom.triage` + one normal user chat.
+        state.apply_agent_hydration(AgentHydration {
+            chats: vec![
+                AgentChatSummary {
+                    id: "chat-user".into(),
+                    title: "Normal User Chat".into(),
+                    model: "claude-opus-5-5".into(),
+                    status: AgentRunStatus::Done,
+                    last_preview: "Hi".into(),
+                    updated_ms: 2,
+                    updated_label: "now".into(),
+                    turn_count: 1,
+                    awaiting_approval: false,
+                    last_error: None,
+                    sync_excluded: false,
+                    active_origin_label: None,
+                    panel_origin_slug: None,
+                    panel_origin_id: None,
+                },
+                AgentChatSummary {
+                    id: "chat-panel".into(),
+                    title: "Inbox Triage · AI".into(),
+                    model: "claude-haiku-5-5".into(),
+                    status: AgentRunStatus::WaitingApproval,
+                    last_preview: "Drafting reply".into(),
+                    updated_ms: 3,
+                    updated_label: "now".into(),
+                    turn_count: 1,
+                    awaiting_approval: true,
+                    last_error: None,
+                    sync_excluded: true,
+                    active_origin_label: None,
+                    panel_origin_slug: Some("triage".into()),
+                    panel_origin_id: Some(cp_pid.0),
+                },
+            ],
+            chat_details: vec![],
+            panel_approvals: vec![PanelApprovalItem {
+                panel_id: cp_pid.0,
+                panel_slug: "triage".into(),
+                panel_title: "Inbox Triage".into(),
+                transient: false,
+                from_user_gesture: false,
+                prompt_preview: "Triage new email".into(),
+                chat_id: "chat-panel".into(),
+                run_id: "run-1".into(),
+                call_id: "call-1".into(),
+                action_name: "mail.send_draft".into(),
+                summary_label: "Send draft".into(),
+                input_fields: vec![("To".into(), "a@b.com".into())],
+                input_json: r#"{"draft_id":"d1"}"#.into(),
+                allow_enabled: true,
+            }],
+            ..Default::default()
+        });
+
+        // 1. Unfocused custom panel approval surfaces a GlobalAlert banner with Review action!
+        let alert_id = state
+            .global_alerts
+            .iter()
+            .find(|a| a.message.contains("mail.send_draft"))
+            .expect("expected unfocused panel approval GlobalAlert")
+            .id;
+
+        // 2. Triggering the alert jumps straight to the custom panel and clears the banner!
+        state.trigger_global_alert(alert_id);
+        assert_eq!(state.focused_panel_id(), Some(cp_pid));
+        assert!(
+            state
+                .global_alerts
+                .iter()
+                .all(|a| !a.message.contains("mail.send_draft")),
+            "alert must clear while its custom panel is focused"
+        );
+
+        // 2b. Moving focus away (or opening Overview) while the approval is still pending
+        // immediately re-surfaces the GlobalAlert banner without waiting for a new hydration!
+        state.toggle_overview();
+        let overview_alert_id = state
+            .global_alerts
+            .iter()
+            .find(|a| a.message.contains("mail.send_draft"))
+            .expect("overview obscuring focused panel must re-surface GlobalAlert")
+            .id;
+        state.toggle_overview();
+        assert!(
+            state
+                .global_alerts
+                .iter()
+                .all(|a| !a.message.contains("mail.send_draft")),
+            "closing overview back to focused panel must clear GlobalAlert"
+        );
+        // Switching away to another locus surfaces it; dismissing it respects user dismissal!
+        state.switch_locus_index(0);
+        let away_alert_id = state
+            .global_alerts
+            .iter()
+            .find(|a| a.message.contains("mail.send_draft"))
+            .expect("switching away from focused panel must surface GlobalAlert")
+            .id;
+        assert_ne!(overview_alert_id, away_alert_id);
+        state.dismiss_global_alert(away_alert_id);
+        state.toggle_overview();
+        state.toggle_overview();
+        assert!(
+            state
+                .global_alerts
+                .iter()
+                .all(|a| !a.message.contains("mail.send_draft")),
+            "explicitly dismissed approval alert must not re-pop on subsequent focus transitions"
+        );
+        state.focus_panel(cp_pid);
+
+        // 3. The custom panel view injects Brick::PanelApprovals right after Header (index 1).
+        let view = state.panel_view(cp_pid).unwrap();
+        assert!(matches!(view.document.bricks.first(), Some(Brick::Header { .. })));
+        let Some(Brick::PanelApprovals(cards)) = view.document.bricks.get(1) else {
+            panic!("expected Brick::PanelApprovals injected at brick index 1");
+        };
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].call_id, "call-1");
+        assert!(cards[0].origin_label.contains("reactive / automatic"));
+
+        // 4. Default agent.sessions hides panel-originated chat unless filtered with `@panel`.
+        let (default_rows, _) = crate::apps::agents::sessions_list_source(&state.store, "");
+        assert_eq!(default_rows.len(), 1);
+        assert_eq!(default_rows[0].key, "chat:chat-user");
+        let (panel_rows, _) = crate::apps::agents::sessions_list_source(&state.store, "@panel");
+        assert_eq!(panel_rows.len(), 2);
+
+        // 5. Resolving the approval optimistically removes the Brick::PanelApprovals card!
+        state.resolve_agent_approval("chat-panel".into(), "run-1".into(), "call-1".into(), true);
+        let view_after = state.panel_view(cp_pid).unwrap();
+        assert!(!view_after
+            .document
+            .bricks
+            .iter()
+            .any(|b| matches!(b, Brick::PanelApprovals(_))));
+    }
 }

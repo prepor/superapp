@@ -1380,6 +1380,27 @@ pub static AGENTS_TABLES: &[TableSchemaDoc] = &[
         hidden_from_agent: true,
         sync: SyncTablePolicy::LocalOnly,
     },
+    TableSchemaDoc {
+        name: "agent_panel_origins",
+        app_id: "agents",
+        summary: "Local-only provenance for AI runs initiated by custom panels (`ai.ask`)",
+        description: "Links local-only agent chats started via custom panel `ai.ask()` to their originating mounted panel instance, slug, gesture provenance, and prompt excerpt for native panel approval cards.",
+        columns: &[
+            ColumnDoc { name: "chat_id", sql_type: "TEXT", nullable: false, description: "FK -> agent_chats.id." },
+            ColumnDoc { name: "panel_id", sql_type: "INTEGER", nullable: false, description: "Originating mounted PanelId." },
+            ColumnDoc { name: "panel_slug", sql_type: "TEXT", nullable: false, description: "Originating custom panel slug." },
+            ColumnDoc { name: "panel_title", sql_type: "TEXT", nullable: false, description: "Human title of the originating custom panel." },
+            ColumnDoc { name: "transient", sql_type: "INTEGER", nullable: false, description: "1 if originated from a transient custom panel." },
+            ColumnDoc { name: "from_user_gesture", sql_type: "INTEGER", nullable: false, description: "1 if triggered by a user click/action, 0 if reactive/timer/init." },
+            ColumnDoc { name: "prompt_preview", sql_type: "TEXT", nullable: false, description: "Sanitized short excerpt of the prompt sent by the panel." },
+            ColumnDoc { name: "created_ms", sql_type: "INTEGER", nullable: false, description: "Unix epoch milliseconds when initiated." },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS agent_panel_origins (chat_id TEXT PRIMARY KEY REFERENCES agent_chats(id) ON DELETE CASCADE, panel_id INTEGER NOT NULL DEFAULT 0, panel_slug TEXT NOT NULL DEFAULT '', panel_title TEXT NOT NULL DEFAULT '', transient INTEGER NOT NULL DEFAULT 0, from_user_gesture INTEGER NOT NULL DEFAULT 0, prompt_preview TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);",
+        read_notes: "Internal.",
+        write_policy: "Managed automatically by AgentDb.",
+        hidden_from_agent: true,
+        sync: SyncTablePolicy::LocalOnly,
+    },
 ];
 
 pub static AGENTS_PANELS: &[PanelKindSpec] = &[
@@ -1695,7 +1716,7 @@ pub static CUSTOM_PANELS_ACTIONS: &[AppActionSpec] = &[
         app_id: "custom_panels",
         summary: "Compile and dry-run a custom panel's init/render/actions/context headlessly in QuickJS before saving",
         description: "Compiles ES2023 `code_js` in QuickJS-NG with `checking() === true`, runs `init`, `render`, `actions`, and `context`, validates the returned Brick/CustomUiNode tree against node/depth limits, and returns structured diagnostics and debug tree without saving.",
-        input_schema_json: r#"{"type":"object","properties":{"code_js":{"type":"string","minLength":1},"slug":{"type":"string"},"arg":{"type":"string"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}}},"required":["code_js"],"additionalProperties":false}"#,
+        input_schema_json: r#"{"type":"object","properties":{"code_js":{"type":"string","minLength":1},"slug":{"type":"string"},"arg":{"type":"string"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec","ai","ai_actions"]}}},"required":["code_js"],"additionalProperties":false}"#,
         gate: ActionGate::AutoRun,
         lane: ActionLane::BackgroundWorker,
         writes: false,
@@ -1704,9 +1725,9 @@ pub static CUSTOM_PANELS_ACTIONS: &[AppActionSpec] = &[
     AppActionSpec {
         name: "custom_panels.open_transient",
         app_id: "custom_panels",
-        summary: "Validate and open an ephemeral in-memory JS panel beside chat without saving it to the Custom Panels registry (asks approval if `exec` or `net` requested)",
-        description: "Runs `custom_panels.check` automatically and opens a live interactive JS panel strictly in memory (`custom.transient.<slug>`) without writing to `custom_panels` in `superapp.db` or adding it to the Custom Panels registry / Launcher catalog. Ideal for one-off dashboards, charts, comparisons, or temporary analysis views. Pass the same `slug` again to hot-reload it in place. Auto-runs for `sql_read`/`kv`/`actions`; pauses for explicit Allow/Refuse approval whenever `exec` or `net` is requested.",
-        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1,"maxLength":48,"description":"Optional lowercase slug (auto-generated from title if omitted; pass the same slug again to update an open transient panel)."},"title":{"type":"string","minLength":1},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}},"code_js":{"type":"string","minLength":1},"placement":{"type":"string","enum":["preview","child","sidebar","new_locus"]},"arg":{"type":"string"}},"required":["title","code_js"],"additionalProperties":false}"#,
+        summary: "Validate and open an ephemeral in-memory JS panel beside chat without saving it to the Custom Panels registry (asks approval if `exec`, `net`, `ai`, or `ai_actions` requested)",
+        description: "Runs `custom_panels.check` automatically and opens a live interactive JS panel strictly in memory (`custom.transient.<slug>`) without writing to `custom_panels` in `superapp.db` or adding it to the Custom Panels registry / Launcher catalog. Ideal for one-off dashboards, charts, comparisons, or temporary analysis views. Pass the same `slug` again to hot-reload it in place. Auto-runs for `sql_read`/`kv`/`actions`; pauses for explicit Allow/Refuse approval whenever `exec`, `net`, `ai`, or `ai_actions` is requested.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1,"maxLength":48,"description":"Optional lowercase slug (auto-generated from title if omitted; pass the same slug again to update an open transient panel)."},"title":{"type":"string","minLength":1},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec","ai","ai_actions"]}},"code_js":{"type":"string","minLength":1},"placement":{"type":"string","enum":["preview","child","sidebar","new_locus"]},"arg":{"type":"string"}},"required":["title","code_js"],"additionalProperties":false}"#,
         gate: ActionGate::AutoRun,
         lane: ActionLane::BackgroundWorker,
         writes: false,
@@ -1715,9 +1736,9 @@ pub static CUSTOM_PANELS_ACTIONS: &[AppActionSpec] = &[
     AppActionSpec {
         name: "custom_panels.create",
         app_id: "custom_panels",
-        summary: "Validate and create a new custom panel in superapp.db (asks approval if `exec` or `net` requested)",
-        description: "Runs `custom_panels.check` automatically before saving. Persists the new panel into `superapp.db` (`custom_panels` + revision v1) and optionally opens it immediately via `open_placement`. Auto-runs for `sql_read`/`kv`/`actions`; pauses for explicit Allow/Refuse approval whenever `exec` or `net` is requested.",
-        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1,"maxLength":48},"title":{"type":"string","minLength":1},"subtitle":{"type":"string"},"description":{"type":"string"},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"launcher_visible":{"type":"boolean"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}},"code_js":{"type":"string","minLength":1},"note":{"type":"string"},"open_placement":{"type":"string","enum":["none","preview","child","sidebar","new_locus"]},"open_arg":{"type":"string"}},"required":["slug","title","code_js"],"additionalProperties":false}"#,
+        summary: "Validate and create a new custom panel in superapp.db (asks approval if `exec`, `net`, `ai`, or `ai_actions` requested)",
+        description: "Runs `custom_panels.check` automatically before saving. Persists the new panel into `superapp.db` (`custom_panels` + revision v1) and optionally opens it immediately via `open_placement`. Auto-runs for `sql_read`/`kv`/`actions`; pauses for explicit Allow/Refuse approval whenever `exec`, `net`, `ai`, or `ai_actions` is requested.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1,"maxLength":48},"title":{"type":"string","minLength":1},"subtitle":{"type":"string"},"description":{"type":"string"},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"launcher_visible":{"type":"boolean"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec","ai","ai_actions"]}},"code_js":{"type":"string","minLength":1},"note":{"type":"string"},"open_placement":{"type":"string","enum":["none","preview","child","sidebar","new_locus"]},"open_arg":{"type":"string"}},"required":["slug","title","code_js"],"additionalProperties":false}"#,
         gate: ActionGate::AutoRun,
         lane: ActionLane::BackgroundWorker,
         writes: true,
@@ -1726,9 +1747,9 @@ pub static CUSTOM_PANELS_ACTIONS: &[AppActionSpec] = &[
     AppActionSpec {
         name: "custom_panels.update",
         app_id: "custom_panels",
-        summary: "Validate, save a new revision, and hot-reload a custom panel live (asks approval if panel uses `exec` or `net`)",
-        description: "Runs `custom_panels.check` automatically before saving. Increments `version`, records a revision in `custom_panel_revisions`, and hot-reloads every mounted instance live (retaining the last good snapshot if runtime init/render fails). Pauses for explicit Allow/Refuse approval whenever the panel currently has or requests `exec` or `net`.",
-        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1},"title":{"type":"string"},"subtitle":{"type":"string"},"description":{"type":"string"},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"launcher_visible":{"type":"boolean"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec"]}},"code_js":{"type":"string","minLength":1},"note":{"type":"string"}},"required":["slug"],"additionalProperties":false}"#,
+        summary: "Validate, save a new revision, and hot-reload a custom panel live (asks approval if panel uses `exec`, `net`, `ai`, or `ai_actions`)",
+        description: "Runs `custom_panels.check` automatically before saving. Increments `version`, records a revision in `custom_panel_revisions`, and hot-reloads every mounted instance live (retaining the last good snapshot if runtime init/render fails). Pauses for explicit Allow/Refuse approval whenever the panel currently has or requests `exec`, `net`, `ai`, or `ai_actions`.",
+        input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1},"title":{"type":"string"},"subtitle":{"type":"string"},"description":{"type":"string"},"kind_label":{"type":"string"},"default_width":{"type":"integer","minimum":4,"maximum":12},"launcher_visible":{"type":"boolean"},"capabilities":{"type":"array","items":{"type":"string","enum":["sql_read","kv","actions","net","exec","ai","ai_actions"]}},"code_js":{"type":"string","minLength":1},"note":{"type":"string"}},"required":["slug"],"additionalProperties":false}"#,
         gate: ActionGate::AutoRun,
         lane: ActionLane::BackgroundWorker,
         writes: true,
@@ -1738,7 +1759,7 @@ pub static CUSTOM_PANELS_ACTIONS: &[AppActionSpec] = &[
         name: "custom_panels.rollback",
         app_id: "custom_panels",
         summary: "Restore a previous revision of a custom panel and hot-reload live",
-        description: "Restores `code_js`, `title`, and `capabilities` from a stored revision version in `custom_panel_revisions` as a new version and hot-reloads mounted instances. Pauses for approval if restoring `exec` or `net`.",
+        description: "Restores `code_js`, `title`, and `capabilities` from a stored revision version in `custom_panel_revisions` as a new version and hot-reloads mounted instances. Pauses for approval if restoring `exec`, `net`, `ai`, or `ai_actions`.",
         input_schema_json: r#"{"type":"object","properties":{"slug":{"type":"string","minLength":1},"version":{"type":"integer","minimum":1}},"required":["slug","version"],"additionalProperties":false}"#,
         gate: ActionGate::AutoRun,
         lane: ActionLane::BackgroundWorker,
@@ -3148,6 +3169,53 @@ pub static FILES_APP: AppDescriptor = AppDescriptor {
     tables: &[],
     actions: FILES_ACTIONS,
 };
+/// Canonical SQLite table sets touched by each domain engine (single source of truth shared by
+/// macOS Desktop and Android JNI reactive SQL notifications; verified against [`default_registry`]).
+pub const MAIL_REACTIVE_TABLES: &[&str] = &[
+    "accounts",
+    "aliases",
+    "threads",
+    "messages",
+    "messages_fts",
+    "attachments",
+    "drafts",
+    "pending_ops",
+    "images",
+    "external_body_parts",
+    "db_rev",
+];
+
+pub const CALENDAR_REACTIVE_TABLES: &[&str] = &[
+    "accounts",
+    "calendar_sources",
+    "calendar_events",
+    "calendar_events_fts",
+    "calendar_drafts",
+    "calendar_pending_ops",
+    "calendar_sync_state",
+    "calendar_availability",
+];
+
+pub const AGENT_REACTIVE_TABLES: &[&str] = &[
+    "agent_chats",
+    "agent_runs",
+    "agent_turns",
+    "agent_calls",
+    "agent_turn_contexts",
+    "agent_turns_fts",
+];
+
+pub const RSS_REACTIVE_TABLES: &[&str] = &[
+    "rss_feeds",
+    "rss_feed_state",
+    "rss_articles",
+    "rss_seen",
+    "rss_articles_fts",
+    "rss_local_prefs",
+];
+
+pub const NOTES_REACTIVE_TABLES: &[&str] = &["notes", "notes_fts"];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3208,5 +3276,47 @@ mod tests {
         let mut reg = AppRegistry::new();
         reg.register(&MAIL_APP).unwrap();
         assert!(reg.register(&MAIL_APP).is_err());
+    }
+
+    #[test]
+    fn reactive_table_constants_match_registry_tables_exactly() {
+        let reg = default_registry();
+        let all: std::collections::HashSet<&str> = reg.all_tables().into_iter().map(|t| t.name).collect();
+        for (domain, list) in [
+            ("mail", MAIL_REACTIVE_TABLES),
+            ("calendar", CALENDAR_REACTIVE_TABLES),
+            ("agents", AGENT_REACTIVE_TABLES),
+            ("rss", RSS_REACTIVE_TABLES),
+            ("notes", NOTES_REACTIVE_TABLES),
+        ] {
+            for &tbl in list {
+                assert!(
+                    all.contains(tbl),
+                    "{domain} reactive table constant contains unknown table '{tbl}'"
+                );
+            }
+        }
+        // Every non-hidden table in mail/calendar/rss/notes must be represented in its domain list.
+        for (app_id, list) in [
+            ("mail", MAIL_REACTIVE_TABLES),
+            ("calendar", CALENDAR_REACTIVE_TABLES),
+            ("rss", RSS_REACTIVE_TABLES),
+            ("notes", NOTES_REACTIVE_TABLES),
+        ] {
+            let app = reg
+                .apps()
+                .iter()
+                .find(|a| a.id == app_id)
+                .unwrap_or_else(|| panic!("missing app '{app_id}'"));
+            for tbl in app.tables {
+                if !tbl.hidden_from_agent {
+                    assert!(
+                        list.contains(&tbl.name),
+                        "visible {app_id} table '{}' missing from reactive table constant",
+                        tbl.name
+                    );
+                }
+            }
+        }
     }
 }

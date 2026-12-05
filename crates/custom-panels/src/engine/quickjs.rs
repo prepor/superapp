@@ -17,10 +17,12 @@ use rquickjs::{CatchResultExt, Context, Ctx, Error, Function, Module, Object, Ru
 use superapp_core::{CustomPanelCapability, CustomViewport};
 
 use crate::db::CustomPanelsDb;
-use crate::host::{run_sql_query, run_sql_schema};
+use crate::host::{
+    hash_json_value, parse_ai_ask_request, run_sql_query, run_sql_query_with_deps, run_sql_schema,
+};
 use crate::snapshot_decode::{DecodedSnapshot, decode_snapshot_json};
 
-use super::{AsyncHostOp, NavDirective, VmHostConfig, VmTurnOutput};
+use super::{AsyncHostOp, NavDirective, ReactiveSqlMode, VmHostConfig, VmTurnOutput};
 
 const MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const STACK_LIMIT_BYTES: usize = 512 * 1024;
@@ -361,6 +363,23 @@ export function fetch(url, opts = {}) {
     json() { return JSON.parse(this.body); },
   }));
 }
+
+function aiAsk(promptOrOpts, maybeOpts) {
+  let payload;
+  if (typeof promptOrOpts === "string") {
+    payload = { ...(maybeOpts && typeof maybeOpts === "object" ? maybeOpts : {}), prompt: promptOrOpts };
+  } else if (promptOrOpts && typeof promptOrOpts === "object") {
+    payload = { ...promptOrOpts };
+  } else {
+    payload = { prompt: "" };
+  }
+  return __rt.requestAsync("ai_ask", JSON.stringify(payload));
+}
+export const ai = {
+  ask: aiAsk,
+  get available() { return Boolean(__h.aiAvailable()); },
+  get actionsAvailable() { return Boolean(__h.aiActionsAvailable()); },
+};
 "#;
 
 const BOOTSTRAP_RUNTIME_JS: &str = r#"
@@ -369,14 +388,31 @@ const BOOTSTRAP_RUNTIME_JS: &str = r#"
   let nextCbId = 1;
   let nextReqId = 1;
   let nextTimerId = 1;
+  let nextSqlSubId = 1;
   const MAX_RETIRED_CALLBACKS = 4096;
   const MAX_HOT_CALLBACKS = 64;
+  const MAX_SQL_SUBS = 16;
   let activeCallbacks = new Map();
   const retiredCallbacks = new Map();
   const hotCallbacks = new Map();
   const pendingPromises = new Map();
   const activeTimers = new Map();
+  const activeSqlSubs = new Map();
+  const renderUseSubs = new Map();
+  let inRender = false;
+  let seenRenderUseKeys = null;
+  let addedRenderUseInPass = null;
   let viewInstance = null;
+
+  function parseHostRes(raw) {
+    const parsed = JSON.parse(raw);
+    if (!parsed.ok) {
+      const err = new Error(parsed.error || "host call failed");
+      if (parsed.code) err.code = parsed.code;
+      throw err;
+    }
+    return parsed.value;
+  }
 
   function makeHostError(rawErr) {
     let msg = rawErr || "Async host error";
@@ -393,6 +429,75 @@ const BOOTSTRAP_RUNTIME_JS: &str = r#"
     return e;
   }
 
+  function applySqlResultToHandle(handle, res) {
+    handle.columns = Array.isArray(res.columns) ? res.columns : [];
+    handle.rows = Array.isArray(res.rows) ? res.rows : [];
+    handle.rowsReturned = Number(res.rowsReturned ?? res.rows_returned ?? handle.rows.length);
+    handle.truncated = Boolean(res.truncated);
+    handle.loading = false;
+    handle.error = null;
+    handle.revision = (handle.revision || 0) + 1;
+  }
+
+  function normalizeSqlParams(params) {
+    return JSON.stringify(Array.isArray(params) ? params : []);
+  }
+
+  function normalizeDebounceMs(opts) {
+    const raw = opts && typeof opts === "object" ? opts.debounceMs : undefined;
+    if (raw === undefined || raw === null) return 150;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return 150;
+    return Math.max(50, Math.min(10_000, Math.round(n)));
+  }
+
+  function makeLiveHandle(subId, entry, initial) {
+    const handle = {
+      columns: [],
+      rows: [],
+      rowsReturned: 0,
+      truncated: false,
+      loading: false,
+      error: null,
+      revision: 0,
+      setParams(nextParams = []) {
+        if (entry.closed) return;
+        const pJson = normalizeSqlParams(nextParams);
+        entry.paramsJson = pJson;
+        const res = parseHostRes(__h.sqlLiveUpdate(subId, entry.sql, pJson));
+        applySqlResultToHandle(handle, res);
+        entry.lastResult = res;
+        __h.notify();
+      },
+      setQuery(nextSql, nextParams = []) {
+        if (entry.closed) return;
+        const s = String(nextSql ?? "");
+        const pJson = normalizeSqlParams(nextParams);
+        entry.sql = s;
+        entry.paramsJson = pJson;
+        const res = parseHostRes(__h.sqlLiveUpdate(subId, s, pJson));
+        applySqlResultToHandle(handle, res);
+        entry.lastResult = res;
+        __h.notify();
+      },
+      refresh() {
+        if (entry.closed) return;
+        const res = parseHostRes(__h.sqlLiveUpdate(subId, entry.sql, entry.paramsJson));
+        applySqlResultToHandle(handle, res);
+        entry.lastResult = res;
+        __h.notify();
+      },
+      close() {
+        if (entry.closed) return;
+        entry.closed = true;
+        activeSqlSubs.delete(subId);
+        __h.sqlLiveClose(subId);
+      },
+    };
+    applySqlResultToHandle(handle, initial);
+    return handle;
+  }
+
   function makeCx() {
     return {
       notify() { __h.notify(); },
@@ -401,6 +506,138 @@ const BOOTSTRAP_RUNTIME_JS: &str = r#"
         Promise.resolve().then(() => fn(makeCx())).catch((err) => {
           __h.recordWarning("Unhandled async error in cx.spawn: " + (err && err.stack ? err.stack : String(err)));
         });
+      },
+      sql: {
+        live(querySql, params = [], opts = {}) {
+          if (activeSqlSubs.size >= MAX_SQL_SUBS) {
+            throw new Error("Max " + MAX_SQL_SUBS + " active reactive SQL queries per panel instance exceeded");
+          }
+          const subId = nextSqlSubId++;
+          const sqlStr = String(querySql ?? "");
+          const paramsJson = normalizeSqlParams(params);
+          const debounceMs = normalizeDebounceMs(opts);
+          const initial = parseHostRes(__h.sqlLiveRegister(subId, sqlStr, paramsJson, debounceMs, "live", false));
+          const entry = {
+            mode: "live",
+            isUse: false,
+            sql: sqlStr,
+            paramsJson,
+            lastResult: initial,
+            handle: null,
+            closed: false,
+          };
+          const handle = makeLiveHandle(subId, entry, initial);
+          entry.handle = handle;
+          activeSqlSubs.set(subId, entry);
+          return handle;
+        },
+        use(querySql, params = [], opts = {}) {
+          if (!inRender || !seenRenderUseKeys) {
+            throw new Error("cx.sql.use() may only be called inside render(cx); use cx.sql.live() in init() or cx.sql.watch() for callbacks");
+          }
+          const sqlStr = String(querySql ?? "");
+          const paramsJson = normalizeSqlParams(params);
+          const key = sqlStr + "\0" + paramsJson;
+          seenRenderUseKeys.add(key);
+          const existing = renderUseSubs.get(key);
+          if (existing) {
+            return existing.snapshot;
+          }
+          // Allow temporary headroom during render() while retiring dropped keys at render end.
+          if (activeSqlSubs.size >= MAX_SQL_SUBS * 2) {
+            throw new Error("Max " + MAX_SQL_SUBS + " active reactive SQL queries per panel instance exceeded");
+          }
+          const subId = nextSqlSubId++;
+          const debounceMs = normalizeDebounceMs(opts);
+          const initial = parseHostRes(__h.sqlLiveRegister(subId, sqlStr, paramsJson, debounceMs, "live", false));
+          const snapshot = {
+            columns: Array.isArray(initial.columns) ? initial.columns : [],
+            rows: Array.isArray(initial.rows) ? initial.rows : [],
+            rowsReturned: Number(initial.rowsReturned ?? initial.rows_returned ?? 0),
+            truncated: Boolean(initial.truncated),
+            loading: false,
+            error: null,
+            revision: 1,
+          };
+          const entry = {
+            mode: "live",
+            isUse: true,
+            useKey: key,
+            sql: sqlStr,
+            paramsJson,
+            lastResult: initial,
+            handle: snapshot,
+            closed: false,
+          };
+          activeSqlSubs.set(subId, entry);
+          renderUseSubs.set(key, { subId, snapshot });
+          if (addedRenderUseInPass) addedRenderUseInPass.push([key, subId]);
+          return snapshot;
+        },
+        watch(querySql, paramsOrCb, cbOrOpts, maybeOpts) {
+          let params;
+          let cb;
+          let opts;
+          if (typeof paramsOrCb === "function") {
+            params = [];
+            cb = paramsOrCb;
+            opts = cbOrOpts || {};
+          } else {
+            params = Array.isArray(paramsOrCb) ? paramsOrCb : [];
+            cb = cbOrOpts;
+            opts = maybeOpts || {};
+          }
+          if (typeof cb !== "function") {
+            throw new Error("cx.sql.watch() requires a callback function");
+          }
+          if (activeSqlSubs.size >= MAX_SQL_SUBS) {
+            throw new Error("Max " + MAX_SQL_SUBS + " active reactive SQL queries per panel instance exceeded");
+          }
+          const subId = nextSqlSubId++;
+          const sqlStr = String(querySql ?? "");
+          const paramsJson = normalizeSqlParams(params);
+          const debounceMs = normalizeDebounceMs(opts);
+          const fireImmediately = Boolean(opts && opts.fireImmediately);
+          const initial = parseHostRes(__h.sqlLiveRegister(subId, sqlStr, paramsJson, debounceMs, "watch", fireImmediately));
+          const entry = {
+            mode: "watch",
+            isUse: false,
+            sql: sqlStr,
+            paramsJson,
+            cb,
+            lastResult: { ...initial, error: null },
+            closed: false,
+          };
+          activeSqlSubs.set(subId, entry);
+          return {
+            setParams(nextParams = []) {
+              if (entry.closed) return;
+              const pJson = normalizeSqlParams(nextParams);
+              entry.paramsJson = pJson;
+              const res = parseHostRes(__h.sqlLiveUpdate(subId, entry.sql, pJson));
+              entry.lastResult = { ...res, error: null };
+            },
+            setQuery(nextSql, nextParams = []) {
+              if (entry.closed) return;
+              const s = String(nextSql ?? "");
+              const pJson = normalizeSqlParams(nextParams);
+              entry.sql = s;
+              entry.paramsJson = pJson;
+              const res = parseHostRes(__h.sqlLiveUpdate(subId, s, pJson));
+              entry.lastResult = { ...res, error: null };
+            },
+            refresh() {
+              if (entry.closed) return;
+              __h.sqlLiveRefresh(subId);
+            },
+            close() {
+              if (entry.closed) return;
+              entry.closed = true;
+              activeSqlSubs.delete(subId);
+              __h.sqlLiveClose(subId);
+            },
+          };
+        },
       },
       timer: {
         after(ms, fn) {
@@ -478,6 +715,9 @@ const BOOTSTRAP_RUNTIME_JS: &str = r#"
       let bricks;
       let actions;
       let context;
+      inRender = true;
+      seenRenderUseKeys = new Set();
+      addedRenderUseInPass = [];
       try {
         const cx = makeCx();
         const rawBricks = viewInstance.render(cx);
@@ -502,7 +742,66 @@ const BOOTSTRAP_RUNTIME_JS: &str = r#"
         context = typeof viewInstance.context === "function" ? (viewInstance.context(cx) || {}) : {};
       } catch (err) {
         activeCallbacks = prevActive;
+        if (addedRenderUseInPass) {
+          for (const [k, sid] of addedRenderUseInPass) {
+            renderUseSubs.delete(k);
+            activeSqlSubs.delete(sid);
+          }
+        }
+        inRender = false;
+        seenRenderUseKeys = null;
+        addedRenderUseInPass = null;
         throw err;
+      }
+      inRender = false;
+      const keptKeys = seenRenderUseKeys;
+      const addedInPass = addedRenderUseInPass || [];
+      seenRenderUseKeys = null;
+      addedRenderUseInPass = null;
+      // Retire any `cx.sql.use()` subscriptions not referenced in this render pass.
+      for (const [key, info] of Array.from(renderUseSubs.entries())) {
+        if (!keptKeys.has(key)) {
+          renderUseSubs.delete(key);
+          const sub = activeSqlSubs.get(info.subId);
+          if (sub) {
+            sub.closed = true;
+            activeSqlSubs.delete(info.subId);
+          }
+          __h.sqlLiveClose(info.subId);
+        }
+      }
+      // Enforce the exact 16-subscription cap consistently after retiring dropped keys:
+      // close any newly added `use()` subscriptions past the limit and surface an error on them.
+      if (activeSqlSubs.size > MAX_SQL_SUBS) {
+        for (let idx = addedInPass.length - 1; idx >= 0 && activeSqlSubs.size > MAX_SQL_SUBS; idx--) {
+          const [overKey, overSid] = addedInPass[idx];
+          const info = renderUseSubs.get(overKey);
+          if (info && info.subId === overSid) {
+            info.snapshot.error = "Max " + MAX_SQL_SUBS + " active reactive SQL queries per panel instance exceeded";
+            renderUseSubs.delete(overKey);
+          }
+          const sub = activeSqlSubs.get(overSid);
+          if (sub) {
+            sub.closed = true;
+            activeSqlSubs.delete(overSid);
+          }
+          __h.sqlLiveClose(overSid);
+        }
+        __h.recordWarning("Panel exceeded max " + MAX_SQL_SUBS + " active reactive SQL queries; excess cx.sql.use() subscriptions were closed");
+      }
+      // Surface active reactive SQL queries in PanelContext when view.context() omits sqlQueries.
+      if ((!Array.isArray(context.sqlQueries) || context.sqlQueries.length === 0) && activeSqlSubs.size > 0) {
+        const autoQueries = [];
+        let idx = 1;
+        for (const sub of activeSqlSubs.values()) {
+          if (autoQueries.length >= 8) break;
+          autoQueries.push({
+            name: (sub.mode === "watch" ? "watch_query_" : "live_query_") + (idx++),
+            sql: sub.sql,
+            rowsReturned: Number(sub.lastResult?.rowsReturned ?? sub.lastResult?.rows_returned ?? 0),
+          });
+        }
+        context = { ...context, sqlQueries: autoQueries };
       }
       // Retire previous render's callbacks into a dedicated bounded LRU separate from the
       // current render's budget so valid large (>=512-callback) panels never evict displayed callbacks.
@@ -557,9 +856,43 @@ const BOOTSTRAP_RUNTIME_JS: &str = r#"
       if (!entry.repeating) activeTimers.delete(timerId);
       entry.fn(makeCx());
     },
+    deliverSqlUpdate(subId, ok, payloadJson, isInitialFire) {
+      const entry = activeSqlSubs.get(subId);
+      if (!entry || entry.closed) return;
+      if (entry.mode === "live") {
+        if (ok) {
+          const res = JSON.parse(payloadJson);
+          applySqlResultToHandle(entry.handle, res);
+          entry.lastResult = res;
+        } else {
+          entry.handle.loading = false;
+          entry.handle.error = String(payloadJson || "Reactive SQL query failed");
+          entry.handle.revision = (entry.handle.revision || 0) + 1;
+        }
+        __h.notify();
+        return;
+      }
+      const prev = isInitialFire ? null : entry.lastResult;
+      let next;
+      if (ok) {
+        next = { ...JSON.parse(payloadJson), error: null };
+      } else {
+        next = {
+          columns: [],
+          rows: [],
+          rowsReturned: 0,
+          truncated: false,
+          error: String(payloadJson || "Reactive SQL query failed"),
+        };
+      }
+      entry.lastResult = next;
+      entry.cb(makeCx(), next, prev);
+    },
     close() {
       activeTimers.clear();
       pendingPromises.clear();
+      activeSqlSubs.clear();
+      renderUseSubs.clear();
       if (viewInstance && typeof viewInstance.close === "function") {
         viewInstance.close(makeCx());
       }
@@ -575,6 +908,13 @@ struct HostBridgeState {
     async_ops: Vec<AsyncHostOp>,
     navs: Vec<NavDirective>,
     warnings: Vec<String>,
+    kv_mutated: bool,
+    /// Strictly Rust-owned user-gesture flag (`true` ONLY inside user UI callbacks and direct
+    /// non-AI continuations; `false` inside `init`, `render`, timers, reactive SQL callbacks, and
+    /// chained AI continuations). JS can never modify this flag.
+    from_user_gesture: bool,
+    /// True strictly while `render(cx)` is running (blocks `ai.ask()` during render).
+    in_render: bool,
 }
 
 impl HostBridgeState {
@@ -588,6 +928,7 @@ impl HostBridgeState {
             async_ops: std::mem::take(&mut self.async_ops),
             navs: std::mem::take(&mut self.navs),
             warnings: std::mem::take(&mut self.warnings),
+            kv_mutated: std::mem::take(&mut self.kv_mutated),
         }
     }
 }
@@ -683,6 +1024,9 @@ impl QuickJsPanelVm {
             async_ops: Vec::new(),
             navs: Vec::new(),
             warnings: Vec::new(),
+            kv_mutated: false,
+            from_user_gesture: false,
+            in_render: false,
         }));
 
         let vm = Self {
@@ -716,7 +1060,13 @@ impl QuickJsPanelVm {
     }
 
     pub fn render_snapshot(&self) -> Result<(DecodedSnapshot, VmTurnOutput), String> {
-        let raw_json = self.with_deadline(|ctx| {
+        let pre_render_ops_len = {
+            let mut b = self.bridge.borrow_mut();
+            b.from_user_gesture = false;
+            b.in_render = true;
+            b.async_ops.len()
+        };
+        let raw_json_res = self.with_deadline(|ctx| {
             let rt_obj: Object = ctx
                 .globals()
                 .get("__superapp_rt")
@@ -731,7 +1081,19 @@ impl QuickJsPanelVm {
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             Ok(json_str)
-        })?;
+        });
+        self.bridge.borrow_mut().in_render = false;
+        let raw_json = match raw_json_res {
+            Ok(j) => j,
+            Err(err) => {
+                // Roll back any uncommitted async ops (e.g. `SqlSubscribe` queued by `cx.sql.use()`
+                // before `render()` threw) so Rust never holds orphaned subscriptions JS rolled back.
+                let mut b = self.bridge.borrow_mut();
+                b.async_ops.truncate(pre_render_ops_len);
+                b.dirty = false;
+                return Err(err);
+            }
+        };
         self.drain_pending_jobs()?;
 
         let (cfg, turn) = {
@@ -753,7 +1115,12 @@ impl QuickJsPanelVm {
     }
 
     pub fn dispatch_callback(&self, cb_id: u64, payload_json: &str) -> Result<VmTurnOutput, String> {
-        self.with_deadline(|ctx| {
+        {
+            let mut b = self.bridge.borrow_mut();
+            b.from_user_gesture = true;
+            b.in_render = false;
+        }
+        let call_res = self.with_deadline(|ctx| {
             let rt_obj: Object = ctx
                 .globals()
                 .get("__superapp_rt")
@@ -768,9 +1135,17 @@ impl QuickJsPanelVm {
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             Ok(())
-        })?;
-        self.drain_pending_jobs()?;
-        Ok(self.bridge.borrow_mut().take_turn_output())
+        });
+        let drain_res = if call_res.is_ok() {
+            self.drain_pending_jobs()
+        } else {
+            Ok(())
+        };
+        let mut b = self.bridge.borrow_mut();
+        b.from_user_gesture = false;
+        call_res?;
+        drain_res?;
+        Ok(b.take_turn_output())
     }
 
     pub fn resolve_async(
@@ -779,7 +1154,14 @@ impl QuickJsPanelVm {
         ok: bool,
         result_json: &str,
     ) -> Result<VmTurnOutput, String> {
-        self.with_deadline(|ctx| {
+        {
+            let mut b = self.bridge.borrow_mut();
+            // Async continuations (after awaiting fetch/exec/actions/ai) NEVER carry user-gesture
+            // privilege; only synchronous invocations inside `dispatch_callback` have gesture=true.
+            b.from_user_gesture = false;
+            b.in_render = false;
+        }
+        let call_res = self.with_deadline(|ctx| {
             let rt_obj: Object = ctx
                 .globals()
                 .get("__superapp_rt")
@@ -794,12 +1176,25 @@ impl QuickJsPanelVm {
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             Ok(())
-        })?;
-        self.drain_pending_jobs()?;
-        Ok(self.bridge.borrow_mut().take_turn_output())
+        });
+        let drain_res = if call_res.is_ok() {
+            self.drain_pending_jobs()
+        } else {
+            Ok(())
+        };
+        let mut b = self.bridge.borrow_mut();
+        b.from_user_gesture = false;
+        call_res?;
+        drain_res?;
+        Ok(b.take_turn_output())
     }
 
     pub fn fire_timer(&self, timer_id: u64) -> Result<VmTurnOutput, String> {
+        {
+            let mut b = self.bridge.borrow_mut();
+            b.from_user_gesture = false;
+            b.in_render = false;
+        }
         self.with_deadline(|ctx| {
             let rt_obj: Object = ctx
                 .globals()
@@ -812,6 +1207,47 @@ impl QuickJsPanelVm {
                 .map_err(|e| format_caught(&e))?;
             let _: Value = f
                 .call((rquickjs::function::This(rt_obj), timer_id))
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            Ok(())
+        })?;
+        self.drain_pending_jobs()?;
+        Ok(self.bridge.borrow_mut().take_turn_output())
+    }
+
+    /// Delivers a changed reactive SQL result to a `live`/`use` handle or `watch` callback.
+    /// Always runs with `from_user_gesture = false` so untrusted DB rows can never silently
+    /// auto-run mutating AI actions.
+    pub fn deliver_sql_update(
+        &self,
+        sub_id: u64,
+        ok: bool,
+        payload_json: &str,
+        is_initial_fire: bool,
+    ) -> Result<VmTurnOutput, String> {
+        {
+            let mut b = self.bridge.borrow_mut();
+            b.from_user_gesture = false;
+            b.in_render = false;
+        }
+        self.with_deadline(|ctx| {
+            let rt_obj: Object = ctx
+                .globals()
+                .get("__superapp_rt")
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            let f: Function = rt_obj
+                .get("deliverSqlUpdate")
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            let _: Value = f
+                .call((
+                    rquickjs::function::This(rt_obj),
+                    sub_id,
+                    ok,
+                    payload_json,
+                    is_initial_fire,
+                ))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             Ok(())
@@ -905,6 +1341,117 @@ impl QuickJsPanelVm {
             host.set("sqlSchema", sql_schema_fn)
                 .map_err(|e| e.to_string())?;
 
+            // sqlLiveRegister(subId, sql, paramsJson, debounceMs, modeStr, fireImmediately)
+            let b = Rc::clone(&bridge);
+            let sql_live_reg_fn = Function::new(
+                ctx.clone(),
+                move |sub_id: u64,
+                      sql: String,
+                      params_json: String,
+                      debounce_ms: u64,
+                      mode_str: String,
+                      fire_immediately: bool| {
+                    let mut br = b.borrow_mut();
+                    if !br.has_cap(CustomPanelCapability::SqlRead) {
+                        return err_json("capability_denied", "Panel lacks 'sql_read' capability");
+                    }
+                    let params: Vec<serde_json::Value> =
+                        serde_json::from_str(&params_json).unwrap_or_default();
+                    if let Err(e) = br.cfg.before_sql_hook.run() {
+                        return err_json("sql_error", &format!("Pre-SQL flush failed: {e}"));
+                    }
+                    match run_sql_query_with_deps(&br.cfg.db_path, &sql, &params) {
+                        Ok((val, tables)) => {
+                            let initial_hash = Some(hash_json_value(&val));
+                            if !br.cfg.checking {
+                                let mode = if mode_str == "watch" {
+                                    ReactiveSqlMode::WatchCallback
+                                } else {
+                                    ReactiveSqlMode::LiveUi
+                                };
+                                br.async_ops.push(AsyncHostOp::SqlSubscribe {
+                                    sub_id,
+                                    sql,
+                                    params,
+                                    tables,
+                                    initial_hash,
+                                    initial_error: None,
+                                    debounce_ms: debounce_ms.clamp(50, 10_000),
+                                    mode,
+                                    fire_immediately,
+                                });
+                            }
+                            ok_json(&val)
+                        }
+                        Err(e) => err_json("sql_error", &e),
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            host.set("sqlLiveRegister", sql_live_reg_fn)
+                .map_err(|e| e.to_string())?;
+
+            // sqlLiveUpdate(subId, sql, paramsJson)
+            let b = Rc::clone(&bridge);
+            let sql_live_upd_fn = Function::new(
+                ctx.clone(),
+                move |sub_id: u64, sql: String, params_json: String| {
+                    let mut br = b.borrow_mut();
+                    if !br.has_cap(CustomPanelCapability::SqlRead) {
+                        return err_json("capability_denied", "Panel lacks 'sql_read' capability");
+                    }
+                    let params: Vec<serde_json::Value> =
+                        serde_json::from_str(&params_json).unwrap_or_default();
+                    if let Err(e) = br.cfg.before_sql_hook.run() {
+                        return err_json("sql_error", &format!("Pre-SQL flush failed: {e}"));
+                    }
+                    match run_sql_query_with_deps(&br.cfg.db_path, &sql, &params) {
+                        Ok((val, tables)) => {
+                            let initial_hash = Some(hash_json_value(&val));
+                            if !br.cfg.checking {
+                                br.async_ops.push(AsyncHostOp::SqlUpdateSubscription {
+                                    sub_id,
+                                    sql,
+                                    params,
+                                    tables,
+                                    initial_hash,
+                                    initial_error: None,
+                                });
+                            }
+                            ok_json(&val)
+                        }
+                        Err(e) => err_json("sql_error", &e),
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            host.set("sqlLiveUpdate", sql_live_upd_fn)
+                .map_err(|e| e.to_string())?;
+
+            // sqlLiveRefresh(subId)
+            let b = Rc::clone(&bridge);
+            let sql_live_ref_fn = Function::new(ctx.clone(), move |sub_id: u64| {
+                let mut br = b.borrow_mut();
+                if !br.cfg.checking {
+                    br.async_ops.push(AsyncHostOp::SqlRefresh { sub_id });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            host.set("sqlLiveRefresh", sql_live_ref_fn)
+                .map_err(|e| e.to_string())?;
+
+            // sqlLiveClose(subId)
+            let b = Rc::clone(&bridge);
+            let sql_live_close_fn = Function::new(ctx.clone(), move |sub_id: u64| {
+                let mut br = b.borrow_mut();
+                if !br.cfg.checking {
+                    br.async_ops.push(AsyncHostOp::SqlUnsubscribe { sub_id });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            host.set("sqlLiveClose", sql_live_close_fn)
+                .map_err(|e| e.to_string())?;
+
             // kvGet(key)
             let b = Rc::clone(&bridge);
             let kv_get_fn = Function::new(ctx.clone(), move |key: String| {
@@ -960,7 +1507,10 @@ impl QuickJsPanelVm {
                 match CustomPanelsDb::open(&br.cfg.db_path)
                     .and_then(|db| db.kv_set(&br.cfg.slug, &key, &value_json))
                 {
-                    Ok(()) => ok_json(&serde_json::Value::Bool(true)),
+                    Ok(()) => {
+                        br.kv_mutated = true;
+                        ok_json(&serde_json::Value::Bool(true))
+                    }
                     Err(e) => err_json("kv_error", &e),
                 }
             })
@@ -990,7 +1540,12 @@ impl QuickJsPanelVm {
                 match CustomPanelsDb::open(&br.cfg.db_path)
                     .and_then(|db| db.kv_delete(&br.cfg.slug, &key))
                 {
-                    Ok(deleted) => ok_json(&serde_json::Value::Bool(deleted)),
+                    Ok(deleted) => {
+                        if deleted {
+                            br.kv_mutated = true;
+                        }
+                        ok_json(&serde_json::Value::Bool(deleted))
+                    }
                     Err(e) => err_json("kv_error", &e),
                 }
             })
@@ -1078,6 +1633,24 @@ impl QuickJsPanelVm {
             host.set("execAvailable", exec_avail_fn)
                 .map_err(|e| e.to_string())?;
 
+            // aiAvailable() / aiActionsAvailable()
+            let b = Rc::clone(&bridge);
+            let ai_avail_fn = Function::new(ctx.clone(), move || {
+                let br = b.borrow();
+                br.has_cap(CustomPanelCapability::Ai) || br.has_cap(CustomPanelCapability::AiActions)
+            })
+            .map_err(|e| e.to_string())?;
+            host.set("aiAvailable", ai_avail_fn)
+                .map_err(|e| e.to_string())?;
+
+            let b = Rc::clone(&bridge);
+            let ai_actions_avail_fn = Function::new(ctx.clone(), move || {
+                b.borrow().has_cap(CustomPanelCapability::AiActions)
+            })
+            .map_err(|e| e.to_string())?;
+            host.set("aiActionsAvailable", ai_actions_avail_fn)
+                .map_err(|e| e.to_string())?;
+
             // notify()
             let b = Rc::clone(&bridge);
             let notify_fn = Function::new(ctx.clone(), move || {
@@ -1134,6 +1707,7 @@ impl QuickJsPanelVm {
                 ctx.clone(),
                 move |req_id: u64, kind: String, args_json: String| -> String {
                     let mut br = b.borrow_mut();
+                    let from_user_gesture = br.from_user_gesture;
                     match kind.as_str() {
                         "fetch" => {
                             if !br.has_cap(CustomPanelCapability::Net) {
@@ -1143,7 +1717,10 @@ impl QuickJsPanelVm {
                                 br.warnings.push("fetch() blocked during custom_panels.check (guard with `if (!checking())`)".into());
                                 return "fetch() is disabled during custom_panels.check".into();
                             }
-                            br.async_ops.push(AsyncHostOp::Fetch { req_id, args_json });
+                            br.async_ops.push(AsyncHostOp::Fetch {
+                                req_id,
+                                args_json,
+                            });
                             String::new()
                         }
                         "exec" => {
@@ -1157,7 +1734,10 @@ impl QuickJsPanelVm {
                                 br.warnings.push("exec() blocked during custom_panels.check (guard with `if (!checking())`)".into());
                                 return "exec() is disabled during custom_panels.check".into();
                             }
-                            br.async_ops.push(AsyncHostOp::Exec { req_id, args_json });
+                            br.async_ops.push(AsyncHostOp::Exec {
+                                req_id,
+                                args_json,
+                            });
                             String::new()
                         }
                         "action" => {
@@ -1186,6 +1766,37 @@ impl QuickJsPanelVm {
                                 input_json,
                             });
                             String::new()
+                        }
+                        "ai_ask" => {
+                            if br.in_render {
+                                return serde_json::json!({
+                                    "code": "invalid_phase",
+                                    "message": "ai.ask() cannot be called inside render(cx); invoke from an event handler, action, init, or cx.sql.watch()"
+                                })
+                                .to_string();
+                            }
+                            if br.cfg.checking {
+                                br.warnings.push("ai.ask() blocked during custom_panels.check (guard with `if (!checking())`)".into());
+                                return serde_json::json!({
+                                    "code": "checking_blocked",
+                                    "message": "ai.ask() is disabled during custom_panels.check"
+                                })
+                                .to_string();
+                            }
+                            match parse_ai_ask_request(&args_json, &br.cfg.capabilities) {
+                                Ok(request) => {
+                                    br.async_ops.push(AsyncHostOp::AiAsk {
+                                        req_id,
+                                        request,
+                                        from_user_gesture,
+                                    });
+                                    String::new()
+                                }
+                                Err((code, message)) => {
+                                    serde_json::json!({ "code": code, "message": message })
+                                        .to_string()
+                                }
+                            }
                         }
                         other => format!("unknown async host op '{other}'"),
                     }

@@ -29,7 +29,8 @@ pub use agent_model::{
     AGENT_MODELS, AgentCallStatus, AgentChatDetail, AgentChatSummary, AgentHydration,
     AgentModelOption, AgentRunStatus, AgentSendPill, AgentStreamTail, AgentToolCallRecord,
     AgentTurnRecord, ContextPillRef, DEFAULT_AGENT_MODEL, FrozenContextPill, InspectedContext,
-    PanelPickerOption, agent_model_label, agent_model_option, mail_draft_fingerprint,
+    PanelApprovalItem, PanelPickerOption, agent_model_label, agent_model_option,
+    mail_draft_fingerprint,
 };
 pub use apps::{
     CustomInputDraft, DemoStore, LaunchTemplate, PanelInstance, PanelState, SqlColumnInfo,
@@ -49,13 +50,15 @@ pub use calendar_model::{
 };
 pub use custom_panel_model::{
     CustomAlign, CustomBarItem, CustomFontSize, CustomFontWeight, CustomInk, CustomJustify,
-    CustomListDef, CustomListRowDef, CustomNodeKind, CustomPanelActionDef, CustomPanelBrick,
-    CustomPanelCapability, CustomPanelDetail, CustomPanelMountSpec, CustomPanelRevision,
-    CustomPanelSnapshot, CustomPanelSummary, CustomPanelsHydration, CustomStyle, CustomSurface,
-    CustomTabItem, CustomUiNode, CustomViewport, TRANSIENT_CUSTOM_PANEL_PREFIX,
-    TransientCustomPanelMeta, TransientCustomPanelSpec, capabilities_require_approval,
-    custom_panel_kind, custom_panel_slug_from_kind, is_transient_custom_panel_kind,
-    transient_custom_panel_kind, transient_custom_panel_slug_from_kind, validate_custom_panel_slug,
+    CustomListDef, CustomListRowDef, CustomNodeKind, CustomPanelActionDef, CustomPanelAiFormat,
+    CustomPanelAiOutcome, CustomPanelAiRequest, CustomPanelAiToolMode, CustomPanelAiUsage,
+    CustomPanelBrick, CustomPanelCapability, CustomPanelDetail, CustomPanelMountSpec,
+    CustomPanelRevision, CustomPanelSnapshot, CustomPanelSummary, CustomPanelsHydration,
+    CustomStyle, CustomSurface, CustomTabItem, CustomUiNode, CustomViewport,
+    TRANSIENT_CUSTOM_PANEL_PREFIX, TransientCustomPanelMeta, TransientCustomPanelSpec,
+    capabilities_require_approval, custom_panel_kind, custom_panel_slug_from_kind,
+    is_transient_custom_panel_kind, transient_custom_panel_kind,
+    transient_custom_panel_slug_from_kind, validate_custom_panel_slug,
 };
 pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeClock};
 pub use files_model::{
@@ -99,14 +102,16 @@ pub use notes_model::{
     utf16_offset_to_utf8, validate_note_body,
 };
 pub use panel::{
-    ChildRef, LocalUndoStack, PANEL_CONTEXT_HEADER_PREFIX, PanelAction, PanelContext,
-    PanelContextSection, PanelId, PanelKey, PanelRef, PanelView, PanelWidth, SqlQuery,
-    format_panel_context_header, parse_panel_context_header, parse_superapp_panel_link,
+    ChildRef, LocalUndoStack, MAX_EXTRACTED_PANEL_LINKS, PANEL_CONTEXT_HEADER_PREFIX, PanelAction,
+    PanelContext, PanelContextSection, PanelId, PanelKey, PanelRef, PanelView, PanelWidth,
+    SqlQuery, extract_superapp_panel_links, format_panel_context_header,
+    parse_panel_context_header, parse_superapp_panel_link,
 };
 pub use registry::{
-    ActionGate, ActionLane, AppActionSpec, AppDescriptor, AppRegistry, ColumnDoc, PanelKindSpec,
-    SyncTablePolicy, TableSchemaDoc, canonical_to_wire_name, default_registry,
-    wire_to_canonical_name,
+    AGENT_REACTIVE_TABLES, ActionGate, ActionLane, AppActionSpec, AppDescriptor, AppRegistry,
+    CALENDAR_REACTIVE_TABLES, ColumnDoc, MAIL_REACTIVE_TABLES, NOTES_REACTIVE_TABLES,
+    PanelKindSpec, RSS_REACTIVE_TABLES, SyncTablePolicy, TableSchemaDoc, canonical_to_wire_name,
+    default_registry, wire_to_canonical_name,
 };
 pub use rss_model::{
     RssArticleDetail, RssArticleSummary, RssDiscoveredFeed, RssFeedSummary, RssHydration,
@@ -128,8 +133,8 @@ pub use state::{
 pub use ui::{
     Align, AttachmentChip, BarChartColumn, BarSegment, Brick, ComposerView, ConversationTurnView,
     ConversationView, DocBlock, DocMode, FeedEntry, FormField, InlineSpan, InlineStat, MediaKind,
-    MetaEntry, NavTarget, RichDoc, SelectOption, TextKind, TextRunBlock, Tone, ToolCallCardView,
-    UiDocument,
+    MetaEntry, NavTarget, PanelApprovalCard, RichDoc, SelectOption, TextKind, TextRunBlock, Tone,
+    ToolCallCardView, UiDocument,
 };
 
 #[cfg(test)]

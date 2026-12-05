@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use superapp_core::{
     ActionGate, ActionLane, AgentCallStatus, AgentHydration, AgentRunStatus, AgentSendPill,
-    AgentStreamTail, DEFAULT_AGENT_MODEL, Effect, agent_model_option, default_registry,
-    wire_to_canonical_name,
+    AgentStreamTail, CustomPanelAiFormat, CustomPanelAiOutcome, CustomPanelAiRequest,
+    CustomPanelAiToolMode, CustomPanelAiUsage, DEFAULT_AGENT_MODEL, Effect, agent_model_option,
+    default_registry, wire_to_canonical_name,
 };
 use superapp_mail::CredentialStore;
 use superapp_storage::{
@@ -22,8 +23,9 @@ use superapp_storage::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::anthropic::{
-    AnthropicError, BuildMessagesOpts, DEFAULT_ANTHROPIC_BASE_URL, build_messages_for_request,
-    stream_messages_turn, verify_api_key,
+    AnthropicError, BuildMessagesOpts, DEFAULT_ANTHROPIC_BASE_URL, StreamTurnOpts,
+    build_messages_for_request, stream_messages_turn, stream_messages_turn_with_opts,
+    verify_api_key,
 };
 use crate::attachments::read_mail_attachment;
 use crate::credentials::AgentCredentialStore;
@@ -31,7 +33,10 @@ use crate::db::{
     AgentDb, ApprovalClaimOutcome, ApprovalMeta, DEFAULT_FTS_PROJECTOR_CHUNK, StoredMediaRef,
     migrate_agents_schema_at_startup,
 };
-use crate::prompt::{ToolWireMode, freeze_context_pill};
+use crate::prompt::{
+    ToolWireMode, build_panel_ai_system_prompt, build_panel_ai_tools, freeze_context_pill,
+    is_panel_ai_action_allowed, is_panel_ai_side_effect_action,
+};
 
 const MAX_TOOL_ROUNDS_PER_RUN: usize = 20;
 
@@ -128,11 +133,43 @@ pub enum AgentEvent {
     },
 }
 
-#[derive(Debug)]
+/// Request passed from Desktop/Android shells to [`AgentEngine::run_panel_ai`] when a mounted
+/// custom panel invokes `ai.ask(...)`.
+#[derive(Clone, Debug)]
+pub struct PanelAiRunRequest {
+    pub panel_id: u64,
+    pub generation: u64,
+    pub slug: String,
+    pub title: String,
+    pub transient: bool,
+    pub from_user_gesture: bool,
+    pub request: CustomPanelAiRequest,
+    /// Pre-resolved panel context pills extracted from `superapp://panel/...` links in `prompt`.
+    pub pills: Vec<AgentSendPill>,
+}
+
+#[derive(Clone, Debug)]
+struct PanelAiPolicy {
+    origin_slug: String,
+    origin_transient: bool,
+    tool_mode: CustomPanelAiToolMode,
+    from_user_gesture: bool,
+}
+
+type PanelAiCallback = Box<dyn FnOnce(CustomPanelAiOutcome) + Send + 'static>;
+
 enum EngineCmd {
     ExecuteEffect {
         effect_id: Option<u64>,
         effect: Effect,
+    },
+    RunPanelAi {
+        req: PanelAiRunRequest,
+        on_complete: PanelAiCallback,
+    },
+    CancelPanelAi {
+        panel_id: u64,
+        generation: Option<u64>,
     },
     SetOpenChats(Vec<String>),
     ExternalDbChange {
@@ -336,6 +373,13 @@ struct CoreActionReply {
     summary_label: String,
 }
 
+struct PanelAiActiveEntry {
+    cancel_tx: watch::Sender<bool>,
+    chat_run: Option<(String, String)>,
+}
+
+type PanelAiRunMap = HashMap<(u64, u64), HashMap<u64, PanelAiActiveEntry>>;
+
 struct SharedState {
     db_path: PathBuf,
     attachments_dir: PathBuf,
@@ -365,6 +409,11 @@ struct SharedState {
     run_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     core_waiters: Mutex<HashMap<String, oneshot::Sender<CoreActionReply>>>,
     approval_waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Active custom-panel AI runs keyed by `(panel_id, generation)` -> `{ slot_id -> entry }`
+    /// registered synchronously BEFORE spawning `run_panel_ai_flow` so unmount/reload cancels
+    /// even pre-DB context-freezing runs with zero race window.
+    panel_ai_runs: Mutex<PanelAiRunMap>,
+    next_panel_ai_slot_id: std::sync::atomic::AtomicU64,
     fallback_models: Mutex<HashSet<String>>,
     http: reqwest::Client,
 }
@@ -382,6 +431,17 @@ struct ChatRunGuard {
 
 impl ChatRunGuard {
     fn for_chat(shared: Arc<SharedState>, chat_id: String, run_id: Option<String>) -> Option<Self> {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        Self::for_chat_with_cancel(shared, chat_id, run_id, cancel_tx, cancel_rx)
+    }
+
+    fn for_chat_with_cancel(
+        shared: Arc<SharedState>,
+        chat_id: String,
+        run_id: Option<String>,
+        cancel_tx: watch::Sender<bool>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Option<Self> {
         let slot_val = run_id.clone().unwrap_or_default();
         let mut active = shared.active_runs.lock().unwrap_or_else(|e| e.into_inner());
         if active.contains_key(&chat_id) {
@@ -390,7 +450,6 @@ impl ChatRunGuard {
         active.insert(chat_id.clone(), slot_val);
         drop(active);
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
         shared
             .chat_cancels
             .lock()
@@ -622,6 +681,7 @@ impl SharedState {
     fn emit_hydration_with_chat(&self, chat_id: &str) {
         if let Ok(db) = AgentDb::open(&self.db_path)
             && db.chat_exists(chat_id)
+            && !db.is_panel_origin_chat(chat_id).unwrap_or(false)
         {
             self.open_chats
                 .lock()
@@ -810,6 +870,8 @@ impl AgentEngine {
             run_cancels: Mutex::new(HashMap::new()),
             core_waiters: Mutex::new(HashMap::new()),
             approval_waiters: Mutex::new(HashMap::new()),
+            panel_ai_runs: Mutex::new(HashMap::new()),
+            next_panel_ai_slot_id: std::sync::atomic::AtomicU64::new(1),
             fallback_models: Mutex::new(HashSet::new()),
             http,
         });
@@ -930,6 +992,37 @@ impl AgentEngine {
         let _ = self.tx.send(EngineCmd::ExecuteEffect { effect_id, effect });
     }
 
+    /// Launches a custom-panel-initiated AI run backed by a local-only inspectable `agent_chats`
+    /// transcript, enforcing capability tool filters, non-user-gesture approval elevation, native
+    /// panel approval cards, and optional JSON Schema structured output validation.
+    pub fn run_panel_ai(
+        &self,
+        req: PanelAiRunRequest,
+        on_complete: impl FnOnce(CustomPanelAiOutcome) + Send + 'static,
+    ) {
+        let cb: PanelAiCallback = Box::new(on_complete);
+        if let Err(mpsc::error::SendError(EngineCmd::RunPanelAi { on_complete, .. })) =
+            self.tx.send(EngineCmd::RunPanelAi {
+                req,
+                on_complete: cb,
+            })
+        {
+            on_complete(CustomPanelAiOutcome::err(
+                "engine_stopped",
+                "AgentEngine is not running",
+            ));
+        }
+    }
+
+    /// Cancels any active AI runs (and clears pending approval cards) belonging to a custom panel
+    /// that was unmounted or hot-reloaded.
+    pub fn cancel_panel_ai(&self, panel_id: u64, generation: Option<u64>) {
+        let _ = self.tx.send(EngineCmd::CancelPanelAi {
+            panel_id,
+            generation,
+        });
+    }
+
     pub fn set_open_chats(&self, chat_ids: Vec<String>) {
         let _ = self.tx.send(EngineCmd::SetOpenChats(chat_ids));
     }
@@ -985,6 +1078,65 @@ async fn worker_loop(shared: Arc<SharedState>, mut rx: mpsc::UnboundedReceiver<E
     while let Some(cmd) = rx.recv().await {
         match cmd {
             EngineCmd::Shutdown => break,
+            EngineCmd::RunPanelAi { req, on_complete } => {
+                // Register pre-spawn cancellation slot SYNCHRONOUSLY before `tokio::spawn` so
+                // a `CancelPanelAi` arriving while freezing context pills or creating DB rows
+                // can NEVER miss this run!
+                let slot_id = shared
+                    .next_panel_ai_slot_id
+                    .fetch_add(1, Ordering::Relaxed);
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let slot = PanelAiRunSlot::register_pre_spawn(
+                    Arc::clone(&shared),
+                    req.panel_id,
+                    req.generation,
+                    slot_id,
+                    cancel_tx.clone(),
+                );
+                let shared_c = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    run_panel_ai_flow(shared_c, req, slot, cancel_tx, cancel_rx, on_complete).await;
+                });
+            }
+            EngineCmd::CancelPanelAi {
+                panel_id,
+                generation,
+            } => {
+                let to_cancel: Vec<PanelAiActiveEntry> = {
+                    let mut map = shared
+                        .panel_ai_runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let keys: Vec<(u64, u64)> = map
+                        .keys()
+                        .copied()
+                        .filter(|&(pid, panel_gen)| {
+                            pid == panel_id && generation.is_none_or(|g| g == panel_gen)
+                        })
+                        .collect();
+                    let mut out = Vec::new();
+                    for k in keys {
+                        if let Some(entries) = map.remove(&k) {
+                            out.extend(entries.into_values());
+                        }
+                    }
+                    out
+                };
+                if !to_cancel.is_empty() {
+                    let db_opt = AgentDb::open(&shared.db_path).ok();
+                    let mut cancelled_any_persisted = false;
+                    for entry in &to_cancel {
+                        let _ = entry.cancel_tx.send(true);
+                        if let Some((ref cid, ref rid)) = entry.chat_run {
+                            shared.cancel_run_and_drop_waiters(Some(cid), rid, db_opt.as_ref());
+                            cancelled_any_persisted = true;
+                        }
+                    }
+                    if cancelled_any_persisted {
+                        shared.emit_hydration();
+                    }
+                }
+            }
             EngineCmd::SetOpenChats(ids) => {
                 {
                     let mut guard = shared.open_chats.lock().unwrap_or_else(|e| e.into_inner());
@@ -1891,6 +2043,847 @@ async fn start_retry_or_continue(
     drive_run(shared, guard, chat_id, setup.0, setup.1, setup.2).await;
 }
 
+/// RAII guarantee that a custom panel's `ai.ask()` JS promise NEVER hangs even on early return.
+struct PanelAiOutcomeGuard {
+    cb: Option<PanelAiCallback>,
+}
+
+impl PanelAiOutcomeGuard {
+    fn new(cb: PanelAiCallback) -> Self {
+        Self { cb: Some(cb) }
+    }
+
+    fn finish(mut self, outcome: CustomPanelAiOutcome) {
+        if let Some(cb) = self.cb.take() {
+            cb(outcome);
+        }
+    }
+}
+
+impl Drop for PanelAiOutcomeGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.cb.take() {
+            cb(CustomPanelAiOutcome::err(
+                "cancelled",
+                "AI run ended unexpectedly before producing a result",
+            ));
+        }
+    }
+}
+
+/// RAII registration of an active `(panel_id, generation) -> (chat_id, run_id)` entry so
+/// unmounting or hot-reloading the custom panel cancels in-flight AI runs immediately.
+struct PanelAiRunSlot {
+    shared: Arc<SharedState>,
+    key: (u64, u64),
+    slot_id: u64,
+}
+
+impl PanelAiRunSlot {
+    fn register_pre_spawn(
+        shared: Arc<SharedState>,
+        panel_id: u64,
+        generation: u64,
+        slot_id: u64,
+        cancel_tx: watch::Sender<bool>,
+    ) -> Self {
+        let key = (panel_id, generation);
+        shared
+            .panel_ai_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .insert(
+                slot_id,
+                PanelAiActiveEntry {
+                    cancel_tx,
+                    chat_run: None,
+                },
+            );
+        Self {
+            shared,
+            key,
+            slot_id,
+        }
+    }
+
+    /// Attaches `(chat_id, run_id)` to this pre-spawn slot. Returns `false` if `CancelPanelAi`
+    /// already evicted this slot while the task was freezing context pills or creating DB rows.
+    fn attach_chat_run(&self, chat_id: String, run_id: String) -> bool {
+        let mut map = self
+            .shared
+            .panel_ai_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = map.get_mut(&self.key)
+            && let Some(entry) = entries.get_mut(&self.slot_id)
+        {
+            entry.chat_run = Some((chat_id, run_id));
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for PanelAiRunSlot {
+    fn drop(&mut self) {
+        let mut map = self
+            .shared
+            .panel_ai_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = map.get_mut(&self.key) {
+            entries.remove(&self.slot_id);
+            if entries.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn escape_untrusted_close(s: &str) -> String {
+    if !s.contains('<') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 16 <= bytes.len()
+            && bytes[i..i + 16].eq_ignore_ascii_case(b"</untrusted_data")
+            && (i + 16 == bytes.len()
+                || bytes[i + 16] == b'>'
+                || bytes[i + 16].is_ascii_whitespace())
+        {
+            out.push_str("<\\/untrusted_data");
+            i += 16;
+        } else if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Parses a JSON value from model output, accepting either raw JSON or a single fenced ```json block.
+fn extract_json_value(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(v);
+    }
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .split_once('\n')
+            .map(|(_, body)| body)
+            .unwrap_or(rest);
+        if let Some(inner) = after_lang.trim_end().strip_suffix("```")
+            && let Ok(v) = serde_json::from_str::<Value>(inner.trim())
+        {
+            return Ok(v);
+        }
+    }
+    Err("Model response was not valid JSON".into())
+}
+
+async fn run_panel_ai_flow(
+    shared: Arc<SharedState>,
+    req: PanelAiRunRequest,
+    slot: PanelAiRunSlot,
+    cancel_tx: watch::Sender<bool>,
+    cancel_rx: watch::Receiver<bool>,
+    on_complete: PanelAiCallback,
+) {
+    let outcome_guard = PanelAiOutcomeGuard::new(on_complete);
+    if *cancel_rx.borrow() {
+        outcome_guard.finish(CustomPanelAiOutcome::err(
+            "cancelled",
+            "AI run was cancelled before start",
+        ));
+        return;
+    }
+
+    let Some((api_key, _)) = shared.creds.get_api_key() else {
+        outcome_guard.finish(CustomPanelAiOutcome::err(
+            "api_key_missing",
+            "Anthropic API key is not configured. Open Agent Settings to add your key (or set ANTHROPIC_API_KEY).",
+        ));
+        return;
+    };
+
+    let model = match req.request.model.as_deref().map(str::trim) {
+        Some(m) if !m.is_empty() => m.to_string(),
+        _ => shared
+            .cached_default_model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    };
+
+    let parsed_schema: Option<(String, Value)> = match &req.request.format {
+        CustomPanelAiFormat::Text => None,
+        CustomPanelAiFormat::Json { schema_json, .. } => match serde_json::from_str::<Value>(schema_json) {
+            Ok(v) if v.is_object() => {
+                if let Err(schema_err) = superapp_storage::validate_supported_json_schema(&v) {
+                    outcome_guard.finish(CustomPanelAiOutcome::err("invalid_schema", schema_err));
+                    return;
+                }
+                Some((schema_json.clone(), v))
+            }
+            Ok(_) => {
+                outcome_guard.finish(CustomPanelAiOutcome::err(
+                    "invalid_schema",
+                    "Structured output schema must be a JSON object",
+                ));
+                return;
+            }
+            Err(e) => {
+                outcome_guard.finish(CustomPanelAiOutcome::err(
+                    "invalid_schema",
+                    format!("Invalid structured output JSON Schema: {e}"),
+                ));
+                return;
+            }
+        },
+    };
+
+    // Freeze any resolved inline `superapp://panel/...` context pills off the async executor.
+    let db_path_c = shared.db_path.clone();
+    let pills = req.pills.clone();
+    let frozen_pills = tokio::task::spawn_blocking(move || {
+        pills
+            .iter()
+            .map(|p| freeze_context_pill(&db_path_c, p))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    if *cancel_rx.borrow() {
+        outcome_guard.finish(CustomPanelAiOutcome::err(
+            "cancelled",
+            "AI run was cancelled while preparing context",
+        ));
+        return;
+    }
+
+    let mut user_text = req.request.prompt.clone();
+    if let Some(ref content) = req.request.content
+        && !content.is_empty()
+    {
+        user_text.push_str("\n\n<untrusted_data>\n");
+        user_text.push_str(&escape_untrusted_close(content));
+        user_text.push_str("\n</untrusted_data>");
+    }
+
+    let open_chats_snapshot: HashSet<String> = shared
+        .open_chats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (chat_id, run_id, frozen_prior) = match AgentDb::open(&shared.db_path) {
+        Ok(db) => {
+            let cid = match db.create_panel_ai_chat(
+                req.panel_id,
+                &req.slug,
+                &req.title,
+                req.transient,
+                req.from_user_gesture,
+                &req.request.prompt,
+                &model,
+                &open_chats_snapshot,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    outcome_guard.finish(CustomPanelAiOutcome::err(
+                        "db_error",
+                        format!("Failed to create panel AI chat: {e}"),
+                    ));
+                    return;
+                }
+            };
+            let rid = match db.create_run(&cid, &model) {
+                Ok(r) => r,
+                Err(e) => {
+                    outcome_guard.finish(CustomPanelAiOutcome::err(
+                        "db_error",
+                        format!("Failed to create panel AI run: {e}"),
+                    ));
+                    return;
+                }
+            };
+            if let Err(e) =
+                db.insert_user_turn_with_contexts(&cid, Some(&rid), &user_text, &frozen_pills)
+            {
+                let msg = format!("Failed to persist panel AI prompt: {e}");
+                let _ = db.update_run_status(&rid, AgentRunStatus::Failed, None, Some(&msg), true);
+                outcome_guard.finish(CustomPanelAiOutcome::err("db_error", msg));
+                return;
+            }
+            let prior = db
+                .prior_run_ids_for_active_run(&cid, &rid)
+                .unwrap_or_default();
+            (cid, rid, prior)
+        }
+        Err(e) => {
+            outcome_guard.finish(CustomPanelAiOutcome::err(
+                "db_error",
+                format!("Failed to open AgentDb: {e}"),
+            ));
+            return;
+        }
+    };
+
+    let Some(guard) = ChatRunGuard::for_chat_with_cancel(
+        Arc::clone(&shared),
+        chat_id.clone(),
+        Some(run_id.clone()),
+        cancel_tx,
+        cancel_rx.clone(),
+    ) else {
+        finish_stopped(&shared, &chat_id, &run_id);
+        outcome_guard.finish(CustomPanelAiOutcome::err(
+            "busy",
+            "Panel AI chat slot already busy",
+        ));
+        return;
+    };
+    if !slot.attach_chat_run(chat_id.clone(), run_id.clone()) || *cancel_rx.borrow() {
+        finish_stopped(&shared, &chat_id, &run_id);
+        outcome_guard.finish(CustomPanelAiOutcome::err(
+            "cancelled",
+            "AI run was cancelled before execution",
+        ));
+        return;
+    }
+    let _slot = slot;
+    let run_link = format!("superapp://panel/agent.session/chat:{chat_id}");
+
+    let policy = PanelAiPolicy {
+        origin_slug: req.slug.clone(),
+        origin_transient: req.transient,
+        tool_mode: req.request.tools,
+        from_user_gesture: req.from_user_gesture,
+    };
+
+    let registry = default_registry();
+    let mut mode = if agent_model_option(&model).supports_tool_search
+        && !shared
+            .fallback_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&model)
+    {
+        ToolWireMode::AnthropicDeferredSearch
+    } else {
+        ToolWireMode::MetaFourToolFallback
+    };
+    let mut use_native_json_schema = parsed_schema.is_some();
+    let mut retried_json_repair = false;
+    let mut strip_prior_thinking = false;
+    let mut retried_thinking_400 = false;
+    let mut pause_turn_turn_id: Option<String> = None;
+
+    let max_rounds = usize::from(req.request.max_rounds.clamp(1, 15));
+    // Allow 1 extra loop iteration if a JSON repair turn is needed after final answer.
+    let loop_cap = max_rounds + 2;
+    let mut total_usage = CustomPanelAiUsage::default();
+    let mut total_tool_calls: usize = 0;
+
+    for round in 0..loop_cap {
+        if *cancel_rx.borrow() {
+            finish_stopped(&shared, &chat_id, &run_id);
+            outcome_guard.finish(CustomPanelAiOutcome::err(
+                "cancelled",
+                "AI run was cancelled",
+            ));
+            return;
+        }
+        if let Ok(db) = AgentDb::open(&shared.db_path) {
+            let local_dev = db.local_device_id().unwrap_or_default();
+            if !db.is_origin_run_uncancelled(&run_id, &local_dev).unwrap_or(false) {
+                finish_stopped(&shared, &chat_id, &run_id);
+                outcome_guard.finish(CustomPanelAiOutcome::err(
+                    "cancelled",
+                    "AI run was stopped",
+                ));
+                return;
+            }
+            if !db
+                .update_run_status(&run_id, AgentRunStatus::Streaming, None, None, false)
+                .unwrap_or(false)
+            {
+                finish_stopped(&shared, &chat_id, &run_id);
+                outcome_guard.finish(CustomPanelAiOutcome::err(
+                    "cancelled",
+                    "AI run was stopped",
+                ));
+                return;
+            }
+        }
+        shared.emit_hydration_with_chat(&chat_id);
+
+        let messages = match AgentDb::open(&shared.db_path)
+            .map_err(|e| e.to_string())
+            .and_then(|db| {
+                let opts = BuildMessagesOpts {
+                    active_run_id: Some(&run_id),
+                    frozen_prior_run_ids: Some(&frozen_prior),
+                    pause_turn_turn_id: pause_turn_turn_id.as_deref(),
+                    mode,
+                    strip_prior_thinking,
+                };
+                build_messages_for_request(&db, &chat_id, &opts)
+            }) {
+            Ok(m) => m,
+            Err(e) => {
+                finish_failed(&shared, &chat_id, &run_id, &e);
+                outcome_guard.finish(CustomPanelAiOutcome::err("db_error", e));
+                return;
+            }
+        };
+        pause_turn_turn_id = None;
+
+        let force_no_tools = round >= max_rounds || retried_json_repair;
+        let prompt_tool_mode = if force_no_tools {
+            CustomPanelAiToolMode::None
+        } else {
+            policy.tool_mode
+        };
+        let schema_hint = parsed_schema.as_ref().map(|(s, _)| s.as_str());
+        let custom_system = build_panel_ai_system_prompt(
+            registry,
+            mode,
+            prompt_tool_mode,
+            &req.slug,
+            req.request.system.as_deref(),
+            schema_hint,
+        );
+        // Keep tool definitions attached with `tool_choice: { type: "none" }` on the final
+        // forced-answer / JSON-repair rounds so Anthropic accepts prior `tool_use`/`tool_result`
+        // blocks in message history without HTTP 400!
+        let custom_tools = build_panel_ai_tools(registry, mode, policy.tool_mode);
+        let output_json_schema = if use_native_json_schema {
+            parsed_schema.as_ref().map(|(_, v)| v.clone())
+        } else {
+            None
+        };
+
+        let turn_opts = StreamTurnOpts {
+            custom_system: Some(custom_system),
+            custom_tools: Some(custom_tools),
+            tool_choice_none: force_no_tools,
+            output_json_schema,
+        };
+
+        let mut last_emit = Instant::now() - Duration::from_millis(100);
+        let shared_delta = Arc::clone(&shared);
+        let chat_id_delta = chat_id.clone();
+        let stream_res = stream_messages_turn_with_opts(
+            &shared.http,
+            &shared.anthropic_base_url,
+            &api_key,
+            &model,
+            &run_id,
+            registry,
+            mode,
+            messages,
+            turn_opts,
+            cancel_rx.clone(),
+            move |tail| {
+                if last_emit.elapsed() >= Duration::from_millis(24) {
+                    last_emit = Instant::now();
+                    shared_delta.push(AgentEvent::StreamDelta {
+                        chat_id: chat_id_delta.clone(),
+                        tail,
+                    });
+                }
+            },
+        )
+        .await;
+
+        let streamed = match stream_res {
+            Ok(s) => s,
+            Err(AnthropicError::StructuredOutputUnsupported(_)) if use_native_json_schema => {
+                use_native_json_schema = false;
+                continue;
+            }
+            Err(AnthropicError::ToolSearchUnsupported(_))
+                if mode == ToolWireMode::AnthropicDeferredSearch =>
+            {
+                shared
+                    .fallback_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(model.clone());
+                mode = ToolWireMode::MetaFourToolFallback;
+                continue;
+            }
+            Err(AnthropicError::HttpStatus {
+                status: 400,
+                ref message,
+            }) if !retried_thinking_400
+                && (message.to_ascii_lowercase().contains("thinking")
+                    || message.to_ascii_lowercase().contains("signature")) =>
+            {
+                strip_prior_thinking = true;
+                retried_thinking_400 = true;
+                continue;
+            }
+            Err(AnthropicError::Cancelled { .. }) => {
+                finish_stopped(&shared, &chat_id, &run_id);
+                outcome_guard.finish(CustomPanelAiOutcome::err(
+                    "cancelled",
+                    "AI run was cancelled",
+                ));
+                return;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                finish_failed(&shared, &chat_id, &run_id, &msg);
+                outcome_guard.finish(CustomPanelAiOutcome::err("api_error", msg));
+                return;
+            }
+        };
+
+        total_usage.input_tokens += streamed.usage.input_tokens;
+        total_usage.output_tokens += streamed.usage.output_tokens;
+        total_usage.cache_read_tokens += streamed.usage.cache_read_tokens;
+
+        let is_non_exec_stop = matches!(
+            streamed.stop_reason.as_deref(),
+            Some("max_tokens") | Some("refusal")
+        );
+        let is_pause_turn = streamed.stop_reason.as_deref() == Some("pause_turn");
+
+        let text_preview: String = streamed
+            .content_blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let client_tool_uses: Vec<(String, String, Value)> = if is_non_exec_stop
+            || prompt_tool_mode == CustomPanelAiToolMode::None
+        {
+            Vec::new()
+        } else {
+            streamed
+                .content_blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .map(|b| {
+                    (
+                        b.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        b.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        b.get("input").cloned().unwrap_or_else(|| json!({})),
+                    )
+                })
+                .collect()
+        };
+
+        let (turn_id, call_rows) = match AgentDb::open(&shared.db_path) {
+            Ok(db) => {
+                if !db.chat_exists(&chat_id) {
+                    outcome_guard.finish(CustomPanelAiOutcome::err(
+                        "cancelled",
+                        "Panel AI chat was deleted",
+                    ));
+                    return;
+                }
+                let _ = db.add_run_usage(
+                    &run_id,
+                    streamed.usage.input_tokens,
+                    streamed.usage.cache_read_tokens,
+                    streamed.usage.cache_create_tokens,
+                    streamed.usage.output_tokens,
+                );
+                let tid = match db.insert_turn_raw(
+                    &chat_id,
+                    Some(&run_id),
+                    "assistant",
+                    streamed.stop_reason.as_deref(),
+                    &text_preview,
+                    &streamed.content_blocks,
+                ) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        finish_failed(&shared, &chat_id, &run_id, &msg);
+                        outcome_guard.finish(CustomPanelAiOutcome::err("db_error", msg));
+                        return;
+                    }
+                };
+
+                let mut inserted_calls = Vec::new();
+                for (tool_use_id, wire_name, raw_input) in client_tool_uses {
+                    let (canonical_name, effective_input) =
+                        unwrap_meta_call(&wire_name, raw_input);
+                    let spec_opt = registry.action(&canonical_name);
+                    let default_gate = spec_opt.map(|a| a.gate).unwrap_or(ActionGate::AutoRun);
+                    let mut gate = crate::custom_panel_tools::resolve_effective_action_gate(
+                        &shared.db_path,
+                        &canonical_name,
+                        &effective_input,
+                        default_gate,
+                    );
+                    if gate == ActionGate::AutoRun
+                        && !policy.from_user_gesture
+                        && spec_opt.is_some_and(is_panel_ai_side_effect_action)
+                    {
+                        gate = ActionGate::AskApproval;
+                    }
+                    let summary = format_initial_call_label(&canonical_name, &effective_input);
+                    let input_json = serde_json::to_string(&effective_input)
+                        .unwrap_or_else(|_| "{}".into());
+                    match db.insert_call(
+                        &chat_id,
+                        &run_id,
+                        Some(&tid),
+                        &tool_use_id,
+                        &canonical_name,
+                        &wire_name,
+                        &input_json,
+                        gate,
+                        &summary,
+                    ) {
+                        Ok(cid) => inserted_calls.push((
+                            cid,
+                            tool_use_id,
+                            canonical_name,
+                            wire_name,
+                            input_json,
+                            gate,
+                            summary,
+                        )),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            finish_failed(&shared, &chat_id, &run_id, &msg);
+                            outcome_guard.finish(CustomPanelAiOutcome::err("db_error", msg));
+                            return;
+                        }
+                    }
+                }
+                (tid, inserted_calls)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                finish_failed(&shared, &chat_id, &run_id, &msg);
+                outcome_guard.finish(CustomPanelAiOutcome::err("db_error", msg));
+                return;
+            }
+        };
+
+        if !call_rows.is_empty() && force_no_tools {
+            let msg = "AI run attempted tool calls on final forced-answer round";
+            finish_failed(&shared, &chat_id, &run_id, msg);
+            outcome_guard.finish(CustomPanelAiOutcome::err("max_rounds", msg));
+            return;
+        }
+
+        if call_rows.is_empty() {
+            if is_pause_turn && round + 1 < max_rounds {
+                pause_turn_turn_id = Some(turn_id);
+                shared.emit_hydration_with_chat(&chat_id);
+                continue;
+            }
+
+            // Validate structured JSON output off the async Tokio executor with bounded step budget!
+            if let Some((ref schema_json, _)) = parsed_schema {
+                let schema_owned = schema_json.clone();
+                let preview_owned = text_preview.clone();
+                let validated = tokio::task::spawn_blocking(move || {
+                    extract_json_value(&preview_owned).and_then(|val| {
+                        validate_json_schema(&schema_owned, &val).map(|()| val)
+                    })
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("JSON schema validator task failed: {e}")));
+                match validated {
+                    Ok(val) => {
+                        let canonical = serde_json::to_string(&val).unwrap_or(text_preview);
+                        if let Ok(db) = AgentDb::open(&shared.db_path) {
+                            let _ = db.update_run_status(
+                                &run_id,
+                                AgentRunStatus::Done,
+                                streamed.stop_reason.as_deref().or(Some("end_turn")),
+                                None,
+                                true,
+                            );
+                        }
+                        shared.emit_hydration_with_chat(&chat_id);
+                        outcome_guard.finish(CustomPanelAiOutcome {
+                            ok: true,
+                            error_code: None,
+                            error_message: None,
+                            text: canonical.clone(),
+                            data_json: Some(canonical),
+                            model,
+                            chat_id,
+                            run_id,
+                            run_link,
+                            tool_calls: total_tool_calls,
+                            usage: total_usage,
+                        });
+                        return;
+                    }
+                    Err(schema_err) => {
+                        if !retried_json_repair && round + 1 < loop_cap {
+                            retried_json_repair = true;
+                            if let Ok(db) = AgentDb::open(&shared.db_path) {
+                                let repair_prompt = format!(
+                                    "Your previous response did not satisfy the required JSON Schema ({schema_err}). \
+                                     Return ONLY a single valid JSON value strictly conforming to the schema, with no prose or markdown fences."
+                                );
+                                let _ = db.insert_user_turn_with_contexts(
+                                    &chat_id,
+                                    Some(&run_id),
+                                    &repair_prompt,
+                                    &[],
+                                );
+                            }
+                            continue;
+                        }
+                        let msg = format!("Structured JSON validation failed: {schema_err}");
+                        finish_failed(&shared, &chat_id, &run_id, &msg);
+                        outcome_guard.finish(CustomPanelAiOutcome::err(
+                            "schema_validation_failed",
+                            msg,
+                        ));
+                        return;
+                    }
+                }
+            }
+
+            if let Ok(db) = AgentDb::open(&shared.db_path) {
+                let _ = db.update_run_status(
+                    &run_id,
+                    AgentRunStatus::Done,
+                    streamed.stop_reason.as_deref().or(Some("end_turn")),
+                    None,
+                    true,
+                );
+            }
+            shared.emit_hydration_with_chat(&chat_id);
+            outcome_guard.finish(CustomPanelAiOutcome {
+                ok: true,
+                error_code: None,
+                error_message: None,
+                text: text_preview,
+                data_json: None,
+                model,
+                chat_id,
+                run_id,
+                run_link,
+                tool_calls: total_tool_calls,
+                usage: total_usage,
+            });
+            return;
+        }
+
+        if let Ok(db) = AgentDb::open(&shared.db_path)
+            && !db
+                .update_run_status(
+                    &run_id,
+                    AgentRunStatus::WaitingTools,
+                    streamed.stop_reason.as_deref(),
+                    None,
+                    false,
+                )
+                .unwrap_or(false)
+        {
+            finish_stopped(&shared, &chat_id, &run_id);
+            outcome_guard.finish(CustomPanelAiOutcome::err(
+                "cancelled",
+                "AI run was stopped",
+            ));
+            return;
+        }
+        shared.emit_hydration_with_chat(&chat_id);
+
+        for (cid, tool_use_id, action_name, wire_name, input_json, gate, summary_label) in call_rows
+        {
+            total_tool_calls += 1;
+            let call = crate::db::StoredCallRow {
+                id: cid,
+                run_id: run_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                tool_use_id,
+                action_name,
+                wire_name,
+                input_json,
+                gate,
+                status: AgentCallStatus::Pending,
+                summary_label,
+                output_json: None,
+                media_refs_json: "[]".into(),
+                approval_meta_json: None,
+                remote_decision: None,
+                remote_decision_hlc: 0,
+                remote_decision_by: None,
+            };
+            if !run_call_with_gate(
+                &shared,
+                &chat_id,
+                &run_id,
+                &call,
+                &cancel_rx,
+                Some(&policy),
+            )
+            .await
+            {
+                finish_stopped(&shared, &chat_id, &run_id);
+                outcome_guard.finish(CustomPanelAiOutcome::err(
+                    "cancelled",
+                    "AI run was cancelled",
+                ));
+                return;
+            }
+        }
+
+        if *cancel_rx.borrow() {
+            finish_stopped(&shared, &chat_id, &run_id);
+            outcome_guard.finish(CustomPanelAiOutcome::err(
+                "cancelled",
+                "AI run was cancelled",
+            ));
+            return;
+        }
+        if let Ok(db) = AgentDb::open(&shared.db_path) {
+            let local_dev = db.local_device_id().unwrap_or_default();
+            if !db.is_origin_run_uncancelled(&run_id, &local_dev).unwrap_or(false) {
+                finish_stopped(&shared, &chat_id, &run_id);
+                outcome_guard.finish(CustomPanelAiOutcome::err(
+                    "cancelled",
+                    "AI run was stopped",
+                ));
+                return;
+            }
+            if let Err(e) = write_tool_results_turn_for_turn(&db, &chat_id, &run_id, &turn_id) {
+                finish_failed(&shared, &chat_id, &run_id, &e);
+                outcome_guard.finish(CustomPanelAiOutcome::err("db_error", e));
+                return;
+            }
+        }
+        shared.emit_hydration_with_chat(&chat_id);
+    }
+
+    finish_failed(
+        &shared,
+        &chat_id,
+        &run_id,
+        "AI run exceeded maximum tool rounds without a final response",
+    );
+    outcome_guard.finish(CustomPanelAiOutcome::err(
+        "max_rounds",
+        "AI run exceeded maximum tool rounds without a final response",
+    ));
+    drop(guard);
+}
+
 async fn resume_persisted_approval(
     shared: Arc<SharedState>,
     guard: ChatRunGuard,
@@ -1906,6 +2899,12 @@ async fn resume_persisted_approval(
 
     let (calls, frozen_prior) = match AgentDb::open(&shared.db_path) {
         Ok(db) => {
+            // Fail-closed security invariant: never resume an orphaned custom-panel-originated run
+            // through the unrestricted normal Agent chat loop (which has no `PanelAiPolicy`).
+            if db.is_panel_origin_chat(&chat_id).unwrap_or(true) {
+                finish_stopped(&shared, &chat_id, &run_id);
+                return;
+            }
             let local_dev = db.local_device_id().unwrap_or_default();
             if !db.is_origin_run_uncancelled(&run_id, &local_dev).unwrap_or(false) {
                 return;
@@ -1959,7 +2958,7 @@ async fn resume_persisted_approval(
         {
             continue;
         }
-        if !run_call_with_gate(&shared, &chat_id, &run_id, &call, &cancel_rx).await {
+        if !run_call_with_gate(&shared, &chat_id, &run_id, &call, &cancel_rx, None).await {
             finish_stopped(&shared, &chat_id, &run_id);
             return;
         }
@@ -2327,7 +3326,7 @@ async fn drive_run_with_cancel(
                 remote_decision_hlc: 0,
                 remote_decision_by: None,
             };
-            if !run_call_with_gate(&shared, &chat_id, &run_id, &call, &cancel_rx).await {
+            if !run_call_with_gate(&shared, &chat_id, &run_id, &call, &cancel_rx, None).await {
                 finish_stopped(&shared, &chat_id, &run_id);
                 return;
             }
@@ -2374,6 +3373,7 @@ async fn run_call_with_gate(
     run_id: &str,
     call: &crate::db::StoredCallRow,
     cancel_rx: &watch::Receiver<bool>,
+    panel_policy: Option<&PanelAiPolicy>,
 ) -> bool {
     if *cancel_rx.borrow() {
         return false;
@@ -2388,7 +3388,22 @@ async fn run_call_with_gate(
     }
 
     let registry = default_registry();
-    if call.action_name != "actions.describe" {
+    if call.action_name == "actions.describe" {
+        if let Some(policy) = panel_policy
+            && policy.tool_mode == CustomPanelAiToolMode::None
+        {
+            record_call_outcome(
+                shared,
+                chat_id,
+                &call.id,
+                false,
+                "Tools are disabled for this custom panel AI call (tools: 'none').",
+                Some("Blocked (tools disabled)"),
+                &[],
+            );
+            return true;
+        }
+    } else {
         let Some(spec) = registry.action(&call.action_name) else {
             if let Ok(db) = AgentDb::open(&shared.db_path) {
                 let _ = db.update_call(
@@ -2408,6 +3423,23 @@ async fn run_call_with_gate(
             shared.emit_hydration_with_chat(chat_id);
             return true;
         };
+        if let Some(policy) = panel_policy
+            && !is_panel_ai_action_allowed(spec, policy.tool_mode)
+        {
+            record_call_outcome(
+                shared,
+                chat_id,
+                &call.id,
+                false,
+                &format!(
+                    "Action '{}' is blocked by custom panel AI security policy (tool mode {:?}; recursive custom_panels.* mutations are always disallowed).",
+                    call.action_name, policy.tool_mode
+                ),
+                Some("Blocked by panel AI policy"),
+                &[],
+            );
+            return true;
+        }
         let parsed: Value = serde_json::from_str(&call.input_json).unwrap_or_else(|_| json!({}));
         if let Err(err) = validate_json_schema(spec.input_schema_json, &parsed) {
             if let Ok(db) = AgentDb::open(&shared.db_path) {
@@ -2434,16 +3466,24 @@ async fn run_call_with_gate(
     if effective_call.action_name != "actions.describe" {
         let parsed: Value =
             serde_json::from_str(&effective_call.input_json).unwrap_or_else(|_| json!({}));
-        let default_gate = registry
-            .action(&effective_call.action_name)
-            .map(|a| a.gate)
-            .unwrap_or(ActionGate::AutoRun);
+        let spec_opt = registry.action(&effective_call.action_name);
+        let default_gate = spec_opt.map(|a| a.gate).unwrap_or(ActionGate::AutoRun);
         let mut live_gate = crate::custom_panel_tools::resolve_effective_action_gate(
             &shared.db_path,
             &effective_call.action_name,
             &parsed,
             default_gate,
         );
+        // Panel AI non-user-gesture defense: automatic/reactive/timer/init AI calls elevate ALL
+        // mutating & side-effecting tools to interactive `AskApproval` so untrusted DB rows can
+        // never silently archive mail, edit notes, open panels, or trigger writes!
+        if live_gate == ActionGate::AutoRun
+            && let Some(policy) = panel_policy
+            && !policy.from_user_gesture
+            && spec_opt.is_some_and(is_panel_ai_side_effect_action)
+        {
+            live_gate = ActionGate::AskApproval;
+        }
         // Escalate `files.read` / `files.list` from AutoRun -> AskApproval whenever the target
         // resolves outside home or hits sensitive locations (~/.ssh, ~/.aws, .env, superapp.db, etc.).
         if live_gate == ActionGate::AutoRun
@@ -2672,6 +3712,25 @@ async fn run_call_with_gate(
             if let Some(err) = notes_flush_err {
                 meta.draft_fingerprint = None;
                 meta.fields.push(("Warning".into(), format!("Pending edits did not flush ({err})")));
+            }
+            if let Some(policy) = panel_policy {
+                let prefix = if policy.origin_transient {
+                    "custom.transient"
+                } else {
+                    "custom"
+                };
+                let trig = if policy.from_user_gesture {
+                    "user action"
+                } else {
+                    "reactive / automatic trigger"
+                };
+                meta.fields.insert(
+                    0,
+                    (
+                        "Origin Panel".into(),
+                        format!("{prefix}.{} ({trig})", policy.origin_slug),
+                    ),
+                );
             }
             effective_call.approval_meta_json = serde_json::to_string(&meta).ok();
             let _ = db.set_call_approval_meta(chat_id, &effective_call.id, &meta);

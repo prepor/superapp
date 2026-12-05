@@ -2873,3 +2873,576 @@ fn files_agent_tools_autorun_reads_and_approval_gated_writes() {
 
     files_engine.shutdown();
 }
+
+#[tokio::test]
+async fn custom_panel_ai_structured_json_repair_and_inline_panel_context_e2e() {
+    use superapp_agents::PanelAiRunRequest;
+    use superapp_core::{
+        AgentSendPill, CustomPanelAiFormat, CustomPanelAiRequest, CustomPanelAiToolMode, PanelKey,
+        SqlQuery,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+    {
+        let conn = superapp_storage::open_rw(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT, body TEXT, deleted_ms INTEGER);
+             INSERT INTO notes VALUES ('n1', 'Launch Plan', 'Ship reactive SQL and panel AI.', NULL);",
+        )
+        .unwrap();
+    }
+
+    // Round 1 returns invalid JSON (missing required `score`) -> engine auto-repairs on Round 2!
+    let round1 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_p1","usage":{"input_tokens":80,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\"summary\":\"missing score\"}"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let round2 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_p2","usage":{"input_tokens":120,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"```json\n{\"summary\":\"Ship reactive SQL\",\"score\":9}\n```"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":18}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    let mock = spawn_mock_anthropic(vec![round1, round2]).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "summary": { "type": "string" },
+            "score": { "type": "integer" }
+        },
+        "required": ["summary", "score"],
+        "additionalProperties": false
+    });
+
+    let pill = AgentSendPill {
+        key: PanelKey::new("notes.editor", "n1"),
+        title: "Launch Plan".into(),
+        kind_label: "Note".into(),
+        about: "Note".into(),
+        locus_index: None,
+        sql_queries: vec![SqlQuery {
+            name: "note".into(),
+            sql: "SELECT id, title, body FROM notes WHERE id = 'n1'".into(),
+            rows_returned: 1,
+        }],
+        recent_effects: vec![],
+        fallback_markdown: String::new(),
+    };
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    engine.run_panel_ai(
+        PanelAiRunRequest {
+            panel_id: 77,
+            generation: 1,
+            slug: "digest".into(),
+            title: "Digest".into(),
+            transient: false,
+            from_user_gesture: true,
+            request: CustomPanelAiRequest {
+                prompt: "Summarize superapp://panel/notes.editor/n1".into(),
+                content: Some("extra untrusted body".into()),
+                system: Some("Be brief".into()),
+                format: CustomPanelAiFormat::Json {
+                    name: Some("digest".into()),
+                    schema_json: schema.to_string(),
+                },
+                tools: CustomPanelAiToolMode::None,
+                model: Some("claude-haiku-5-5".into()),
+                max_rounds: 4,
+            },
+            pills: vec![pill],
+        },
+        move |outcome| {
+            let _ = done_tx.send(outcome);
+        },
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("panel AI timed out")
+        .expect("panel AI channel dropped");
+    assert!(outcome.ok, "expected repaired structured JSON success: {outcome:?}");
+    assert_eq!(outcome.model, "claude-haiku-5-5");
+    assert!(outcome.run_link.starts_with("superapp://panel/agent.session/chat:"));
+    let data: serde_json::Value =
+        serde_json::from_str(outcome.data_json.as_deref().unwrap()).unwrap();
+    assert_eq!(data["summary"], "Ship reactive SQL");
+    assert_eq!(data["score"], 9);
+
+    // Verify outbound request 1 used claude-haiku-5-5, native output_config.format, NO tools,
+    // frozen `<panel>` context, and `<untrusted_data>`!
+    let captured = mock.requests.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2, "expected 1 initial + 1 repair turn");
+    assert_eq!(captured[0].body["model"], "claude-haiku-5-5");
+    assert!(captured[0].body.get("tools").is_none(), "tools: none must omit tools array");
+    assert_eq!(
+        captured[0].body["output_config"]["format"]["type"],
+        "json_schema"
+    );
+    let msg0_str = captured[0].body["messages"].to_string();
+    assert!(msg0_str.contains("Ship reactive SQL and panel AI."));
+    assert!(msg0_str.contains("<untrusted_data>"));
+
+    // Verify local-only sync exclusion (ZERO rows in sync_outbox) and hidden panel_origin_slug!
+    let db = AgentDb::open(&db_path).unwrap();
+    let outbox_count: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(outbox_count, 0, "panel AI runs must never emit sync_outbox entries");
+    let hyd = db
+        .hydrate(
+            &[],
+            true,
+            "test".into(),
+            DEFAULT_AGENT_MODEL.into(),
+            None,
+            false,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+    assert_eq!(hyd.chats.len(), 1);
+    assert_eq!(hyd.chats[0].panel_origin_slug.as_deref(), Some("digest"));
+    assert!(hyd.chats[0].sync_excluded);
+}
+
+#[tokio::test]
+async fn custom_panel_ai_reactive_trigger_elevates_mutations_blocks_recursive_panel_edits_and_gates_ai_cap()
+{
+    use superapp_agents::PanelAiRunRequest;
+    use superapp_core::{
+        ActionGate, CustomPanelAiFormat, CustomPanelAiRequest, CustomPanelAiToolMode,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+    // 1. Dynamic gate check: creating a panel requesting `ai` or `ai_actions` MUST require AskApproval!
+    assert_eq!(
+        superapp_agents::custom_panel_tools::resolve_effective_action_gate(
+            &db_path,
+            "custom_panels.create",
+            &json!({"slug":"p1","capabilities":["sql_read","ai"]}),
+            ActionGate::AutoRun,
+        ),
+        ActionGate::AskApproval
+    );
+    assert_eq!(
+        superapp_agents::custom_panel_tools::resolve_effective_action_gate(
+            &db_path,
+            "custom_panels.open_transient",
+            &json!({"title":"T","capabilities":["ai_actions"]}),
+            ActionGate::AutoRun,
+        ),
+        ActionGate::AskApproval
+    );
+
+    // 2. Reactive trigger (`from_user_gesture == false`) in `Full` mode attempts:
+    //    (a) recursive `custom_panels.create` -> MUST be hard-blocked by security policy!
+    //    (b) normally-AutoRun `panels.open` -> MUST elevate to `AskApproval` & populate `panel_approvals`!
+    let round1 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_sec1","usage":{"input_tokens":100,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_rec","name":"custom_panels__create","input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"slug\":\"evil\",\"title\":\"Evil\",\"code_js\":\"export default class E {}\"}"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_open","name":"panels__open","input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"kind\":\"mail.inbox\"}"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":1})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":35}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let round2 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_sec2","usage":{"input_tokens":140,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Handled policy and refusal cleanly."}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    let mock = spawn_mock_anthropic(vec![round1, round2]).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    engine.run_panel_ai(
+        PanelAiRunRequest {
+            panel_id: 88,
+            generation: 3,
+            slug: "auto-watcher".into(),
+            title: "Auto Watcher".into(),
+            transient: false,
+            from_user_gesture: false,
+            request: CustomPanelAiRequest {
+                prompt: "Process new email".into(),
+                content: None,
+                system: None,
+                format: CustomPanelAiFormat::Text,
+                tools: CustomPanelAiToolMode::Full,
+                model: Some("claude-sonnet-5-5".into()),
+                max_rounds: 5,
+            },
+            pills: vec![],
+        },
+        move |outcome| {
+            let _ = done_tx.send(outcome);
+        },
+    );
+
+    // Wait for `panel_approvals` to surface the elevated `panels.open` approval card!
+    let mut found_approval = None;
+    for _ in 0..80 {
+        for ev in engine.drain_events() {
+            if let AgentEvent::Hydrated(hyd) = ev
+                && let Some(pa) = hyd
+                    .panel_approvals
+                    .iter()
+                    .find(|p| p.panel_id == 88 && p.action_name == "panels.open")
+            {
+                found_approval = Some(pa.clone());
+            }
+        }
+        if found_approval.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let pa = found_approval.expect("reactive trigger MUST elevate panels.open to panel_approvals");
+    assert!(!pa.from_user_gesture);
+    assert_eq!(pa.panel_slug, "auto-watcher");
+    assert!(
+        pa.input_fields
+            .iter()
+            .any(|(k, v)| k == "Origin Panel" && v.contains("reactive / automatic"))
+    );
+
+    // Refuse the approval -> run resumes and finishes cleanly!
+    engine.dispatch_effect(
+        Some(10),
+        Effect::AgentResolveApproval {
+            chat_id: pa.chat_id.clone(),
+            run_id: pa.run_id.clone(),
+            call_id: pa.call_id.clone(),
+            allow: false,
+        },
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("panel AI did not finish after refusal")
+        .expect("channel dropped");
+    assert!(outcome.ok, "expected clean completion after refusal: {outcome:?}");
+    assert_eq!(outcome.text, "Handled policy and refusal cleanly.");
+
+    // Verify `custom_panels.create` was hard-blocked in DB and NEVER created `evil`!
+    let cp_db = superapp_custom_panels::CustomPanelsDb::open(&db_path).unwrap();
+    assert!(cp_db.get_panel("evil").unwrap().is_none());
+    let db = AgentDb::open(&db_path).unwrap();
+    let calls = db.calls_for_run(&outcome.run_id).unwrap();
+    let rec_call = calls
+        .iter()
+        .find(|c| c.action_name == "custom_panels.create")
+        .expect("recursive call record missing");
+    assert_eq!(rec_call.status, AgentCallStatus::Failed);
+    assert!(
+        rec_call
+            .output_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("blocked by custom panel AI security policy")
+    );
+}
+
+#[tokio::test]
+async fn custom_panel_ai_forced_final_round_tool_choice_none_strict_schema_and_immediate_cancel() {
+    use superapp_agents::PanelAiRunRequest;
+    use superapp_core::{CustomPanelAiFormat, CustomPanelAiRequest, CustomPanelAiToolMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let _ = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+    // Round 0 (max_rounds = 1): calls `sql__query`
+    // Round 1 (forced final round): returns invalid JSON (`{"count":-1}` violating minimum: 0)
+    // Round 2 (JSON repair turn): returns valid JSON (`{"count":5}`)
+    let round0 = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_fc0","usage":{"input_tokens":50,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_sql_1","name":"sql__query","input":{}}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"sql\":\"SELECT 1 AS n\"}"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let round1_bad_min = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_fc1","usage":{"input_tokens":80,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\"count\":-1}"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+    let round2_fixed = MockReply::Sse(vec![
+        (
+            "message_start",
+            json!({"type":"message_start","message":{"id":"msg_fc2","usage":{"input_tokens":90,"output_tokens":5}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\"count\":5}"}}),
+        ),
+        ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        (
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}),
+        ),
+        ("message_stop", json!({"type":"message_stop"})),
+    ]);
+
+    let mock = spawn_mock_anthropic(vec![round0, round1_bad_min, round2_fixed]).await;
+    let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+    let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+    let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+    // 1. Unsupported keyword `pattern` rejected immediately with `invalid_schema` (0 API calls)!
+    let (bad_tx, bad_rx) = tokio::sync::oneshot::channel();
+    engine.run_panel_ai(
+        PanelAiRunRequest {
+            panel_id: 90,
+            generation: 1,
+            slug: "strict-schema".into(),
+            title: "Strict Schema".into(),
+            transient: false,
+            from_user_gesture: true,
+            request: CustomPanelAiRequest {
+                prompt: "Return code".into(),
+                content: None,
+                system: None,
+                model: Some("claude-haiku-5-5".into()),
+                format: CustomPanelAiFormat::Json {
+                    schema_json: r#"{"type":"string","pattern":"^[a-z]+$"}"#.into(),
+                    name: None,
+                },
+                tools: CustomPanelAiToolMode::None,
+                max_rounds: 1,
+            },
+            pills: Vec::new(),
+        },
+        move |o| {
+            let _ = bad_tx.send(o);
+        },
+    );
+    let bad_out = tokio::time::timeout(Duration::from_secs(3), bad_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!bad_out.ok);
+    assert_eq!(bad_out.error_code.as_deref(), Some("invalid_schema"));
+    assert_eq!(mock.requests.lock().unwrap().len(), 0);
+
+    // 2. Immediate `cancel_panel_ai` right after `run_panel_ai` cancels synchronously BEFORE any API call!
+    let (can_tx, can_rx) = tokio::sync::oneshot::channel();
+    engine.run_panel_ai(
+        PanelAiRunRequest {
+            panel_id: 91,
+            generation: 2,
+            slug: "fast-cancel".into(),
+            title: "Fast Cancel".into(),
+            transient: false,
+            from_user_gesture: true,
+            request: CustomPanelAiRequest {
+                prompt: "Cancel me immediately".into(),
+                content: None,
+                system: None,
+                model: Some("claude-haiku-5-5".into()),
+                format: CustomPanelAiFormat::Text,
+                tools: CustomPanelAiToolMode::None,
+                max_rounds: 1,
+            },
+            pills: Vec::new(),
+        },
+        move |o| {
+            let _ = can_tx.send(o);
+        },
+    );
+    engine.cancel_panel_ai(91, Some(2));
+    let can_out = tokio::time::timeout(Duration::from_secs(3), can_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!can_out.ok);
+    assert_eq!(can_out.error_code.as_deref(), Some("cancelled"));
+    assert_eq!(mock.requests.lock().unwrap().len(), 0);
+
+    // 3. `max_rounds = 1` tool round -> forced final round keeps `tools` + sets `tool_choice: {type:"none"}`
+    //    AND `minimum: 0` catches `-1` and repairs to `5`!
+    let (ok_tx, ok_rx) = tokio::sync::oneshot::channel();
+    engine.run_panel_ai(
+        PanelAiRunRequest {
+            panel_id: 92,
+            generation: 3,
+            slug: "final-round".into(),
+            title: "Final Round".into(),
+            transient: false,
+            from_user_gesture: true,
+            request: CustomPanelAiRequest {
+                prompt: "Query count and return JSON".into(),
+                content: None,
+                system: None,
+                model: Some("claude-haiku-5-5".into()),
+                format: CustomPanelAiFormat::Json {
+                    schema_json: r#"{"type":"object","properties":{"count":{"type":"integer","minimum":0}},"required":["count"],"additionalProperties":false}"#.into(),
+                    name: None,
+                },
+                tools: CustomPanelAiToolMode::ReadOnly,
+                max_rounds: 1,
+            },
+            pills: Vec::new(),
+        },
+        move |o| {
+            let _ = ok_tx.send(o);
+        },
+    );
+    let ok_out = tokio::time::timeout(Duration::from_secs(5), ok_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ok_out.ok, "expected repaired JSON outcome: {ok_out:?}");
+    assert_eq!(ok_out.data_json.as_deref(), Some(r#"{"count":5}"#));
+
+    let reqs = mock.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "expected tool turn + forced final turn + repair turn");
+    // Round 1 (forced final round) and Round 2 (repair turn) MUST keep `tools` defined AND set `tool_choice.type = "none"`!
+    for idx in [1usize, 2usize] {
+        let body = &reqs[idx].body;
+        assert!(
+            body["tools"].as_array().is_some_and(|a| !a.is_empty()),
+            "round {idx} must retain `tools` when history contains tool_use/tool_result blocks"
+        );
+        assert_eq!(
+            body["tool_choice"]["type"], "none",
+            "round {idx} must pass tool_choice={{type:\"none\"}}"
+        );
+    }
+
+    // 4. Hidden panel AI runs MUST NOT pollute `shared.open_chats` / hydration `chat_details`
+    //    unless explicitly opened via Inspect Run (`set_open_chats`), keeping retention pruning active!
+    let mut last_hyd = None;
+    for ev in engine.drain_events() {
+        if let AgentEvent::Hydrated(h) = ev {
+            last_hyd = Some(h);
+        }
+    }
+    let hyd = last_hyd.expect("expected hydration after panel AI completion");
+    assert!(
+        hyd.chat_details
+            .iter()
+            .all(|d| d.summary.id != ok_out.chat_id),
+        "hidden panel AI run must NOT pollute open_chats / hydration chat_details"
+    );
+}

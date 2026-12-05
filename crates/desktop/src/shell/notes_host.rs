@@ -105,6 +105,9 @@ impl SuperappShell {
         match ev {
             NotesEvent::Hydrated(hyd) => {
                 self.state.apply_notes_hydration(hyd);
+                if let Some(ref cp) = self.custom_panel_engine {
+                    cp.notify_table_slice_changed(superapp_core::NOTES_REACTIVE_TABLES);
+                }
             }
             NotesEvent::Created { note } => {
                 self.state.apply_notes_created(note);
@@ -167,6 +170,9 @@ impl SuperappShell {
                     time_label,
                     precomputed_spans,
                 );
+                if let Some(ref cp) = self.custom_panel_engine {
+                    cp.notify_table_slice_changed(superapp_core::NOTES_REACTIVE_TABLES);
+                }
             }
             NotesEvent::SaveFailed {
                 note_id,
@@ -224,6 +230,9 @@ impl SuperappShell {
 
         self.sync_open_notes();
         if refresh_sql {
+            if let Some(ref cp) = self.custom_panel_engine {
+                cp.notify_table_slice_changed(&["notes"]);
+            }
             self.refresh_sql_explorer_snapshot_async(cx);
         }
         self.flush_effects(cx);

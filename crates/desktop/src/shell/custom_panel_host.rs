@@ -159,6 +159,11 @@ impl SuperappShell {
                                     let outcome = notes_eng
                                         .execute_agent_tool_json(act, &raw_input, None)
                                         .await;
+                                    if outcome.ok {
+                                        cp_eng.notify_table_slice_changed(
+                                            superapp_core::NOTES_REACTIVE_TABLES,
+                                        );
+                                    }
                                     cp_eng.dispatch_effect(
                                         None,
                                         superapp_core::Effect::CustomPanelCoreActionResult {
@@ -211,6 +216,11 @@ impl SuperappShell {
                                             Ok(v) => (true, v.to_string()),
                                             Err(e) => (false, e),
                                         };
+                                    if ok {
+                                        cp_eng.notify_table_slice_changed(
+                                            superapp_core::RSS_REACTIVE_TABLES,
+                                        );
+                                    }
                                     cp_eng.dispatch_effect(
                                         None,
                                         superapp_core::Effect::CustomPanelCoreActionResult {
@@ -240,9 +250,61 @@ impl SuperappShell {
                         ) && let Ok(mail_db) = superapp_mail::MailDb::open(engine.db_path())
                         {
                             let _ = mail_db.upsert_draft(&saved_draft);
+                            engine.notify_table_slice_changed(&["drafts", "threads"]);
                         }
                         needs_camera = true;
                         changed = true;
+                    }
+                }
+                CustomPanelEvent::RunAi {
+                    request_id,
+                    panel_id,
+                    generation,
+                    slug,
+                    title,
+                    transient,
+                    from_user_gesture,
+                    request,
+                    ..
+                } => {
+                    if let Some(agent_eng) = self.agent_engine.clone() {
+                        let links = superapp_core::extract_superapp_panel_links(&request.prompt);
+                        if links.iter().any(|k| k.kind == "terminal.session") {
+                            self.refresh_all_terminal_context_excerpts();
+                        }
+                        let pills = self.state.capture_panel_ai_pills(&request.prompt);
+                        let cp_eng = engine.clone();
+                        agent_eng.run_panel_ai(
+                            superapp_agents::PanelAiRunRequest {
+                                panel_id,
+                                generation,
+                                slug,
+                                title,
+                                transient,
+                                from_user_gesture,
+                                request,
+                                pills,
+                            },
+                            move |outcome| {
+                                cp_eng.resolve_ai_request(request_id, outcome);
+                            },
+                        );
+                    } else {
+                        engine.resolve_ai_request(
+                            request_id,
+                            superapp_core::CustomPanelAiOutcome::err(
+                                "engine_unavailable",
+                                "Agent engine is not running",
+                            ),
+                        );
+                    }
+                }
+                CustomPanelEvent::CancelPanelAi {
+                    panel_id,
+                    generation,
+                } => {
+                    if let Some(ref agent_eng) = self.agent_engine {
+                        agent_eng.cancel_panel_ai(panel_id, generation);
                     }
                 }
                 CustomPanelEvent::Audit {

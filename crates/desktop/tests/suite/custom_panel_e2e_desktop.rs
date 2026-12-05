@@ -1762,3 +1762,510 @@ export default class CleanupFence extends View {
     mail_engine.wait_idle(Duration::from_secs(5)).unwrap();
     cp_engine.shutdown();
 }
+
+fn start_mock_anthropic_server_recording(
+    sse_turns: Vec<String>,
+) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock anthropic");
+    let addr = listener.local_addr().unwrap();
+    let idx = Arc::new(AtomicUsize::new(0));
+    let turns = Arc::new(sse_turns);
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded_bg = Arc::clone(&recorded);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 65536];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let mut raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body_str = if let Some((hdr, body_part)) = raw.split_once("\r\n\r\n") {
+                let cl: usize = hdr
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut collected = body_part.to_string();
+                while collected.len() < cl {
+                    let mut more = [0u8; 8192];
+                    match stream.read(&mut more) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => collected.push_str(&String::from_utf8_lossy(&more[..k])),
+                    }
+                }
+                collected
+            } else {
+                raw.clear();
+                String::new()
+            };
+            recorded_bg.lock().unwrap().push(body_str);
+            let i = idx.fetch_add(1, Ordering::SeqCst);
+            let body = turns
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| turns.last().cloned().unwrap_or_default());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (format!("http://{}", addr), recorded)
+}
+
+#[gpui::test]
+fn desktop_reactive_sql_panel_ai_links_structured_json_and_native_approvals_e2e(
+    cx: &mut TestAppContext,
+) {
+    use superapp_core::{CustomPanelCapability, GlobalAlertAction};
+    use superapp_custom_panels::{CreateCustomPanelInput, CustomPanelsDb};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).expect("ensure db");
+
+    // Seed initial note row in superapp.db.
+    {
+        let notes_db = superapp_notes::NotesDb::open(&db_path).expect("open NotesDb");
+        notes_db
+            .create_note("# First Live Note\nInitial body")
+            .expect("seed note 1");
+    }
+
+    let code_js = r#"
+import { ai } from "superapp";
+import { View, header, col, row, metric, button, text } from "superapp/ui";
+
+export default class TriageAi extends View {
+  init(_props, cx) {
+    this.watchFires = 0;
+    this.latestTitle = "none";
+    this.jsonSummary = "pending";
+    this.jsonCount = -1;
+    this.approvalOutcome = "idle";
+    this.notesLive = cx.sql.live("SELECT id, title FROM notes WHERE trashed_ms IS NULL ORDER BY created_ms ASC", [], { debounceMs: 10 });
+    cx.sql.watch(
+      "SELECT title FROM notes WHERE trashed_ms IS NULL ORDER BY created_ms DESC, id DESC LIMIT 1",
+      [],
+      (wcx, res, _prev) => {
+        this.watchFires += 1;
+        this.latestTitle = res.rows[0] ? String(res.rows[0].title) : "empty";
+        wcx.notify();
+      },
+      { debounceMs: 10, fireImmediately: false }
+    );
+  }
+  title() { return "Triage AI"; }
+  render() {
+    const noteCount = this.notesLive.rows ? this.notesLive.rows.length : 0;
+    return [
+      header("Triage AI"),
+      col([
+        row([
+          metric({ label: "Notes", value: String(noteCount) }),
+          metric({ label: "WatchFires", value: String(this.watchFires) }),
+          metric({ label: "LatestNote", value: this.latestTitle }),
+        ], { gap: 8 }),
+        row([
+          metric({ label: "JsonSummary", value: this.jsonSummary }),
+          metric({ label: "JsonCount", value: String(this.jsonCount) }),
+          metric({ label: "ApprovalOutcome", value: this.approvalOutcome }),
+        ], { gap: 8 }),
+        row([
+          button("Summarize JSON", {
+            onClick: async (cx) => {
+              const res = await ai.ask({
+                prompt: "Summarize superapp://panel/mail.inbox/all",
+                model: "haiku",
+                format: {
+                  type: "json",
+                  schema: {
+                    type: "object",
+                    properties: {
+                      summary: { type: "string" },
+                      count: { type: "number" }
+                    },
+                    required: ["summary", "count"]
+                  }
+                }
+              });
+              this.jsonSummary = String(res.data.summary);
+              this.jsonCount = Number(res.data.count);
+              cx.notify();
+            },
+          }),
+          button("Run Gated Action", {
+            onClick: async (cx) => {
+              const res = await ai.ask({
+                prompt: "Send ops digest email to team@example.com",
+                model: "sonnet",
+                tools: "full",
+              });
+              this.approvalOutcome = String(res.text);
+              cx.notify();
+            },
+          }),
+        ], { gap: 8 }),
+        text("ai=" + String(ai.available) + " actions=" + String(ai.actionsAvailable)),
+      ], { gap: 8 }),
+    ];
+  }
+}
+"#;
+
+    let cp_db = CustomPanelsDb::open(&db_path).expect("open CustomPanelsDb");
+    cp_db
+        .create_panel(CreateCustomPanelInput {
+            slug: "triage-ai".into(),
+            title: "Triage AI".into(),
+            subtitle: "Reactive SQL + Panel AI E2E".into(),
+            description: String::new(),
+            kind_label: "Custom".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: vec![
+                CustomPanelCapability::SqlRead,
+                CustomPanelCapability::Kv,
+                CustomPanelCapability::Ai,
+                CustomPanelCapability::AiActions,
+            ],
+            code_js: code_js.into(),
+            note: "initial".into(),
+        })
+        .expect("create triage-ai panel");
+
+    // Mock Anthropic turns:
+    // Turn 0: structured JSON reply for `Summarize JSON`
+    // Turn 1: `mail__send` tool_use (pauses on AskApproval!) for `Run Gated Action`
+    // Turn 2: final reply after user refuses `mail__send`
+    let (base_url, recorded_reqs) = start_mock_anthropic_server_recording(vec![
+        sse_text_turn(r#"{"summary":"Inbox clear","count":2}"#),
+        sse_tool_turn(
+            "tu_mail_send_1",
+            "mail__send_draft",
+            r#"{"draft_id":"draft-ops-1"}"#,
+        ),
+        sse_text_turn("Action refused by user."),
+    ]);
+
+    let creds = Arc::new(MemoryAgentCredentialStore::default());
+    creds.set_api_key("sk-ant-test-panel-ai").expect("set key");
+    let (ag_wake_tx, ag_wake_rx) = smol::channel::bounded::<()>(1);
+    let agent_engine = Arc::new(
+        AgentEngine::start(
+            AgentEngineConfig::for_test(data_dir.clone(), cache_dir, base_url),
+            creds,
+            None,
+            move || {
+                let _ = ag_wake_tx.try_send(());
+            },
+        )
+        .expect("start AgentEngine"),
+    );
+
+    let (cp_wake_tx, cp_wake_rx) = smol::channel::bounded::<()>(1);
+    let cp_engine = Arc::new(
+        CustomPanelEngine::start(CustomPanelConfig::for_test(data_dir, true), move || {
+            let _ = cp_wake_tx.try_send(());
+        })
+        .expect("start CustomPanelEngine"),
+    );
+
+    let deps = ShellDeps::for_test(ShellState::demo(), MailRuntimeMode::Disabled)
+        .with_agent_mode(AgentRuntimeMode::Injected {
+            engine: Arc::clone(&agent_engine),
+            wake_rx: Some(ag_wake_rx),
+        })
+        .with_custom_panel_mode(CustomPanelRuntimeMode::Injected {
+            engine: Arc::clone(&cp_engine),
+            wake_rx: Some(cp_wake_rx),
+        });
+
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.simulate_resize(size(px(1440.0), px(900.0)));
+    vcx.simulate_frame();
+
+    // Open `custom.triage-ai` panel in a new locus.
+    let triage_pid = shell.update(vcx, |s, cx| {
+        s.state_mut()
+            .launch_into_new_locus(PanelKey::new("custom.triage-ai", ""));
+        let pid = s.state().focused_panel_id().unwrap();
+        s.notify_state_changed_now(cx);
+        pid
+    });
+
+    // 1. Wait for initial reactive SQL mount (`Notes = 1`, `WatchFires = 0`).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (gen0, summarize_cb, gated_cb) = loop {
+        shell.update(vcx, |s, cx| {
+            s.poll_agent_runtime_now(cx);
+            s.poll_custom_panel_runtime_now(cx);
+        });
+        vcx.simulate_frame();
+        let ready = shell.read_with(vcx, |s, _| {
+            let view = s.state().panel_view(triage_pid)?;
+            if !bricks_contain_metric_value(&view.document.bricks, "1") {
+                return None;
+            }
+            let cb1 = find_button_callback(&view.document.bricks, "Summarize JSON")?;
+            let cb2 = find_button_callback(&view.document.bricks, "Run Gated Action")?;
+            Some((view.custom_panel_generation, cb1, cb2))
+        });
+        if let Some(r) = ready {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for triage-ai mount");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    // 2. Insert a second live note into superapp.db and notify `cp_engine` -> reactive SQL live + watch fire!
+    {
+        let notes_db = superapp_notes::NotesDb::open(&db_path).expect("open NotesDb");
+        notes_db
+            .create_note("# Second Live Note\nReactive body")
+            .expect("seed note 2");
+    }
+    cp_engine.notify_table_slice_changed(&["notes"]);
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        shell.update(vcx, |s, cx| {
+            s.poll_custom_panel_runtime_now(cx);
+        });
+        vcx.simulate_frame();
+        let reacted = shell.read_with(vcx, |s, _| {
+            let view = s.state().panel_view(triage_pid)?;
+            let has_two = bricks_contain_metric_value(&view.document.bricks, "2");
+            let has_title = bricks_contain_metric_value(&view.document.bricks, "Second Live Note");
+            Some(has_two && has_title)
+        });
+        if reacted == Some(true) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let dbg_bricks = shell.read_with(vcx, |s, _| {
+                s.state()
+                    .panel_view(triage_pid)
+                    .map(|v| format!("{:?}", v.document.bricks))
+            });
+            panic!(
+                "reactive SQL live/watch did not update live GPUI panel after notes insert; bricks={dbg_bricks:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 3. Click `Summarize JSON` -> calls `ai.ask` with `model: "haiku"`, `format: json`, and inline `superapp://panel/mail.inbox/all` link!
+    shell.update(vcx, |s, cx| {
+        assert!(
+            s.state_mut()
+                .dispatch_custom_panel_event(triage_pid, gen0, summarize_cb, "{}".into())
+        );
+        s.notify_state_changed_now(cx);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        shell.update(vcx, |s, cx| {
+            s.poll_agent_runtime_now(cx);
+            s.poll_custom_panel_runtime_now(cx);
+        });
+        vcx.simulate_frame();
+        let done = shell.read_with(vcx, |s, _| {
+            let view = s.state().panel_view(triage_pid)?;
+            Some(bricks_contain_metric_value(
+                &view.document.bricks,
+                "Inbox clear",
+            ))
+        });
+        if done == Some(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "panel ai.ask structured JSON result did not render"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Verify outbound Anthropic payload resolved model alias + schema + inline `superapp://panel/mail.inbox/all` link!
+    {
+        let reqs = recorded_reqs.lock().unwrap();
+        assert!(!reqs.is_empty(), "expected Anthropic request");
+        let parsed: serde_json::Value = serde_json::from_str(&reqs[0]).expect("valid JSON req");
+        assert_eq!(parsed["model"], "claude-haiku-5-5");
+        assert_eq!(parsed["output_config"]["format"]["type"], "json_schema");
+        let messages_str = parsed["messages"].to_string();
+        assert!(
+            messages_str.contains("<panel ") && messages_str.contains("mail.inbox(all)"),
+            "inline superapp://panel/mail.inbox/all link must be resolved in messages: {messages_str}"
+        );
+    }
+
+    // Verify panel AI chat is hidden from default `agent.sessions` and visible when filtered with `@panel`!
+    shell.update(vcx, |s, cx| {
+        s.state_mut()
+            .launch_into_new_locus(PanelKey::new("agent.sessions", "all"));
+        let sess_pid = s.state().focused_panel_id().unwrap();
+        let default_view = s.state().panel_view(sess_pid).unwrap();
+        let default_rows = default_view
+            .document
+            .bricks
+            .iter()
+            .find_map(|b| match b {
+                Brick::ListView(lv) => Some(lv.rows.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            default_rows, 0,
+            "panel-origin AI runs must stay hidden from default agent.sessions"
+        );
+        s.state_mut().set_list_filter_text(sess_pid, "@panel".into());
+        let panel_view = s.state().panel_view(sess_pid).unwrap();
+        let panel_rows = panel_view
+            .document
+            .bricks
+            .iter()
+            .find_map(|b| match b {
+                Brick::ListView(lv) => Some(lv.rows.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        assert!(
+            panel_rows >= 1,
+            "@panel filter must reveal panel-origin AI runs in agent.sessions"
+        );
+        s.notify_state_changed_now(cx);
+    });
+
+    // 4. While custom panel is UNFOCUSED (focus is currently on `agent.sessions` locus!), dispatch `Run Gated Action`!
+    shell.update(vcx, |s, cx| {
+        assert!(
+            s.state_mut()
+                .dispatch_custom_panel_event(triage_pid, gen0, gated_cb, "{}".into())
+        );
+        s.notify_state_changed_now(cx);
+    });
+
+    // Wait for `Brick::PanelApprovals` inside `triage_pid` AND unfocused `GlobalAlert`!
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (approval_card, alert_id) = loop {
+        shell.update(vcx, |s, cx| {
+            s.poll_agent_runtime_now(cx);
+            s.poll_custom_panel_runtime_now(cx);
+        });
+        vcx.simulate_frame();
+        let found = shell.read_with(vcx, |s, _| {
+            let view = s.state().panel_view(triage_pid)?;
+            let card = view.document.bricks.iter().find_map(|b| match b {
+                Brick::PanelApprovals(cards) => cards.first().cloned(),
+                _ => None,
+            })?;
+            let aid = s.state().global_alerts.iter().find_map(|a| match &a.action {
+                GlobalAlertAction::FocusPanelOrOpen { panel_id, .. }
+                    if *panel_id == triage_pid.0 =>
+                {
+                    Some(a.id)
+                }
+                _ => None,
+            })?;
+            Some((card, aid))
+        });
+        if let Some(pair) = found {
+            break pair;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Brick::PanelApprovals and unfocused GlobalAlert"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    assert_eq!(approval_card.action_name, "mail.send_draft");
+    assert!(approval_card.origin_label.contains("custom.triage-ai"));
+    assert!(
+        approval_card
+            .input_fields
+            .iter()
+            .any(|(k, v)| k == "Origin Panel" && v.contains("custom.triage-ai")),
+        "expected Origin Panel provenance field: {:?}",
+        approval_card.input_fields
+    );
+
+    // Clicking the GlobalAlert ("Review") focuses back onto the custom panel!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().trigger_global_alert(alert_id);
+        assert_eq!(s.state().focused_panel_id(), Some(triage_pid));
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+
+    // Verify Overview miniature renders cleanly with active `Brick::PanelApprovals`!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().toggle_overview();
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    shell.update(vcx, |s, cx| {
+        s.state_mut().toggle_overview();
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+
+    // Refuse the approval card -> card disappears, run resumes and finishes, JS Promise resolves!
+    shell.update(vcx, |s, cx| {
+        s.state_mut().resolve_agent_approval(
+            approval_card.chat_id.clone(),
+            approval_card.run_id.clone(),
+            approval_card.call_id.clone(),
+            false,
+        );
+        s.notify_state_changed_now(cx);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        shell.update(vcx, |s, cx| {
+            s.poll_agent_runtime_now(cx);
+            s.poll_custom_panel_runtime_now(cx);
+        });
+        vcx.simulate_frame();
+        let finished = shell.read_with(vcx, |s, _| {
+            let view = s.state().panel_view(triage_pid)?;
+            let no_approvals = !view
+                .document
+                .bricks
+                .iter()
+                .any(|b| matches!(b, Brick::PanelApprovals(_)));
+            let outcome_ok =
+                bricks_contain_metric_value(&view.document.bricks, "Action refused by user.");
+            Some(no_approvals && outcome_ok)
+        });
+        if finished == Some(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for refused panel AI approval to complete"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    cp_engine.shutdown();
+}

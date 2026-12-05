@@ -959,6 +959,7 @@ impl SuperappShell {
     }
 
     pub(super) fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
+        self.state.reconcile_panel_approval_alerts();
         self.refresh_calendar_clock();
         let prev_focused = self.last_focus_context.1;
         self.sync_open_agent_chats();

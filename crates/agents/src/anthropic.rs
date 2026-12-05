@@ -76,6 +76,8 @@ pub struct StreamedMessage {
 pub enum AnthropicError {
     /// API returned 400 indicating `tool_search` / `defer_loading` is unsupported by this model.
     ToolSearchUnsupported(String),
+    /// API returned 400 indicating `output_config.format` (`json_schema`) is unsupported for this schema/model.
+    StructuredOutputUnsupported(String),
     HttpStatus { status: u16, message: String },
     Cancelled {
         partial_text: String,
@@ -88,11 +90,29 @@ impl std::fmt::Display for AnthropicError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ToolSearchUnsupported(m) => write!(f, "tool search unsupported: {m}"),
+            Self::StructuredOutputUnsupported(m) => {
+                write!(f, "structured output unsupported: {m}")
+            }
             Self::HttpStatus { status, message } => write!(f, "Anthropic HTTP {status}: {message}"),
             Self::Cancelled { .. } => write!(f, "stopped by user"),
             Self::Transport(m) => write!(f, "{m}"),
         }
     }
+}
+
+/// Optional overrides for [`stream_messages_turn_with_opts`] (used by panel-initiated AI calls
+/// for scoped tool lists, custom system prompts, and native JSON Schema structured output).
+#[derive(Clone, Debug, Default)]
+pub struct StreamTurnOpts {
+    pub custom_system: Option<String>,
+    /// When `Some`, replaces the default workspace tool list (empty `Vec` omits `tools` & beta header).
+    pub custom_tools: Option<Vec<Value>>,
+    /// When `true` and `tools` is non-empty, passes `tool_choice: { "type": "none" }` so the model
+    /// produces a final answer without dropping `tools` (preserving validity when message history
+    /// already contains `tool_use` / `tool_result` blocks).
+    pub tool_choice_none: bool,
+    /// When `Some`, sends Anthropic native `output_config.format = { type: "json_schema", schema }`.
+    pub output_json_schema: Option<Value>,
 }
 
 /// Verifies an Anthropic API key with a lightweight `GET /v1/models?limit=1` request.
@@ -634,6 +654,41 @@ pub async fn stream_messages_turn<F>(
     registry: &AppRegistry,
     mode: ToolWireMode,
     messages: Vec<Value>,
+    cancel_rx: watch::Receiver<bool>,
+    on_tail: F,
+) -> Result<StreamedMessage, AnthropicError>
+where
+    F: FnMut(AgentStreamTail),
+{
+    stream_messages_turn_with_opts(
+        client,
+        base_url,
+        api_key,
+        model,
+        run_id,
+        registry,
+        mode,
+        messages,
+        StreamTurnOpts::default(),
+        cancel_rx,
+        on_tail,
+    )
+    .await
+}
+
+/// Streams one Anthropic Messages API turn over SSE with optional custom system prompt, filtered
+/// tool definitions, and structured JSON Schema output (`output_config.format`).
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_messages_turn_with_opts<F>(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    run_id: &str,
+    registry: &AppRegistry,
+    mode: ToolWireMode,
+    messages: Vec<Value>,
+    turn_opts: StreamTurnOpts,
     mut cancel_rx: watch::Receiver<bool>,
     mut on_tail: F,
 ) -> Result<StreamedMessage, AnthropicError>
@@ -647,15 +702,33 @@ where
         });
     }
 
-    let system_text = build_system_prompt(registry, mode);
-    let tools = build_anthropic_tools(registry, mode);
+    let system_text = turn_opts
+        .custom_system
+        .unwrap_or_else(|| build_system_prompt(registry, mode));
+    let tools = turn_opts
+        .custom_tools
+        .unwrap_or_else(|| build_anthropic_tools(registry, mode));
     let model_opt = agent_model_option(model);
+    let has_tools = !tools.is_empty();
+    let has_json_schema = turn_opts.output_json_schema.is_some();
+
+    let mut output_config = serde_json::Map::new();
+    output_config.insert("effort".into(), json!(model_opt.effort));
+    if let Some(schema) = turn_opts.output_json_schema {
+        output_config.insert(
+            "format".into(),
+            json!({
+                "type": "json_schema",
+                "schema": schema,
+            }),
+        );
+    }
 
     // Claude 5.5 safe request body:
     // - Uses adaptive thinking with `display: "summarized"` so the Thinking drawer shows summaries
     //   (default on Claude 5.5 is `"omitted"`).
     // - Uses `output_config.effort` (NO `temperature`, NO `top_p`, NO `top_k`, NO `budget_tokens`).
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "max_tokens": MAX_OUTPUT_TOKENS,
         "stream": true,
@@ -663,17 +736,22 @@ where
             "type": "adaptive",
             "display": "summarized",
         },
-        "output_config": {
-            "effort": model_opt.effort,
-        },
+        "output_config": Value::Object(output_config),
         "system": [{
             "type": "text",
             "text": system_text,
             "cache_control": { "type": "ephemeral" },
         }],
-        "tools": tools,
         "messages": messages,
     });
+    if has_tools
+        && let Some(m) = body.as_object_mut()
+    {
+        m.insert("tools".into(), Value::Array(tools));
+        if turn_opts.tool_choice_none {
+            m.insert("tool_choice".into(), json!({ "type": "none" }));
+        }
+    }
 
     let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
     let mut req = client
@@ -681,7 +759,7 @@ where
         .header("x-api-key", api_key.trim())
         .header("anthropic-version", ANTHROPIC_VERSION)
         .header("content-type", "application/json");
-    if mode == ToolWireMode::AnthropicDeferredSearch {
+    if has_tools && mode == ToolWireMode::AnthropicDeferredSearch {
         req = req.header("anthropic-beta", ANTHROPIC_TOOL_SEARCH_BETA);
     }
 
@@ -708,7 +786,17 @@ where
         let code = status.as_u16();
         let err_body = resp.text().await.unwrap_or_default();
         let msg = extract_anthropic_error(&err_body);
+        let lower = msg.to_ascii_lowercase();
         if code == 400
+            && has_json_schema
+            && (lower.contains("output_config")
+                || lower.contains("json_schema")
+                || lower.contains("structured output"))
+        {
+            return Err(AnthropicError::StructuredOutputUnsupported(msg));
+        }
+        if code == 400
+            && has_tools
             && mode == ToolWireMode::AnthropicDeferredSearch
             && (msg.contains("tool_search")
                 || msg.contains("defer_loading")

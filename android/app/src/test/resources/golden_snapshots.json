@@ -9477,8 +9477,8 @@
             "stats": [
               {
                 "label": "Anthropic API",
-                "value": "missing",
-                "tone": "alert"
+                "value": "Android Keystore",
+                "tone": "neutral"
               }
             ]
           },
@@ -9492,7 +9492,7 @@
               },
               {
                 "key": "KEY STATUS",
-                "value": "Not configured — paste your sk-ant-… key below (or set ANTHROPIC_API_KEY)",
+                "value": "Configured via Android Keystore",
                 "link": null
               },
               {
@@ -9510,7 +9510,7 @@
                 "id": "api_key",
                 "label": "API KEY",
                 "value": "",
-                "placeholder": "sk-ant-api03-…",
+                "placeholder": "Enter new sk-ant-… key to replace stored key",
                 "secret": true,
                 "readOnly": false,
                 "suggestions": []
@@ -9560,6 +9560,32 @@
             "eyebrow": null,
             "title": "Ops Board",
             "stats": []
+          },
+          {
+            "type": "panelApprovals",
+            "cards": [
+              {
+                "chatId": "0194b8c0-0000-7000-8000-000000000099",
+                "runId": "0194b8c0-0001-7000-8000-000000000099",
+                "callId": "call_ops_approval_1",
+                "actionName": "mail.send",
+                "summaryLabel": "Send status email",
+                "originLabel": "custom.ops-board · reactive / automatic",
+                "promptPreview": "Send daily ops digest to team@example.com",
+                "inputFields": [
+                  {
+                    "key": "Origin Panel",
+                    "value": "custom.ops-board (reactive trigger)"
+                  },
+                  {
+                    "key": "To",
+                    "value": "team@example.com"
+                  }
+                ],
+                "inputJson": "{\"to\":\"team@example.com\"}",
+                "allowEnabled": true
+              }
+            ]
           },
           {
             "type": "custom",
@@ -10178,74 +10204,75 @@
       "4": {
         "id": 4,
         "kind": "agent.session",
-        "arg": "ag-layout",
-        "kindLabel": "Agent",
+        "arg": "new",
+        "kindLabel": "Agent Chat",
         "eyebrow": "AGENT",
-        "title": "Layout Engine Audit",
-        "about": "Verified 12-unit bounds, right 1/3 live sidebar, and non-snapping horizontal scroll.",
+        "title": "New Chat",
+        "about": "Anthropic Opus 5.5 agent conversation",
         "widthUnits": 6,
-        "supportsLocalUndo": false,
-        "isEditable": false,
+        "supportsLocalUndo": true,
+        "isEditable": true,
         "customPanelGeneration": 0,
         "bricks": [
           {
             "type": "header",
-            "eyebrow": "CLAUDE",
-            "title": "Layout Engine Audit",
+            "eyebrow": "AGENT",
+            "title": "New Chat",
             "stats": [
               {
-                "label": "status",
-                "value": "Ready",
+                "label": "model",
+                "value": "Opus 5.5",
                 "tone": "neutral"
               }
             ]
           },
           {
-            "type": "meta",
-            "entries": [
-              {
-                "key": "CONTEXT",
-                "value": "mail.inbox(primary) -> mail.thread(thr-101) [preview]",
-                "link": null
-              }
-            ]
+            "type": "conversation",
+            "conversation": {
+              "chatId": null,
+              "turns": [],
+              "streamTail": null,
+              "streamRichBody": null,
+              "errorBanner": null,
+              "apiKeyMissing": false,
+              "emptyHint": "Ask about your emails, query superapp.db, open panels, or paste panel context (⌘I → ⌘V).",
+              "activeRunIsRemote": false,
+              "activeOriginDeviceName": null,
+              "syncExcluded": false
+            }
           },
           {
-            "type": "feed",
-            "entries": [
-              {
-                "id": "at1",
-                "author": "You",
-                "role": "Context: mail.inbox(primary)",
-                "timestamp": "16:20",
-                "body": "Verify that manual horizontal scrolling pans freely across a 3-panel chain while focus hops restore full focus + preview visibility.",
-                "emphasized": false,
-                "richBody": null,
-                "collapsed": false,
-                "previewSnippet": "",
-                "recipientsSummary": null,
-                "attachments": [],
-                "isDraft": false,
-                "draftStatus": null,
-                "draftTarget": null
-              },
-              {
-                "id": "at2",
-                "author": "Shell Auditor",
-                "role": "Headless verifier",
-                "timestamp": "16:21",
-                "body": "Confirmed: manual scroll passes ensure_focus_visible=false and persists camera_x across frames; navigation commands pass ensure_focus_visible=true and keep focused + preview 100% on screen.",
-                "emphasized": true,
-                "richBody": null,
-                "collapsed": false,
-                "previewSnippet": "",
-                "recipientsSummary": null,
-                "attachments": [],
-                "isDraft": false,
-                "draftStatus": null,
-                "draftTarget": null
-              }
-            ]
+            "type": "composer",
+            "composer": {
+              "text": "",
+              "placeholder": "Ask Claude… (Enter to send · ⇧Enter newline · ⌘V pastes panel context)",
+              "pills": [],
+              "modelId": "claude-opus-5-5",
+              "modelLabel": "Opus 5.5",
+              "modelOptions": [
+                {
+                  "value": "claude-opus-5-5",
+                  "label": "Opus 5.5",
+                  "detail": "effort: medium"
+                },
+                {
+                  "value": "claude-sonnet-5-5",
+                  "label": "Sonnet 5.5",
+                  "detail": "effort: medium"
+                },
+                {
+                  "value": "claude-haiku-5-5",
+                  "label": "Haiku 5.5",
+                  "detail": "effort: low"
+                }
+              ],
+              "modelLocked": false,
+              "pickerOpen": false,
+              "pickerQuery": "",
+              "pickerSelected": 0,
+              "pickerOptions": [],
+              "busy": false
+            }
           }
         ]
       },

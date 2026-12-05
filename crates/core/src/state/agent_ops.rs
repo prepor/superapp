@@ -63,8 +63,19 @@ impl ShellState {
                         .iter()
                         .any(|c| c.id == *call_id && c.status == AgentCallStatus::AwaitingApproval)
                 })
-            })
+            }) || self
+                .store
+                .agents
+                .panel_approvals
+                .iter()
+                .any(|p| p.call_id == *call_id)
         });
+        // Hide any panel approvals already optimistically resolved on this device.
+        self.store
+            .agents
+            .panel_approvals
+            .retain(|p| !self.pending_approval_calls.contains_key(&p.call_id));
+        self.reconcile_panel_approval_alerts();
         // Re-apply any still-pending optimistic approval flips over older hydrations that raced ahead.
         for d in &mut self.store.agents.chat_details {
             for t in &mut d.turns {
@@ -113,7 +124,8 @@ impl ShellState {
             .store
             .agents
             .chats
-            .first()
+            .iter()
+            .find(|c| c.panel_origin_slug.is_none())
             .map(|c| format!("chat:{}", c.id))
             .unwrap_or_else(|| "new".into());
 
@@ -464,6 +476,7 @@ impl ShellState {
                 can_jump_to_panel: true,
             });
             self.overlay = OverlayMode::ContextInspector;
+            self.reconcile_panel_approval_alerts();
             return;
         }
         let pill = self.make_pill_ref_for_key(key);
@@ -484,6 +497,7 @@ impl ShellState {
             can_jump_to_panel: true,
         });
         self.overlay = OverlayMode::ContextInspector;
+        self.reconcile_panel_approval_alerts();
     }
 
     /// Updates the currently open Context Inspector's rendered markdown payload (used by Desktop
@@ -508,6 +522,7 @@ impl ShellState {
             can_jump_to_panel: true,
         });
         self.overlay = OverlayMode::ContextInspector;
+        self.reconcile_panel_approval_alerts();
     }
 
     /// Returns the active Context Inspector payload (custom pill inspection takes priority over
@@ -710,12 +725,32 @@ impl ShellState {
                     }
                 }
             }
+        } else if let Some(pa) = self
+            .store
+            .agents
+            .panel_approvals
+            .iter()
+            .find(|p| p.call_id == call_id)
+        {
+            allow_enabled = pa.allow_enabled;
         }
         // Single-owner-per-run law: never dispatch Allow from a non-origin device!
         if allow && !allow_enabled {
             return;
         }
         self.pending_approval_calls.insert(call_id.clone(), allow);
+        self.store
+            .agents
+            .panel_approvals
+            .retain(|p| p.call_id != call_id);
+        self.global_alerts.retain(|a| {
+            !matches!(
+                &a.action,
+                GlobalAlertAction::FocusPanelOrOpen {
+                    call_id: cid, ..
+                } if *cid == call_id
+            )
+        });
         if let Some(detail) = self
             .store
             .agents
@@ -745,6 +780,101 @@ impl ShellState {
             call_id,
             allow,
         });
+    }
+
+    /// Reconciles `GlobalAlert` banners for pending custom-panel AI approvals whenever focus,
+    /// active Locus, Overview, overlay visibility, panel lifetime, or agent hydration changes.
+    /// Fast O(1) no-op when no panel approvals or panel-approval alerts are active.
+    pub fn reconcile_panel_approval_alerts(&mut self) {
+        let has_panel_alert = self.global_alerts.iter().any(|a| {
+            matches!(a.action, GlobalAlertAction::FocusPanelOrOpen { .. })
+        });
+        if self.store.agents.panel_approvals.is_empty() && !has_panel_alert {
+            self.dismissed_panel_approval_alerts.clear();
+            return;
+        }
+        let active_approval_ids: std::collections::HashSet<String> = self
+            .store
+            .agents
+            .panel_approvals
+            .iter()
+            .filter(|p| self.panels.contains_key(&PanelId(p.panel_id)))
+            .map(|p| p.call_id.clone())
+            .collect();
+        self.dismissed_panel_approval_alerts
+            .retain(|cid| active_approval_ids.contains(cid));
+
+        let focused_pid = self.focused_panel_id().map(|p| p.0);
+        let stage_obscured = self.overview_open || self.overlay != OverlayMode::None;
+        self.global_alerts.retain(|a| match &a.action {
+            GlobalAlertAction::FocusPanelOrOpen {
+                panel_id, call_id, ..
+            } => {
+                active_approval_ids.contains(call_id)
+                    && !self.dismissed_panel_approval_alerts.contains(call_id)
+                    && (stage_obscured || focused_pid != Some(*panel_id))
+            }
+            _ => true,
+        });
+        let pending_alerts: Vec<(u64, String, String, String, String, Tone)> = self
+            .store
+            .agents
+            .panel_approvals
+            .iter()
+            .filter(|p| {
+                self.panels.contains_key(&PanelId(p.panel_id))
+                    && !self.dismissed_panel_approval_alerts.contains(&p.call_id)
+                    && (stage_obscured || focused_pid != Some(p.panel_id))
+                    && !self.global_alerts.iter().any(|a| {
+                        matches!(
+                            &a.action,
+                            GlobalAlertAction::FocusPanelOrOpen { call_id, .. }
+                                if call_id == &p.call_id
+                        )
+                    })
+            })
+            .map(|p| {
+                let title = if p.panel_title.trim().is_empty() {
+                    format!("custom.{}", p.panel_slug)
+                } else {
+                    p.panel_title.clone()
+                };
+                let msg = format!("{title} AI wants to run {}", p.action_name);
+                let tone = if p.action_name.contains("delete")
+                    || p.action_name.contains("send")
+                    || p.action_name.contains("exec")
+                {
+                    Tone::Alert
+                } else {
+                    Tone::Strong
+                };
+                (
+                    p.panel_id,
+                    p.call_id.clone(),
+                    p.chat_id.clone(),
+                    title,
+                    msg,
+                    tone,
+                )
+            })
+            .collect();
+        for (panel_id, call_id, chat_id, title, msg, tone) in pending_alerts {
+            self.push_global_alert(
+                msg,
+                tone,
+                "Review",
+                GlobalAlertAction::FocusPanelOrOpen {
+                    panel_id,
+                    call_id,
+                    target: NavTarget::new(
+                        "agent.session",
+                        format!("chat:{chat_id}"),
+                        format!("AI · {title}"),
+                    ),
+                },
+                None,
+            );
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2487,6 +2617,16 @@ impl ShellState {
             recent_effects,
             fallback_markdown: String::new(),
         }
+    }
+
+    /// Extracts inline `superapp://panel/...` / `panel://...` links from a custom panel's AI prompt
+    /// and resolves each unique validated key into an [`AgentSendPill`] (works for both open and
+    /// closed panels).
+    pub fn capture_panel_ai_pills(&self, prompt: &str) -> Vec<AgentSendPill> {
+        crate::panel::extract_superapp_panel_links(prompt)
+            .into_iter()
+            .map(|key| self.capture_send_pill(&key))
+            .collect()
     }
 
     fn group_live_threads_by_account(&self, tids: &[String]) -> Vec<(String, Vec<String>)> {

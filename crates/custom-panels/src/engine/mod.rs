@@ -5,14 +5,23 @@
 
 pub mod quickjs;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use superapp_core::{CustomPanelCapability, CustomViewport};
+use superapp_core::{CustomPanelAiRequest, CustomPanelCapability, CustomViewport};
 
 pub use quickjs::QuickJsPanelVm;
+
+/// Delivery mode for a reactive SQL subscription registered by a custom panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReactiveSqlMode {
+    /// Updates a live handle (or `cx.sql.use` cache) and automatically triggers `render(cx)`.
+    LiveUi,
+    /// Fires a JS callback `cb(cx, next, prev)` with `from_user_gesture = false`.
+    WatchCallback,
+}
 
 /// Outbound asynchronous operation queued by a panel instance during a JS turn.
 #[derive(Clone, Debug)]
@@ -30,6 +39,11 @@ pub enum AsyncHostOp {
         action_name: String,
         input_json: String,
     },
+    AiAsk {
+        req_id: u64,
+        request: CustomPanelAiRequest,
+        from_user_gesture: bool,
+    },
     ScheduleTimer {
         timer_id: u64,
         interval_ms: u64,
@@ -37,6 +51,31 @@ pub enum AsyncHostOp {
     },
     CancelTimer {
         timer_id: u64,
+    },
+    SqlSubscribe {
+        sub_id: u64,
+        sql: String,
+        params: Vec<serde_json::Value>,
+        tables: BTreeSet<String>,
+        initial_hash: Option<u128>,
+        initial_error: Option<String>,
+        debounce_ms: u64,
+        mode: ReactiveSqlMode,
+        fire_immediately: bool,
+    },
+    SqlUpdateSubscription {
+        sub_id: u64,
+        sql: String,
+        params: Vec<serde_json::Value>,
+        tables: BTreeSet<String>,
+        initial_hash: Option<u128>,
+        initial_error: Option<String>,
+    },
+    SqlUnsubscribe {
+        sub_id: u64,
+    },
+    SqlRefresh {
+        sub_id: u64,
     },
 }
 
@@ -56,6 +95,8 @@ pub struct VmTurnOutput {
     pub async_ops: Vec<AsyncHostOp>,
     pub navs: Vec<NavDirective>,
     pub warnings: Vec<String>,
+    /// True if `kv.set` or `kv.delete` wrote to persistent `custom_panel_kv` during this turn.
+    pub kv_mutated: bool,
 }
 
 type BeforeSqlFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;

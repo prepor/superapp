@@ -178,6 +178,9 @@ pub enum BrickDto {
     FileViewer {
         model: FileViewerModelDto,
     },
+    PanelApprovals {
+        cards: Vec<PanelApprovalCardDto>,
+    },
 }
 
 #[derive(Serialize)]
@@ -514,6 +517,21 @@ pub struct ToolCallCardViewDto {
     pub expanded: bool,
     pub allow_enabled: bool,
     pub remote_decision_note: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelApprovalCardDto {
+    pub chat_id: String,
+    pub run_id: String,
+    pub call_id: String,
+    pub action_name: String,
+    pub summary_label: String,
+    pub origin_label: String,
+    pub prompt_preview: String,
+    pub input_fields: Vec<ToolCallFieldDto>,
+    pub input_json: String,
+    pub allow_enabled: bool,
 }
 
 #[derive(Serialize)]

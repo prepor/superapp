@@ -986,6 +986,8 @@ fn golden_snapshots_match_or_update() {
             last_error: None,
             active_origin_label: None,
             sync_excluded: false,
+            panel_origin_slug: None,
+            panel_origin_id: None,
         }],
         chat_details: vec![superapp_core::AgentChatDetail {
             summary: superapp_core::AgentChatSummary {
@@ -1001,6 +1003,8 @@ fn golden_snapshots_match_or_update() {
                 last_error: None,
                 active_origin_label: None,
                 sync_excluded: false,
+                panel_origin_slug: None,
+                panel_origin_id: None,
             },
             active_run_id: Some("0194b8c0-0001-7000-8000-000000000001".into()),
             active_status: superapp_core::AgentRunStatus::Done,
@@ -1047,6 +1051,7 @@ fn golden_snapshots_match_or_update() {
         default_model: superapp_core::DEFAULT_AGENT_MODEL.into(),
         settings_status: None,
         local_device_id: "dev-local".into(),
+        panel_approvals: Vec::new(),
     });
     apply_command(&mut rt5.state, CoreCommand::StartAgentChatWithFocusedPanel);
     if let Some(chat_pid) = rt5.state.focused_panel_id() {
@@ -1244,6 +1249,37 @@ fn golden_snapshots_match_or_update() {
             actions: vec![],
             sql_queries: vec![],
             error: None,
+        });
+        rt6.state.apply_agent_hydration(superapp_core::AgentHydration {
+            chats: Vec::new(),
+            chat_details: Vec::new(),
+            api_key_configured: true,
+            api_key_source: "Android Keystore".into(),
+            default_model: superapp_core::DEFAULT_AGENT_MODEL.into(),
+            settings_status: None,
+            local_device_id: "dev-local".into(),
+            panel_approvals: vec![superapp_core::PanelApprovalItem {
+                panel_id: cp_pid.0,
+                panel_slug: "ops-board".into(),
+                panel_title: "Ops Board".into(),
+                transient: false,
+                from_user_gesture: false,
+                chat_id: "0194b8c0-0000-7000-8000-000000000099".into(),
+                run_id: "0194b8c0-0001-7000-8000-000000000099".into(),
+                call_id: "call_ops_approval_1".into(),
+                action_name: "mail.send".into(),
+                summary_label: "Send status email".into(),
+                prompt_preview: "Send daily ops digest to team@example.com".into(),
+                input_fields: vec![
+                    (
+                        "Origin Panel".into(),
+                        "custom.ops-board (reactive trigger)".into(),
+                    ),
+                    ("To".into(), "team@example.com".into()),
+                ],
+                input_json: r#"{"to":"team@example.com"}"#.into(),
+                allow_enabled: true,
+            }],
         });
     }
     goldens.insert("custom_panel", build_snapshot(&rt6.state, 8, None));
@@ -1600,11 +1636,14 @@ fn golden_snapshots_match_or_update() {
                     BrickDto::FileViewer { .. } => {
                         seen_bricks.insert("FileViewer");
                     }
+                    BrickDto::PanelApprovals { .. } => {
+                        seen_bricks.insert("PanelApprovals");
+                    }
                 }
             }
         }
     }
-    assert_eq!(seen_bricks.len(), 17, "missing BrickDto variants: {seen_bricks:?}");
+    assert_eq!(seen_bricks.len(), 18, "missing BrickDto variants: {seen_bricks:?}");
     assert_eq!(seen_forms.len(), 4, "missing FormFieldDto variants: {seen_forms:?}");
     assert_eq!(seen_spans.len(), 5, "missing InlineSpanDto variants: {seen_spans:?}");
     assert_eq!(seen_blocks.len(), 14, "missing DocBlockDto variants: {seen_blocks:?}");
@@ -2167,4 +2206,305 @@ fn android_notes_engine_autosave_utf16_spans_on_pause_flush_and_trash_undo() {
     }
 
     engine.shutdown_blocking(Duration::from_secs(3)).expect("shutdown cleanly");
+}
+
+#[test]
+fn android_custom_panel_reactive_sql_and_panel_ai_approval_roundtrip() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+    use superapp_agents::{
+        AgentCredentialStore, AgentEngine, AgentEngineConfig, MemoryAgentCredentialStore,
+    };
+    use superapp_core::CustomPanelCapability;
+    use superapp_custom_panels::{
+        CreateCustomPanelInput, CustomPanelConfig, CustomPanelEngine, CustomPanelsDb,
+    };
+
+    fn sse_tool(id: &str, name: &str, input_json: &str) -> String {
+        let escaped = serde_json::to_string(input_json).unwrap();
+        [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_t\",\"usage\":{\"input_tokens\":80}}}\n\n".to_string(),
+            format!("event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"{name}\",\"input\":{{}}}}}}\n\n"),
+            format!("event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{escaped}}}}}\n\n"),
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n".to_string(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+        ]
+        .concat()
+    }
+    fn sse_text(text: &str) -> String {
+        let escaped = serde_json::to_string(text).unwrap();
+        [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_e\",\"usage\":{\"input_tokens\":60}}}\n\n".to_string(),
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".to_string(),
+            format!("event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{escaped}}}}}\n\n"),
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_string(),
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n".to_string(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+        ]
+        .concat()
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock anthropic");
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let turns = Arc::new(vec![
+        sse_tool("tu_fold_send", "mail__send_draft", r#"{"draft_id":"d-fold-1"}"#),
+        sse_text("Fold refusal handled"),
+    ]);
+    let idx = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 32768];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            if let Some((hdr, body_part)) = raw.split_once("\r\n\r\n") {
+                let cl: usize = hdr
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut have = body_part.len();
+                while have < cl {
+                    let mut more = [0u8; 8192];
+                    match stream.read(&mut more) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => have += k,
+                    }
+                }
+            }
+            let i = idx.fetch_add(1, Ordering::SeqCst);
+            let body = turns
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| turns.last().cloned().unwrap_or_default());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("cache");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_path = superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+    {
+        let ndb = superapp_notes::NotesDb::open(&db_path).unwrap();
+        ndb.create_note("# Fold Note 1\nBody").unwrap();
+    }
+
+    let code_js = r#"
+import { ai } from "superapp";
+import { View, header, metric, button } from "superapp/ui";
+export default class FoldAi extends View {
+  init(_props, cx) {
+    this.status = "ready";
+    this.notesLive = cx.sql.live("SELECT id FROM notes WHERE trashed_ms IS NULL", [], { debounceMs: 10 });
+  }
+  render() {
+    return [
+      header("Fold AI"),
+      metric({ label: "NoteCount", value: String(this.notesLive.rows.length) }),
+      metric({ label: "AiStatus", value: this.status }),
+      button("Ask AI", {
+        onClick: async (cx) => {
+          const res = await ai.ask({
+            prompt: "Send update about superapp://panel/mail.inbox/all",
+            model: "haiku",
+            tools: "full",
+          });
+          this.status = res.text;
+          cx.notify();
+        },
+      }),
+    ];
+  }
+}
+"#;
+
+    let cp_db = CustomPanelsDb::open(&db_path).unwrap();
+    cp_db
+        .create_panel(CreateCustomPanelInput {
+            slug: "fold-ai".into(),
+            title: "Fold AI".into(),
+            subtitle: "Android reactive SQL + AI approval".into(),
+            description: String::new(),
+            kind_label: "Custom".into(),
+            default_width: 6,
+            launcher_visible: true,
+            capabilities: vec![
+                CustomPanelCapability::SqlRead,
+                CustomPanelCapability::Kv,
+                CustomPanelCapability::Ai,
+                CustomPanelCapability::AiActions,
+            ],
+            code_js: code_js.into(),
+            note: "initial".into(),
+        })
+        .unwrap();
+
+    let wake = Arc::new(AtomicU64::new(0));
+    let ws1 = Arc::clone(&wake);
+    let creds = Arc::new(MemoryAgentCredentialStore::default());
+    creds.set_api_key("sk-ant-test-fold-ai").unwrap();
+    let agent_engine = Arc::new(
+        AgentEngine::start(
+            AgentEngineConfig::for_test(data_dir.clone(), cache_dir, base_url),
+            creds,
+            None,
+            move || {
+                ws1.fetch_add(1, Ordering::Release);
+            },
+        )
+        .unwrap(),
+    );
+
+    let ws2 = Arc::clone(&wake);
+    let cp_engine = Arc::new(
+        CustomPanelEngine::start(CustomPanelConfig::android(data_dir), move || {
+            ws2.fetch_add(1, Ordering::Release);
+        })
+        .unwrap(),
+    );
+
+    let mut rt = BridgeRuntime::fresh_with_wake(1, wake);
+    rt.agent_engine = Some(Arc::clone(&agent_engine));
+    rt.custom_panel_engine = Some(Arc::clone(&cp_engine));
+
+    let launch_cmd = r#"{"type":"launchTemplate","kind":"custom.fold-ai","arg":"","destination":"NewLocus","focusSidebar":false}"#;
+    let _ = crate::dispatch_on_runtime(&mut rt, launch_cmd, None).unwrap();
+
+    // 1. Wait for initial reactive SQL mount (`NoteCount == 1`).
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let (panel_id, generation, btn_cb) = loop {
+        let json = crate::dispatch_on_runtime(&mut rt, r#"{"type":"pollMailEvents"}"#, None).unwrap();
+        let snap: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if let Some(pid) = snap["focusedPanelId"].as_u64()
+            && let Some(panel) = snap["panels"].get(pid.to_string())
+            && json.contains(r#""label":"NoteCount","value":"1""#)
+        {
+            let panel_gen = panel["customPanelGeneration"].as_u64().unwrap();
+            let cb = panel["bricks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|b| {
+                    if b["type"] == "custom" && b["node"]["kind"]["type"] == "button" {
+                        b["node"]["kind"]["onClick"].as_u64()
+                    } else {
+                        None
+                    }
+                })
+                .expect("Ask AI button callback");
+            break (pid, panel_gen, cb);
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for fold-ai initial mount");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    // 2. Insert a second note & notify -> Android snapshot updates reactively to `NoteCount == 2`!
+    {
+        let ndb = superapp_notes::NotesDb::open(&db_path).unwrap();
+        ndb.create_note("# Fold Note 2\nLive reactive").unwrap();
+    }
+    cp_engine.notify_table_slice_changed(&["notes"]);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let json = crate::dispatch_on_runtime(&mut rt, r#"{"type":"pollMailEvents"}"#, None).unwrap();
+        if json.contains(r#""label":"NoteCount","value":"2""#) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Android reactive SQL did not update NoteCount to 2");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // 3. Trigger `Ask AI` button -> pauses on `mail.send` -> renders `BrickDto::PanelApprovals`!
+    let click_cmd = serde_json::json!({
+        "type": "customPanelEvent",
+        "panelId": panel_id,
+        "generation": generation,
+        "callbackId": btn_cb,
+        "payloadJson": "{}"
+    })
+    .to_string();
+    let _ = crate::dispatch_on_runtime(&mut rt, &click_cmd, None).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (chat_id, run_id, call_id) = loop {
+        let json = crate::dispatch_on_runtime(&mut rt, r#"{"type":"pollMailEvents"}"#, None).unwrap();
+        let snap: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if let Some(panel) = snap["panels"].get(panel_id.to_string())
+            && let Some(card) = panel["bricks"].as_array().and_then(|bricks| {
+                bricks.iter().find_map(|b| {
+                    if b["type"] == "panelApprovals" {
+                        b["cards"].as_array().and_then(|arr| arr.first()).cloned()
+                    } else {
+                        None
+                    }
+                })
+            })
+        {
+            assert_eq!(card["actionName"], "mail.send_draft");
+            assert!(
+                card["originLabel"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("custom.fold-ai")
+            );
+            break (
+                card["chatId"].as_str().unwrap().to_string(),
+                card["runId"].as_str().unwrap().to_string(),
+                card["callId"].as_str().unwrap().to_string(),
+            );
+        }
+        assert!(Instant::now() < deadline, "Android snapshot missing BrickDto::PanelApprovals");
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    // 4. Refuse approval via wire command -> `panelApprovals` clears and JS Promise resolves!
+    let refuse_cmd = serde_json::json!({
+        "type": "resolveAgentApproval",
+        "chatId": chat_id,
+        "runId": run_id,
+        "callId": call_id,
+        "allow": false
+    })
+    .to_string();
+    let _ = crate::dispatch_on_runtime(&mut rt, &refuse_cmd, None).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let json = crate::dispatch_on_runtime(&mut rt, r#"{"type":"pollMailEvents"}"#, None).unwrap();
+        if json.contains(r#""label":"AiStatus","value":"Fold refusal handled""#)
+            && !json.contains(r#""type":"panelApprovals""#)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Android custom panel AI did not complete after refusal"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    cp_engine.shutdown();
 }

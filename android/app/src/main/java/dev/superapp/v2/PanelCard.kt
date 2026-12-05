@@ -96,7 +96,7 @@ fun PanelCard(
     val listViewCount = panel.bricks.count { it is BrickDto.ListView }
     val hasListView = interactive && listViewCount > 0
     val hasCompositeList = interactive &&
-        (listViewCount > 1 || (listViewCount == 1 && panel.bricks.any { it is BrickDto.Custom }))
+        (listViewCount > 1 || (listViewCount == 1 && panel.bricks.any { it is BrickDto.Custom || it is BrickDto.PanelApprovals }))
     val pinnedComposer = panel.bricks.lastOrNull() as? BrickDto.Composer
     val bodyBricks = if (pinnedComposer != null) panel.bricks.dropLast(1) else panel.bricks
     val hasPdfViewer = interactive && bodyBricks.any {
@@ -354,6 +354,12 @@ fun PanelCard(
                             interactive = interactive,
                             store = store,
                             modifier = if (hasPdfViewer) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+                        )
+                        is BrickDto.PanelApprovals -> PanelApprovalsBrick(
+                            panelId = panel.id,
+                            cards = brick.cards,
+                            interactive = interactive,
+                            store = store,
                         )
                     }
                 }

@@ -534,6 +534,8 @@ fn agent_chat_autoscrolls_at_bottom_disengages_on_scroll_up_and_resumes_at_botto
             last_error: None,
             sync_excluded: false,
             active_origin_label: None,
+            panel_origin_slug: None,
+            panel_origin_id: None,
         };
         AgentHydration {
             chats: vec![summary.clone()],
@@ -555,6 +557,7 @@ fn agent_chat_autoscrolls_at_bottom_disengages_on_scroll_up_and_resumes_at_botto
             default_model: "claude-opus-5-5".into(),
             settings_status: None,
             local_device_id: String::new(),
+            panel_approvals: Vec::new(),
         }
     };
 
@@ -996,6 +999,8 @@ Check this very long link that wraps across multiple visual lines inside the cha
         last_error: None,
         sync_excluded: false,
         active_origin_label: None,
+        panel_origin_slug: None,
+        panel_origin_id: None,
     };
     let hydration = AgentHydration {
         chats: vec![summary.clone()],
@@ -1051,6 +1056,7 @@ Check this very long link that wraps across multiple visual lines inside the cha
         default_model: "claude-opus-5-5".into(),
         settings_status: None,
         local_device_id: String::new(),
+        panel_approvals: Vec::new(),
     };
 
     let mut state = ShellState::demo();
@@ -1462,6 +1468,8 @@ Check this wide prefix text so the link stays comfortably visible on the right h
         last_error: None,
         sync_excluded: false,
         active_origin_label: None,
+        panel_origin_slug: None,
+        panel_origin_id: None,
     };
     let make_hydration = |stream_text: &str| AgentHydration {
         chats: vec![summary.clone()],
@@ -1501,6 +1509,7 @@ Check this wide prefix text so the link stays comfortably visible on the right h
         default_model: "claude-opus-5-5".into(),
         settings_status: None,
         local_device_id: String::new(),
+        panel_approvals: Vec::new(),
     };
 
     let mut state = ShellState::demo();
@@ -1808,6 +1817,8 @@ fn agent_chat_link_click_pauses_in_flight_smooth_camera_spring(cx: &mut TestAppC
         last_error: None,
         sync_excluded: false,
         active_origin_label: None,
+        panel_origin_slug: None,
+        panel_origin_id: None,
     };
     let hydration = AgentHydration {
         chats: vec![summary.clone()],
@@ -1842,6 +1853,7 @@ fn agent_chat_link_click_pauses_in_flight_smooth_camera_spring(cx: &mut TestAppC
         default_model: "claude-opus-5-5".into(),
         settings_status: None,
         local_device_id: String::new(),
+        panel_approvals: Vec::new(),
     };
 
     let mut state = ShellState::demo();
@@ -1977,6 +1989,8 @@ fn desktop_agents_code_block_copy_button_e2e(cx: &mut TestAppContext) {
         last_error: None,
         sync_excluded: false,
         active_origin_label: None,
+        panel_origin_slug: None,
+        panel_origin_id: None,
     };
     let assistant_md = format!(
         "Run this query:\n\n```sql\n{sql_code}\n```\n\n- Next step:\n\n  ```sh\n  {shell_code}\n  ```"
@@ -2019,6 +2033,7 @@ fn desktop_agents_code_block_copy_button_e2e(cx: &mut TestAppContext) {
         default_model: "claude-opus-5-5".into(),
         settings_status: None,
         local_device_id: String::new(),
+        panel_approvals: Vec::new(),
     };
 
     let mut state = ShellState::demo();
@@ -2187,6 +2202,8 @@ fn desktop_agents_code_block_copy_unfocused_overflow_overview_and_sidebar_e2e(
         last_error: None,
         sync_excluded: false,
         active_origin_label: None,
+        panel_origin_slug: None,
+        panel_origin_id: None,
     };
     let hydration = AgentHydration {
         chats: vec![summary.clone()],
@@ -2221,6 +2238,7 @@ fn desktop_agents_code_block_copy_unfocused_overflow_overview_and_sidebar_e2e(
         default_model: "claude-opus-5-5".into(),
         settings_status: None,
         local_device_id: String::new(),
+        panel_approvals: Vec::new(),
     };
 
     let mut state = ShellState::demo();

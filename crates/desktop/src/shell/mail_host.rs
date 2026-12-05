@@ -136,6 +136,9 @@ impl SuperappShell {
                 match ev {
                     MailEvent::Hydrated(hydration) => {
                         self.state.apply_mail_hydration(hydration);
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_table_slice_changed(superapp_core::MAIL_REACTIVE_TABLES);
+                        }
                         changed = true;
                     }
                     MailEvent::EffectOutcome {

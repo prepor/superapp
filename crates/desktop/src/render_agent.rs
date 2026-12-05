@@ -7,7 +7,8 @@
 
 use gpui::{AnyElement, FontWeight, MouseButton, SharedString, div, prelude::*, px, relative};
 use superapp_core::{
-    AgentCallStatus, ComposerView, ConversationView, NavTarget, PanelId, ToolCallCardView,
+    AgentCallStatus, ComposerView, ConversationView, NavTarget, PanelApprovalCard, PanelId,
+    ToolCallCardView, sanitize_single_line,
 };
 
 use crate::render_rich::{CopiedCodeBlock, render_rich_doc};
@@ -1509,4 +1510,373 @@ where
         .border_color(theme.border_subtle)
         .child(box_col)
         .into_any_element()
+}
+
+/// Renders native Rust-owned AI approval cards injected above a custom panel's JS tree.
+/// Strictly outside custom-panel JS control: neither styling, labels, nor Allow/Refuse
+/// handlers can be overridden or spoofed by panel scripts.
+#[allow(clippy::too_many_arguments)]
+pub fn render_panel_approvals_brick<F>(
+    panel_id: PanelId,
+    bid: &str,
+    cards: &[PanelApprovalCard],
+    interactive: bool,
+    theme: &Theme,
+    selection: &SharedSelection,
+    on_event: F,
+) -> AnyElement
+where
+    F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
+{
+    if cards.is_empty() {
+        return div().into_any_element();
+    }
+
+    let mut stack = div()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0));
+
+    for (idx, card) in cards.iter().enumerate() {
+        let cid = format!("{bid}-pa{idx}");
+        let action_title = sanitize_single_line(&card.action_name);
+        let origin_label = sanitize_single_line(&card.origin_label);
+        let summary_label = sanitize_single_line(&card.summary_label);
+        let prompt_preview = sanitize_single_line(&card.prompt_preview);
+
+        if !interactive {
+            stack = stack.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.panel_bg)
+                    .border_1()
+                    .border_color(theme.border_focused)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child(format!("AI APPROVAL · {action_title}")),
+                    )
+                    .when(!origin_label.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(theme.ink_muted)
+                                .child(origin_label),
+                        )
+                    }),
+            );
+            continue;
+        }
+
+        let on_inspect = on_event.clone();
+        let on_allow = on_event.clone();
+        let on_refuse = on_event.clone();
+
+        let inspect_chat_id = card.chat_id.clone();
+        let inspect_label = if origin_label.is_empty() {
+            "Panel AI Run".to_string()
+        } else {
+            format!("AI · {origin_label}")
+        };
+        let chat_id_allow = card.chat_id.clone();
+        let run_id_allow = card.run_id.clone();
+        let call_id_allow = card.call_id.clone();
+        let chat_id_refuse = card.chat_id.clone();
+        let run_id_refuse = card.run_id.clone();
+        let call_id_refuse = card.call_id.clone();
+        let allow_enabled = card.allow_enabled;
+
+        let args_block: Option<AnyElement> = if !card.input_fields.is_empty() {
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(theme.inset_bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(card.input_fields.iter().enumerate().map(|(fi, (k, v))| {
+                        let key_label = sanitize_single_line(k);
+                        let is_long_code = v.len() > 240 || v.contains('\n');
+                        let val_node = text_node(
+                            format!("{cid}-f{fi}"),
+                            v.clone(),
+                            interactive,
+                            selection,
+                            theme,
+                        );
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(96.0))
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.ink_muted)
+                                    .child(key_label),
+                            )
+                            .child(if is_long_code {
+                                div()
+                                    .id(SharedString::from(format!("{cid}-f{fi}-scroll")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_h(px(280.0))
+                                    .overflow_y_scroll()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(theme.ink)
+                                    .child(val_node)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.5))
+                                    .line_height(relative(1.4))
+                                    .text_color(theme.ink)
+                                    .child(val_node)
+                                    .into_any_element()
+                            })
+                    }))
+                    .into_any_element(),
+            )
+        } else if !card.input_json.is_empty() {
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(theme.inset_bg)
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.5))
+                    .line_height(relative(1.45))
+                    .text_color(theme.ink)
+                    .child(text_node(
+                        format!("{cid}-in"),
+                        card.input_json.clone(),
+                        interactive,
+                        selection,
+                        theme,
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let mut card_div = div()
+            .w_full()
+            .min_w_0()
+            .p(px(12.0))
+            .rounded(px(9.0))
+            .bg(theme.panel_bg)
+            .border_1()
+            .border_color(theme.border_focused)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child(format!("AI APPROVAL · {action_title}")),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{cid}-inspect")))
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .font_family(FONT_MONO)
+                            .text_size(px(10.5))
+                            .text_color(theme.ink_secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.inset_bg).text_color(theme.ink))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_inspect(
+                                    BlockEvent::OpenLink {
+                                        panel_id,
+                                        target: NavTarget::new(
+                                            "agent.session",
+                                            format!("chat:{inspect_chat_id}"),
+                                            inspect_label.clone(),
+                                        ),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child("Inspect Run"),
+                    ),
+            );
+
+        if !origin_label.is_empty() || (!summary_label.is_empty() && summary_label != action_title)
+        {
+            let mut meta_text = origin_label;
+            if !summary_label.is_empty() && summary_label != action_title {
+                if !meta_text.is_empty() {
+                    meta_text.push_str(" · ");
+                }
+                meta_text.push_str(&summary_label);
+            }
+            card_div = card_div.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.5))
+                    .text_color(theme.ink_muted)
+                    .child(meta_text),
+            );
+        }
+
+        if !prompt_preview.is_empty() {
+            card_div = card_div.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(12.0))
+                    .line_height(relative(1.4))
+                    .text_color(theme.ink_secondary)
+                    .child(text_node(
+                        format!("{cid}-prompt"),
+                        prompt_preview,
+                        interactive,
+                        selection,
+                        theme,
+                    )),
+            );
+        }
+
+        if let Some(args) = args_block {
+            card_div = card_div.child(args);
+        }
+
+        card_div = card_div.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{cid}-allow")))
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .bg(if allow_enabled {
+                            theme.ink
+                        } else {
+                            theme.inset_bg
+                        })
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if allow_enabled {
+                            theme.ink_inverse
+                        } else {
+                            theme.ink_muted
+                        })
+                        .when(allow_enabled, |d| {
+                            d.cursor_pointer().hover(|s| s.opacity(0.84)).on_click(
+                                move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_allow(
+                                        BlockEvent::ResolveAgentApproval {
+                                            chat_id: chat_id_allow.clone(),
+                                            run_id: run_id_allow.clone(),
+                                            call_id: call_id_allow.clone(),
+                                            allow: true,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )
+                        })
+                        .child(if allow_enabled {
+                            "Allow"
+                        } else {
+                            "Allow (origin device only)"
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{cid}-refuse")))
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .rounded(px(6.0))
+                        .bg(theme.alert_soft)
+                        .border_1()
+                        .border_color(theme.alert)
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.alert)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.84))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_refuse(
+                                BlockEvent::ResolveAgentApproval {
+                                    chat_id: chat_id_refuse.clone(),
+                                    run_id: run_id_refuse.clone(),
+                                    call_id: call_id_refuse.clone(),
+                                    allow: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .child("Refuse"),
+                ),
+        );
+
+        stack = stack.child(card_div);
+    }
+
+    stack.into_any_element()
 }

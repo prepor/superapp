@@ -7,9 +7,10 @@
 //! - Hard wall-clock timeout via `InterruptHandle` watchdog (default 2s)
 //! - Bounded row count (default 200 rows) and bounded JSON byte payload (default 64 KiB)
 
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -45,6 +46,7 @@ const UNCONDITIONALLY_DENIED_TABLES: &[&str] = &[
     "agent_turns_fts_config",
     "agent_chat_local_state",
     "agent_chat_sync_scope",
+    "agent_panel_origins",
     "notes_local_state",
     "notes_fts_map",
     "notes_fts",
@@ -121,6 +123,14 @@ pub struct SqlQueryOutput {
     pub truncation_note: Option<String>,
 }
 
+/// Output of [`execute_readonly_sql_with_deps`] carrying the exact lowercased `main` tables
+/// touched by the query (captured via SQLite's C-level authorizer during `prepare()`).
+#[derive(Clone, Debug)]
+pub struct SqlQueryWithDeps {
+    pub output: SqlQueryOutput,
+    pub tables_read: BTreeSet<String>,
+}
+
 /// Runs a single strictly read-only SQLite statement against `db_path` on a fresh dedicated
 /// read-only connection with per-query CSPRNG `TEMP VIEW` soft-delete guards and strict authorizer.
 pub fn execute_readonly_sql(
@@ -129,10 +139,41 @@ pub fn execute_readonly_sql(
     params: &[Value],
     opts: &ReadOnlyQueryOpts,
 ) -> Result<SqlQueryOutput, String> {
+    Ok(execute_readonly_sql_with_deps(db_path, sql, params, opts)?.output)
+}
+
+/// Runs a single strictly read-only SQLite statement and also returns the exact set of `main`
+/// tables read (including underlying tables behind guarded privacy views, CTEs, subqueries, and
+/// FTS virtual tables) for reactive SQL invalidation.
+pub fn execute_readonly_sql_with_deps(
+    db_path: &Path,
+    sql: &str,
+    params: &[Value],
+    opts: &ReadOnlyQueryOpts,
+) -> Result<SqlQueryWithDeps, String> {
     let trimmed = validate_single_readonly_sql(sql)?;
     let (conn, guard) = open_guarded_ro(db_path)
         .map_err(|e| format!("failed to open database read-only: {e}"))?;
-    execute_readonly_on_conn_inner(&conn, trimmed, params, opts, guard.as_ref())
+    let mut tables_read = BTreeSet::new();
+    let output = execute_readonly_on_conn_inner(
+        &conn,
+        trimmed,
+        params,
+        opts,
+        guard.as_ref(),
+        Some(&mut tables_read),
+    )?;
+    Ok(SqlQueryWithDeps {
+        output,
+        tables_read,
+    })
+}
+
+/// Reads SQLite's per-connection `PRAGMA main.data_version` counter, which increments whenever
+/// any *other* connection commits a write to `superapp.db` (including WAL commits).
+pub fn read_data_version(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("PRAGMA main.data_version", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| format!("PRAGMA main.data_version failed: {e}"))
 }
 
 /// Runs a single strictly read-only SQLite statement on an existing connection.
@@ -147,7 +188,7 @@ pub fn execute_readonly_on_conn(
 ) -> Result<SqlQueryOutput, String> {
     let trimmed = validate_single_readonly_sql(sql)?;
     let _ = crate::explorer::register_explorer_functions(conn);
-    execute_readonly_on_conn_inner(conn, trimmed, params, opts, None)
+    execute_readonly_on_conn_inner(conn, trimmed, params, opts, None, None)
 }
 
 pub(crate) fn open_guarded_ro(
@@ -281,10 +322,53 @@ fn execute_readonly_on_conn_inner(
     params: &[Value],
     opts: &ReadOnlyQueryOpts,
     guard: Option<&AgentPrivacyGuard>,
+    tables_out: Option<&mut BTreeSet<String>>,
 ) -> Result<SqlQueryOutput, String> {
     let require_agent_guard = agent_chats_has_deleted_ms(conn);
     let require_notes_guard = notes_has_deleted_ms(conn);
     let owned_guard = guard.cloned();
+    let recorded_tables: Option<Arc<Mutex<BTreeSet<String>>>> =
+        tables_out.as_ref().map(|_| Arc::new(Mutex::new(BTreeSet::new())));
+    let recorded_tables_auth = recorded_tables.clone();
+
+    let record_read_table = move |db_name: Option<&str>, table_name: &str| {
+        let Some(ref bag) = recorded_tables_auth else {
+            return;
+        };
+        let is_temp = db_name.is_some_and(|db| db.eq_ignore_ascii_case("temp"));
+        if is_temp {
+            return;
+        }
+        let lower = table_name.to_ascii_lowercase();
+        if lower.starts_with(GUARD_VIEW_PREFIX) || lower.starts_with("sqlite_") {
+            return;
+        }
+        if let Ok(mut set) = bag.lock() {
+            const FTS_BASE_PAIRS: &[(&str, &str)] = &[
+                ("messages_fts", "messages"),
+                ("notes_fts", "notes"),
+                ("calendar_events_fts", "calendar_events"),
+                ("rss_articles_fts", "rss_articles"),
+                ("agent_turns_fts", "agent_turns"),
+            ];
+            let mut mapped_fts = false;
+            for &(fts, base) in FTS_BASE_PAIRS {
+                if lower == fts
+                    || lower
+                        .strip_prefix(fts)
+                        .is_some_and(|rest| rest.starts_with('_'))
+                {
+                    set.insert(fts.into());
+                    set.insert(base.into());
+                    mapped_fts = true;
+                    break;
+                }
+            }
+            if !mapped_fts {
+                set.insert(lower);
+            }
+        }
+    };
 
     // Defense-in-depth: cap per-value allocation (4 MiB) + max result columns (64) so worst-case
     // single-row memory stays strictly bounded even against `40 x randomblob(16MB)` attacks, cap
@@ -359,11 +443,13 @@ fn execute_readonly_on_conn_inner(
                 if let Some(ref g) = owned_guard
                     && g.is_authorized_inner_view(ctx.accessor)
                 {
+                    record_read_table(ctx.database_name, table_name);
                     return Authorization::Allow;
                 }
                 return Authorization::Deny;
             }
 
+            record_read_table(ctx.database_name, table_name);
             Authorization::Allow
         }
         AuthAction::Function { function_name } => {
@@ -592,6 +678,11 @@ fn execute_readonly_on_conn_inner(
             "SQL query timed out after {}ms. Narrow your WHERE filter or add LIMIT.",
             opts.timeout_ms
         ));
+    }
+    if let (Some(out_set), Some(bag)) = (tables_out, recorded_tables)
+        && let Ok(guard_set) = bag.lock()
+    {
+        out_set.extend(guard_set.iter().cloned());
     }
     exec_result
 }
@@ -1295,5 +1386,76 @@ mod tests {
             execute_readonly_on_conn(&raw_ro, "SELECT * FROM agent_chats", &[], &opts).is_err(),
             "unguarded execute_readonly_on_conn must refuse reading soft-deletable agent_chats"
         );
+    }
+
+    #[test]
+    fn execute_readonly_sql_with_deps_tracks_joins_ctes_guarded_views_and_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("deps.db");
+        {
+            let conn = crate::open_rw(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, subject TEXT);
+                 CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT, body TEXT);
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(body);
+                 CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT, deleted_ms INTEGER);
+                 CREATE TABLE agent_chats (id TEXT PRIMARY KEY, title TEXT, deleted_ms INTEGER);
+                 INSERT INTO threads VALUES ('t1', 'Hello');
+                 INSERT INTO messages VALUES ('m1', 't1', 'Quarterly report');
+                 INSERT INTO messages_fts VALUES ('Quarterly report');
+                 INSERT INTO notes VALUES ('n1', 'My Note', NULL);
+                 INSERT INTO agent_chats VALUES ('c1', 'Chat', NULL);",
+            )
+            .unwrap();
+        }
+        let opts = ReadOnlyQueryOpts::default();
+
+        // 1. Join + CTE tracks both base tables.
+        let r1 = execute_readonly_sql_with_deps(
+            &db,
+            "WITH cte AS (SELECT id, subject FROM threads) SELECT c.subject, m.body FROM cte c JOIN messages m ON m.thread_id = c.id",
+            &[],
+            &opts,
+        )
+        .unwrap();
+        assert!(r1.tables_read.contains("threads"), "got {:?}", r1.tables_read);
+        assert!(r1.tables_read.contains("messages"), "got {:?}", r1.tables_read);
+        assert_eq!(r1.tables_read.len(), 2);
+
+        // 2. Guarded privacy-view tables record underlying `main` table names (never temp guard view names).
+        let r2 = execute_readonly_sql_with_deps(&db, "SELECT title FROM notes", &[], &opts).unwrap();
+        assert!(r2.tables_read.contains("notes"), "got {:?}", r2.tables_read);
+        assert!(r2.tables_read.iter().all(|t| !t.starts_with("__sa_ro_")));
+
+        let r3 = execute_readonly_sql_with_deps(&db, "SELECT title FROM agent_chats", &[], &opts)
+            .unwrap();
+        assert!(r3.tables_read.contains("agent_chats"), "got {:?}", r3.tables_read);
+
+        // 3. FTS virtual table maps to both `messages_fts` and `messages`.
+        let r4 = execute_readonly_sql_with_deps(
+            &db,
+            "SELECT body FROM messages_fts WHERE messages_fts MATCH 'Quarterly'",
+            &[],
+            &opts,
+        )
+        .unwrap();
+        assert!(r4.tables_read.contains("messages_fts"), "got {:?}", r4.tables_read);
+        assert!(r4.tables_read.contains("messages"), "got {:?}", r4.tables_read);
+
+        // 4. Constant expression query touches zero tables.
+        let r5 = execute_readonly_sql_with_deps(&db, "SELECT 1 + 1 AS two", &[], &opts).unwrap();
+        assert!(r5.tables_read.is_empty(), "got {:?}", r5.tables_read);
+
+        // 5. Persistent read-only watcher sees `PRAGMA main.data_version` bump on cross-connection WAL commit.
+        let watcher = crate::open_ro(&db).unwrap();
+        let v0 = read_data_version(&watcher).unwrap();
+        {
+            let writer = crate::open_rw(&db).unwrap();
+            writer
+                .execute("INSERT INTO threads VALUES ('t2', 'Updated')", [])
+                .unwrap();
+        }
+        let v1 = read_data_version(&watcher).unwrap();
+        assert!(v1 > v0, "expected data_version bump: {v0} -> {v1}");
     }
 }

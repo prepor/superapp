@@ -483,6 +483,9 @@ impl BridgeRuntime {
                 match ev {
                     MailEvent::Hydrated(hydration) => {
                         self.state.apply_mail_hydration(hydration);
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_table_slice_changed(superapp_core::MAIL_REACTIVE_TABLES);
+                        }
                         changed = true;
                     }
                     MailEvent::EffectOutcome {
@@ -630,6 +633,9 @@ impl BridgeRuntime {
                 match ev {
                     CalendarEvent::Hydrated(hydration) => {
                         self.state.apply_calendar_hydration(*hydration);
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_table_slice_changed(superapp_core::CALENDAR_REACTIVE_TABLES);
+                        }
                         changed = true;
                     }
                     CalendarEvent::EffectOutcome {
@@ -642,6 +648,9 @@ impl BridgeRuntime {
                         changed = true;
                     }
                     CalendarEvent::AvailabilityUpdated { .. } => {
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_table_slice_changed(&["calendar_availability"]);
+                        }
                         changed = true;
                     }
                 }
@@ -653,6 +662,9 @@ impl BridgeRuntime {
                 match ev {
                     AgentEvent::Hydrated(hydration) => {
                         self.state.apply_agent_hydration(hydration);
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_table_slice_changed(superapp_core::AGENT_REACTIVE_TABLES);
+                        }
                         changed = true;
                     }
                     AgentEvent::ChatCreated { panel_id, chat_id } => {
@@ -741,6 +753,9 @@ impl BridgeRuntime {
                 match ev {
                     RssEvent::Hydrated(hydration) => {
                         self.state.apply_rss_hydration(hydration);
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_table_slice_changed(superapp_core::RSS_REACTIVE_TABLES);
+                        }
                         changed = true;
                     }
                     RssEvent::ArticleLoaded { detail } => {
@@ -853,6 +868,11 @@ impl BridgeRuntime {
                                         &raw_input,
                                         None,
                                     );
+                                    if outcome.ok {
+                                        cp_eng.notify_table_slice_changed(
+                                            superapp_core::NOTES_REACTIVE_TABLES,
+                                        );
+                                    }
                                     cp_eng.dispatch_effect(
                                         None,
                                         Effect::CustomPanelCoreActionResult {
@@ -906,6 +926,11 @@ impl BridgeRuntime {
                                         Ok(v) => (true, v.to_string()),
                                         Err(e) => (false, e),
                                     };
+                                    if ok {
+                                        cp_eng.notify_table_slice_changed(
+                                            superapp_core::RSS_REACTIVE_TABLES,
+                                        );
+                                    }
                                     cp_eng.dispatch_effect(
                                         None,
                                         Effect::CustomPanelCoreActionResult {
@@ -934,8 +959,56 @@ impl BridgeRuntime {
                             ) && let Ok(mail_db) = superapp_mail::MailDb::open(cp_engine.db_path())
                             {
                                 let _ = mail_db.upsert_draft(&saved_draft);
+                                cp_engine.notify_table_slice_changed(&["drafts", "threads"]);
                             }
                             changed = true;
+                        }
+                    }
+                    CustomPanelEvent::RunAi {
+                        request_id,
+                        panel_id,
+                        generation,
+                        slug,
+                        title,
+                        transient,
+                        from_user_gesture,
+                        request,
+                        ..
+                    } => {
+                        if let Some(agent_eng) = self.agent_engine.clone() {
+                            let pills = self.state.capture_panel_ai_pills(&request.prompt);
+                            let cp_eng = cp_engine.clone();
+                            agent_eng.run_panel_ai(
+                                superapp_agents::PanelAiRunRequest {
+                                    panel_id,
+                                    generation,
+                                    slug,
+                                    title,
+                                    transient,
+                                    from_user_gesture,
+                                    request,
+                                    pills,
+                                },
+                                move |outcome| {
+                                    cp_eng.resolve_ai_request(request_id, outcome);
+                                },
+                            );
+                        } else {
+                            cp_engine.resolve_ai_request(
+                                request_id,
+                                superapp_core::CustomPanelAiOutcome::err(
+                                    "engine_unavailable",
+                                    "Agent engine is not running",
+                                ),
+                            );
+                        }
+                    }
+                    CustomPanelEvent::CancelPanelAi {
+                        panel_id,
+                        generation,
+                    } => {
+                        if let Some(ref agent_eng) = self.agent_engine {
+                            agent_eng.cancel_panel_ai(panel_id, generation);
                         }
                     }
                     CustomPanelEvent::Audit {
@@ -974,14 +1047,17 @@ impl BridgeRuntime {
         };
         if !notes_evs.is_empty() {
             let mut need_sql_refresh = false;
+            let mut need_cp_notes_notify = false;
             for ev in notes_evs {
                 match ev {
                     NotesEvent::Hydrated(hyd) => {
                         self.state.apply_notes_hydration(hyd);
+                        need_cp_notes_notify = true;
                     }
                     NotesEvent::Created { note } => {
                         self.state.apply_notes_created(note);
                         need_sql_refresh = true;
+                        need_cp_notes_notify = true;
                     }
                     NotesEvent::NoteLoaded {
                         note_id,
@@ -1018,6 +1094,7 @@ impl BridgeRuntime {
                             time_label,
                             precomputed_spans,
                         );
+                        need_cp_notes_notify = true;
                     }
                     NotesEvent::SaveFailed {
                         note_id,
@@ -1045,6 +1122,7 @@ impl BridgeRuntime {
                             precomputed_spans,
                         );
                         need_sql_refresh = true;
+                        need_cp_notes_notify = true;
                     }
                     NotesEvent::SearchResults {
                         scope,
@@ -1067,10 +1145,14 @@ impl BridgeRuntime {
                             .apply_notes_effect_outcome(effect_id, ok, detail);
                         if ok {
                             need_sql_refresh = true;
+                            need_cp_notes_notify = true;
                         }
                     }
                 }
                 changed = true;
+            }
+            if need_cp_notes_notify && let Some(ref cp) = self.custom_panel_engine {
+                cp.notify_table_slice_changed(superapp_core::NOTES_REACTIVE_TABLES);
             }
             if need_sql_refresh && let Some(db_path) = self.sql_db_path() {
                 self.spawn_sql_explorer_refresh_async(db_path);
@@ -1108,6 +1190,9 @@ impl BridgeRuntime {
                             && let Some(ref rss) = self.rss_engine
                         {
                             rss.notify_remote_sync();
+                        }
+                        if let Some(ref cp) = self.custom_panel_engine {
+                            cp.notify_tables_changed(Some(touched_tables.clone()));
                         }
                         if let Some(ref agent) = self.agent_engine {
                             agent.notify_external_db_change(touched_tables, touched_chat_ids);
@@ -2297,6 +2382,7 @@ pub(crate) fn serialize_and_clear_pending(
     rt: &mut BridgeRuntime,
     last_error: Option<String>,
 ) -> Result<String, String> {
+    rt.state.reconcile_panel_approval_alerts();
     rt.sync_open_agent_chats();
     rt.sync_open_rss_state();
     rt.sync_open_custom_panels();

@@ -258,6 +258,13 @@ pub struct AgentChatSummary {
     /// Display name of the remote device owning a currently live/waiting run, if not this device.
     #[cfg_attr(feature = "serde", serde(default))]
     pub active_origin_label: Option<String>,
+    /// Set when this chat was initiated programmatically by a custom panel (`ai.ask`).
+    /// Hidden from the default `agent.sessions` list unless filtered with `@panel` or opened directly.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub panel_origin_slug: Option<String>,
+    /// Mounted panel instance ID that initiated this chat (if initiated by a custom panel).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub panel_origin_id: Option<u64>,
 }
 
 /// Live streaming tail while an Anthropic SSE response is arriving.
@@ -292,12 +299,35 @@ pub struct AgentChatDetail {
     pub remote_cancel_requested: bool,
 }
 
+/// Pending user-approval request originating from a custom panel's `ai.ask()` run.
+/// Hydrated directly by `AgentDb` and rendered as a Rust-owned native card outside JS control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PanelApprovalItem {
+    pub panel_id: u64,
+    pub panel_slug: String,
+    pub panel_title: String,
+    pub transient: bool,
+    pub from_user_gesture: bool,
+    pub prompt_preview: String,
+    pub chat_id: String,
+    pub run_id: String,
+    pub call_id: String,
+    pub action_name: String,
+    pub summary_label: String,
+    pub input_fields: Vec<(String, String)>,
+    pub input_json: String,
+    pub allow_enabled: bool,
+}
+
 /// Full Agents cache hydrated from `superapp.db` into `DemoStore`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AgentHydration {
     pub chats: Vec<AgentChatSummary>,
     pub chat_details: Vec<AgentChatDetail>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub panel_approvals: Vec<PanelApprovalItem>,
     pub api_key_configured: bool,
     pub api_key_source: String,
     pub default_model: String,

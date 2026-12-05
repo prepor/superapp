@@ -16,7 +16,9 @@ use superapp_core::{
 };
 
 use crate::list_widget::{ListWidgetEvent, render_list_view};
-use crate::render_agent::{render_composer_brick, render_conversation_brick};
+use crate::render_agent::{
+    render_composer_brick, render_conversation_brick, render_panel_approvals_brick,
+};
 use crate::render_calendar::{
     SharedCalendarInteraction, render_month_grid, render_time_grid, render_time_tracks,
 };
@@ -1569,6 +1571,15 @@ where
             selection,
             viewer_cache,
             Rc::new(on_event),
+        ),
+        Brick::PanelApprovals(cards) => render_panel_approvals_brick(
+            panel_id,
+            &bid,
+            cards,
+            interactive,
+            theme,
+            selection,
+            on_event,
         ),
     }
 }

@@ -782,6 +782,27 @@ fn convert_brick(b: Brick) -> BrickDto {
         Brick::FileViewer(model) => BrickDto::FileViewer {
             model: convert_file_viewer(model),
         },
+        Brick::PanelApprovals(cards) => BrickDto::PanelApprovals {
+            cards: cards
+                .into_iter()
+                .map(|c| crate::dto::PanelApprovalCardDto {
+                    chat_id: c.chat_id,
+                    run_id: c.run_id,
+                    call_id: c.call_id,
+                    action_name: c.action_name,
+                    summary_label: c.summary_label,
+                    origin_label: c.origin_label,
+                    prompt_preview: c.prompt_preview,
+                    input_fields: c
+                        .input_fields
+                        .into_iter()
+                        .map(|(key, value)| ToolCallFieldDto { key, value })
+                        .collect(),
+                    input_json: c.input_json,
+                    allow_enabled: c.allow_enabled,
+                })
+                .collect(),
+        },
     }
 }
 
