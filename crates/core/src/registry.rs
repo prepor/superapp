@@ -459,37 +459,76 @@ pub fn default_registry() -> &'static AppRegistry {
 // 1. Shell & Workspace App Descriptor
 // =============================================================================
 
-pub static SHELL_TABLES: &[TableSchemaDoc] = &[TableSchemaDoc {
-    name: "app_migrations",
-    app_id: "shell",
-    summary: "Per-app SQLite schema migration versions",
-    description: "Internal migration tracking table storing the current schema version per app_id.",
-    columns: &[
-        ColumnDoc {
-            name: "app_id",
-            sql_type: "TEXT",
-            nullable: false,
-            description: "Primary key identifying the app ('mail', 'agents', etc.).",
-        },
-        ColumnDoc {
-            name: "version",
-            sql_type: "INTEGER",
-            nullable: false,
-            description: "Current applied schema migration version.",
-        },
-        ColumnDoc {
-            name: "updated_at_ms",
-            sql_type: "INTEGER",
-            nullable: false,
-            description: "Unix timestamp in milliseconds of the last migration.",
-        },
-    ],
-    ddl: "CREATE TABLE IF NOT EXISTS app_migrations (\n    app_id TEXT PRIMARY KEY,\n    version INTEGER NOT NULL,\n    updated_at_ms INTEGER NOT NULL\n);",
-    read_notes: "Internal bookkeeping table.",
-    write_policy: "Managed automatically by superapp-storage at startup.",
-    hidden_from_agent: true,
-    sync: SyncTablePolicy::LocalOnly,
-}];
+pub static SHELL_TABLES: &[TableSchemaDoc] = &[
+    TableSchemaDoc {
+        name: "app_migrations",
+        app_id: "shell",
+        summary: "Per-app SQLite schema migration versions",
+        description: "Internal migration tracking table storing the current schema version per app_id.",
+        columns: &[
+            ColumnDoc {
+                name: "app_id",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Primary key identifying the app ('mail', 'agents', etc.).",
+            },
+            ColumnDoc {
+                name: "version",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Current applied schema migration version.",
+            },
+            ColumnDoc {
+                name: "updated_at_ms",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Unix timestamp in milliseconds of the last migration.",
+            },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS app_migrations (\n    app_id TEXT PRIMARY KEY,\n    version INTEGER NOT NULL,\n    updated_at_ms INTEGER NOT NULL\n);",
+        read_notes: "Internal bookkeeping table.",
+        write_policy: "Managed automatically by superapp-storage at startup.",
+        hidden_from_agent: true,
+        sync: SyncTablePolicy::LocalOnly,
+    },
+    TableSchemaDoc {
+        name: "workspace_state",
+        app_id: "shell",
+        summary: "Device-local saved panel layout, focus, and scroll positions",
+        description: "Single-row local workspace session snapshot (loci, panel hierarchies, widths, focus/preview, sidebar state, fullscreen, per-panel UI state, and scroll offsets) restored on app start.",
+        columns: &[
+            ColumnDoc {
+                name: "id",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Singleton primary key (always 1).",
+            },
+            ColumnDoc {
+                name: "version",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "WorkspaceSnapshot schema version.",
+            },
+            ColumnDoc {
+                name: "payload_json",
+                sql_type: "TEXT",
+                nullable: false,
+                description: "Serialized WorkspaceSnapshot JSON.",
+            },
+            ColumnDoc {
+                name: "updated_at_ms",
+                sql_type: "INTEGER",
+                nullable: false,
+                description: "Unix timestamp in milliseconds of the last save.",
+            },
+        ],
+        ddl: "CREATE TABLE IF NOT EXISTS workspace_state (\n    id INTEGER PRIMARY KEY CHECK (id = 1),\n    version INTEGER NOT NULL,\n    payload_json TEXT NOT NULL,\n    updated_at_ms INTEGER NOT NULL\n);",
+        read_notes: "Device-local workspace layout snapshot; never synced across devices.",
+        write_policy: "Managed automatically by superapp-storage on exit and backgrounding.",
+        hidden_from_agent: true,
+        sync: SyncTablePolicy::LocalOnly,
+    },
+];
 
 pub static SHELL_ACTIONS: &[AppActionSpec] = &[
     AppActionSpec {

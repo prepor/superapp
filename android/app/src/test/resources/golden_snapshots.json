@@ -60,7 +60,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -99,7 +100,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -148,7 +150,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -1597,7 +1600,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "calendar_agenda": {
     "revision": 13,
@@ -1670,7 +1674,8 @@
               "rightChildTitle": "v2 UI Language & Windows Phone typography"
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -1709,7 +1714,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -1758,7 +1764,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -2959,7 +2966,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "calendar_availability": {
     "revision": 13,
@@ -3032,7 +3040,8 @@
               "rightChildTitle": "v2 UI Language & Windows Phone typography"
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -3071,7 +3080,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -3120,7 +3130,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -4329,7 +4340,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "calendar_draft": {
     "revision": 12,
@@ -4402,7 +4414,8 @@
               "rightChildTitle": "v2 UI Language & Windows Phone typography"
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -4441,7 +4454,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -4490,7 +4504,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -5862,7 +5877,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "calendar_grid": {
     "revision": 11,
@@ -5935,7 +5951,8 @@
               "rightChildTitle": "v2 UI Language & Windows Phone typography"
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -5974,7 +5991,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -6023,7 +6041,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -7219,7 +7238,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "calendar_month": {
     "revision": 12,
@@ -7292,7 +7312,8 @@
               "rightChildTitle": "v2 UI Language & Windows Phone typography"
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -7331,7 +7352,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -7380,7 +7402,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -8989,7 +9012,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "custom_panel": {
     "revision": 8,
@@ -9053,7 +9077,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -9092,7 +9117,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -9141,7 +9167,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 4,
@@ -9155,7 +9182,8 @@
         "sidebarOpen": false,
         "sidebarCount": 0,
         "focusInSidebar": false,
-        "sidebarInfo": null
+        "sidebarInfo": null,
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -10775,7 +10803,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "files_browser": {
     "revision": 15,
@@ -10839,7 +10868,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -10878,7 +10908,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -10927,7 +10958,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 4,
@@ -10942,7 +10974,8 @@
         "sidebarOpen": false,
         "sidebarCount": 0,
         "focusInSidebar": false,
-        "sidebarInfo": null
+        "sidebarInfo": null,
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -12284,7 +12317,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "initial": {
     "revision": 1,
@@ -12347,7 +12381,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -12386,7 +12421,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -12435,7 +12471,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -13594,7 +13631,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "mail_draft_form": {
     "revision": 4,
@@ -13658,7 +13696,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -13697,7 +13736,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -13746,7 +13786,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -15435,7 +15476,8 @@
         "text": null
       }
     ],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "mail_filtered": {
     "revision": 2,
@@ -15498,7 +15540,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -15537,7 +15580,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -15586,7 +15630,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -16727,7 +16772,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "mail_thread_rich_images": {
     "revision": 3,
@@ -16790,7 +16836,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -16829,7 +16876,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -16878,7 +16926,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -18416,7 +18465,8 @@
         "text": null
       }
     ],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "notes_editor": {
     "revision": 9,
@@ -18480,7 +18530,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -18519,7 +18570,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -18568,7 +18620,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 4,
@@ -18583,7 +18636,8 @@
         "sidebarOpen": false,
         "sidebarCount": 0,
         "focusInSidebar": false,
-        "sidebarInfo": null
+        "sidebarInfo": null,
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -19833,7 +19887,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "overlay_launcher": {
     "revision": 5,
@@ -20285,7 +20340,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -20324,7 +20380,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -20373,7 +20430,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -21532,7 +21590,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "overview_open": {
     "revision": 6,
@@ -21595,7 +21654,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -21634,7 +21694,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -21683,7 +21744,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -22842,7 +22904,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "rss_article_media": {
     "revision": 14,
@@ -22906,7 +22969,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -22945,7 +23009,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -22994,7 +23059,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 4,
@@ -23008,7 +23074,8 @@
         "sidebarOpen": false,
         "sidebarCount": 0,
         "focusInSidebar": false,
-        "sidebarInfo": null
+        "sidebarInfo": null,
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -24174,7 +24241,8 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   },
   "terminal_desktop_only": {
     "revision": 10,
@@ -24238,7 +24306,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 2,
@@ -24277,7 +24346,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 3,
@@ -24326,7 +24396,8 @@
               "rightChildTitle": null
             }
           ]
-        }
+        },
+        "cameraXDp": null
       },
       {
         "id": 4,
@@ -24340,7 +24411,8 @@
         "sidebarOpen": false,
         "sidebarCount": 0,
         "focusInSidebar": false,
-        "sidebarInfo": null
+        "sidebarInfo": null,
+        "cameraXDp": null
       }
     ],
     "panels": {
@@ -25403,6 +25475,7 @@
     "effectsTotal": 0,
     "effectsFailed": 0,
     "pendingEffects": [],
-    "mailWakeSeq": 0
+    "mailWakeSeq": 0,
+    "restoredScrolls": {}
   }
 }

@@ -16,6 +16,7 @@ pub mod query;
 pub mod sync_meta;
 pub mod validator;
 pub mod vault;
+pub mod workspace;
 
 use std::path::{Path, PathBuf};
 
@@ -41,6 +42,11 @@ pub use validator::{validate_json_schema, validate_supported_json_schema};
 pub use vault::{
     LegacySecretBridge, MasterKeyStore, NoopLegacyBridge, SecretVault, VAULT_FILENAME,
     VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE, Zeroizing, default_macos_data_dir,
+};
+pub use workspace::{
+    WorkspaceSnapshotWriter, clear_workspace_snapshot, global_workspace_writer,
+    init_workspace_table, load_workspace_snapshot, load_workspace_snapshot_fast,
+    load_workspace_snapshot_from_conn, save_workspace_snapshot, save_workspace_snapshot_to_conn,
 };
 
 #[derive(Debug, Error)]
@@ -153,6 +159,7 @@ pub fn init_meta_tables(conn: &Connection) -> StorageResult<()> {
             updated_at_ms INTEGER NOT NULL
         );",
     )?;
+    workspace::init_workspace_table(conn)?;
     Ok(())
 }
 

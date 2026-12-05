@@ -36,7 +36,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,6 +52,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -62,6 +65,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.flow.first
+import kotlin.math.roundToInt
 
 private const val MAX_HIDDEN_MARKED_VISIBLE = 3
 private const val MAX_QUICK_TAGS = 8
@@ -102,6 +107,8 @@ internal fun ListViewBrick(
     interactive: Boolean,
     panelScrollState: ScrollState?,
     lazyListState: LazyListState? = null,
+    restoredListScroll: RestoredListScrollDto? = null,
+    restoredContentReady: Boolean = true,
     store: CoreStore,
     modifier: Modifier = Modifier,
 ) {
@@ -212,10 +219,56 @@ internal fun ListViewBrick(
 
     val effectiveListState = lazyListState ?: rememberLazyListState()
     val cursorIndex = remember(model.rows) { model.rows.indexOfFirst { it.isCursor } }
+    val density = LocalDensity.current
+
+    // Deferred list scroll restoration strictly AFTER hydrated rows have been laid out by
+    // LazyColumn (never consuming against a pre-layout 0-item loading frame).
+    val latestRestoredList by rememberUpdatedState(restoredListScroll)
+    val latestRestoredReady by rememberUpdatedState(restoredContentReady)
+    val latestRowCount by rememberUpdatedState(model.rows.size)
+    val latestCursorIndex by rememberUpdatedState(cursorIndex)
+    if (interactive && restoredListScroll != null) {
+        LaunchedEffect(panelId, listId, effectiveListState) {
+            snapshotFlow {
+                evaluateRestoredListGate(
+                    contentReady = latestRestoredReady,
+                    expectedItemCount = latestRowCount,
+                    laidOutItemCount = effectiveListState.layoutInfo.totalItemsCount,
+                    isScrollInProgress = effectiveListState.isScrollInProgress,
+                )
+            }.first { action ->
+                when (action) {
+                    RestoredScrollAction.Wait -> false
+                    RestoredScrollAction.CancelUserScrolled -> {
+                        store.consumeRestoredScroll(panelId = panelId, body = false, listId = listId)
+                        true
+                    }
+                    RestoredScrollAction.Apply -> {
+                        val pending = latestRestoredList
+                        val untouched = effectiveListState.firstVisibleItemIndex == 0 &&
+                            effectiveListState.firstVisibleItemScrollOffset == 0
+                        if (pending != null && latestRowCount > 0 && untouched && !effectiveListState.isScrollInProgress) {
+                            val targetIdx = pending.firstItemIndex.coerceIn(0, latestRowCount - 1)
+                            val targetOffPx = (pending.firstItemOffsetDp * density.density)
+                                .roundToInt()
+                                .coerceAtLeast(0)
+                            if (targetIdx > 0 || targetOffPx > 0) {
+                                scrollStore.seedListCursorIndex(panelId, listId, latestCursorIndex)
+                                effectiveListState.scrollToItem(targetIdx, targetOffPx)
+                            }
+                        }
+                        store.consumeRestoredScroll(panelId = panelId, body = false, listId = listId)
+                        true
+                    }
+                }
+            }
+        }
+    }
 
     // Keep keyboard/cursor-selected row scrolled into view minimally ONLY when cursor actually
     // changes (preserving manual scroll position across Fullscreen enter/exit remounts!).
     LaunchedEffect(panelId, listId, cursorIndex) {
+        if (restoredListScroll != null) return@LaunchedEffect
         if (scrollStore.consumeListCursorChange(panelId, listId, cursorIndex) && cursorIndex >= 0) {
             val layoutInfo = effectiveListState.layoutInfo
             val visible = layoutInfo.visibleItemsInfo

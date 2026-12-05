@@ -135,9 +135,17 @@ impl SuperappShell {
             for ev in engine.drain_events() {
                 match ev {
                     MailEvent::Hydrated(hydration) => {
+                        let was_live = self.state.store.mail_live_mode;
+                        let had_initial_preview = self.state.is_fresh_start_pending_preview();
                         self.state.apply_mail_hydration(hydration);
                         if let Some(ref cp) = self.custom_panel_engine {
                             cp.notify_table_slice_changed(superapp_core::MAIL_REACTIVE_TABLES);
+                        }
+                        if !was_live {
+                            self.refresh_restored_mail_fts();
+                            if had_initial_preview {
+                                self.animate_camera_to_focus();
+                            }
                         }
                         changed = true;
                     }

@@ -520,8 +520,8 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                             style_spans: spans,
                             read_only: !*loaded || *trashed || *permanently_deleted,
                             error: err_text,
-                            restored_selection: *last_restored_cursor,
-                            restored_selection_epoch: *restored_cursor_epoch,
+                            restored_selection: if *loaded { *last_restored_cursor } else { None },
+                            restored_selection_epoch: if *loaded { *restored_cursor_epoch } else { 0 },
                         });
                     }
                     NoteViewMode::Read => {

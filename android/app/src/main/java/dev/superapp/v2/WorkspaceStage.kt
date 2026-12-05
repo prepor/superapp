@@ -55,6 +55,7 @@ internal class PanelScrollStore {
     private val locusMainScrolls = mutableMapOf<Long, ScrollState>()
     private val locusLastCameraKeys = mutableMapOf<Long, Any>()
     private val inputValues = mutableMapOf<Pair<Long, String>, TextFieldValue>()
+    private val editorRestoredEpochs = mutableMapOf<Long, Long>()
     var activeInput: Pair<Long, String>? = null
         private set
 
@@ -157,6 +158,115 @@ internal class PanelScrollStore {
         return true
     }
 
+    fun seedCameraKeyIfAbsent(locusId: Long, key: Any) {
+        locusLastCameraKeys.putIfAbsent(locusId, key)
+    }
+
+    fun seedListCursorIndex(panelId: Long, listId: String, cursorIndex: Int) {
+        listLastCursorIndices[panelId to listId] = cursorIndex
+    }
+
+    /**
+     * Returns `true` when [epoch] is a new non-zero restored selection epoch for [panelId]
+     * (including initial workspace restore on first mount with `epoch >= 1`), and records it so
+     * subsequent remounts (e.g. locus switching) do not re-apply an old cursor position.
+     */
+    fun consumeEditorRestoreEpoch(panelId: Long, epoch: Long): Boolean {
+        if (epoch <= 0L) return false
+        val prev = editorRestoredEpochs[panelId]
+        if (prev == epoch) return false
+        editorRestoredEpochs[panelId] = epoch
+        return true
+    }
+
+    /**
+     * Captures measured body scroll offsets, list scroll indices/offsets, Fold Inner locus
+     * horizontal offsets (in dp), and UTF-8 editor cursor ranges for workspace persistence.
+     */
+    fun captureForPersistence(
+        snapshot: AppSnapshot,
+        density: Float,
+    ): CoreCommand.SaveWorkspaceState {
+        val safeDensity = density.coerceAtLeast(1f)
+        val panelScrolls = mutableMapOf<String, HostPanelScrollInputDto>()
+        val editorCursors = mutableMapOf<String, List<Int>>()
+
+        val livePanelIds = snapshot.loci
+            .flatMap { l ->
+                l.mainPanelIds + (l.sidebarInfo?.tabs?.map { it.activePanelId } ?: emptyList())
+            }
+            .toSet() + snapshot.panels.keys.mapNotNull { it.toLongOrNull() }
+
+        for (pid in livePanelIds) {
+            val panelDto = snapshot.panel(pid)
+            val bodyState = bodyScrolls[pid]
+            val bodyMeasured = bodyState != null && bodyState.maxValue != Int.MAX_VALUE
+            val bodyYDp = if (bodyMeasured) {
+                (bodyState.value.toFloat() / safeDensity).coerceAtLeast(0f)
+            } else {
+                0f
+            }
+            val isChatPanel = panelDto?.kind == "agent.session"
+            val atBottom: Boolean? = if (isChatPanel && bodyMeasured) {
+                val maxV = bodyState.maxValue
+                val tolPx = (4f * safeDensity).toInt().coerceAtLeast(4)
+                maxV <= 2 || (maxV - bodyState.value) <= tolPx
+            } else {
+                null
+            }
+
+            val listsOut = mutableMapOf<String, HostListScrollInputDto>()
+            for ((key, lazyState) in listScrolls) {
+                if (key.first != pid) continue
+                val info = lazyState.layoutInfo
+                if (info.totalItemsCount > 0 || info.visibleItemsInfo.isNotEmpty()) {
+                    val idx = lazyState.firstVisibleItemIndex.coerceAtLeast(0)
+                    val offDp = (lazyState.firstVisibleItemScrollOffset.toFloat() / safeDensity)
+                        .coerceAtLeast(0f)
+                    listsOut[key.second] = HostListScrollInputDto(
+                        offsetYDp = offDp,
+                        firstItemIndex = idx,
+                        firstItemOffsetDp = offDp,
+                    )
+                }
+            }
+
+            if (bodyMeasured || listsOut.isNotEmpty()) {
+                panelScrolls[pid.toString()] = HostPanelScrollInputDto(
+                    bodyYDp = bodyYDp,
+                    bodyMeasured = bodyMeasured,
+                    atBottom = atBottom,
+                    lists = listsOut,
+                )
+            }
+
+            val edVal = inputValues[pid to "editor"]
+            if (edVal != null && panelDto?.kind == "notes.editor") {
+                val text = edVal.text
+                val startU16 = edVal.selection.start.coerceIn(0, text.length)
+                val endU16 = edVal.selection.end.coerceIn(0, text.length)
+                val startUtf8 = text.substring(0, startU16).toByteArray(Charsets.UTF_8).size
+                val endUtf8 = text.substring(0, endU16).toByteArray(Charsets.UTF_8).size
+                editorCursors[pid.toString()] = listOf(startUtf8, endUtf8)
+            }
+        }
+
+        val locusCameraDp = mutableMapOf<String, Float>()
+        for (locus in snapshot.loci) {
+            val st = locusMainScrolls[locus.id]
+            if (st != null && st.maxValue != Int.MAX_VALUE) {
+                locusCameraDp[locus.id.toString()] =
+                    (st.value.toFloat() / safeDensity).coerceAtLeast(0f)
+            }
+        }
+
+        return CoreCommand.SaveWorkspaceState(
+            panelScrolls = panelScrolls,
+            locusCameraDp = locusCameraDp,
+            editorCursors = editorCursors,
+        )
+    }
+
     fun prune(livePanelIds: Set<Long>, liveLocusIds: Set<Long>) {
         bodyScrolls.keys.retainAll(livePanelIds)
         listScrolls.keys.retainAll { it.first in livePanelIds }
@@ -165,6 +275,7 @@ internal class PanelScrollStore {
         locusMainScrolls.keys.retainAll(liveLocusIds)
         locusLastCameraKeys.keys.retainAll(liveLocusIds)
         inputValues.keys.retainAll { it.first in livePanelIds }
+        editorRestoredEpochs.keys.retainAll(livePanelIds)
         if (activeInput != null && activeInput?.first !in livePanelIds) {
             activeInput = null
         }

@@ -222,26 +222,32 @@ internal fun EditorBrick(
         mutableStateOf(scrollStore.textFieldValueFor(panelId, "editor", editor.content))
     }
     var hasLocalFocus by remember(panelId) { mutableStateOf(false) }
-    var lastRestoredEpoch by remember(panelId) { mutableStateOf(editor.restoredSelectionEpoch) }
     var autoFocusedNewNote by remember(panelId) { mutableStateOf(false) }
 
     // Reconcile external updates (e.g. panel-local Undo/Redo, Agent live edit, Send locking draft,
-    // or rejected edits) and restore exact UTF-16 selection when Undo/Redo advances the epoch.
-    LaunchedEffect(panelId, editor.content, editor.restoredSelectionEpoch, canEdit) {
-        val epochChanged = editor.restoredSelectionEpoch != lastRestoredEpoch
-        if (epochChanged) {
-            lastRestoredEpoch = editor.restoredSelectionEpoch
+    // or initial workspace-restored cursor) and apply exact UTF-16 selection once per epoch
+    // strictly after core emits loaded selection offsets (never consuming during loading).
+    LaunchedEffect(
+        panelId,
+        editor.content,
+        editor.restoredSelectionEpoch,
+        editor.restoredSelectionStart,
+        editor.restoredSelectionEnd,
+        canEdit,
+    ) {
+        val selStart = editor.restoredSelectionStart
+        val selEnd = editor.restoredSelectionEnd
+        val epochChanged = if (selStart != null && selEnd != null) {
+            scrollStore.consumeEditorRestoreEpoch(panelId, editor.restoredSelectionEpoch)
+        } else {
+            false
         }
         if (fieldValue.text != editor.content || epochChanged) {
             val len = editor.content.length
-            val nextRange = if (
-                epochChanged &&
-                editor.restoredSelectionStart != null &&
-                editor.restoredSelectionEnd != null
-            ) {
+            val nextRange = if (epochChanged && selStart != null && selEnd != null) {
                 TextRange(
-                    editor.restoredSelectionStart.coerceIn(0, len),
-                    editor.restoredSelectionEnd.coerceIn(0, len),
+                    selStart.coerceIn(0, len),
+                    selEnd.coerceIn(0, len),
                 )
             } else {
                 TextRange(fieldValue.selection.end.coerceIn(0, len))

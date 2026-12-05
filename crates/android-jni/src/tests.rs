@@ -2508,3 +2508,491 @@ export default class FoldAi extends View {
 
     cp_engine.shutdown();
 }
+
+#[test]
+fn android_workspace_persistence_cold_start_scrolls_and_unvisited_loci() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wake = Arc::new(AtomicU64::new(0));
+
+    // 1. Brand-new cold start -> clean 1-Locus Mail Inbox (no demo SQL/System loci, no Terminal)
+    let mut rt1 = BridgeRuntime::fresh_for_android_dir(dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    rt1.expect_live_engines = false;
+    assert_eq!(rt1.state.loci.len(), 1);
+    assert_eq!(rt1.state.loci[0].main.panels.len(), 1);
+    assert!(!rt1.state.store.terminal_supported);
+    assert!(rt1.state.mobile_compact_slots);
+    let inbox_pid = rt1.state.loci[0].main.panels[0].0;
+
+    // Launch Locus 2 (Notes) and switch back to Locus 0
+    let launch_cmd = serde_json::json!({
+        "type": "launchTemplate",
+        "kind": "notes.list",
+        "arg": "active",
+        "destination": "NewLocus",
+        "focusSidebar": false
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt1, &launch_cmd, None).unwrap();
+    let notes_pid = rt1.state.loci[1].main.panels[0].0;
+    let locus0_id = rt1.state.loci[0].id.0;
+
+    let switch_cmd = serde_json::json!({ "type": "switchLocusIndex", "index": 0 }).to_string();
+    crate::dispatch_on_runtime(&mut rt1, &switch_cmd, None).unwrap();
+
+    // Save workspace state with measured list scroll on Locus 0 + measured body scroll on Locus 1 + Fold Inner cameraXDp
+    let save_cmd = serde_json::json!({
+        "type": "saveWorkspaceState",
+        "panelScrolls": {
+            inbox_pid.to_string(): {
+                "bodyYDp": 0.0,
+                "bodyMeasured": false,
+                "atBottom": null,
+                "lists": {
+                    "primary": {
+                        "offsetYDp": 180.0,
+                        "firstItemIndex": 11,
+                        "firstItemOffsetDp": 22.5
+                    }
+                }
+            },
+            notes_pid.to_string(): {
+                "bodyYDp": 310.0,
+                "bodyMeasured": true,
+                "atBottom": null,
+                "lists": {}
+            }
+        },
+        "locusCameraDp": {
+            locus0_id.to_string(): 145.0
+        },
+        "editorCursors": {}
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt1, &save_cmd, None).unwrap();
+
+    // 2. Simulate process kill & cold start on same data_dir!
+    let mut rt2 = BridgeRuntime::fresh_for_android_dir(dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    rt2.expect_live_engines = false;
+    assert_eq!(rt2.state.loci.len(), 2);
+    assert_eq!(rt2.state.active_locus, 0);
+    assert_eq!(rt2.state.loci[0].camera_x, 145.0);
+
+    let snap2_json = crate::serialize_and_clear_pending(&mut rt2, None).unwrap();
+    let snap2: serde_json::Value = serde_json::from_str(&snap2_json).unwrap();
+    let r2_inbox = rt2.state.loci[0].main.panels[0].0;
+    let r2_notes = rt2.state.loci[1].main.panels[0].0;
+    assert_eq!(snap2["loci"][0]["cameraXDp"], 145.0);
+    assert_eq!(
+        snap2["restoredScrolls"][r2_inbox.to_string()]["lists"]["primary"]["firstItemIndex"],
+        11
+    );
+    assert_eq!(
+        snap2["restoredScrolls"][r2_notes.to_string()]["bodyYDp"],
+        310.0
+    );
+
+    // 3. Save again from Session 2 WITHOUT visiting Locus 1 (notes panel not measured in save payload) ->
+    //    unvisited Locus 1 scroll MUST survive into Session 3!
+    let save_cmd2 = serde_json::json!({
+        "type": "saveWorkspaceState",
+        "panelScrolls": {
+            r2_inbox.to_string(): {
+                "bodyYDp": 0.0,
+                "bodyMeasured": false,
+                "atBottom": null,
+                "lists": {
+                    "primary": {
+                        "offsetYDp": 200.0,
+                        "firstItemIndex": 14,
+                        "firstItemOffsetDp": 8.0
+                    }
+                }
+            }
+        },
+        "locusCameraDp": {},
+        "editorCursors": {}
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt2, &save_cmd2, None).unwrap();
+
+    let mut rt3 = BridgeRuntime::fresh_for_android_dir(dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    rt3.expect_live_engines = false;
+    let r3_notes = rt3.state.loci[1].main.panels[0].0;
+    let snap3_json = crate::serialize_and_clear_pending(&mut rt3, None).unwrap();
+    let snap3: serde_json::Value = serde_json::from_str(&snap3_json).unwrap();
+    assert_eq!(
+        snap3["restoredScrolls"][r3_notes.to_string()]["bodyYDp"],
+        310.0,
+        "unvisited Android Locus 2 scroll must survive repeated restarts"
+    );
+
+    // 4. Consuming restored scroll removes it cleanly from subsequent snapshots.
+    let consume_cmd = serde_json::json!({
+        "type": "consumeRestoredScroll",
+        "panelId": r3_notes,
+        "body": true,
+        "listId": null
+    })
+    .to_string();
+    let after_consume_json = crate::dispatch_on_runtime(&mut rt3, &consume_cmd, None).unwrap();
+    let after_consume: serde_json::Value = serde_json::from_str(&after_consume_json).unwrap();
+    assert!(after_consume["restoredScrolls"][r3_notes.to_string()].is_null());
+}
+
+#[test]
+fn android_workspace_onpause_guards_poison_recovery_load_error_and_camera_invalidation() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let wake = Arc::new(AtomicU64::new(0));
+
+    // 1. Seed a 2-Locus workspace with scrolled-up Agent chat + scrolled Inbox list + camera_x = 0.0
+    let mut rt1 =
+        BridgeRuntime::fresh_for_android_dir(dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    rt1.expect_live_engines = false;
+    let inbox_pid = rt1.state.loci[0].main.panels[0].0;
+    let launch_chat = serde_json::json!({
+        "type": "launchTemplate",
+        "kind": "agent.session",
+        "arg": "chat:chat-android-1",
+        "destination": "NewLocus",
+        "focusSidebar": false
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt1, &launch_chat, None).unwrap();
+    let chat_pid = rt1.state.loci[1].main.panels[0].0;
+    let locus0_id = rt1.state.loci[0].id.0;
+    let locus1_id = rt1.state.loci[1].id.0;
+
+    let save_initial = serde_json::json!({
+        "type": "saveWorkspaceState",
+        "panelScrolls": {
+            inbox_pid.to_string(): {
+                "bodyYDp": 0.0,
+                "bodyMeasured": false,
+                "atBottom": null,
+                "lists": {
+                    "primary": {
+                        "offsetYDp": 160.0,
+                        "firstItemIndex": 9,
+                        "firstItemOffsetDp": 14.0
+                    }
+                }
+            },
+            chat_pid.to_string(): {
+                "bodyYDp": 240.0,
+                "bodyMeasured": true,
+                "atBottom": false,
+                "lists": {}
+            }
+        },
+        "locusCameraDp": {
+            locus0_id.to_string(): 0.0,
+            locus1_id.to_string(): 120.0
+        },
+        "editorCursors": {}
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt1, &save_initial, None).unwrap();
+
+    // 2. Cold start -> immediate `onPause` BEFORE hydration while Compose reports loading 0 / atBottom=true!
+    //    Regression check (Codex P1-3): MUST NOT clobber pending bodyYDp=240, atBottom=false, or list idx=9!
+    let mut rt2 =
+        BridgeRuntime::fresh_for_android_dir(dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    let r2_inbox = rt2.state.loci[0].main.panels[0].0;
+    let r2_chat = rt2.state.loci[1].main.panels[0].0;
+
+    // Also verify `cameraXDp == 0.0` is preserved as `0.0` (NOT null)!
+    let snap2_before: serde_json::Value =
+        serde_json::from_str(&crate::serialize_and_clear_pending(&mut rt2, None).unwrap()).unwrap();
+    assert_eq!(snap2_before["loci"][0]["cameraXDp"], 0.0);
+    assert_eq!(snap2_before["loci"][1]["cameraXDp"], 120.0);
+
+    // Queue a host effect and ensure `save_workspace_state` does NOT clear it (Claude P2-1)!
+    rt2.host_effects.push(crate::dto::EffectDto {
+        kind: "copy".into(),
+        label: "copy".into(),
+        text: Some("keep-me".into()),
+        extra: None,
+    });
+
+    let loading_pause_scrolls: HashMap<String, crate::command::HostPanelScrollInput> = [
+        (
+            r2_inbox.to_string(),
+            crate::command::HostPanelScrollInput {
+                body_y_dp: 0.0,
+                body_measured: false,
+                at_bottom: None,
+                lists: [(
+                    "primary".to_string(),
+                    crate::command::HostListScrollInput {
+                        offset_y_dp: 0.0,
+                        first_item_index: 0,
+                        first_item_offset_dp: 0.0,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            },
+        ),
+        (
+            r2_chat.to_string(),
+            crate::command::HostPanelScrollInput {
+                body_y_dp: 0.0,
+                body_measured: true,
+                at_bottom: Some(true),
+                lists: HashMap::new(),
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let job = rt2
+        .save_workspace_state(loading_pause_scrolls, HashMap::new(), HashMap::new())
+        .expect("save job expected");
+    superapp_storage::save_workspace_snapshot(&job.0, &job.1).unwrap();
+    assert_eq!(
+        rt2.host_effects.len(),
+        1,
+        "direct save_workspace_state must never clear queued host_effects"
+    );
+
+    // Reload after that pre-hydration `onPause`: saved reading positions must survive intact!
+    let mut rt3 =
+        BridgeRuntime::fresh_for_android_dir(dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    rt3.expect_live_engines = false;
+    let r3_inbox = rt3.state.loci[0].main.panels[0].0;
+    let r3_chat = rt3.state.loci[1].main.panels[0].0;
+    assert_eq!(rt3.restored_scrolls[&superapp_core::PanelId(r3_chat)].body_y, 240.0);
+    assert_eq!(
+        rt3.restored_scrolls[&superapp_core::PanelId(r3_chat)].at_bottom,
+        Some(false)
+    );
+    assert_eq!(
+        rt3.restored_scrolls[&superapp_core::PanelId(r3_inbox)].lists[0]
+            .1
+            .first_item_index,
+        9
+    );
+
+    // 3. Consume restored scroll on chat, then run normal `onPause` with live scroll 350.0.
+    //    Regression check (Claude #4): `onPause` must NOT repopulate `restored_scrolls` for live panels!
+    rt3.consume_restored_scroll(superapp_core::PanelId(r3_chat), true, None);
+    let live_pause_scrolls: HashMap<String, crate::command::HostPanelScrollInput> = [(
+        r3_chat.to_string(),
+        crate::command::HostPanelScrollInput {
+            body_y_dp: 350.0,
+            body_measured: true,
+            at_bottom: Some(false),
+            lists: HashMap::new(),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let job3 = rt3
+        .save_workspace_state(live_pause_scrolls, HashMap::new(), HashMap::new())
+        .unwrap();
+    superapp_storage::save_workspace_snapshot(&job3.0, &job3.1).unwrap();
+    assert!(
+        !rt3.restored_scrolls
+            .contains_key(&superapp_core::PanelId(r3_chat)),
+        "normal onPause must NOT repopulate restored_scrolls for consumed live panels"
+    );
+    // Activity recreation promotion DOES re-seed `restored_scrolls` from `last_saved_scrolls`!
+    rt3.promote_last_saved_for_activity_recreation();
+    assert_eq!(
+        rt3.restored_scrolls[&superapp_core::PanelId(r3_chat)].body_y,
+        350.0
+    );
+
+    // 4. Cover-screen navigation invalidates stale `cameraXDp` before unfolding (Claude P2-3)!
+    let r3_l0_id = rt3.state.loci[0].id;
+    assert!(rt3.restored_camera_x.contains_key(&r3_l0_id));
+    rt3.state.open_child_from(
+        superapp_core::PanelId(r3_inbox),
+        superapp_core::NavTarget::new("mail.accounts", "all", "Accounts"),
+        false,
+    );
+    let snap_after_nav: serde_json::Value =
+        serde_json::from_str(&crate::serialize_and_clear_pending(&mut rt3, None).unwrap()).unwrap();
+    assert!(
+        snap_after_nav["loci"][0]["cameraXDp"].is_null(),
+        "navigating panels must invalidate stale restored cameraXDp before unfold"
+    );
+
+    // 5. Poison recovery on production DB must NEVER reset to ShellState::demo() (Claude #2)!
+    let poisoned_mutex = Mutex::new(rt3);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = poisoned_mutex.lock().unwrap();
+        panic!("simulated runtime panic");
+    }));
+    let (recovered, err_msg) = crate::lock_runtime_with(&poisoned_mutex);
+    assert!(err_msg.is_some());
+    assert_eq!(
+        recovered.state.loci.len(),
+        2,
+        "poison recovery must reload saved 2-locus workspace, NOT 3-locus ShellState::demo()"
+    );
+    assert!(
+        recovered.state.store.threads.is_empty(),
+        "poison recovery on production DB must NOT restore demo threads"
+    );
+    drop(recovered);
+
+    // 6. Real SQLite/IO load failure disables workspace saves so corrupt/locked DB isn't clobbered (Claude #6)!
+    let bad_dir = tempfile::tempdir().unwrap();
+    let bad_db = bad_dir.path().join("superapp.db");
+    let sentinel_bytes = b"corrupt-or-locked-sentinel-bytes";
+    std::fs::write(&bad_db, sentinel_bytes).unwrap();
+    let mut rt_err =
+        BridgeRuntime::fresh_for_android_dir(bad_dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    assert!(rt_err.workspace_save_disabled);
+    assert!(rt_err.workspace_state_db.is_none());
+    assert!(
+        rt_err
+            .save_workspace_state(HashMap::new(), HashMap::new(), HashMap::new())
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&bad_db).unwrap(), sentinel_bytes);
+}
+
+#[test]
+fn android_recreation_camera_manual_pan_and_notes_list_editor_hydration_readiness() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wake = Arc::new(AtomicU64::new(0));
+
+    // 1. Seed a workspace with camera=120, an unfiltered NotesList (scrolled to idx 7), and a NotesEditor (cursor 6..11).
+    let mut rt1 =
+        BridgeRuntime::fresh_for_android_dir(dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    rt1.expect_live_engines = false;
+    let launch_nlist = serde_json::json!({
+        "type": "launchTemplate",
+        "kind": "notes.list",
+        "arg": "active",
+        "destination": "NewLocus",
+        "focusSidebar": false
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt1, &launch_nlist, None).unwrap();
+    let nlist_pid = rt1.state.loci[1].main.panels[0].0;
+    rt1.state.open_child_from(
+        superapp_core::PanelId(nlist_pid),
+        superapp_core::NavTarget::new("notes.editor", "note-r2", "Note"),
+        false,
+    );
+    let ned_pid = rt1.state.loci[1].main.panels[1].0;
+    let l1_id = rt1.state.loci[1].id.0;
+
+    let save_cmd = serde_json::json!({
+        "type": "saveWorkspaceState",
+        "panelScrolls": {
+            nlist_pid.to_string(): {
+                "bodyYDp": 0.0,
+                "bodyMeasured": false,
+                "atBottom": null,
+                "lists": {
+                    "primary": {
+                        "offsetYDp": 140.0,
+                        "firstItemIndex": 7,
+                        "firstItemOffsetDp": 12.0
+                    }
+                }
+            }
+        },
+        "locusCameraDp": {
+            l1_id.to_string(): 120.0
+        },
+        "editorCursors": {
+            ned_pid.to_string(): [6, 11]
+        }
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt1, &save_cmd, None).unwrap();
+
+    // 2. Cold boot: verify initial camera=120, then user manually pans to 350 WITHOUT changing focus ->
+    //    onPause save -> Activity recreation must emit cameraXDp=350 (NOT stale 120!).
+    let mut rt2 =
+        BridgeRuntime::fresh_for_android_dir(dir.path().to_path_buf(), 1, Arc::clone(&wake));
+    let r2_l1_id = rt2.state.loci[1].id.0;
+    let r2_nlist = rt2.state.loci[1].main.panels[0].0;
+    let r2_ned = rt2.state.loci[1].main.panels[1].0;
+
+    let snap_boot: serde_json::Value =
+        serde_json::from_str(&crate::serialize_and_clear_pending(&mut rt2, None).unwrap()).unwrap();
+    assert_eq!(snap_boot["loci"][1]["cameraXDp"], 120.0);
+
+    let pan_cams: HashMap<String, f32> = [(r2_l1_id.to_string(), 350.0)].into_iter().collect();
+    let _ = rt2.save_workspace_state(HashMap::new(), pan_cams, HashMap::new());
+    rt2.promote_last_saved_for_activity_recreation();
+    let snap_recreated: serde_json::Value =
+        serde_json::from_str(&crate::serialize_and_clear_pending(&mut rt2, None).unwrap()).unwrap();
+    assert_eq!(
+        snap_recreated["loci"][1]["cameraXDp"], 350.0,
+        "Activity recreation after manual pan must emit 350.0, not stale boot camera 120.0"
+    );
+
+    // 3. Entering Notes live mode before NotesEvent::Hydrated arrives MUST NOT mark unfiltered NotesList ready
+    //    AND MUST NOT emit a non-zero restoredSelectionEpoch on the empty loading NotesEditor!
+    rt2.state.enter_notes_live_mode();
+    let snap_loading: serde_json::Value =
+        serde_json::from_str(&crate::serialize_and_clear_pending(&mut rt2, None).unwrap()).unwrap();
+    assert_eq!(
+        snap_loading["restoredScrolls"][r2_nlist.to_string()]["contentReady"],
+        false,
+        "unfiltered NotesList must NOT be contentReady before apply_notes_hydration"
+    );
+    let loading_editor_brick = snap_loading["panels"][r2_ned.to_string()]["bricks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "editor")
+        .expect("loading NotesEditor emits editor brick");
+    assert_eq!(loading_editor_brick["restoredSelectionEpoch"], 0);
+    assert!(loading_editor_brick["restoredSelectionStart"].is_null());
+
+    // 4. Real NotesHydration lands -> NotesList becomes contentReady=true AND NotesEditor emits epoch=1 + 6..11!
+    let mut nh = superapp_core::NotesHydration::default();
+    let body_str = "Hello world restored cursor!".to_string();
+    let rec = superapp_core::NoteRecord {
+        id: "note-r2".into(),
+        title: "Round 2".into(),
+        body: body_str.clone(),
+        excerpt: "Hello world".into(),
+        revision: superapp_core::compute_note_revision("note-r2", &body_str),
+        created_ms: 1000,
+        updated_ms: 1000,
+        trashed_ms: None,
+        deleted_ms: None,
+        time_label: "10:00".into(),
+    };
+    nh.active_notes.push(rec.summary());
+    nh.loaded_notes.insert("note-r2".into(), rec.clone());
+    rt2.state.apply_notes_hydration(nh);
+    rt2.state
+        .apply_notes_loaded("note-r2", Some(rec), false, None, None);
+
+    let snap_hydrated: serde_json::Value =
+        serde_json::from_str(&crate::serialize_and_clear_pending(&mut rt2, None).unwrap()).unwrap();
+    assert_eq!(
+        snap_hydrated["restoredScrolls"][r2_nlist.to_string()]["contentReady"],
+        true
+    );
+    let hydrated_editor_brick = snap_hydrated["panels"][r2_ned.to_string()]["bricks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "editor")
+        .expect("hydrated NotesEditor emits editor brick");
+    assert_eq!(hydrated_editor_brick["restoredSelectionEpoch"], 1);
+    assert_eq!(hydrated_editor_brick["restoredSelectionStart"], 6);
+    assert_eq!(hydrated_editor_brick["restoredSelectionEnd"], 11);
+}

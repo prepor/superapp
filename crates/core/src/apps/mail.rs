@@ -143,6 +143,7 @@ pub(super) fn from_key(key: &PanelKey, store: &DemoStore) -> (PanelWidth, PanelS
                     dirty: false,
                     quote_expanded,
                     undo_requested: false,
+                    restore_state: super::DraftRestoreState::Ready,
                 },
             )
         }
@@ -345,13 +346,21 @@ pub(super) fn panel_title(state: &PanelState, store: &DemoStore) -> String {
                     .unwrap_or_else(|| "Thread not found".into())
             }
         }
-        PanelState::MailDraft { draft, .. } => {
-            if draft.subject.trim().is_empty() {
-                "new draft".into()
-            } else {
-                draft.subject.clone()
+        PanelState::MailDraft {
+            draft,
+            restore_state,
+            ..
+        } => match restore_state {
+            super::DraftRestoreState::Loading => "loading draft".into(),
+            super::DraftRestoreState::Missing => "draft unavailable".into(),
+            super::DraftRestoreState::Ready => {
+                if draft.subject.trim().is_empty() {
+                    "new draft".into()
+                } else {
+                    draft.subject.clone()
+                }
             }
-        }
+        },
         PanelState::MailAccounts { .. } => "accounts".into(),
         PanelState::AccountDetail { account_id, .. } => store
             .mail
@@ -1532,7 +1541,19 @@ pub(super) fn execute_action(
             dirty,
             quote_expanded,
             undo_requested,
+            restore_state,
         } => {
+            match *restore_state {
+                super::DraftRestoreState::Loading => return ActionOutcome::none(),
+                super::DraftRestoreState::Missing => {
+                    return if action_id == "draft.close_missing" {
+                        ActionOutcome::close_self()
+                    } else {
+                        ActionOutcome::none()
+                    };
+                }
+                super::DraftRestoreState::Ready => {}
+            }
             if action_id == "draft.toggle_quote" && draft.quoted.kind != QuotedKind::None {
                 *quote_expanded = !*quote_expanded;
                 return ActionOutcome::none();
@@ -2642,8 +2663,72 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
             sent,
             dirty,
             quote_expanded,
+            restore_state,
             ..
         } => {
+            if *restore_state != super::DraftRestoreState::Ready {
+                let is_missing = *restore_state == super::DraftRestoreState::Missing;
+                let bricks = vec![
+                    Brick::Header {
+                        eyebrow: Some("DRAFT".into()),
+                        title: if is_missing {
+                            "Draft unavailable".into()
+                        } else {
+                            "Loading draft...".into()
+                        },
+                        stats: vec![InlineStat {
+                            label: "state".into(),
+                            value: if is_missing {
+                                "unavailable".into()
+                            } else {
+                                "loading".into()
+                            },
+                            tone: Tone::Neutral,
+                        }],
+                    },
+                    Brick::Text(vec![TextRunBlock {
+                        kind: if is_missing {
+                            TextKind::Callout(Tone::Neutral)
+                        } else {
+                            TextKind::Body
+                        },
+                        content: if is_missing {
+                            "This draft is no longer available — it may have been sent or deleted."
+                                .into()
+                        } else {
+                            "Waiting for Mail sync to load this draft...".into()
+                        },
+                    }]),
+                ];
+                let actions = if is_missing {
+                    vec![PanelAction::new("draft.close_missing", "Close")]
+                } else {
+                    Vec::new()
+                };
+                return PanelView {
+                    id: panel.id,
+                    key: panel.key.clone(),
+                    kind_label: "Draft".into(),
+                    eyebrow: "DRAFT".into(),
+                    title: if is_missing {
+                        "draft unavailable".into()
+                    } else {
+                        "loading draft".into()
+                    },
+                    about: if is_missing {
+                        "Draft unavailable".into()
+                    } else {
+                        "Loading restored draft".into()
+                    },
+                    max_width: panel.max_width,
+                    document: UiDocument::new(bricks),
+                    actions,
+                    sql_queries: Vec::new(),
+                    supports_local_undo: false,
+                    is_editable: false,
+                    custom_panel_generation: 0,
+                };
+            }
             let state_label = match draft.lifecycle {
                 DraftLifecycle::QueuedSend => "sending (10s)",
                 DraftLifecycle::Sending => "sending",

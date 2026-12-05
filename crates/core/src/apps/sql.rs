@@ -30,6 +30,7 @@ const LARGE_TABLE_BYTES_THRESHOLD: u64 = 1024 * 1024; // 1 MB
 
 /// Sort mode for the `sql.tables` directory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SqlTablesSort {
     #[default]
     Name,
@@ -57,6 +58,7 @@ impl SqlTablesSort {
 
 /// Row presentation mode for `sql.query`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SqlTableLayout {
     /// Cards for wide tables (`> 6` columns like `drafts`, `messages`, `accounts`, `threads`),
     /// Grid for compact tables (`<= 6` columns).

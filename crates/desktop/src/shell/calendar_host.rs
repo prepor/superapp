@@ -105,9 +105,13 @@ impl SuperappShell {
             for ev in engine.drain_events() {
                 match ev {
                     CalendarEvent::Hydrated(hydration) => {
+                        let was_live = self.state.store.calendar.live_mode;
                         self.state.apply_calendar_hydration(*hydration);
                         if let Some(ref cp) = self.custom_panel_engine {
                             cp.notify_table_slice_changed(superapp_core::CALENDAR_REACTIVE_TABLES);
+                        }
+                        if !was_live && self.state.store.calendar.live_mode {
+                            self.refresh_restored_calendar_fts();
                         }
                         changed = true;
                     }

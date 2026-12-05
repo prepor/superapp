@@ -237,6 +237,10 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
 
     let deps = ShellDeps {
         initial_state: state,
+        restored_host: superapp_core::RestoredHostState::default(),
+        workspace_state_db: None,
+        #[cfg(feature = "test-harness")]
+        test_expected_live_engines: None,
         mail_mode: MailRuntimeMode::Disabled,
         calendar_mode: super::deps::CalendarRuntimeMode::Disabled,
         rss_mode: super::deps::RssRuntimeMode::Disabled,

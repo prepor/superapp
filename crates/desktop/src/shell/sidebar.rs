@@ -229,11 +229,14 @@ impl SuperappShell {
         let accepts_external_drop = interactive
             && matches!(
                 self.state.panels.get(&pid).map(|p| &p.state),
-                Some(superapp_core::PanelState::MailDraft { sent: false, .. })
-                    | Some(superapp_core::PanelState::FilesDir {
-                        pick_asker_id: None,
-                        ..
-                    })
+                Some(superapp_core::PanelState::MailDraft {
+                    sent: false,
+                    restore_state: superapp_core::DraftRestoreState::Ready,
+                    ..
+                }) | Some(superapp_core::PanelState::FilesDir {
+                    pick_asker_id: None,
+                    ..
+                })
             );
         let ext_drop_hl = theme.drop_highlight_bg;
         div()

@@ -25,6 +25,7 @@ pub mod smoke;
 mod sync_host;
 mod terminal_host;
 mod workspace;
+mod workspace_host;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -251,6 +252,14 @@ pub struct SuperappShell {
     /// Set once `flush_notes_on_quit` has already cleanly flushed or written the local recovery
     /// journal so `on_app_quit` skips a redundant second shutdown wait.
     pub(super) notes_quit_completed: bool,
+    pub(super) workspace_state_db: Option<std::path::PathBuf>,
+    pending_scroll_restores:
+        RefCell<HashMap<PanelId, workspace_host::PendingDesktopScroll>>,
+    pub(super) workspace_save_scheduled: bool,
+    pub(super) _workspace_save_task: Option<Task<()>>,
+    pub(super) workspace_saved_on_quit: bool,
+    #[cfg(feature = "test-harness")]
+    pub(super) test_expected_live_engines: Option<superapp_core::LiveEnginesExpected>,
     pub(super) _window_activation_sub: Subscription,
     pub(super) _app_quit_sub: Subscription,
 }
@@ -280,6 +289,10 @@ impl SuperappShell {
         window.focus(&focus_handle);
         let ShellDeps {
             initial_state: mut state,
+            restored_host,
+            workspace_state_db,
+            #[cfg(feature = "test-harness")]
+            test_expected_live_engines,
             mail_mode,
             notes_mode,
             calendar_mode,
@@ -299,7 +312,13 @@ impl SuperappShell {
         let vh: f32 = window.viewport_size().height.into();
         let vw = if vw > 200.0 { vw } else { 1440.0 };
         let vh = if vh > 200.0 { vh } else { 900.0 };
-        let cam = state.ensure_focus_visible(vw);
+        let cam = if state.is_restored_from_snapshot() {
+            let clamped = state.compute_layout(vw, false).camera_x;
+            state.current_locus_mut().camera_x = clamped;
+            clamped
+        } else {
+            state.ensure_focus_visible(vw)
+        };
         let initial_locus_id = state.current_locus().id;
         let initial_focused_pid = state.focused_panel_id();
         let initial_sidebar = if state.current_locus().sidebar_open {
@@ -363,6 +382,8 @@ impl SuperappShell {
                     }
                 }
                 this.commit_all_live_pinch_scales(cx);
+                this.flush_dirty_drafts_for_save(cx);
+                this.save_workspace_state_async();
             }
             // Emit DECSET 1004 focus gained/lost to active terminals immediately on Cmd+Tab.
             this.reconcile_terminal_sessions();
@@ -373,6 +394,11 @@ impl SuperappShell {
             // use `force_flush_notes_on_quit` so any SQLite outage falls back to the atomic
             // `.notes_recovery.json` journal and zero drafts are lost on Dock/OS quit!
             this.force_flush_notes_on_quit();
+            if !this.workspace_saved_on_quit {
+                this.flush_dirty_drafts_for_save(cx);
+                this.save_workspace_state_now();
+                this.workspace_saved_on_quit = true;
+            }
             let dropped = this.media.release_all();
             this.drop_media_images(dropped, cx);
             if let Some(ref engine) = this.custom_panel_engine {
@@ -528,9 +554,17 @@ impl SuperappShell {
             sidebar_hscroll_last_at: clock_base,
             quit_retry_stage: None,
             notes_quit_completed: false,
+            workspace_state_db,
+            pending_scroll_restores: RefCell::new(HashMap::new()),
+            workspace_save_scheduled: false,
+            _workspace_save_task: None,
+            workspace_saved_on_quit: false,
+            #[cfg(feature = "test-harness")]
+            test_expected_live_engines,
             _window_activation_sub: window_activation_sub,
             _app_quit_sub: app_quit_sub,
         };
+        shell.seed_restored_host_state(restored_host);
         shell.state.set_home_dir(std::env::var("HOME").ok());
         shell.sync_macos_menu_bar(cx);
         shell.init_terminal_host(terminal_mode, cx);
@@ -895,6 +929,9 @@ impl SuperappShell {
         self.agent_scroll_state
             .borrow_mut()
             .retain(|pid, _| self.state.panels.contains_key(pid));
+        self.pending_scroll_restores
+            .borrow_mut()
+            .retain(|pid, _| self.state.panels.contains_key(pid));
         self.prune_files_viewer_cache();
 
         // Track dwell auto-mark-read via core logical clock when the window is active.
@@ -986,6 +1023,7 @@ impl SuperappShell {
         self.sync_sidebar_spring();
         self.sync_macos_menu_bar(cx);
         self.invalidate_view_caches();
+        self.schedule_debounced_workspace_save(cx);
         cx.notify();
     }
 
@@ -1133,13 +1171,15 @@ impl SuperappShell {
         const EXACT_BOTTOM_EPS: f32 = 1.5;
 
         let mut map = self.agent_scroll_state.borrow_mut();
+        let pending_override = self.pending_chat_at_bottom_override(panel_id);
+        let restored_scrolled_up = pending_override == Some(false);
         let Some(entry) = map.get_mut(&panel_id) else {
             map.insert(
                 panel_id,
                 AgentScrollState {
                     last_content_sig: content_sig,
                     last_layout_key: layout_key,
-                    at_bottom: is_empty,
+                    at_bottom: if restored_scrolled_up { false } else { is_empty },
                     last_offset_y: cur_offset_y,
                     measured,
                     scrolled_to_bottom_last_frame: false,
@@ -1147,6 +1187,19 @@ impl SuperappShell {
             );
             return;
         };
+
+        // Keep a restored scrolled-up chat pinned OFF bottom across ALL loading frames (even empty
+        // frames where `cur_max_h <= 0.5`) until `apply_ready_pending_scroll_restores` applies the
+        // saved `body_y` after hydrated prepaint.
+        if restored_scrolled_up {
+            entry.measured = entry.measured || measured;
+            entry.at_bottom = false;
+            entry.last_content_sig = content_sig;
+            entry.last_layout_key = layout_key;
+            entry.last_offset_y = cur_offset_y;
+            entry.scrolled_to_bottom_last_frame = false;
+            return;
+        }
 
         if !entry.measured && measured {
             entry.measured = true;
@@ -1262,6 +1315,7 @@ impl SuperappShell {
     }
 
     pub(super) fn scroll_list_to_cursor(&self, panel_id: PanelId, strategy: ScrollStrategy) {
+        self.cancel_pending_scroll_restore(panel_id);
         let cursor_idx = self
             .state
             .panels
@@ -1289,6 +1343,7 @@ impl SuperappShell {
     }
 
     pub(super) fn reset_list_scroll(&self, panel_id: PanelId) {
+        self.cancel_pending_scroll_restore(panel_id);
         let handle = self.list_scroll_handle(panel_id);
         handle
             .0
@@ -1301,6 +1356,7 @@ impl SuperappShell {
         let Some(fid) = self.state.focused_panel_id() else {
             return false;
         };
+        self.cancel_pending_scroll_restore(fid);
         let handle = self.panel_scroll_handle(fid);
         Self::scroll_handle_by(&handle, delta_y);
         true
@@ -1310,6 +1366,7 @@ impl SuperappShell {
         let Some(fid) = self.state.focused_panel_id() else {
             return false;
         };
+        self.cancel_pending_scroll_restore(fid);
         let handle = self.panel_scroll_handle(fid);
         if to_bottom {
             Self::scroll_handle_to_bottom(&handle);
@@ -1837,6 +1894,17 @@ impl Render for SuperappShell {
                     cx.defer(move |cx| {
                         ent.update(cx, |shell, cx| {
                             shell.reconcile_media_with_visible_clips(&vis_now, cx);
+                        });
+                    });
+                }
+                if entity_vis
+                    .read(cx)
+                    .has_ready_measured_pending_scroll_restore()
+                {
+                    let ent = entity_vis.clone();
+                    cx.defer(move |cx| {
+                        ent.update(cx, |shell, cx| {
+                            shell.apply_ready_pending_scroll_restores(cx);
                         });
                     });
                 }

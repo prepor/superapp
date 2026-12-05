@@ -942,35 +942,72 @@ impl ShellState {
             }
         }
 
-        // On first transition from demo -> live mode, replace the seeded `thr-101` preview cleanly.
+        // On first transition to live mode:
+        // - If booted via `ShellState::fresh_start` (no saved workspace), open the first live Inbox
+        //   thread (or `mail.accounts` when no accounts are connected) as Preview if the user has
+        //   not already opened other panels.
+        // - Otherwise, if booted via `ShellState::demo`, replace the seeded `thr-101` preview cleanly.
         if !was_live {
-            let demo_inbox = self
-                .panels
-                .iter()
-                .find(|(_, p)| p.key.kind == "mail.inbox")
-                .map(|(&pid, _)| pid);
-            let demo_thread = self
-                .panels
-                .iter()
-                .find(|(_, p)| p.key.kind == "mail.thread" && p.key.arg == "thr-101")
-                .map(|(&pid, _)| pid);
-
-            if let (Some(inbox_pid), Some(thr_pid)) = (demo_inbox, demo_thread) {
-                if let Some(first_live) = self
-                    .store
-                    .mail
-                    .threads
-                    .iter()
-                    .find(|t| t.folder == MailFolder::Inbox)
-                    .cloned()
+            if self.needs_initial_mail_preview {
+                self.needs_initial_mail_preview = false;
+                if self.loci.len() == 1
+                    && self.loci[0].main.panels.len() == 1
+                    && self.loci[0].sidebar.is_empty()
                 {
-                    let target = NavTarget::new("mail.thread", &first_live.id, &first_live.subject);
-                    self.open_child_from(inbox_pid, target, true);
-                } else if self.store.mail.accounts.is_empty() {
-                    let target = NavTarget::new("mail.accounts", "all", "Mail Accounts");
-                    self.open_child_from(inbox_pid, target, true);
-                } else {
-                    self.close_panel_preserving_terminals(thr_pid);
+                    let inbox_pid = self.loci[0].main.panels[0];
+                    if self
+                        .panels
+                        .get(&inbox_pid)
+                        .is_some_and(|p| p.key.kind == "mail.inbox")
+                    {
+                        if let Some(first_live) = self
+                            .store
+                            .mail
+                            .threads
+                            .iter()
+                            .find(|t| t.folder == MailFolder::Inbox)
+                            .cloned()
+                        {
+                            let target =
+                                NavTarget::new("mail.thread", &first_live.id, &first_live.subject);
+                            self.open_child_from(inbox_pid, target, true);
+                        } else if self.store.mail.accounts.is_empty() {
+                            let target =
+                                NavTarget::new("mail.accounts", "all", "Mail Accounts");
+                            self.open_child_from(inbox_pid, target, true);
+                        }
+                    }
+                }
+            } else {
+                let demo_inbox = self
+                    .panels
+                    .iter()
+                    .find(|(_, p)| p.key.kind == "mail.inbox")
+                    .map(|(&pid, _)| pid);
+                let demo_thread = self
+                    .panels
+                    .iter()
+                    .find(|(_, p)| p.key.kind == "mail.thread" && p.key.arg == "thr-101")
+                    .map(|(&pid, _)| pid);
+
+                if let (Some(inbox_pid), Some(thr_pid)) = (demo_inbox, demo_thread) {
+                    if let Some(first_live) = self
+                        .store
+                        .mail
+                        .threads
+                        .iter()
+                        .find(|t| t.folder == MailFolder::Inbox)
+                        .cloned()
+                    {
+                        let target =
+                            NavTarget::new("mail.thread", &first_live.id, &first_live.subject);
+                        self.open_child_from(inbox_pid, target, true);
+                    } else if self.store.mail.accounts.is_empty() {
+                        let target = NavTarget::new("mail.accounts", "all", "Mail Accounts");
+                        self.open_child_from(inbox_pid, target, true);
+                    } else {
+                        self.close_panel_preserving_terminals(thr_pid);
+                    }
                 }
             }
         }
@@ -1173,12 +1210,36 @@ impl ShellState {
         for panel in self.panels.values_mut() {
             if let PanelState::MailDraft {
                 draft,
+                body,
                 sent,
                 dirty,
                 undo_requested,
+                restore_state,
                 ..
             } = &mut panel.state
             {
+                if *restore_state != crate::apps::DraftRestoreState::Ready {
+                    if let Some(updated) = self.store.mail.drafts.iter().find(|d| d.id == draft.id)
+                    {
+                        **draft = updated.clone();
+                        *body = crate::panel::LocalUndoStack::new(updated.body_plain.clone());
+                        *sent = matches!(
+                            updated.lifecycle,
+                            DraftLifecycle::Sent
+                                | DraftLifecycle::QueuedSend
+                                | DraftLifecycle::Sending
+                        );
+                        *dirty = false;
+                        *undo_requested = false;
+                        *restore_state = crate::apps::DraftRestoreState::Ready;
+                    } else if self.store.mail_live_mode {
+                        // Canonical draft was sent or deleted before restart: stay blank/read-only
+                        // so placeholder data can never be edited or saved over the draft ID.
+                        *dirty = false;
+                        *restore_state = crate::apps::DraftRestoreState::Missing;
+                    }
+                    continue;
+                }
                 if let Some(updated) = self.store.mail.drafts.iter().find(|d| d.id == draft.id) {
                     if updated.account_id == draft.account_id {
                         draft.remote_draft_id = updated.remote_draft_id.clone();
@@ -1338,8 +1399,10 @@ impl ShellState {
                 body,
                 sent,
                 dirty,
+                restore_state,
                 ..
             } = &mut panel.state
+                && *restore_state == crate::apps::DraftRestoreState::Ready
                 && !*sent
                 && *dirty
                 && !draft.account_id.is_empty()
@@ -1373,6 +1436,7 @@ impl ShellState {
                 PanelState::MailDraft {
                     sent: false,
                     dirty: true,
+                    restore_state: crate::apps::DraftRestoreState::Ready,
                     ..
                 }
             )
@@ -1389,9 +1453,13 @@ impl ShellState {
                 draft,
                 notes,
                 dirty,
+                restore_state,
                 ..
             } = &mut panel.state
         {
+            if *restore_state != crate::apps::DraftRestoreState::Ready {
+                return;
+            }
             let untouched_untitled_new = draft.event_id.is_none()
                 && draft.revision <= 1
                 && !*dirty
@@ -1433,6 +1501,7 @@ impl ShellState {
                 body,
                 sent: false,
                 dirty,
+                restore_state: crate::apps::DraftRestoreState::Ready,
                 ..
             } = &mut panel.state
             && !draft.account_id.is_empty()

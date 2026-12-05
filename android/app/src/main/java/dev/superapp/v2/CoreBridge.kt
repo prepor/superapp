@@ -31,6 +31,8 @@ object CoreBridge {
     }
 
     external fun nativeInit(): String?
+    external fun nativeInitWorkspace(dataDir: String): String?
+    external fun nativeSaveWorkspaceState(payloadJson: String, flush: Boolean): Boolean
     external fun nativeInitMail(
         dataDir: String,
         cacheDir: String,
@@ -48,6 +50,23 @@ object CoreBridge {
 // =============================================================================
 // Snapshot DTOs (1:1 with `crates/android-jni/src/dto.rs`)
 // =============================================================================
+
+@Immutable
+@Serializable
+data class RestoredListScrollDto(
+    val offsetYDp: Float = 0f,
+    val firstItemIndex: Int = 0,
+    val firstItemOffsetDp: Float = 0f,
+)
+
+@Immutable
+@Serializable
+data class RestoredPanelScrollDto(
+    val bodyYDp: Float = 0f,
+    val atBottom: Boolean? = null,
+    val lists: Map<String, RestoredListScrollDto> = emptyMap(),
+    val contentReady: Boolean = true,
+)
 
 @Immutable
 @Serializable
@@ -78,6 +97,7 @@ data class AppSnapshot(
     val mailWakeSeq: Long = 0,
     val nextTimerDelayMs: Long? = null,
     val lastError: String? = null,
+    val restoredScrolls: Map<String, RestoredPanelScrollDto> = emptyMap(),
 ) {
     fun currentLocus(): LocusDto? = loci.getOrNull(activeLocus)
     fun panel(id: Long?): PanelViewDto? = id?.let { panels[it.toString()] }
@@ -96,6 +116,7 @@ data class LocusDto(
     val sidebarCount: Int,
     val focusInSidebar: Boolean,
     val sidebarInfo: SidebarViewInfoDto? = null,
+    val cameraXDp: Float? = null,
 )
 
 @Immutable
@@ -2033,7 +2054,38 @@ internal sealed interface CoreCommand {
         val panelId: Long,
         val paths: List<String>,
     ) : CoreCommand
+
+    @Serializable
+    @SerialName("saveWorkspaceState")
+    data class SaveWorkspaceState(
+        val panelScrolls: Map<String, HostPanelScrollInputDto> = emptyMap(),
+        val locusCameraDp: Map<String, Float> = emptyMap(),
+        val editorCursors: Map<String, List<Int>> = emptyMap(),
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("consumeRestoredScroll")
+    data class ConsumeRestoredScroll(
+        val panelId: Long,
+        val body: Boolean = false,
+        val listId: String? = null,
+    ) : CoreCommand
 }
+
+@Serializable
+data class HostListScrollInputDto(
+    val offsetYDp: Float = 0f,
+    val firstItemIndex: Int = 0,
+    val firstItemOffsetDp: Float = 0f,
+)
+
+@Serializable
+data class HostPanelScrollInputDto(
+    val bodyYDp: Float = 0f,
+    val bodyMeasured: Boolean = false,
+    val atBottom: Boolean? = null,
+    val lists: Map<String, HostListScrollInputDto> = emptyMap(),
+)
 
 @Serializable
 private data class FilesMediaControlPayload(
@@ -2130,8 +2182,9 @@ class CoreStore(
     private var clearCopiedCodeRunnable: Runnable? = null
 
     init {
-        val raw = runCatching { CoreBridge.nativeInit() }
-            .onFailure { Log.e(TAG, "nativeInit failed", it) }
+        val dataDir = java.io.File(appContext.filesDir, "mail").apply { mkdirs() }.absolutePath
+        val raw = runCatching { CoreBridge.nativeInitWorkspace(dataDir) }
+            .onFailure { Log.e(TAG, "nativeInitWorkspace failed", it) }
             .getOrNull()
         val initial = decodeSnapshot(raw, currentRevision = 0L)
         if (initial != null) {
@@ -2644,6 +2697,17 @@ class CoreStore(
 
     fun filesDropPaths(panelId: Long, paths: List<String>) =
         dispatch(CoreCommand.FilesDropPaths(panelId, paths))
+
+    internal fun saveWorkspaceState(cmd: CoreCommand.SaveWorkspaceState, flush: Boolean = false) {
+        // Persist directly via nativeSaveWorkspaceState without running serialize_and_clear_pending
+        // (preserving queued host_effects/last_error) and writing off the UI thread.
+        val payload = SnapshotCodec.encodeCommand(cmd)
+        runCatching { CoreBridge.nativeSaveWorkspaceState(payload, flush) }
+            .onFailure { Log.e(TAG, "saveWorkspaceState failed", it) }
+    }
+
+    fun consumeRestoredScroll(panelId: Long, body: Boolean = false, listId: String? = null) =
+        dispatch(CoreCommand.ConsumeRestoredScroll(panelId = panelId, body = body, listId = listId))
 
     private companion object {
         const val TAG = "SuperappCoreStore"

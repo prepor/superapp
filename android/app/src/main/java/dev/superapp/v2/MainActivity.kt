@@ -99,6 +99,7 @@ fun resolveBackAction(
 
 class MainActivity : ComponentActivity() {
     private lateinit var store: CoreStore
+    private val scrollStore = PanelScrollStore()
     private var pendingAttachmentTarget: Pair<Long, String>? = null
 
     private val openDocumentLauncher = registerForActivityResult(
@@ -151,7 +152,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val fold = rememberFoldGeometry(this)
-            SuperappFoldShell(store = store, fold = fold)
+            SuperappFoldShell(store = store, scrollStore = scrollStore, fold = fold)
         }
     }
 
@@ -179,6 +180,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (::store.isInitialized) {
+            if (isFinishing) {
+                store.saveWorkspaceState(
+                    scrollStore.captureForPersistence(
+                        snapshot = store.snapshot.value,
+                        density = resources.displayMetrics.density,
+                    ),
+                    flush = true,
+                )
+            }
             store.filesMediaCoordinator.releaseAll()
         }
         if (isFinishing) {
@@ -194,6 +204,13 @@ class MainActivity : ComponentActivity() {
         activityResumed = false
         if (::store.isInitialized) {
             store.setMediaForeground(false)
+            store.saveWorkspaceState(
+                scrollStore.captureForPersistence(
+                    snapshot = store.snapshot.value,
+                    density = resources.displayMetrics.density,
+                ),
+                flush = false,
+            )
         }
         syncWindowActive()
         if (::store.isInitialized) {
@@ -287,10 +304,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun SuperappFoldShell(
     store: CoreStore,
+    scrollStore: PanelScrollStore,
     fold: FoldGeometry,
 ) {
     val snapshot by store.snapshot
-    val scrollStore = remember { PanelScrollStore() }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var showMruSwitcher by remember { mutableStateOf(false) }
