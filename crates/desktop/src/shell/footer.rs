@@ -76,6 +76,8 @@ impl SuperappShell {
                                 if let Some(pid) = focused_id {
                                     if aid == "notes.toggle_mode" {
                                         this.toggle_note_mode_for_panel(pid);
+                                    } else if aid == "terminal.find" {
+                                        this.open_terminal_find_bar(pid);
                                     } else {
                                         this.state.run_panel_action(pid, &aid);
                                     }

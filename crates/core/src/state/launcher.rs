@@ -50,13 +50,47 @@ impl ShellState {
         let (existing_by_key, existing_threads) = self.build_existing_maps();
 
         let Some(pq) = PreparedQuery::new(q) else {
-            return launch_catalog(&self.store)
+            let mut items: Vec<LauncherItem> = launch_catalog(&self.store)
                 .into_iter()
                 .map(|template| {
-                    let existing = existing_by_key.get(&template.key).cloned();
+                    let is_fresh_terminal =
+                        template.key.kind == "terminal.session" && template.key.arg == "new";
+                    let existing = if is_fresh_terminal {
+                        None
+                    } else {
+                        existing_by_key.get(&template.key).cloned()
+                    };
                     LauncherItem { template, existing }
                 })
                 .collect();
+            // Surface live open terminals right alongside "New Terminal" for instant switching.
+            if self.store.terminal_supported {
+                for (l_idx, locus) in self.loci.iter().enumerate() {
+                    for (_, h) in locus.all_hierarchies() {
+                        for &pid in &h.panels {
+                            let Some(inst) = self.panels.get(&pid) else {
+                                continue;
+                            };
+                            if !matches!(inst.state, crate::apps::PanelState::Terminal { .. }) {
+                                continue;
+                            }
+                            let existing = existing_by_key.get(&inst.key).cloned();
+                            let sub = crate::apps::terminal::panel_subtitle(&inst.state, &self.store);
+                            items.push(LauncherItem {
+                                template: LaunchTemplate {
+                                    key: inst.key.clone(),
+                                    title: self.panel_title(pid),
+                                    kind_label: "Terminal".into(),
+                                    subtitle: format!("{sub} · Locus {}", l_idx + 1),
+                                    default_width: inst.max_width,
+                                },
+                                existing,
+                            });
+                        }
+                    }
+                }
+            }
+            return items;
         };
 
         // 1. Score non-thread catalog items (static apps, enabled custom panels, SQL tables) and
@@ -77,6 +111,11 @@ impl ShellState {
                     let Some(inst) = self.panels.get(&pid) else {
                         continue;
                     };
+                    if !self.store.terminal_supported
+                        && matches!(inst.state, crate::apps::PanelState::Terminal { .. })
+                    {
+                        continue;
+                    }
                     if inst.key.kind == "mail.thread" {
                         let in_store = if self.store.mail_live_mode {
                             self.store.mail.threads.iter().any(|t| t.id == inst.key.arg)
@@ -91,11 +130,16 @@ impl ShellState {
                         }
                     }
                     if seen_keys.insert(inst.key.clone()) {
+                        let subtitle = if matches!(inst.state, crate::apps::PanelState::Terminal { .. }) {
+                            crate::apps::terminal::panel_subtitle(&inst.state, &self.store)
+                        } else {
+                            format!("Open panel · {}", inst.key.display())
+                        };
                         non_thread_candidates.push(LaunchTemplate {
                             key: inst.key.clone(),
                             title: self.panel_title(pid),
                             kind_label: self.panel_app_name(pid),
-                            subtitle: format!("Open panel · {}", inst.key.display()),
+                            subtitle,
                             default_width: inst.max_width,
                         });
                     }

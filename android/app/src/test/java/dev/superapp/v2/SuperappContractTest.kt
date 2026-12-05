@@ -64,6 +64,7 @@ class SuperappContractTest {
             "agent_chat",
             "custom_panel",
             "notes_editor",
+            "terminal_desktop_only",
         )
         assertEquals(expectedKeys, suite.keys)
 
@@ -93,6 +94,12 @@ class SuperappContractTest {
         assertTrue(allBricks.any { it is BrickDto.Conversation })
         assertTrue(allBricks.any { it is BrickDto.Composer })
         assertTrue(allBricks.any { it is BrickDto.Custom })
+        assertTrue(allBricks.any { it is BrickDto.Terminal })
+
+        val termSnap = suite.getValue("terminal_desktop_only")
+        val termBricks = termSnap.panels.values.flatMap { it.bricks }.filterIsInstance<BrickDto.Terminal>()
+        assertTrue("terminal_desktop_only golden must contain BrickDto.Terminal", termBricks.isNotEmpty())
+        assertTrue("Android BrickDto.Terminal must have desktopSupported=false", termBricks.all { !it.desktopSupported })
 
         val customKinds = mutableSetOf<String>()
         fun collectCustomKinds(n: CustomUiNodeDto) {

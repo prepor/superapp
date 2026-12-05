@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+# Scoped strictly to Zig builds invoked through ../zig.
+if [ "$*" = '--sdk macosx --show-sdk-path' ] && [ -n "${SUPERAPP_ZIG_SDK:-}" ]; then
+    printf '%s\n' "$SUPERAPP_ZIG_SDK"
+else
+    exec /usr/bin/xcrun "$@"
+fi

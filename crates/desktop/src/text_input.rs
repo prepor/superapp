@@ -38,6 +38,13 @@ impl TextCursorState {
         self.dragging = false;
     }
 
+    pub fn select_all(&mut self, text: &str) {
+        self.anchor = 0;
+        self.head = text.len();
+        self.goal_col = None;
+        self.dragging = false;
+    }
+
     pub fn collapse_to_clamped(&mut self, text: &str) {
         self.head = clamp_char_boundary(text, self.head);
         self.anchor = self.head;

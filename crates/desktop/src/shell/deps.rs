@@ -91,6 +91,17 @@ pub enum SyncRuntimeMode {
     Disabled,
 }
 
+/// How `SuperappShell` acquires its local macOS `TerminalManager` runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalRuntimeMode {
+    /// Spawn real user login shells in local PTYs (`EngineMode::Real`).
+    Production,
+    /// Deterministic in-process demo shells (`EngineMode::Demo`; never spawns user's shell).
+    Demo,
+    /// No terminal engine attached.
+    Disabled,
+}
+
 /// Platform OS side-effect boundary (every `crate::macos::*` call used by `SuperappShell`).
 pub trait OsHooks: Send + Sync + 'static {
     fn open_url(&self, url: &str);
@@ -222,6 +233,7 @@ pub struct ShellDeps {
     pub agent_mode: AgentRuntimeMode,
     pub custom_panel_mode: CustomPanelRuntimeMode,
     pub sync_mode: SyncRuntimeMode,
+    pub terminal_mode: TerminalRuntimeMode,
     pub os_hooks: Arc<dyn OsHooks>,
     pub anim_mode: AnimMode,
     pub bench_overview: bool,
@@ -231,8 +243,16 @@ pub struct ShellDeps {
 
 impl ShellDeps {
     pub fn production(bench_overview: bool, bench_sidebar: bool, perf_log: bool) -> Self {
+        let mut initial_state = ShellState::demo();
+        if bench_overview {
+            // Include a live Demo Terminal panel in Overview zoom benchmarks.
+            initial_state.launch_into_sidebar(
+                superapp_core::PanelKey::new("terminal.session", "new"),
+                false,
+            );
+        }
         Self {
-            initial_state: ShellState::demo(),
+            initial_state,
             mail_mode: if bench_overview || bench_sidebar {
                 MailRuntimeMode::Disabled
             } else {
@@ -258,6 +278,11 @@ impl ShellDeps {
             } else {
                 SyncRuntimeMode::Production
             },
+            terminal_mode: if bench_overview || bench_sidebar {
+                TerminalRuntimeMode::Demo
+            } else {
+                TerminalRuntimeMode::Production
+            },
             os_hooks: Arc::new(ProductionOsHooks),
             anim_mode: AnimMode::Smooth,
             bench_overview,
@@ -275,6 +300,7 @@ impl ShellDeps {
             agent_mode: AgentRuntimeMode::Disabled,
             custom_panel_mode: CustomPanelRuntimeMode::Disabled,
             sync_mode: SyncRuntimeMode::Disabled,
+            terminal_mode: TerminalRuntimeMode::Demo,
             os_hooks: RecordingOsHooks::new(),
             anim_mode: AnimMode::Instant,
             bench_overview: false,
@@ -304,6 +330,12 @@ impl ShellDeps {
     #[cfg(feature = "test-harness")]
     pub fn with_sync_mode(mut self, sync_mode: SyncRuntimeMode) -> Self {
         self.sync_mode = sync_mode;
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_terminal_mode(mut self, terminal_mode: TerminalRuntimeMode) -> Self {
+        self.terminal_mode = terminal_mode;
         self
     }
 }

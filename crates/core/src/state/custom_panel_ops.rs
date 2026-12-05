@@ -620,7 +620,7 @@ impl ShellState {
         placement: &str,
     ) {
         if placement == "close_self" {
-            self.close_panel(panel_id);
+            self.close_panel_preserving_terminals(panel_id);
             return;
         }
         let title = if label.is_empty() {
@@ -701,7 +701,7 @@ impl ShellState {
             .collect();
         for pid in ids {
             self.store.custom_snapshots.remove(&pid.0);
-            self.close_panel(pid);
+            self.close_panel_preserving_terminals(pid);
         }
     }
 }

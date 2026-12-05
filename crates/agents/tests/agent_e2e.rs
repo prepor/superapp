@@ -1823,3 +1823,914 @@ export default class OneOff extends View {
         "approved transient panel still must NOT persist into custom_panels"
     );
 }
+
+struct MockTerminalBridge;
+
+impl superapp_agents::TerminalReadBridge for MockTerminalBridge {
+    fn read_terminal(
+        &self,
+        req: superapp_agents::TerminalReadRequest,
+    ) -> Result<superapp_agents::TerminalReadResponse, String> {
+        let sid = req
+            .session_id
+            .unwrap_or_else(|| format!("term-from-panel-{}", req.panel_id.unwrap_or(0)));
+        Ok(superapp_agents::TerminalReadResponse {
+            session_id: sid,
+            title: "zsh".into(),
+            cwd: "/Users/test/project".into(),
+            running: true,
+            status: None,
+            cols: 80,
+            rows: 24,
+            total_rows: 42,
+            returned_rows: 2,
+            truncated: false,
+            password_input: false,
+            text: "$ cargo test\ntest result: ok. 15 passed".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn terminal_read_bridge_desktop_and_android_unsupported_e2e() {
+    // 1. Desktop (with TerminalReadBridge registered) -> succeeds with structured output.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+        let round1 = MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_tr1","usage":{"input_tokens":100,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_tr_1","name":"terminal__read","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"session_id\":\"term-1\",\"tail_lines\":50}"}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+        let round2 = MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_tr2","usage":{"input_tokens":120,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All 15 terminal tests passed."}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+
+        let mock = spawn_mock_anthropic(vec![round1, round2]).await;
+        let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+        let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+        let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+        engine.set_terminal_reader(Arc::new(MockTerminalBridge));
+
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentSendMessage {
+                panel_id: 50,
+                chat_id: None,
+                model: DEFAULT_AGENT_MODEL.into(),
+                text: "Read terminal term-1".into(),
+                pills: vec![],
+            },
+        );
+
+        let mut call_output = None;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(hyd) = ev
+                    && let Some(d) = hyd.chat_details.first()
+                    && d.active_status == AgentRunStatus::Done
+                {
+                    for t in &d.turns {
+                        for c in &t.calls {
+                            if c.action_name == "terminal.read" {
+                                assert_eq!(c.status, AgentCallStatus::Done);
+                                call_output = Some(c.output_preview.clone().unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+            if call_output.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let out = call_output.expect("terminal.read must succeed on desktop");
+        assert!(
+            out.contains("test result: ok. 15 passed"),
+            "unexpected terminal.read output: {out}"
+        );
+    }
+
+    // 2. Android / unset bridge -> fails closed with `platform_unsupported`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+        let round1 = MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_ta1","usage":{"input_tokens":100,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_ta_1","name":"terminal__read","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"session_id\":\"term-1\"}"}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+        let round2 = MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_ta2","usage":{"input_tokens":120,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Terminal is desktop-only."}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+
+        let mock = spawn_mock_anthropic(vec![round1, round2]).await;
+        let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+        let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+        // Intentionally do NOT call `set_terminal_reader` (Android configuration).
+        let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentSendMessage {
+                panel_id: 51,
+                chat_id: None,
+                model: DEFAULT_AGENT_MODEL.into(),
+                text: "Read terminal term-1 on Android".into(),
+                pills: vec![],
+            },
+        );
+
+        let mut err_out = None;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(hyd) = ev
+                    && let Some(d) = hyd.chat_details.first()
+                    && d.active_status == AgentRunStatus::Done
+                {
+                    for t in &d.turns {
+                        for c in &t.calls {
+                            if c.action_name == "terminal.read" {
+                                assert_eq!(c.status, AgentCallStatus::Failed);
+                                err_out = Some(c.output_preview.clone().unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+            if err_out.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let out = err_out.expect("terminal.read must fail cleanly when bridge is absent");
+        assert!(
+            out.contains("platform_unsupported"),
+            "expected platform_unsupported error, got: {out}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn terminal_open_validates_cwd_off_ui_thread_and_gates_android() {
+    // 1. Desktop with nonexistent cwd fails cleanly off UI thread without dispatching ExecuteCoreAction.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+        let round1 = MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_to1","usage":{"input_tokens":100,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_to_1","name":"terminal__open","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"cwd\":\"/definitely/does/not/exist/superapp-e2e-999\"}"}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+        let round2 = MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_to2","usage":{"input_tokens":120,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Directory does not exist."}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+
+        let mock = spawn_mock_anthropic(vec![round1, round2]).await;
+        let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+        let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+        let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+        engine.set_terminal_reader(Arc::new(MockTerminalBridge));
+
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentSendMessage {
+                panel_id: 52,
+                chat_id: None,
+                model: DEFAULT_AGENT_MODEL.into(),
+                text: "Open terminal in nonexistent dir".into(),
+                pills: vec![],
+            },
+        );
+
+        let mut err_out = None;
+        let mut dispatched_core = false;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                match ev {
+                    AgentEvent::ExecuteCoreAction { .. } => dispatched_core = true,
+                    AgentEvent::Hydrated(hyd) => {
+                        if let Some(d) = hyd.chat_details.first()
+                            && d.active_status == AgentRunStatus::Done
+                        {
+                            for t in &d.turns {
+                                for c in &t.calls {
+                                    if c.action_name == "terminal.open" {
+                                        assert_eq!(c.status, AgentCallStatus::Failed);
+                                        err_out = Some(c.output_preview.clone().unwrap_or_default());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if err_out.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !dispatched_core,
+            "invalid cwd must fail off-UI-thread before dispatching ExecuteCoreAction"
+        );
+        let out = err_out.expect("terminal.open with nonexistent cwd must fail cleanly");
+        assert!(
+            out.contains("does not exist"),
+            "expected nonexistent cwd error, got: {out}"
+        );
+    }
+
+    // 2. Android (no terminal reader) fails closed with `platform_unsupported`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+        let round1 = MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_to3","usage":{"input_tokens":100,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_to_2","name":"terminal__open","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+        let round2 = MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_to4","usage":{"input_tokens":120,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Terminal is desktop-only."}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ]);
+
+        let mock = spawn_mock_anthropic(vec![round1, round2]).await;
+        let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+        let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+        let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentSendMessage {
+                panel_id: 53,
+                chat_id: None,
+                model: DEFAULT_AGENT_MODEL.into(),
+                text: "Open terminal on Android".into(),
+                pills: vec![],
+            },
+        );
+
+        let mut err_out = None;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(hyd) = ev
+                    && let Some(d) = hyd.chat_details.first()
+                    && d.active_status == AgentRunStatus::Done
+                {
+                    for t in &d.turns {
+                        for c in &t.calls {
+                            if c.action_name == "terminal.open" {
+                                assert_eq!(c.status, AgentCallStatus::Failed);
+                                err_out = Some(c.output_preview.clone().unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+            if err_out.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let out = err_out.expect("terminal.open must fail on Android");
+        assert!(
+            out.contains("platform_unsupported"),
+            "expected platform_unsupported error, got: {out}"
+        );
+    }
+}
+
+struct InteractiveMockTerminalBridge {
+    state: std::sync::Mutex<InteractiveMockTerminalState>,
+}
+
+struct InteractiveMockTerminalState {
+    panel_to_session: std::collections::HashMap<u64, String>,
+    running: bool,
+    alt_screen: bool,
+    password_input: bool,
+    fg_command: String,
+    cwd: String,
+    output_seq: u64,
+    executed: Vec<(String, String, bool)>,
+    output_text: String,
+}
+
+impl InteractiveMockTerminalBridge {
+    fn new(session_id: &str, panel_id: u64) -> Self {
+        let mut map = std::collections::HashMap::new();
+        map.insert(panel_id, session_id.to_string());
+        Self {
+            state: std::sync::Mutex::new(InteractiveMockTerminalState {
+                panel_to_session: map,
+                running: true,
+                alt_screen: false,
+                password_input: false,
+                fg_command: "zsh".into(),
+                cwd: "/Users/test/workspace".into(),
+                output_seq: 1,
+                executed: Vec::new(),
+                output_text: "$ ".into(),
+            }),
+        }
+    }
+
+    fn resolve_sid(
+        st: &InteractiveMockTerminalState,
+        session_id: Option<String>,
+        panel_id: Option<u64>,
+    ) -> Result<String, String> {
+        if let Some(sid) = session_id {
+            Ok(sid)
+        } else if let Some(pid) = panel_id {
+            st.panel_to_session
+                .get(&pid)
+                .cloned()
+                .ok_or_else(|| format!("No open terminal found for panel_id {pid}"))
+        } else {
+            Err("Missing target".into())
+        }
+    }
+}
+
+impl superapp_agents::TerminalReadBridge for InteractiveMockTerminalBridge {
+    fn read_terminal(
+        &self,
+        req: superapp_agents::TerminalReadRequest,
+    ) -> Result<superapp_agents::TerminalReadResponse, String> {
+        let st = self.state.lock().unwrap();
+        let sid = Self::resolve_sid(&st, req.session_id, req.panel_id)?;
+        Ok(superapp_agents::TerminalReadResponse {
+            session_id: sid,
+            title: st.fg_command.clone(),
+            cwd: st.cwd.clone(),
+            running: st.running,
+            status: (!st.running).then(|| "exited (0)".into()),
+            cols: 80,
+            rows: 24,
+            total_rows: 10,
+            returned_rows: 2,
+            truncated: false,
+            password_input: st.password_input,
+            text: st.output_text.clone(),
+        })
+    }
+
+    fn inspect_terminal(
+        &self,
+        session_id: Option<String>,
+        panel_id: Option<u64>,
+    ) -> Result<superapp_agents::TerminalInspectResponse, String> {
+        let st = self.state.lock().unwrap();
+        let sid = Self::resolve_sid(&st, session_id, panel_id)?;
+        Ok(superapp_agents::TerminalInspectResponse {
+            session_id: sid,
+            title: st.fg_command.clone(),
+            foreground_command: st.fg_command.clone(),
+            cwd: st.cwd.clone(),
+            cols: 80,
+            rows: 24,
+            running: st.running,
+            status: (!st.running).then(|| "exited (0)".into()),
+            alt_screen: st.alt_screen,
+            password_input: st.password_input,
+            foreground_is_child: false,
+        })
+    }
+
+    fn exec_terminal(
+        &self,
+        req: superapp_agents::TerminalExecRequest,
+    ) -> Result<superapp_agents::TerminalExecStartResponse, String> {
+        let mut st = self.state.lock().unwrap();
+        let before = st.output_seq;
+        st.output_seq += 1;
+        st.executed
+            .push((req.session_id.clone(), req.command.clone(), req.enter));
+        st.output_text = format!("$ {}\nEXEC_RESULT_OK: {}", req.command, req.command);
+        Ok(superapp_agents::TerminalExecStartResponse {
+            session_id: req.session_id,
+            output_seq_before: before,
+            output_seq_after: st.output_seq,
+            foreground_is_child: false,
+        })
+    }
+
+    fn poll_terminal_exec(
+        &self,
+        _session_id: &str,
+    ) -> Result<superapp_agents::TerminalExecPollResponse, String> {
+        let st = self.state.lock().unwrap();
+        Ok(superapp_agents::TerminalExecPollResponse {
+            output_seq: st.output_seq,
+            foreground_is_child: false,
+            finished: !st.running,
+            alt_screen: st.alt_screen,
+            password_input: st.password_input,
+            foreground_command: st.fg_command.clone(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn terminal_exec_approval_refusal_guards_toctou_and_android_e2e() {
+    fn sse_exec_turn(id: &str, input_json: &str) -> MockReply {
+        MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":format!("msg_{id}"),"usage":{"input_tokens":100,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":id,"name":"terminal__exec","input":{}}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":input_json}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ])
+    }
+    fn sse_done(text: &str) -> MockReply {
+        MockReply::Sse(vec![
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_done","usage":{"input_tokens":80,"output_tokens":5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            ),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ])
+    }
+
+    // 1. Android (no bridge): fails fast with `platform_unsupported` WITHOUT pausing on approval.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, cache_dir) = (dir.path().join("data"), dir.path().join("cache"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+        let mock = spawn_mock_anthropic(vec![
+            sse_exec_turn("toolu_and", r#"{"session_id":"term-1","command":"ls"}"#),
+            sse_done("Android does not support terminal."),
+        ])
+        .await;
+        let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+        let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+        let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentSendMessage {
+                panel_id: 60,
+                chat_id: None,
+                model: DEFAULT_AGENT_MODEL.into(),
+                text: "Run ls on Android".into(),
+                pills: vec![],
+            },
+        );
+        let mut out = None;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(h) = ev
+                    && let Some(d) = h.chat_details.first()
+                    && d.active_status == AgentRunStatus::Done
+                {
+                    let c = d.turns.iter().flat_map(|t| t.calls.iter()).find(|c| c.action_name == "terminal.exec").unwrap();
+                    assert_eq!(c.status, AgentCallStatus::Failed);
+                    out = c.output_preview.clone();
+                }
+            }
+            if out.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(out.unwrap().contains("platform_unsupported"));
+    }
+
+    // 2. Alt-screen TUI guard fails fast BEFORE approval (never bothers user for nvim/btop).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, cache_dir) = (dir.path().join("data"), dir.path().join("cache"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+        let bridge = Arc::new(InteractiveMockTerminalBridge::new("term-nvim", 10));
+        {
+            let mut st = bridge.state.lock().unwrap();
+            st.alt_screen = true;
+            st.fg_command = "nvim".into();
+        }
+        let mock = spawn_mock_anthropic(vec![
+            sse_exec_turn("toolu_alt", r#"{"session_id":"term-nvim","command":"ls"}"#),
+            sse_done("Blocked because nvim is active."),
+        ])
+        .await;
+        let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+        let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+        let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+        engine.set_terminal_reader(bridge.clone());
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentSendMessage {
+                panel_id: 61,
+                chat_id: None,
+                model: DEFAULT_AGENT_MODEL.into(),
+                text: "Run ls in nvim".into(),
+                pills: vec![],
+            },
+        );
+        let mut out = None;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(h) = ev
+                    && let Some(d) = h.chat_details.first()
+                    && d.active_status == AgentRunStatus::Done
+                {
+                    let c = d.turns.iter().flat_map(|t| t.calls.iter()).find(|c| c.action_name == "terminal.exec").unwrap();
+                    assert_eq!(c.status, AgentCallStatus::Failed);
+                    out = c.output_preview.clone();
+                }
+            }
+            if out.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(out.unwrap().contains("alternate screen"));
+        assert!(bridge.state.lock().unwrap().executed.is_empty());
+    }
+
+    // 3. Approval card preview + Refuse (zero execution) vs Allow (executes + settles + returns output).
+    for allow in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, cache_dir) = (dir.path().join("data"), dir.path().join("cache"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+        let bridge = Arc::new(InteractiveMockTerminalBridge::new("term-live", 11));
+        let mock = spawn_mock_anthropic(vec![
+            sse_exec_turn(
+                if allow { "toolu_allow" } else { "toolu_refuse" },
+                r#"{"session_id":"term-live","command":"git status","wait_ms":1000}"#,
+            ),
+            sse_done(if allow { "Ran git status." } else { "Command refused." }),
+        ])
+        .await;
+        let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+        let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+        let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+        engine.set_terminal_reader(bridge.clone());
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentSendMessage {
+                panel_id: 62,
+                chat_id: None,
+                model: DEFAULT_AGENT_MODEL.into(),
+                text: "Run git status".into(),
+                pills: vec![],
+            },
+        );
+
+        let mut pending: Option<(String, String, String)> = None;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(h) = ev
+                    && let Some(d) = h.chat_details.first()
+                    && d.active_status == AgentRunStatus::WaitingApproval
+                    && let Some(c) = d.turns.iter().flat_map(|t| t.calls.iter()).find(|c| c.status == AgentCallStatus::AwaitingApproval)
+                {
+                    assert!(
+                        c.input_fields.iter().any(|(k, v)| k == "Command" && v == "git status"),
+                        "approval card must display exact Command field: {:?}",
+                        c.input_fields
+                    );
+                    assert!(
+                        c.input_fields.iter().any(|(k, v)| k == "Directory" && v == "/Users/test/workspace"),
+                        "approval card must display live Directory field: {:?}",
+                        c.input_fields
+                    );
+                    pending = Some((d.summary.id.clone(), c.run_id.clone(), c.id.clone()));
+                }
+            }
+            if pending.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (chat_id, run_id, call_id) = pending.expect("terminal.exec must pause on AwaitingApproval");
+        assert!(
+            bridge.state.lock().unwrap().executed.is_empty(),
+            "terminal.exec must NEVER execute before approval"
+        );
+
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentResolveApproval {
+                chat_id,
+                run_id,
+                call_id,
+                allow,
+            },
+        );
+
+        let mut final_call = None;
+        for _ in 0..120 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(h) = ev
+                    && let Some(d) = h.chat_details.first()
+                    && d.active_status == AgentRunStatus::Done
+                {
+                    final_call = d
+                        .turns
+                        .iter()
+                        .flat_map(|t| t.calls.iter())
+                        .find(|c| c.action_name == "terminal.exec")
+                        .cloned();
+                }
+            }
+            if final_call.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let call = final_call.expect("run must complete after approval decision");
+        if allow {
+            assert_eq!(call.status, AgentCallStatus::Done);
+            let out = call.output_preview.unwrap_or_default();
+            assert!(out.contains("EXEC_RESULT_OK: git status"), "got: {out}");
+            assert_eq!(
+                bridge.state.lock().unwrap().executed,
+                vec![("term-live".into(), "git status".into(), true)]
+            );
+        } else {
+            assert_eq!(call.status, AgentCallStatus::Refused);
+            assert!(bridge.state.lock().unwrap().executed.is_empty());
+        }
+    }
+
+    // 4. TOCTOU session pinning: if panel_id resolves to a DIFFERENT session_id after approval,
+    //    execution MUST be blocked!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (data_dir, cache_dir) = (dir.path().join("data"), dir.path().join("cache"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        superapp_storage::ensure_unified_db(&data_dir).unwrap();
+
+        let bridge = Arc::new(InteractiveMockTerminalBridge::new("term-original", 77));
+        let mock = spawn_mock_anthropic(vec![
+            sse_exec_turn("toolu_toctou", r#"{"panel_id":77,"command":"echo hi"}"#),
+            sse_done("Blocked because target changed."),
+        ])
+        .await;
+        let creds = Arc::new(MemoryAgentCredentialStore::new(Some("sk-ant-test".into())));
+        let cfg = AgentEngineConfig::for_test(data_dir, cache_dir, mock.base_url.clone());
+        let engine = AgentEngine::start(cfg, creds, None, || {}).unwrap();
+        engine.set_terminal_reader(bridge.clone());
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentSendMessage {
+                panel_id: 63,
+                chat_id: None,
+                model: DEFAULT_AGENT_MODEL.into(),
+                text: "Run in panel 77".into(),
+                pills: vec![],
+            },
+        );
+
+        let mut pending = None;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(h) = ev
+                    && let Some(d) = h.chat_details.first()
+                    && d.active_status == AgentRunStatus::WaitingApproval
+                    && let Some(c) = d.turns.iter().flat_map(|t| t.calls.iter()).find(|c| c.status == AgentCallStatus::AwaitingApproval)
+                {
+                    pending = Some((d.summary.id.clone(), c.run_id.clone(), c.id.clone()));
+                }
+            }
+            if pending.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (chat_id, run_id, call_id) = pending.expect("must await approval");
+
+        // Mutate panel 77 -> different session_id while awaiting approval!
+        bridge
+            .state
+            .lock()
+            .unwrap()
+            .panel_to_session
+            .insert(77, "term-swapped".into());
+
+        engine.dispatch_effect(
+            Some(1),
+            Effect::AgentResolveApproval {
+                chat_id,
+                run_id,
+                call_id,
+                allow: true,
+            },
+        );
+
+        let mut final_call = None;
+        for _ in 0..80 {
+            for ev in engine.drain_events() {
+                if let AgentEvent::Hydrated(h) = ev
+                    && let Some(d) = h.chat_details.first()
+                    && d.active_status == AgentRunStatus::Done
+                {
+                    final_call = d
+                        .turns
+                        .iter()
+                        .flat_map(|t| t.calls.iter())
+                        .find(|c| c.action_name == "terminal.exec")
+                        .cloned();
+                }
+            }
+            if final_call.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let call = final_call.unwrap();
+        assert_eq!(call.status, AgentCallStatus::Failed);
+        assert!(
+            call.output_preview
+                .unwrap_or_default()
+                .contains("Target terminal changed during approval")
+        );
+        assert!(bridge.state.lock().unwrap().executed.is_empty());
+    }
+}

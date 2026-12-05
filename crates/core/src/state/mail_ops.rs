@@ -843,7 +843,7 @@ impl ShellState {
                 })
                 .collect();
             for pid in setup_pids {
-                self.close_panel(pid);
+                self.close_panel_preserving_terminals(pid);
             }
         }
 
@@ -875,7 +875,7 @@ impl ShellState {
                     let target = NavTarget::new("mail.accounts", "all", "Mail Accounts");
                     self.open_child_from(inbox_pid, target, true);
                 } else {
-                    self.close_panel(thr_pid);
+                    self.close_panel_preserving_terminals(thr_pid);
                 }
             }
         }

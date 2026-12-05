@@ -19,6 +19,7 @@ pub mod registry;
 pub mod spring;
 pub mod state;
 pub mod sync_model;
+pub mod terminal_model;
 pub mod ui;
 
 pub use agent_model::{
@@ -74,9 +75,9 @@ pub use notes_model::{
     utf16_offset_to_utf8, validate_note_body,
 };
 pub use panel::{
-    ChildRef, LocalUndoStack, PANEL_CONTEXT_HEADER_PREFIX, PanelAction, PanelContext, PanelId,
-    PanelKey, PanelRef, PanelView, PanelWidth, SqlQuery, format_panel_context_header,
-    parse_panel_context_header, parse_superapp_panel_link,
+    ChildRef, LocalUndoStack, PANEL_CONTEXT_HEADER_PREFIX, PanelAction, PanelContext,
+    PanelContextSection, PanelId, PanelKey, PanelRef, PanelView, PanelWidth, SqlQuery,
+    format_panel_context_header, parse_panel_context_header, parse_superapp_panel_link,
 };
 pub use registry::{
     ActionGate, ActionLane, AppActionSpec, AppDescriptor, AppRegistry, ColumnDoc, PanelKindSpec,
@@ -86,6 +87,10 @@ pub use registry::{
 pub use spring::Spring;
 pub use sync_model::{
     SyncConnectionState, SyncDeviceRecord, SyncHydration, SyncJoinPreview, SyncSecretHandle,
+};
+pub use terminal_model::{
+    TerminalBrickModel, TerminalExcerpt, TerminalMountSpec, TerminalRuntimeMeta,
+    shorten_terminal_cwd,
 };
 pub use state::{
     DropDestination, ExistingMatch, FooterSnapshot, GlobalAlert, GlobalAlertAction, LauncherItem,
@@ -105,7 +110,7 @@ mod tests {
     #[test]
     fn builtin_headless_e2e_suite_passes_completely() {
         let report = run_builtin_headless_suite().expect("headless E2E suite failed");
-        assert_eq!(report.len(), 7);
+        assert_eq!(report.len(), 8);
     }
 
     #[test]

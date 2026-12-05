@@ -1,3 +1,4 @@
 [tools]
 rust = "stable"
 java = "temurin-21"
+zig = "0.15.2"

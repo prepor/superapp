@@ -513,6 +513,11 @@ fn convert_brick(b: Brick) -> BrickDto {
         Brick::Custom(node) => BrickDto::Custom {
             node: convert_custom_node(node),
         },
+        Brick::Terminal(term) => BrickDto::Terminal {
+            title: term.title,
+            status: term.status,
+            desktop_supported: term.desktop_supported,
+        },
     }
 }
 

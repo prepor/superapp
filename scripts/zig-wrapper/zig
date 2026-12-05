@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+
+if command -v mise >/dev/null 2>&1; then
+    zig_install=$(mise where zig 2>/dev/null || true)
+else
+    zig_install=""
+fi
+
+if [ -n "$zig_install" ] && [ -x "$zig_install/zig" ]; then
+    zig_bin="$zig_install/zig"
+else
+    zig_bin=""
+    wrapper_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    OLD_IFS=$IFS
+    IFS=:
+    for dir in $PATH; do
+        [ -z "$dir" ] && continue
+        [ "$dir" = "$wrapper_dir" ] && continue
+        if [ -x "$dir/zig" ]; then
+            zig_bin="$dir/zig"
+            break
+        fi
+    done
+    IFS=$OLD_IFS
+fi
+
+if [ -z "$zig_bin" ]; then
+    echo "error: zig 0.15.2 not found (run 'mise install' to install zig)" >&2
+    exit 1
+fi
+
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+    zig_sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)
+    # Zig 0.15.2 cannot read arm64e-only libSystem.tbd stubs in macOS 26.4+/27+ SDKs.
+    # Scope a compatible macOS 14/15 SDK strictly to the Zig child process.
+    if [ -n "$zig_sdk" ] && [ -f "$zig_sdk/usr/lib/libSystem.tbd" ] && ! head -6 "$zig_sdk/usr/lib/libSystem.tbd" | grep -q 'arm64-macos'; then
+        for candidate in /Library/Developer/CommandLineTools/SDKs/MacOSX1[45]*.sdk \
+            /Applications/Xcode*.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX1[45]*.sdk; do
+            if [ -f "$candidate/usr/lib/libSystem.tbd" ] && head -6 "$candidate/usr/lib/libSystem.tbd" | grep -q 'arm64-macos'; then
+                SUPERAPP_ZIG_SDK=$candidate
+                export SUPERAPP_ZIG_SDK
+                SDKROOT=$candidate
+                export SDKROOT
+                wrapper_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+                PATH="$wrapper_dir/macos-sdk:$PATH"
+                export PATH
+                break
+            fi
+        done
+    fi
+fi
+
+exec "$zig_bin" "$@"

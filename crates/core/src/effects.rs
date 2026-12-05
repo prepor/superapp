@@ -306,6 +306,17 @@ pub enum Effect {
         query: String,
         request_id: u64,
     },
+    // --- Desktop Terminal Effects (local ephemeral PTY lifecycle, never synced) ---
+    TerminalClear {
+        session_id: String,
+    },
+    TerminalRestart {
+        session_id: String,
+        cwd: Option<String>,
+    },
+    TerminalClose {
+        session_id: String,
+    },
 }
 
 impl Effect {
@@ -381,6 +392,9 @@ impl Effect {
             Effect::NotesPermanentDelete { .. } => "notes.permanent_delete",
             Effect::NotesEmptyTrash { .. } => "notes.empty_trash",
             Effect::NotesSearch { .. } => "notes.search",
+            Effect::TerminalClear { .. } => "terminal.clear",
+            Effect::TerminalRestart { .. } => "terminal.restart",
+            Effect::TerminalClose { .. } => "terminal.close",
         }
     }
 
@@ -436,7 +450,10 @@ impl Effect {
             | Effect::SyncRetryQuarantined
             | Effect::SyncShareLocalChat { .. }
             | Effect::SyncImportRebaseBuffer
-            | Effect::SyncDiscardRebaseBuffer => "system",
+            | Effect::SyncDiscardRebaseBuffer
+            | Effect::TerminalClear { .. }
+            | Effect::TerminalRestart { .. }
+            | Effect::TerminalClose { .. } => "system",
             Effect::CustomPanelEvent { .. }
             | Effect::CustomPanelAction { .. }
             | Effect::CustomPanelReload { .. }
@@ -622,6 +639,11 @@ impl Effect {
                 format!("Empty Notes Trash ({})", note_ids.len())
             }
             Effect::NotesSearch { query, .. } => format!("Search notes · {}", query),
+            Effect::TerminalClear { session_id } => format!("Clear terminal ({session_id})"),
+            Effect::TerminalRestart { session_id, .. } => {
+                format!("Restart terminal shell ({session_id})")
+            }
+            Effect::TerminalClose { session_id } => format!("Close terminal ({session_id})"),
         }
     }
 
@@ -777,6 +799,16 @@ impl Effect {
                 format!("Permanently scrub {} trashed note(s)", note_ids.len())
             }
             Effect::NotesSearch { scope, .. } => format!("scope={}", scope.arg()),
+            Effect::TerminalClear { session_id } => {
+                format!("Clear scrollback & active screen · {session_id}")
+            }
+            Effect::TerminalRestart { cwd, .. } => format!(
+                "Spawn fresh login shell · {}",
+                cwd.as_deref().unwrap_or("~")
+            ),
+            Effect::TerminalClose { session_id } => {
+                format!("Terminate & reap PTY session · {session_id}")
+            }
         }
     }
 
@@ -1139,6 +1171,16 @@ impl Effect {
                 "kind: notes.search\nscope: {}\nrequest_id: {request_id}\nquery: {query}",
                 scope.arg()
             ),
+            Effect::TerminalClear { session_id } => {
+                format!("kind: terminal.clear\nsession_id: {session_id}")
+            }
+            Effect::TerminalRestart { session_id, cwd } => format!(
+                "kind: terminal.restart\nsession_id: {session_id}\ncwd: {}",
+                cwd.as_deref().unwrap_or("~")
+            ),
+            Effect::TerminalClose { session_id } => {
+                format!("kind: terminal.close\nsession_id: {session_id}")
+            }
         }
     }
 }

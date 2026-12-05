@@ -442,6 +442,7 @@ pub fn default_registry() -> &'static AppRegistry {
             &AGENTS_APP,
             &SQL_APP,
             &CUSTOM_PANELS_APP,
+            &TERMINAL_APP,
         ] {
             reg.register(desc)
                 .expect("built-in AppDescriptor registration must never collide");
@@ -2206,6 +2207,76 @@ pub static NOTES_APP: AppDescriptor = AppDescriptor {
     actions: NOTES_ACTIONS,
 };
 
+// =============================================================================
+// 8. Terminal App Descriptor (macOS Desktop-only, Ephemeral Local PTY)
+// =============================================================================
+
+pub static TERMINAL_PANELS: &[PanelKindSpec] = &[PanelKindSpec {
+    kind: "terminal.session",
+    default_arg: "new",
+    title: "New Terminal",
+    kind_label: "Terminal",
+    subtitle: "Local login shell in PTY · desktop only",
+    default_width_units: 6,
+    launcher_visible: true,
+}];
+
+pub static TERMINAL_ACTIONS: &[AppActionSpec] = &[
+    AppActionSpec {
+        name: "terminal.list",
+        app_id: "terminal",
+        summary: "List open local terminal panels (session_id, title, cwd, status)",
+        description: "Lists all currently open `terminal.session` panels across Loci with their session_id, panel_id, title, live working directory, dimensions, and running/exited status. On Android returns `available: false`.",
+        input_schema_json: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "terminal.read",
+        app_id: "terminal",
+        summary: "Read clean plain-text output tail from an open macOS terminal",
+        description: "Reads bounded plain-text output (ANSI escapes stripped, soft-unwrapped) from an open terminal identified by `session_id` or `panel_id` (from `terminal.list`). Read-only; use `terminal.exec` to run commands (requires approval).",
+        input_schema_json: r#"{"type":"object","properties":{"session_id":{"type":"string","description":"Terminal session_id from terminal.list (preferred)."},"panel_id":{"type":"integer","description":"Numeric PanelId from terminal.list or panels.list."},"tail_lines":{"type":"integer","minimum":1,"maximum":1000,"description":"Number of trailing lines to return (default 200, max 1000)."},"max_bytes":{"type":"integer","minimum":256,"maximum":65536,"description":"Maximum UTF-8 bytes to return (default 32768, max 65536)."},"screen_only":{"type":"boolean","description":"When true, read only the visible screen instead of scrollback + screen (default false)."}},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "terminal.exec",
+        app_id: "terminal",
+        summary: "Run a shell command in an open macOS terminal and return its output (requires user approval)",
+        description: "Executes `command` directly inside an open local macOS terminal identified by `session_id` or `panel_id` (from `terminal.list` or `terminal.open`), waits up to `wait_ms` for output to settle, and returns the bounded plain-text output tail. Requires explicit user approval first. Refuses when the terminal has exited, is running a full-screen alternate-screen TUI (like nvim/btop), or is awaiting password input; open a fresh shell via `terminal.open` first if needed. Desktop-only (macOS).",
+        input_schema_json: r#"{"type":"object","properties":{"session_id":{"type":"string","description":"Terminal session_id from terminal.list or terminal.open (preferred)."},"panel_id":{"type":"integer","description":"Numeric PanelId from terminal.list or panels.list."},"command":{"type":"string","minLength":1,"maxLength":8192,"description":"Shell command line to run in the terminal."},"enter":{"type":"boolean","description":"Whether to press Enter after typing command (default true)."},"wait_ms":{"type":"integer","minimum":0,"maximum":30000,"description":"Maximum milliseconds to wait for command output to settle before returning (default 5000, max 30000)."},"tail_lines":{"type":"integer","minimum":1,"maximum":1000,"description":"Number of trailing lines to return (default 200, max 1000)."},"max_bytes":{"type":"integer","minimum":256,"maximum":65536,"description":"Maximum UTF-8 bytes to return (default 32768, max 65536)."}},"required":["command"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "terminal.open",
+        app_id: "terminal",
+        summary: "Open a new interactive local terminal panel for the user (macOS only)",
+        description: "Opens a fresh `terminal.session` panel running the user's default login shell (optionally starting in `cwd` if it is an existing directory). Placement defaults to `sidebar` (or `new_locus`). Desktop-only (macOS).",
+        input_schema_json: r#"{"type":"object","properties":{"cwd":{"type":"string","description":"Optional existing directory path for the new shell (defaults to $HOME)."},"target":{"type":"string","enum":["sidebar","new_locus"],"description":"Where to place the terminal panel (default 'sidebar')."},"focus":{"type":"boolean","description":"Whether to focus the new terminal immediately (default true)."}},"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::CoreShell,
+        writes: true,
+        always_loaded: false,
+    },
+];
+
+pub static TERMINAL_APP: AppDescriptor = AppDescriptor {
+    id: "terminal",
+    display_name: "Terminal",
+    agent_overview: "Local ephemeral macOS login shells running in real PTYs (no SQLite tables, never synced, desktop-only). Use `terminal.list` and `terminal.read` to inspect open terminal output, `terminal.open` to open a new shell, and `terminal.exec` (asks user approval) to run commands inside an open terminal; agents cannot close terminals.",
+    panel_kinds: TERMINAL_PANELS,
+    tables: &[],
+    actions: TERMINAL_ACTIONS,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2239,6 +2310,10 @@ mod tests {
         );
         assert_eq!(reg.action("mail.archive").unwrap().gate, ActionGate::AutoRun);
         assert_eq!(reg.action("mail.create_draft").unwrap().gate, ActionGate::AutoRun);
+        let term_exec = reg.action("terminal.exec").unwrap();
+        assert_eq!(term_exec.gate, ActionGate::AskApproval);
+        assert_eq!(term_exec.lane, ActionLane::BackgroundWorker);
+        assert!(term_exec.writes);
 
         let schema_idx = reg.render_prompt_schema_index();
         assert!(schema_idx.contains("`threads`"));
@@ -2248,6 +2323,7 @@ mod tests {
         let action_idx = reg.render_prompt_action_index();
         assert!(action_idx.contains("`mail.archive`"));
         assert!(action_idx.contains("`mail.send_draft` (tool `mail__send_draft`) [asks approval]"));
+        assert!(action_idx.contains("`terminal.exec` (tool `terminal__exec`) [asks approval]"));
         assert!(!action_idx.contains("`sql.query`"), "always-loaded core tools need not repeat in deferred action index");
 
         let mail_doc = reg.describe_schema(Some("mail"), Some(&["threads".into()]));

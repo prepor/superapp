@@ -8,6 +8,7 @@ members = [
     "crates/notes",
     "crates/agents",
     "crates/custom-panels",
+    "crates/terminal",
     "crates/desktop",
     "crates/android-jni",
     "crates/mail-test-support",

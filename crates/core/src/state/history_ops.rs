@@ -88,7 +88,26 @@ impl ShellState {
             self.active_locus = l_idx;
         }
         let note_to_load = (entry.panel_key.kind == "notes.editor").then(|| entry.panel_key.arg.clone());
-        let pid = self.spawn_panel(entry.panel_key);
+        let reopen_key = if entry.panel_key.kind == "terminal.session" {
+            let (parsed_id, key_cwd) =
+                crate::apps::terminal::parse_terminal_arg(&entry.panel_key.arg);
+            let target_cwd = self
+                .closed_terminal_cwds
+                .get(&parsed_id)
+                .cloned()
+                .or(key_cwd);
+            let arg = match target_cwd {
+                Some(dir) => format!(
+                    "new:{}",
+                    crate::apps::terminal::percent_encode_cwd(&dir)
+                ),
+                None => "new".into(),
+            };
+            crate::panel::PanelKey::new("terminal.session", arg)
+        } else {
+            entry.panel_key
+        };
+        let pid = self.spawn_panel(reopen_key);
         let hid = self.alloc_hierarchy_id();
         let locus = self.current_locus_mut();
         locus.push_sidebar_hierarchy(Hierarchy::new(hid, pid), true);

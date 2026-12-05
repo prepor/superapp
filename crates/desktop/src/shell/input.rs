@@ -10,6 +10,7 @@ use gpui::{
     ScrollWheelEvent, TouchPhase, Window, point, px,
 };
 use superapp_core::OverlayMode;
+use superapp_terminal::{VtKey, VtMods};
 
 use crate::overview::compute_overview_grid;
 use crate::text_input::{TextKeyInput, apply_macos_text_key};
@@ -766,6 +767,7 @@ impl SuperappShell {
             if let Some(ref engine) = self.custom_panel_engine {
                 engine.shutdown();
             }
+            self.shutdown_terminals();
             cx.quit();
             return KeyOutcome::HandledUiOnly;
         }
@@ -875,6 +877,17 @@ impl SuperappShell {
             return KeyOutcome::Handled;
         }
 
+        // Terminal inline Find bar (when open and focused): owns typing, Enter/Shift+Enter, Up/Down,
+        // Cmd+F (re-select query), and Esc (close bar & return focus to grid keeping selection).
+        if self.state.overlay == OverlayMode::None
+            && !self.state.overview_open
+            && self.state.focused_terminal_find_focused()
+            && let Some((fid, sid)) = self.state.focused_terminal_session()
+            && let Some(outcome) = self.process_terminal_find_key(fid, &sid, ks, cx)
+        {
+            return outcome;
+        }
+
         // Active native macOS text inputs (Launcher, ListView Filter, Editor) take precedence
         // for standard Cocoa / Emacs text editing shortcuts (Cmd+A/C/X/V, Cmd/Opt+Arrows/Delete,
         // Ctrl+A/E/B/F/P/N/H/D/K/U/W/T/O/Y, Shift selection) while passing shell Cmd shortcuts
@@ -964,6 +977,9 @@ impl SuperappShell {
                     if let Some(ref engine) = self.notes_engine {
                         engine.flush_all();
                     }
+                    if let Some(fid) = self.state.focused_panel_id() {
+                        self.refresh_terminal_context_excerpt(fid);
+                    }
                     if shift {
                         self.state.overview_open = false;
                         self.overview_spring.set_target(0.0);
@@ -1031,6 +1047,51 @@ impl SuperappShell {
                     return KeyOutcome::Ignored;
                 }
                 "c" => {
+                    if !modal_open
+                        && !self.state.overview_open
+                        && !self.state.focused_terminal_find_focused()
+                        && let Some((_, sid)) = self.state.focused_terminal_session()
+                        && let Some(sess) = self.terminal_session_for(&sid)
+                    {
+                        self.terminal_copy_gen = self.terminal_copy_gen.wrapping_add(1);
+                        let copy_gen = self.terminal_copy_gen;
+                        match sess.copy_selection_nonblocking() {
+                            superapp_terminal::FastCopyResult::Ready(Some(sel))
+                                if !sel.is_empty() =>
+                            {
+                                self._terminal_copy_task = None;
+                                self.state.emit_copy_text(sel);
+                                return KeyOutcome::Handled;
+                            }
+                            superapp_terminal::FastCopyResult::Ready(_) => {
+                                self._terminal_copy_task = None;
+                                return KeyOutcome::HandledUiOnly;
+                            }
+                            superapp_terminal::FastCopyResult::Pending(rx) => {
+                                self._terminal_copy_task = Some(cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            rx.recv_timeout(std::time::Duration::from_secs(2))
+                                                .ok()
+                                                .and_then(|r| r.ok())
+                                        })
+                                        .await;
+                                    if let Some(sel) = res
+                                        && !sel.is_empty()
+                                    {
+                                        let _ = this.update(cx, |shell, cx| {
+                                            if shell.terminal_copy_gen == copy_gen {
+                                                shell.state.emit_copy_text(sel);
+                                                shell.notify_state_changed(cx);
+                                            }
+                                        });
+                                    }
+                                }));
+                                return KeyOutcome::HandledUiOnly;
+                            }
+                        }
+                    }
                     return if self.copy_selected_text(cx) {
                         KeyOutcome::Handled
                     } else {
@@ -1038,6 +1099,19 @@ impl SuperappShell {
                     };
                 }
                 "v" => {
+                    if !modal_open
+                        && !self.state.overview_open
+                        && !self.state.focused_terminal_find_focused()
+                        && let Some((_, sid)) = self.state.focused_terminal_session()
+                        && let Some(sess) = self.terminal_session_for(&sid)
+                    {
+                        if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text())
+                            && !clip.is_empty()
+                        {
+                            sess.send_text(clip, true);
+                        }
+                        return KeyOutcome::HandledUiOnly;
+                    }
                     // Active Launcher, Filter, and Editor paste are handled above in `process_active_text_input`.
                     return KeyOutcome::HandledUiOnly;
                 }
@@ -1246,6 +1320,9 @@ impl SuperappShell {
                             self.state.run_panel_action(fid, "draft.attach");
                             return KeyOutcome::Handled;
                         }
+                        if let Some(fid) = self.state.focused_panel_id() {
+                            self.refresh_terminal_context_excerpt(fid);
+                        }
                         if let Some(chat_pid) = self.state.start_agent_chat_with_focused_panel() {
                             self.active_form_field = None;
                             self.editing_panel = Some(chat_pid);
@@ -1253,6 +1330,15 @@ impl SuperappShell {
                             self.animate_camera_to_focus();
                             return KeyOutcome::Handled;
                         }
+                        return KeyOutcome::HandledUiOnly;
+                    }
+                    if !modal_open
+                        && !self.state.overview_open
+                        && !self.state.focused_terminal_find_focused()
+                        && let Some((_, sid)) = self.state.focused_terminal_session()
+                        && let Some(sess) = self.terminal_session_for(&sid)
+                    {
+                        sess.select_all();
                         return KeyOutcome::HandledUiOnly;
                     }
                     if !modal_open
@@ -1267,6 +1353,15 @@ impl SuperappShell {
                     return KeyOutcome::HandledUiOnly;
                 }
                 "d" => {
+                    if !modal_open
+                        && !self.state.overview_open
+                        && !self.state.focused_terminal_find_focused()
+                        && let Some((_, sid)) = self.state.focused_terminal_session()
+                        && let Some(sess) = self.terminal_session_for(&sid)
+                    {
+                        sess.clear_selection();
+                        return KeyOutcome::HandledUiOnly;
+                    }
                     if !modal_open
                         && !self.state.overview_open
                         && !self.state.is_focused_filter_active()
@@ -1446,12 +1541,25 @@ impl SuperappShell {
                                 .map(|a| a.id.clone())
                         });
                         if let Some(aid) = primary_cmd_enter {
+                            if aid == "agent.send" {
+                                self.refresh_all_terminal_context_excerpts();
+                            }
                             self.active_form_field = None;
                             self.editing_panel = None;
                             self.state.run_panel_action(fid, &aid);
                         }
                     }
                     return KeyOutcome::Handled;
+                }
+                "f" if !shift && !ctrl && !alt => {
+                    if modal_open || self.state.overview_open {
+                        return KeyOutcome::HandledUiOnly;
+                    }
+                    if let Some((fid, _)) = self.state.focused_terminal_session() {
+                        self.open_terminal_find_bar(fid);
+                        return KeyOutcome::Handled;
+                    }
+                    return KeyOutcome::HandledUiOnly;
                 }
                 "f" if shift && !ctrl && !alt => {
                     if modal_open || self.state.overview_open {
@@ -1492,6 +1600,19 @@ impl SuperappShell {
                 // Let unhandled OS shortcuts (Cmd+Tab, Cmd+H, Cmd+M, Ctrl+Cmd+F, etc.) pass cleanly to macOS.
                 _ => return KeyOutcome::Ignored,
             }
+        }
+
+        // Terminal grid keyboard ownership (when focused with no overlay/Overview open):
+        // - Esc ALWAYS goes to PTY (including inside Fullscreen; Shift+Cmd+F exits Fullscreen!)
+        // - Ctrl+* chords, arrows, Enter, Backspace, Tab, F1..F12 encode via libghostty_vt
+        // - Plain text, Option characters, dead keys, and IME return Ignored so GPUI's
+        //   EntityInputHandler / NSTextInputContext delivers composed UTF-8 cleanly.
+        if self.state.overlay == OverlayMode::None
+            && !self.state.overview_open
+            && !self.state.focused_terminal_find_focused()
+            && let Some((_, sid)) = self.state.focused_terminal_session()
+        {
+            return self.process_terminal_grid_key(&sid, ks);
         }
 
         // Escape
@@ -2165,8 +2286,255 @@ impl SuperappShell {
         if self.state.locus_switcher.is_some() && !event.modifiers.control {
             self.commit_switcher_now(cx);
         }
+        if !event.modifiers.platform {
+            let mut cleared = false;
+            for vs in self.terminal_views.borrow().values() {
+                if vs.borrow_mut().clear_hover() {
+                    cleared = true;
+                }
+            }
+            if cleared {
+                cx.notify();
+            }
+        }
     }
 
+    pub(super) fn open_terminal_find_bar(&mut self, panel_id: superapp_core::PanelId) {
+        if let Some((sid, existing_query)) = self.state.terminal_open_find(panel_id) {
+            self.terminal_find_cursor
+                .borrow_mut()
+                .select_all(&existing_query);
+            if !existing_query.is_empty()
+                && let Some(sess) = self.terminal_session_for(&sid)
+            {
+                sess.find(existing_query);
+            }
+        }
+    }
+
+    fn process_terminal_find_key(
+        &mut self,
+        panel_id: superapp_core::PanelId,
+        session_id: &str,
+        ks: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> Option<KeyOutcome> {
+        let cmd = ks.modifiers.platform;
+        let ctrl = ks.modifiers.control;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+        let key = ks.key.as_str();
+
+        if key == "escape" && !cmd && !ctrl && !alt {
+            if let Some(sid) = self.state.terminal_close_find(panel_id)
+                && let Some(sess) = self.terminal_session_for(&sid)
+            {
+                sess.find_clear();
+            }
+            return Some(KeyOutcome::Handled);
+        }
+        if cmd && !shift && !ctrl && !alt && key == "f" {
+            if let Some(q) = self.state.terminal_find_query(panel_id) {
+                self.terminal_find_cursor.borrow_mut().select_all(q);
+            }
+            return Some(KeyOutcome::HandledUiOnly);
+        }
+        if !cmd && !ctrl && !alt {
+            let step = match key {
+                "enter" => Some(!shift),
+                "up" => Some(true),
+                "down" => Some(false),
+                _ => None,
+            };
+            if let Some(older) = step {
+                if let Some(sess) = self.terminal_session_for(session_id) {
+                    sess.find_step(older);
+                }
+                return Some(KeyOutcome::HandledUiOnly);
+            }
+        }
+
+        // Let printable text, dead keys, Option characters, and IME composition route through
+        // GPUI's `EntityInputHandler::replace_text_in_range` for native CJK/dead-key support.
+        let is_non_text_nav = matches!(
+            key,
+            "backspace" | "delete" | "left" | "right" | "home" | "end" | "tab" | "pageup" | "pagedown"
+        );
+        if !cmd && !ctrl && !is_non_text_nav {
+            return Some(KeyOutcome::Ignored);
+        }
+
+        // Allow global shell Cmd shortcuts (except Cmd+A/C/X/V/Arrows/Backspace editing) to pass through.
+        let mut query = self
+            .state
+            .terminal_find_query(panel_id)
+            .unwrap_or("")
+            .to_string();
+        let clipboard_owned = if cmd && !ctrl && !alt && !shift && key == "v" {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        } else {
+            None
+        };
+        let outcome = {
+            let mut cur = self.terminal_find_cursor.borrow_mut();
+            apply_macos_text_key(
+                &mut query,
+                &mut cur,
+                &mut self.text_kill_ring,
+                text_key_input(ks, false, clipboard_owned.as_deref()),
+            )
+        };
+        if !outcome.handled {
+            return None;
+        }
+        if outcome.text_changed {
+            self.state.terminal_set_find_query(panel_id, query.clone());
+            if let Some(sess) = self.terminal_session_for(session_id) {
+                sess.find(query);
+            }
+        }
+        if let Some(copied) = outcome.copy_to_clipboard {
+            self.state.emit_copy_text(copied);
+            return Some(KeyOutcome::Handled);
+        }
+        Some(if outcome.text_changed {
+            KeyOutcome::Handled
+        } else {
+            KeyOutcome::HandledUiOnly
+        })
+    }
+
+    fn process_terminal_grid_key(
+        &mut self,
+        session_id: &str,
+        ks: &gpui::Keystroke,
+    ) -> KeyOutcome {
+        let Some(sess) = self.terminal_session_for(session_id) else {
+            return KeyOutcome::HandledUiOnly;
+        };
+        let mut mods = VtMods::empty();
+        if ks.modifiers.shift {
+            mods |= VtMods::SHIFT;
+        }
+        if ks.modifiers.control {
+            mods |= VtMods::CTRL;
+        }
+        if ks.modifiers.alt {
+            mods |= VtMods::ALT;
+        }
+
+        if let Some((vt_key, text)) = map_gpui_key_to_vt(ks) {
+            self.terminal_ime_marked = None;
+            sess.send_key(vt_key, mods, text);
+            return KeyOutcome::HandledUiOnly;
+        }
+
+        // Standard C0 control chords not directly covered by letter `VtKey` variants
+        // (e.g. `Ctrl+/` -> 0x1f undo in zsh/emacs, `Ctrl+@`/`Ctrl+2` -> 0x00, `Ctrl+3..8`).
+        if ks.modifiers.control
+            && !ks.modifiers.platform
+            && let Some(ctrl_byte) = map_ctrl_punctuation_byte(ks.key.as_str())
+        {
+            self.terminal_ime_marked = None;
+            sess.send_text(String::from(ctrl_byte as char), false);
+            return KeyOutcome::HandledUiOnly;
+        }
+
+        // Plain printable keys, Shift+key, macOS Option characters, dead keys, and IME pass
+        // through to GPUI's `EntityInputHandler::replace_text_in_range` (zero double-send!).
+        if !ks.modifiers.platform && !ks.modifiers.control {
+            return KeyOutcome::Ignored;
+        }
+
+        KeyOutcome::HandledUiOnly
+    }
+}
+
+fn map_ctrl_punctuation_byte(key: &str) -> Option<u8> {
+    match key {
+        "@" | "2" | "space" => Some(0x00),
+        "3" | "[" => Some(0x1b),
+        "4" | "\\" => Some(0x1c),
+        "5" | "]" => Some(0x1d),
+        "6" | "^" => Some(0x1e),
+        "7" | "/" | "_" | "-" => Some(0x1f),
+        "8" | "?" => Some(0x7f),
+        _ => None,
+    }
+}
+
+fn map_gpui_key_to_vt(ks: &gpui::Keystroke) -> Option<(VtKey, Option<String>)> {
+    let key = match ks.key.as_str() {
+        "enter" => VtKey::Enter,
+        "backspace" => VtKey::Backspace,
+        "tab" => VtKey::Tab,
+        "escape" => VtKey::Escape,
+        "up" => VtKey::ArrowUp,
+        "down" => VtKey::ArrowDown,
+        "left" => VtKey::ArrowLeft,
+        "right" => VtKey::ArrowRight,
+        "home" => VtKey::Home,
+        "end" => VtKey::End,
+        "pageup" => VtKey::PageUp,
+        "pagedown" => VtKey::PageDown,
+        "delete" => VtKey::Delete,
+        "insert" => VtKey::Insert,
+        "f1" => VtKey::F1,
+        "f2" => VtKey::F2,
+        "f3" => VtKey::F3,
+        "f4" => VtKey::F4,
+        "f5" => VtKey::F5,
+        "f6" => VtKey::F6,
+        "f7" => VtKey::F7,
+        "f8" => VtKey::F8,
+        "f9" => VtKey::F9,
+        "f10" => VtKey::F10,
+        "f11" => VtKey::F11,
+        "f12" => VtKey::F12,
+        "space" if ks.modifiers.control => VtKey::Space,
+        "[" if ks.modifiers.control => VtKey::BracketLeft,
+        "]" if ks.modifiers.control => VtKey::BracketRight,
+        "\\" if ks.modifiers.control => VtKey::Backslash,
+        "-" if ks.modifiers.control => VtKey::Minus,
+        k if ks.modifiers.control && k.len() == 1 => {
+            let ch = k.chars().next()?.to_ascii_lowercase();
+            let vt_key = match ch {
+                'a' => VtKey::A,
+                'b' => VtKey::B,
+                'c' => VtKey::C,
+                'd' => VtKey::D,
+                'e' => VtKey::E,
+                'f' => VtKey::F,
+                'g' => VtKey::G,
+                'h' => VtKey::H,
+                'i' => VtKey::I,
+                'j' => VtKey::J,
+                'k' => VtKey::K,
+                'l' => VtKey::L,
+                'm' => VtKey::M,
+                'n' => VtKey::N,
+                'o' => VtKey::O,
+                'p' => VtKey::P,
+                'q' => VtKey::Q,
+                'r' => VtKey::R,
+                's' => VtKey::S,
+                't' => VtKey::T,
+                'u' => VtKey::U,
+                'v' => VtKey::V,
+                'w' => VtKey::W,
+                'x' => VtKey::X,
+                'y' => VtKey::Y,
+                'z' => VtKey::Z,
+                _ => return None,
+            };
+            return Some((vt_key, Some(ch.to_string())));
+        }
+        _ => return None,
+    };
+    Some((key, None))
+}
+
+impl SuperappShell {
     pub(super) fn on_root_mouse_move(
         &mut self,
         event: &MouseMoveEvent,

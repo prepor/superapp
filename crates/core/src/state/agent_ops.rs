@@ -815,7 +815,18 @@ impl ShellState {
                 (p.key.kind == "agent.session" && p.key.arg == chat_arg).then_some(pid)
             })
             .or_else(|| self.focused_panel_id());
-        let _ = self.dispatch_core_action_inner(chat_pid, "panels.open", &input);
+        if self
+            .dispatch_core_action_inner(chat_pid, "panels.open", &input)
+            .is_err()
+        {
+            // If opening as a child was refused (e.g. would replace a running Terminal),
+            // safely place the newly created panel in the Sidebar instead of killing the shell.
+            let mut sb_input = input;
+            if let Some(obj) = sb_input.as_object_mut() {
+                obj.insert("placement".into(), json!("sidebar"));
+            }
+            let _ = self.dispatch_core_action_inner(chat_pid, "panels.open", &sb_input);
+        }
     }
 
     pub(super) fn run_core_action_from_panel(
@@ -922,11 +933,38 @@ impl ShellState {
                     .get("kind")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing `kind`".to_string())?;
+                if kind == "terminal.session" && !self.store.terminal_supported {
+                    return Err(
+                        "Terminal is desktop-only (macOS) and is not supported on Android.".into(),
+                    );
+                }
                 let arg = input.get("arg").and_then(Value::as_str).unwrap_or("");
+                if kind == "terminal.session"
+                    && !arg.is_empty()
+                    && arg != "new"
+                    && !arg.starts_with("new:")
+                {
+                    return Err(
+                        "Cannot bind a duplicate panel to an existing terminal session; use `panels.focus` to focus an open terminal or `terminal.open` to start a new one."
+                            .into(),
+                    );
+                }
                 let placement = input
                     .get("placement")
                     .and_then(Value::as_str)
                     .unwrap_or("child");
+                // Guard against replacing an open Terminal in the chat's downstream child subtree
+                // (prevents bypassing the `panels.close` terminal safety refusal).
+                if placement != "new_locus"
+                    && placement != "sidebar"
+                    && let Some(parent) = chat_pid
+                    && self.panel_has_downstream_terminal(parent)
+                {
+                    return Err(
+                        "Refused: opening a child panel here would replace and terminate an open Terminal panel (agents cannot close terminals). Use placement='sidebar' or placement='new_locus' instead."
+                            .into(),
+                    );
+                }
                 let focus = input.get("focus").and_then(Value::as_bool).unwrap_or(false);
                 let key = PanelKey::new(kind, arg);
                 let label = self.make_pill_ref_for_key(&key).title;
@@ -990,6 +1028,24 @@ impl ShellState {
                 if !self.panels.contains_key(&pid) {
                     return Err(format!("Panel #{raw_id} is not open"));
                 }
+                let has_terminal_in_subtree = self
+                    .locate_panel(pid)
+                    .and_then(|(l_idx, side, p_idx)| {
+                        self.hierarchy_at(l_idx, side).map(|h| {
+                            h.panels[p_idx..].iter().any(|desc_id| {
+                                self.panels.get(desc_id).is_some_and(|p| {
+                                    matches!(p.state, crate::apps::PanelState::Terminal { .. })
+                                })
+                            })
+                        })
+                    })
+                    .unwrap_or(false);
+                if has_terminal_in_subtree {
+                    return Err(
+                        "Agents cannot close terminal panels (closing terminates the user's running shell)."
+                            .into(),
+                    );
+                }
                 let title = self.panel_title(pid);
                 self.close_panel(pid);
                 Ok((
@@ -1044,6 +1100,141 @@ impl ShellState {
                 Ok((
                     json!({ "moved": true, "panel_id": raw_id, "locus": target_locus + 1 }),
                     format!("Moved {title} → Sidebar"),
+                    None,
+                ))
+            }
+            "terminal.list" => {
+                if !self.store.terminal_supported {
+                    return Ok((
+                        json!({
+                            "available": false,
+                            "terminals": [],
+                            "reason": "Terminal is desktop-only (macOS)",
+                        }),
+                        "Terminals unavailable on Android".into(),
+                        None,
+                    ));
+                }
+                let mut terminals = Vec::new();
+                for (l_idx, locus) in self.loci.iter().enumerate() {
+                    for (is_main, h) in locus.all_hierarchies() {
+                        for &pid in &h.panels {
+                            let Some(inst) = self.panels.get(&pid) else {
+                                continue;
+                            };
+                            let crate::apps::PanelState::Terminal {
+                                session_id, cwd, ..
+                            } = &inst.state
+                            else {
+                                continue;
+                            };
+                            let meta = self.store.terminals.get(session_id);
+                            let title = meta
+                                .map(|m| m.title.clone())
+                                .unwrap_or_else(|| "shell".into());
+                            let fg = meta
+                                .map(|m| m.foreground_command.clone())
+                                .unwrap_or_else(|| "shell".into());
+                            let dir = meta
+                                .map(|m| m.cwd.clone())
+                                .or_else(|| cwd.clone())
+                                .unwrap_or_else(|| "~".into());
+                            let cols = meta.map_or(80, |m| m.cols);
+                            let rows = meta.map_or(24, |m| m.rows);
+                            let finished = meta.is_some_and(|m| m.finished);
+                            let status = meta.and_then(|m| m.status.clone());
+                            terminals.push(json!({
+                                "panel_id": pid.0,
+                                "session_id": session_id,
+                                "title": title,
+                                "foreground_command": fg,
+                                "cwd": dir,
+                                "cols": cols,
+                                "rows": rows,
+                                "running": !finished,
+                                "status": status,
+                                "locus_index": l_idx + 1,
+                                "in_sidebar": !is_main,
+                            }));
+                        }
+                    }
+                }
+                let count = terminals.len();
+                Ok((
+                    json!({ "available": true, "terminals": terminals }),
+                    format!("Listed {count} open terminal(s)"),
+                    None,
+                ))
+            }
+            "terminal.open" => {
+                if !self.store.terminal_supported {
+                    return Err(
+                        "platform_unsupported: Terminal is desktop-only (macOS) and is not available on Android."
+                            .into(),
+                    );
+                }
+                let cwd_raw = input
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let canonical_cwd = if let Some(dir) = cwd_raw {
+                    if dir.contains('\0') {
+                        return Err("Invalid cwd path (contains NUL byte)".into());
+                    }
+                    // Filesystem canonicalization & existence checks run off the UI thread inside
+                    // `superapp-agents` (and `Process::spawn_at` for non-agent spawns) so
+                    // `superapp-core` remains 100% pure with zero filesystem/env I/O.
+                    Some(dir.to_string())
+                } else {
+                    None
+                };
+                let target = input
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sidebar");
+                let focus = input.get("focus").and_then(Value::as_bool).unwrap_or(true);
+                let arg = match &canonical_cwd {
+                    Some(dir) => format!(
+                        "new:{}",
+                        crate::apps::terminal::percent_encode_cwd(dir)
+                    ),
+                    None => "new".into(),
+                };
+                let key = PanelKey::new("terminal.session", arg);
+                let prev_focus = self.focused_panel_id();
+                let pid = match target {
+                    "new_locus" => self.launch_into_new_locus_id(key),
+                    _ => {
+                        self.set_sidebar_open(true);
+                        self.launch_into_sidebar_id(key, focus)
+                    }
+                };
+                if !focus
+                    && target == "new_locus"
+                    && let Some(pf) = prev_focus
+                    && self.panels.contains_key(&pf)
+                {
+                    self.focus_panel(pf);
+                }
+                let (session_id, resolved_cwd) = match self.panels.get(&pid).map(|p| &p.state) {
+                    Some(crate::apps::PanelState::Terminal {
+                        session_id, cwd, ..
+                    }) => (
+                        session_id.clone(),
+                        cwd.clone().unwrap_or_else(|| "~".into()),
+                    ),
+                    _ => (String::new(), "~".into()),
+                };
+                Ok((
+                    json!({
+                        "opened": true,
+                        "panel_id": pid.0,
+                        "session_id": session_id,
+                        "cwd": resolved_cwd,
+                        "target": target,
+                    }),
+                    format!("Opened terminal ({session_id})"),
                     None,
                 ))
             }
@@ -1492,12 +1683,34 @@ impl ShellState {
                 let opened_pid = if open_panel {
                     let prev_focus = self.focused_panel_id();
                     let pid = if let Some(parent) = chat_pid {
-                        self.open_child_from(
-                            parent,
-                            NavTarget::new("mail.draft", format!("draft:{draft_id}"), title),
-                            true,
-                        );
-                        self.child_panel_of(parent).map(|(cid, _)| cid)
+                        if self.panel_has_downstream_terminal(parent) {
+                            // Never displace or kill an open Terminal child of the chat; place
+                            // the new draft cleanly in that Locus's Sidebar instead.
+                            let pid = self.spawn_panel(PanelKey::new(
+                                "mail.draft",
+                                format!("draft:{draft_id}"),
+                            ));
+                            let hid = self.alloc_hierarchy_id();
+                            let target_l_idx = self
+                                .locate_panel(parent)
+                                .map(|(l_idx, _, _)| l_idx)
+                                .unwrap_or(self.active_locus);
+                            let locus = &mut self.loci[target_l_idx];
+                            let activate = locus.sidebar.is_empty();
+                            locus.push_sidebar_hierarchy(
+                                crate::hierarchy::Hierarchy::new(hid, pid),
+                                activate,
+                            );
+                            locus.sidebar_open = true;
+                            Some(pid)
+                        } else {
+                            self.open_child_from(
+                                parent,
+                                NavTarget::new("mail.draft", format!("draft:{draft_id}"), title),
+                                true,
+                            );
+                            self.child_panel_of(parent).map(|(cid, _)| cid)
+                        }
                     } else {
                         Some(self.launch_into_new_locus_id(PanelKey::new(
                             "mail.draft",
@@ -1609,7 +1822,7 @@ impl ShellState {
                         *dirty = false;
                         *sent = true;
                     }
-                    self.close_panel(pid);
+                    self.close_panel_preserving_terminals(pid);
                 }
                 Ok((
                     json!({ "discarded": true, "draft_id": draft_id }),

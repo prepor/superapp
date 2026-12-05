@@ -12,6 +12,7 @@ pub(crate) mod notes;
 mod sql;
 mod store;
 mod system;
+pub(crate) mod terminal;
 
 pub use catalog::{
     LaunchTemplate, launch_catalog, launch_catalog_for_search, launch_catalog_non_threads,
@@ -171,6 +172,16 @@ pub enum PanelState {
         last_restored_cursor: Option<(usize, usize)>,
         restored_cursor_epoch: u64,
     },
+    /// Local ephemeral PTY terminal panel (`terminal.session`).
+    Terminal {
+        session_id: String,
+        cwd: Option<String>,
+        find_open: bool,
+        find_query: String,
+        find_focused: bool,
+        demo_lines: Vec<String>,
+        demo_exited: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -301,6 +312,7 @@ impl PanelInstance {
             "system.effects" | "system.effect_detail" | "system.history" | "system.sync" => {
                 system::from_key(&key, store)
             }
+            "terminal.session" => terminal::from_key(&key, store),
             k if k.starts_with("custom.") => custom_panels::from_key(&key, store),
             _ => (
                 PanelWidth::new(5),
@@ -367,6 +379,14 @@ impl PanelInstance {
             PanelState::CustomPanelList { .. }
             | PanelState::CustomPanelDetail { .. }
             | PanelState::CustomPanel { .. } => custom_panels::panel_title(self, store),
+            PanelState::Terminal { .. } => terminal::panel_title(&self.state, store),
+        }
+    }
+
+    pub fn context_sections(&self, store: &DemoStore) -> Vec<crate::panel::PanelContextSection> {
+        match &self.state {
+            PanelState::Terminal { .. } => terminal::context_sections(self, store),
+            _ => Vec::new(),
         }
     }
 
@@ -1025,6 +1045,7 @@ impl PanelInstance {
             | PanelState::CustomPanel { .. } => {
                 custom_panels::execute_action(self, action_id, store)
             }
+            PanelState::Terminal { .. } => terminal::execute_action(self, action_id, store),
         }
     }
 
@@ -1068,6 +1089,7 @@ impl PanelInstance {
             PanelState::CustomPanelList { .. }
             | PanelState::CustomPanelDetail { .. }
             | PanelState::CustomPanel { .. } => custom_panels::render_view(self, store),
+            PanelState::Terminal { .. } => terminal::render_view(self, store),
         };
 
         // Ensure every ListView panel exposes `Clear (N)` (`Esc`) whenever live rows are marked

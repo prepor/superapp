@@ -21,6 +21,7 @@ mod navigation;
 mod notes_ops;
 mod relocate;
 mod sync_ops;
+mod terminal_ops;
 mod types;
 mod views;
 
@@ -76,6 +77,10 @@ pub struct ShellState {
     pub(super) next_hierarchy_id: u64,
     pub(super) next_locus_id: u64,
     pub(super) next_alert_id: u64,
+    pub(super) next_terminal_session_id: u64,
+    /// Last-known live CWD of recently closed terminals (`session_id -> cwd`), used when
+    /// reopening a closed terminal from Navigational History (`Cmd+[` / `Cmd+Y`).
+    pub(super) closed_terminal_cwds: HashMap<String, String>,
     /// Thread explicitly marked Unread by the user — suppresses immediate auto-read
     /// until the user navigates to a different thread.
     pub(super) manual_unread_thread: Option<String>,
@@ -134,6 +139,8 @@ impl ShellState {
             next_hierarchy_id: 1,
             next_locus_id: 1,
             next_alert_id: 1,
+            next_terminal_session_id: 1,
+            closed_terminal_cwds: HashMap::new(),
             manual_unread_thread: None,
             has_user_interacted: false,
             pending_auto_read: None,
@@ -232,8 +239,44 @@ impl ShellState {
         id
     }
 
-    pub fn spawn_panel(&mut self, key: PanelKey) -> PanelId {
+    pub fn spawn_panel(&mut self, mut key: PanelKey) -> PanelId {
         let id = self.alloc_panel_id();
+        if key.kind == "terminal.session" {
+            let (parsed_id, cwd) = crate::apps::terminal::parse_terminal_arg(&key.arg);
+            let already_mounted = parsed_id != "new"
+                && self.panels.values().any(|p| {
+                    matches!(
+                        &p.state,
+                        crate::apps::PanelState::Terminal { session_id, .. }
+                            if session_id == &parsed_id
+                    )
+                });
+            if parsed_id == "new" || already_mounted {
+                let session_id = loop {
+                    let seq = self.next_terminal_session_id;
+                    self.next_terminal_session_id =
+                        self.next_terminal_session_id.wrapping_add(1).max(1);
+                    let candidate = format!("term-{seq}");
+                    let in_use = self.panels.values().any(|p| {
+                        matches!(
+                            &p.state,
+                            crate::apps::PanelState::Terminal { session_id, .. }
+                                if session_id == &candidate
+                        )
+                    });
+                    if !in_use {
+                        break candidate;
+                    }
+                };
+                key.arg = match cwd {
+                    Some(dir) => format!(
+                        "{session_id}|{}",
+                        crate::apps::terminal::percent_encode_cwd(&dir)
+                    ),
+                    None => session_id,
+                };
+            }
+        }
         let inst = PanelInstance::from_key(id, key, &self.store);
         let draft_to_restore = if self.store.mail_live_mode {
             match &inst.state {
@@ -657,6 +700,7 @@ impl ShellState {
             k if k.starts_with("sql.") => "Data".into(),
             k if k.starts_with("agent.") => "Agents".into(),
             k if k.starts_with("system.") => "System".into(),
+            k if k.starts_with("terminal.") => "Terminal".into(),
             k if k.starts_with("custom.") => self
                 .panel_view(id)
                 .map(|v| v.kind_label)
