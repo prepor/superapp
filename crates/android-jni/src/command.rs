@@ -158,6 +158,10 @@ pub enum CoreCommand {
         open: bool,
     },
     ToggleFullscreen,
+    #[serde(rename_all = "camelCase")]
+    TogglePanelFullscreen {
+        panel_id: u64,
+    },
     ExitFullscreen,
     #[serde(rename_all = "camelCase")]
     SwitchLocusIndex {
@@ -220,6 +224,10 @@ pub enum CoreCommand {
         panel_id: u64,
     },
     CopyFocusedContext,
+    #[serde(rename_all = "camelCase")]
+    CopyPanelContext {
+        panel_id: u64,
+    },
     NavBack,
     NavForward,
     #[serde(rename_all = "camelCase")]

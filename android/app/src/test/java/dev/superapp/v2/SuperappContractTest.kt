@@ -310,6 +310,12 @@ class SuperappContractTest {
         )
         assertTrue(paste.contains("\"type\":\"pastePanelContext\""))
         assertTrue(paste.contains("\"appendIfNotContext\":false"))
+
+        val fsPanel = SnapshotCodec.encodeCommand(CoreCommand.TogglePanelFullscreen(panelId = 17L))
+        assertEquals("""{"type":"togglePanelFullscreen","panelId":17}""", fsPanel)
+
+        val copyCtx = SnapshotCodec.encodeCommand(CoreCommand.CopyPanelContext(panelId = 23L))
+        assertEquals("""{"type":"copyPanelContext","panelId":23}""", copyCtx)
     }
 
     @Test

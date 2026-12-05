@@ -889,7 +889,13 @@ impl ShellState {
     }
 
     pub fn copy_focused_context_effect(&mut self) {
-        if let Some(ctx) = self.focused_context() {
+        if let Some(pid) = self.focused_panel_id() {
+            self.copy_panel_context_effect(pid);
+        }
+    }
+
+    pub fn copy_panel_context_effect(&mut self, panel_id: PanelId) {
+        if let Some(ctx) = self.build_panel_context(panel_id) {
             let md = ctx.to_markdown();
             self.effects.push(Effect::CopyToClipboard {
                 label: format!("Context: {}", ctx.title),

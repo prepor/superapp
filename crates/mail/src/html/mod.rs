@@ -556,4 +556,24 @@ mod tests {
             lout.doc.blocks
         );
     }
+
+    #[test]
+    fn original_view_skips_rule_only_empty_painted_cards() {
+        let resolver = ImageResolver::default();
+        let html = r##"
+        <div style="background-color:#202124;padding:16px;"><hr></div>
+        <div style="background-color:#202124;padding:16px;"><p style="color:#ffffff">Real content</p></div>
+        "##;
+        let out = parse_email_html(html, DocMode::Original, &resolver);
+        assert!(
+            !out.doc.blocks.iter().any(|b| matches!(
+                b,
+                DocBlock::Card { blocks, max_width_px, .. }
+                    if blocks.is_empty() && max_width_px.is_none_or(|w| w > 72)
+            )),
+            "rule-only painted container must not emit an empty DocBlock::Card: {:?}",
+            out.doc.blocks
+        );
+        assert!(rich_doc_to_plain(&out.doc).contains("Real content"));
+    }
 }

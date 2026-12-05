@@ -187,16 +187,29 @@ fn wcag_contrast(a: u32, b: u32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Guarantees WCAG >= 4.5:1 readable ink on any email card surface (prevents black-on-black dark cards
-/// like Survival Race / Makera / USSA and white-on-white nested light cards).
+/// Guarantees WCAG >= 4.5:1 readable ink on ANY 24-bit RGB email card or button surface (prevents
+/// black-on-black dark cards like Survival Race / Makera / USSA, white-on-white nested light cards,
+/// and low-contrast mid-grey/red fills like `#808080` or `#EA4335`).
 fn ensure_contrast_hex(surface_bg: u32, candidate: Option<u32>) -> u32 {
-    let dark_surface = srgb_luminance(surface_bg) < 0.22;
+    let bg = surface_bg & 0xFFFFFF;
     if let Some(c) = candidate
-        && wcag_contrast(surface_bg, c) >= 4.5
+        && wcag_contrast(bg, c & 0xFFFFFF) >= 4.5
     {
-        return c;
+        return c & 0xFFFFFF;
     }
-    if dark_surface { 0xF4F4F4 } else { 0x111111 }
+    let light_c = wcag_contrast(bg, 0xF4F4F4);
+    let dark_c = wcag_contrast(bg, 0x111111);
+    if light_c >= dark_c && light_c >= 4.5 {
+        return 0xF4F4F4;
+    }
+    if dark_c > light_c && dark_c >= 4.5 {
+        return 0x111111;
+    }
+    if wcag_contrast(bg, 0xFFFFFF) >= wcag_contrast(bg, 0x000000) {
+        0xFFFFFF
+    } else {
+        0x000000
+    }
 }
 
 fn compact_right_width_px(blocks: &[DocBlock], panel_width_px: f32) -> f32 {

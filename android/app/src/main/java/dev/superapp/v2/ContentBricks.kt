@@ -80,7 +80,7 @@ internal fun MetaBrick(
                     )
                     .padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Top,
             ) {
                 Text(
                     text = entry.key.uppercase(),
@@ -88,18 +88,33 @@ internal fun MetaBrick(
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = SuperappColors.InkMuted,
-                    modifier = Modifier.width(keyWidth),
+                    modifier = Modifier
+                        .width(keyWidth)
+                        .padding(top = 3.dp),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = if (link != null) "${entry.value} ↗" else entry.value,
-                    color = SuperappColors.Ink,
-                    fontSize = 13.sp,
-                    fontWeight = if (link != null) FontWeight.Medium else FontWeight.Normal,
-                    textDecoration = if (link != null) TextDecoration.Underline else null,
-                    modifier = Modifier.weight(1f),
-                )
+                if (interactive && link == null) {
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = entry.value,
+                            color = SuperappColors.Ink,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            fontWeight = FontWeight.Normal,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = if (link != null) "${entry.value} ↗" else entry.value,
+                        color = SuperappColors.Ink,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = if (link != null) FontWeight.Medium else FontWeight.Normal,
+                        textDecoration = if (link != null) TextDecoration.Underline else null,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
@@ -262,7 +277,7 @@ internal fun FeedBrick(
     interactive: Boolean,
     store: CoreStore,
 ) {
-    val visibleEntries = if (interactive) entries else entries.take(3)
+    val visibleEntries = if (interactive) entries else entries.takeLast(3)
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -281,23 +296,23 @@ internal fun FeedBrick(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        val target = entry.draftTarget
+                        val discardActionId = target?.arg
+                            ?.takeIf { it.startsWith("draft:") }
+                            ?.removePrefix("draft:")
+                            ?.let { "thread.discard_draft:$it" }
+                            ?: "thread.discard_draft"
+                        val draftStatusHeader: @Composable (Modifier) -> Unit = { rowMod ->
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .then(
-                                        if (canToggle) {
-                                            Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
-                                        } else {
-                                            Modifier
-                                        }
-                                    ),
+                                modifier = rowMod.then(
+                                    if (canToggle) {
+                                        Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
                             ) {
                                 Box(
                                     modifier = Modifier
@@ -323,7 +338,8 @@ internal fun FeedBrick(
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                             }
-                            val target = entry.draftTarget
+                        }
+                        val draftActions: @Composable () -> Unit = {
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -344,7 +360,7 @@ internal fun FeedBrick(
                                                     }
                                                 } else {
                                                     Modifier
-                                                }
+                                                },
                                             )
                                             .padding(horizontal = 10.dp, vertical = 5.dp),
                                     ) {
@@ -357,11 +373,6 @@ internal fun FeedBrick(
                                         )
                                     }
                                 }
-                                val discardActionId = target?.arg
-                                    ?.takeIf { it.startsWith("draft:") }
-                                    ?.removePrefix("draft:")
-                                    ?.let { "thread.discard_draft:$it" }
-                                    ?: "thread.discard_draft"
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
@@ -378,7 +389,7 @@ internal fun FeedBrick(
                                                 }
                                             } else {
                                                 Modifier
-                                            }
+                                            },
                                         )
                                         .padding(horizontal = 9.dp, vertical = 5.dp),
                                 ) {
@@ -390,6 +401,24 @@ internal fun FeedBrick(
                                         maxLines = 1,
                                     )
                                 }
+                            }
+                        }
+                        if (isCompactWidth) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                draftStatusHeader(Modifier.fillMaxWidth())
+                                draftActions()
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                draftStatusHeader(Modifier.weight(1f))
+                                draftActions()
                             }
                         }
 
@@ -471,69 +500,86 @@ internal fun FeedBrick(
                         }
                     }
                 } else {
+                val hasRich = entry.richBody != null
+                val cardBg = when {
+                    entry.collapsed -> SuperappColors.InsetBg
+                    hasRich -> SuperappColors.Surface
+                    entry.emphasized -> SuperappColors.InsetBg
+                    else -> SuperappColors.Surface
+                }
+                val surfaceBgHex = if (cardBg == SuperappColors.Surface) 0xFFFFFFL else 0xF5F5F5L
+                val horizontalPad = if (hasRich && !entry.collapsed && isCompactWidth) 10.dp else 13.dp
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(shape)
-                        .background(
-                            when {
-                                entry.collapsed -> SuperappColors.InsetBg
-                                entry.emphasized -> SuperappColors.InsetBg
-                                else -> SuperappColors.Surface
-                            }
-                        )
+                        .background(cardBg)
                         .border(
                             1.dp,
                             if (entry.emphasized && !entry.collapsed) SuperappColors.Border else SuperappColors.BorderSubtle,
                             shape,
                         )
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(horizontal = horizontalPad, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .then(
-                                if (canToggle) {
-                                    Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
-                                } else {
-                                    Modifier
-                                }
-                            ),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    val headerLineMod = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (canToggle) {
+                                Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
+                            } else {
+                                Modifier
+                            },
+                        )
+                    Column(
+                        modifier = headerLineMod,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f),
                         ) {
                             Text(
                                 text = entry.author,
                                 color = SuperappColors.Ink,
-                                fontSize = 13.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
+                                modifier = Modifier.weight(1f),
                             )
-                            if (!entry.role.isNullOrBlank()) {
+                            Text(
+                                text = entry.timestamp,
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 10.5.sp,
+                                color = SuperappColors.InkMuted,
+                                maxLines = 1,
+                            )
+                        }
+                        if (!entry.collapsed) {
+                            val metaLine = buildString {
+                                val role = entry.role?.trim().orEmpty()
+                                if (role.isNotEmpty() && !role.equals(entry.author.trim(), ignoreCase = true)) {
+                                    append(role)
+                                }
+                                val recips = entry.recipientsSummary?.trim().orEmpty()
+                                if (recips.isNotEmpty()) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append(recips)
+                                }
+                            }
+                            if (metaLine.isNotEmpty()) {
                                 Text(
-                                    text = entry.role,
+                                    text = metaLine,
                                     color = SuperappColors.InkMuted,
-                                    fontSize = 11.5.sp,
-                                    maxLines = 1,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
-                        Text(
-                            text = entry.timestamp,
-                            fontFamily = SuperappColors.Mono,
-                            fontSize = 10.5.sp,
-                            color = SuperappColors.InkMuted,
-                            maxLines = 1,
-                        )
                     }
 
                     if (entry.collapsed) {
@@ -553,19 +599,10 @@ internal fun FeedBrick(
                                         Modifier.clickable { store.toggleFeedEntry(panelId, entry.id) }
                                     } else {
                                         Modifier
-                                    }
+                                    },
                                 ),
                         )
                     } else {
-                        if (!entry.recipientsSummary.isNullOrBlank()) {
-                            Text(
-                                text = entry.recipientsSummary,
-                                color = SuperappColors.InkMuted,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                         if (entry.richBody != null) {
                             RichDocumentBrick(
                                 panelId = panelId,
@@ -573,6 +610,7 @@ internal fun FeedBrick(
                                 isCompactWidth = isCompactWidth,
                                 interactive = interactive,
                                 store = store,
+                                surfaceBgHex = surfaceBgHex,
                             )
                         } else {
                             val plainBody: @Composable () -> Unit = {

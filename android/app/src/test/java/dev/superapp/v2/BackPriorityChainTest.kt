@@ -11,6 +11,22 @@ class BackPriorityChainTest {
     @Test
     fun enforcesStrictPriorityOrderFromTopmostToSystemExit() {
         assertEquals(
+            BackAction.DismissPanelMenu,
+            resolveBackAction(
+                showMruSwitcher = true,
+                overlay = "Launcher",
+                overviewOpen = true,
+                focusedFilterActive = true,
+                focusedHasMarks = true,
+                isCover = true,
+                sidebarOpen = true,
+                mainHasPanels = true,
+                mainFocusedIndex = 2,
+                canNavBack = true,
+                showPanelMenu = true,
+            ),
+        )
+        assertEquals(
             BackAction.DismissMruSwitcher,
             resolveBackAction(
                 showMruSwitcher = true,

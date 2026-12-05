@@ -1096,6 +1096,10 @@ internal sealed interface CoreCommand {
     data object ToggleFullscreen : CoreCommand
 
     @Serializable
+    @SerialName("togglePanelFullscreen")
+    data class TogglePanelFullscreen(val panelId: Long) : CoreCommand
+
+    @Serializable
     @SerialName("exitFullscreen")
     data object ExitFullscreen : CoreCommand
 
@@ -1159,6 +1163,10 @@ internal sealed interface CoreCommand {
     @Serializable
     @SerialName("copyFocusedContext")
     data object CopyFocusedContext : CoreCommand
+
+    @Serializable
+    @SerialName("copyPanelContext")
+    data class CopyPanelContext(val panelId: Long) : CoreCommand
 
     @Serializable
     @SerialName("navBack")
@@ -1603,6 +1611,7 @@ class CoreStore(
     fun toggleOverview() = dispatch(CoreCommand.ToggleOverview)
     fun setOverviewOpen(open: Boolean) = dispatch(CoreCommand.SetOverviewOpen(open))
     fun toggleFullscreen() = dispatch(CoreCommand.ToggleFullscreen)
+    fun togglePanelFullscreen(panelId: Long) = dispatch(CoreCommand.TogglePanelFullscreen(panelId))
     fun exitFullscreen() = dispatch(CoreCommand.ExitFullscreen)
     fun switchLocusIndex(index: Int) = dispatch(CoreCommand.SwitchLocusIndex(index))
     fun switchLocusById(locusId: Long) = dispatch(CoreCommand.SwitchLocusById(locusId))
@@ -1668,6 +1677,7 @@ class CoreStore(
         dispatch(CoreCommand.CompleteGmailOAuth(code, state))
 
     fun copyFocusedContext() = dispatch(CoreCommand.CopyFocusedContext)
+    fun copyPanelContext(panelId: Long) = dispatch(CoreCommand.CopyPanelContext(panelId))
     fun copyInspectedContext() = dispatch(CoreCommand.CopyInspectedContext)
     fun jumpToInspectedPanel() = dispatch(CoreCommand.JumpToInspectedPanel)
     fun startAgentChatWithFocusedPanel() = dispatch(CoreCommand.StartAgentChatWithFocusedPanel)
