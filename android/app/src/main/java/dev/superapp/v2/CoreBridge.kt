@@ -241,6 +241,27 @@ sealed interface BrickDto {
         val status: String? = null,
         val desktopSupported: Boolean = false,
     ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("timeGrid")
+    data class TimeGrid(
+        val model: TimeGridModelDto,
+    ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("monthGrid")
+    data class MonthGrid(
+        val model: MonthGridModelDto,
+    ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("timeTracks")
+    data class TimeTracks(
+        val model: TimeTracksModelDto,
+    ) : BrickDto
 }
 
 @Immutable
@@ -647,6 +668,17 @@ sealed interface FormFieldDto {
         val items: List<AttachmentChipDto> = emptyList(),
         val canAdd: Boolean = false,
     ) : FormFieldDto
+
+    @Immutable
+    @Serializable
+    @SerialName("toggle")
+    data class Toggle(
+        val id: String,
+        val label: String,
+        val checked: Boolean = false,
+        val detail: String? = null,
+        val readOnly: Boolean = false,
+    ) : FormFieldDto
 }
 
 @Immutable
@@ -847,6 +879,165 @@ data class ProjectedRowDto(
     val isCursor: Boolean,
     val isMarked: Boolean,
     val isRetained: Boolean,
+    val sectionHeader: String? = null,
+)
+
+@Immutable
+@Serializable
+data class TimeGridDayColDto(
+    val date: String,
+    val weekdayShort: String,
+    val dayNum: String,
+    val isToday: Boolean,
+    val isWeekend: Boolean,
+    val isSelected: Boolean,
+)
+
+@Immutable
+@Serializable
+data class TimeGridAllDayItemDto(
+    val eventId: String,
+    val title: String,
+    val calendarLabel: String,
+    val startCol: Int,
+    val spanCols: Int,
+    val rowSlot: Int,
+    val isSelected: Boolean,
+    val needsReply: Boolean,
+    val declined: Boolean,
+    val readOnly: Boolean,
+)
+
+@Immutable
+@Serializable
+data class TimeGridBlockDto(
+    val eventId: String,
+    val title: String,
+    val timeLabel: String,
+    val calendarLabel: String,
+    val videoProvider: String? = null,
+    val col: Int,
+    val startMin: Int,
+    val endMin: Int,
+    val lane: Int,
+    val laneCount: Int,
+    val isSelected: Boolean,
+    val isPrimaryCal: Boolean,
+    val isTransparent: Boolean,
+    val needsReply: Boolean,
+    val declined: Boolean,
+    val readOnly: Boolean,
+    val canDrag: Boolean,
+    val isRecurring: Boolean,
+    val isDraft: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class TimeGridModelDto(
+    val days: List<TimeGridDayColDto> = emptyList(),
+    val allDayItems: List<TimeGridAllDayItemDto> = emptyList(),
+    val allDayOverflow: Int = 0,
+    val allDayExpanded: Boolean = false,
+    val blocks: List<TimeGridBlockDto> = emptyList(),
+    val nowCol: Int? = null,
+    val nowMin: Int? = null,
+    val displayZone: String = "UTC",
+    val filterText: String = "",
+    val filterFocused: Boolean = false,
+    val filterErrors: List<String> = emptyList(),
+    val dayCountLabel: String = "",
+    val statusLine: String = "",
+    val loading: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class MonthEventChipDto(
+    val eventId: String,
+    val title: String,
+    val timePrefix: String,
+    val isSelected: Boolean,
+    val isPrimaryCal: Boolean,
+    val needsReply: Boolean,
+    val declined: Boolean,
+)
+
+@Immutable
+@Serializable
+data class MonthDayCellDto(
+    val date: String,
+    val dayNum: Int,
+    val inMonth: Boolean,
+    val isToday: Boolean,
+    val isWeekend: Boolean,
+    val isSelected: Boolean,
+    val events: List<MonthEventChipDto> = emptyList(),
+    val overflowCount: Int = 0,
+)
+
+@Immutable
+@Serializable
+data class MonthGridModelDto(
+    val year: Int,
+    val month: Int,
+    val monthLabel: String,
+    val cells: List<MonthDayCellDto> = emptyList(),
+    val filterText: String = "",
+    val filterFocused: Boolean = false,
+    val filterErrors: List<String> = emptyList(),
+    val statusLine: String = "",
+    val loading: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class TrackBusyBlockDto(
+    val startMin: Int,
+    val endMin: Int,
+    val title: String,
+    val timeLabel: String,
+    val location: String,
+    val calendarLabel: String,
+    val isPrivate: Boolean,
+)
+
+@Immutable
+@Serializable
+data class AvailabilityTrackDto(
+    val id: String,
+    val label: String,
+    val detail: String,
+    val coverage: String,
+    val optional: Boolean = false,
+    val busy: List<TrackBusyBlockDto> = emptyList(),
+)
+
+@Immutable
+@Serializable
+data class SuggestedTimeSlotDto(
+    val startMin: Int,
+    val endMin: Int,
+    val label: String,
+    val allChecked: Boolean,
+    val isSelected: Boolean,
+)
+
+@Immutable
+@Serializable
+data class TimeTracksModelDto(
+    val date: String,
+    val windowStartMin: Int,
+    val windowEndMin: Int,
+    val selectedStartMin: Int,
+    val durationMins: Int,
+    val displayZone: String,
+    val coverageSummary: String,
+    val overlapWarnings: List<String> = emptyList(),
+    val stale: Boolean = false,
+    val loading: Boolean = false,
+    val tracks: List<AvailabilityTrackDto> = emptyList(),
+    val suggestions: List<SuggestedTimeSlotDto> = emptyList(),
 )
 
 @Immutable
@@ -1400,6 +1591,69 @@ internal sealed interface CoreCommand {
     data class SetViewportPosture(
         val posture: String,
     ) : CoreCommand
+
+    @Serializable
+    @SerialName("toggleFormField")
+    data class ToggleFormField(
+        val panelId: Long,
+        val fieldId: String,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("calendarSelectEvent")
+    data class CalendarSelectEvent(
+        val panelId: Long,
+        val eventId: String,
+        val promote: Boolean = false,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("calendarSelectDate")
+    data class CalendarSelectDate(
+        val panelId: Long,
+        val date: String,
+        val openAgenda: Boolean = false,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("calendarStepCursor")
+    data class CalendarStepCursor(
+        val panelId: Long,
+        val delta: Int,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("calendarGridDragCreate")
+    data class CalendarGridDragCreate(
+        val panelId: Long,
+        val date: String,
+        val startMin: Int,
+        val endMin: Int,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("calendarGridDragReschedule")
+    data class CalendarGridDragReschedule(
+        val panelId: Long,
+        val eventId: String,
+        val newDate: String,
+        val newStartMin: Int,
+        val newEndMin: Int,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("calendarSetFilter")
+    data class CalendarSetFilter(
+        val panelId: Long,
+        val text: String,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("calendarTracksSelectSlot")
+    data class CalendarTracksSelectSlot(
+        val panelId: Long,
+        val startMin: Int,
+    ) : CoreCommand
 }
 
 // =============================================================================
@@ -1794,6 +2048,34 @@ class CoreStore(
 
     fun setViewportPosture(posture: String) =
         dispatch(CoreCommand.SetViewportPosture(posture))
+
+    fun toggleFormField(panelId: Long, fieldId: String) =
+        dispatch(CoreCommand.ToggleFormField(panelId, fieldId))
+
+    fun calendarSelectEvent(panelId: Long, eventId: String, promote: Boolean = false) =
+        dispatch(CoreCommand.CalendarSelectEvent(panelId, eventId, promote))
+
+    fun calendarSelectDate(panelId: Long, date: String, openAgenda: Boolean = false) =
+        dispatch(CoreCommand.CalendarSelectDate(panelId, date, openAgenda))
+
+    fun calendarGridDragCreate(panelId: Long, date: String, startMin: Int, endMin: Int) =
+        dispatch(CoreCommand.CalendarGridDragCreate(panelId, date, startMin, endMin))
+
+    fun calendarGridDragReschedule(
+        panelId: Long,
+        eventId: String,
+        newDate: String,
+        newStartMin: Int,
+        newEndMin: Int,
+    ) = dispatch(
+        CoreCommand.CalendarGridDragReschedule(panelId, eventId, newDate, newStartMin, newEndMin),
+    )
+
+    fun calendarSetFilter(panelId: Long, text: String) =
+        dispatch(CoreCommand.CalendarSetFilter(panelId, text))
+
+    fun calendarTracksSelectSlot(panelId: Long, startMin: Int) =
+        dispatch(CoreCommand.CalendarTracksSelectSlot(panelId, startMin))
 
     private companion object {
         const val TAG = "SuperappCoreStore"

@@ -9,6 +9,7 @@
 //! - Tests and headless runs verify effects deterministically.
 
 use crate::agent_model::AgentSendPill;
+use crate::calendar_model::{CalendarDraftRecord, RecurrenceScope, RsvpStatus};
 use crate::mail_model::{MailDraftRecord, MailFolder};
 use crate::notes_model::NotesScope;
 use crate::sync_model::SyncSecretHandle;
@@ -171,6 +172,12 @@ pub enum Effect {
         /// `core_waiters`, preserving `mail.send_draft` fingerprint ordering with zero UI-thread SQLite stalls!
         #[cfg_attr(feature = "serde", serde(default))]
         draft_to_persist: Option<Box<MailDraftRecord>>,
+        /// Off-UI-thread Calendar draft persistence before resolving `core_waiters` so immediate
+        /// `sql.query` / `calendar.commit_draft` always sees the exact latest local revision.
+        #[cfg_attr(feature = "serde", serde(default))]
+        calendar_draft_to_persist: Option<Box<CalendarDraftRecord>>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        calendar_draft_to_discard: Option<String>,
     },
     // --- Live SQL Explorer Effects (executed asynchronously against read-only superapp.db) ---
     SqlLoadTablePage {
@@ -317,6 +324,89 @@ pub enum Effect {
     TerminalClose {
         session_id: String,
     },
+    // --- Shared Accounts Effects (Mail & Calendar Google OAuth / services) ---
+    AccountStartGoogleOAuth {
+        account_id: Option<String>,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        enable_mail: bool,
+        enable_calendar: bool,
+    },
+    AccountSetServices {
+        account_id: String,
+        mail_enabled: bool,
+        calendar_enabled: bool,
+    },
+    AccountDisconnect {
+        account_id: String,
+        force_discard_pending: bool,
+    },
+    // --- Calendar Client Effects (executed by `superapp-calendar` + host shells) ---
+    CalendarSync {
+        account_id: Option<String>,
+    },
+    CalendarEnsureRange {
+        start_date: String,
+        end_date: String,
+    },
+    CalendarSetSourceVisible {
+        source_id: String,
+        visible: bool,
+    },
+    CalendarSaveDraft {
+        draft: Box<CalendarDraftRecord>,
+    },
+    CalendarConvertDraftZone {
+        draft_id: String,
+        expected_revision: i64,
+        from_zone: String,
+        to_zone: String,
+        start_local: String,
+        end_local: String,
+    },
+    CalendarDiscardDraft {
+        draft_id: String,
+    },
+    CalendarCommitDraft {
+        draft_id: String,
+        revision: i64,
+    },
+    CalendarQuickReschedule {
+        event_id: String,
+        etag: String,
+        new_start: String,
+        new_end: String,
+        zone: String,
+        scope: RecurrenceScope,
+        notify: bool,
+    },
+    CalendarDeleteEvent {
+        event_id: String,
+        etag: String,
+        scope: RecurrenceScope,
+        notify: bool,
+    },
+    CalendarRespond {
+        event_id: String,
+        response: RsvpStatus,
+    },
+    CalendarRetryOp {
+        op_id: String,
+    },
+    CalendarDismissDraftError {
+        draft_id: String,
+    },
+    CalendarCheckAvailability {
+        request_id: String,
+        draft_id: String,
+        account_id: String,
+        date: String,
+        window_start_min: u16,
+        window_end_min: u16,
+        duration_mins: u16,
+        zone: String,
+        guests: Vec<String>,
+    },
 }
 
 impl Effect {
@@ -395,6 +485,22 @@ impl Effect {
             Effect::TerminalClear { .. } => "terminal.clear",
             Effect::TerminalRestart { .. } => "terminal.restart",
             Effect::TerminalClose { .. } => "terminal.close",
+            Effect::AccountStartGoogleOAuth { .. } => "accounts.google_oauth",
+            Effect::AccountSetServices { .. } => "accounts.set_services",
+            Effect::AccountDisconnect { .. } => "accounts.disconnect",
+            Effect::CalendarSync { .. } => "calendar.sync",
+            Effect::CalendarEnsureRange { .. } => "calendar.ensure_range",
+            Effect::CalendarSetSourceVisible { .. } => "calendar.source.visible",
+            Effect::CalendarSaveDraft { .. } => "calendar.draft.save",
+            Effect::CalendarConvertDraftZone { .. } => "calendar.draft.convert_zone",
+            Effect::CalendarDiscardDraft { .. } => "calendar.draft.discard",
+            Effect::CalendarCommitDraft { .. } => "calendar.draft.commit",
+            Effect::CalendarQuickReschedule { .. } => "calendar.event.reschedule",
+            Effect::CalendarDeleteEvent { .. } => "calendar.event.delete",
+            Effect::CalendarRespond { .. } => "calendar.event.rsvp",
+            Effect::CalendarRetryOp { .. } => "calendar.op.retry",
+            Effect::CalendarDismissDraftError { .. } => "calendar.draft.dismiss_error",
+            Effect::CalendarCheckAvailability { .. } => "calendar.availability",
         }
     }
 
@@ -473,6 +579,22 @@ impl Effect {
             | Effect::NotesPermanentDelete { .. }
             | Effect::NotesEmptyTrash { .. }
             | Effect::NotesSearch { .. } => "notes",
+            Effect::AccountStartGoogleOAuth { .. }
+            | Effect::AccountSetServices { .. }
+            | Effect::AccountDisconnect { .. } => "accounts",
+            Effect::CalendarSync { .. }
+            | Effect::CalendarEnsureRange { .. }
+            | Effect::CalendarSetSourceVisible { .. }
+            | Effect::CalendarSaveDraft { .. }
+            | Effect::CalendarConvertDraftZone { .. }
+            | Effect::CalendarDiscardDraft { .. }
+            | Effect::CalendarCommitDraft { .. }
+            | Effect::CalendarQuickReschedule { .. }
+            | Effect::CalendarDeleteEvent { .. }
+            | Effect::CalendarRespond { .. }
+            | Effect::CalendarRetryOp { .. }
+            | Effect::CalendarDismissDraftError { .. }
+            | Effect::CalendarCheckAvailability { .. } => "calendar",
         }
     }
 
@@ -644,6 +766,84 @@ impl Effect {
                 format!("Restart terminal shell ({session_id})")
             }
             Effect::TerminalClose { session_id } => format!("Close terminal ({session_id})"),
+            Effect::AccountStartGoogleOAuth {
+                account_id,
+                enable_mail,
+                enable_calendar,
+                ..
+            } => {
+                let mut svcs = Vec::new();
+                if *enable_mail {
+                    svcs.push("Mail");
+                }
+                if *enable_calendar {
+                    svcs.push("Calendar");
+                }
+                let svc_label = if svcs.is_empty() {
+                    "Google".into()
+                } else {
+                    svcs.join(" + ")
+                };
+                match account_id {
+                    Some(id) => format!("Reconnect Google ({svc_label}) · {id}"),
+                    None => format!("Connect Google ({svc_label})"),
+                }
+            }
+            Effect::AccountSetServices {
+                account_id,
+                mail_enabled,
+                calendar_enabled,
+            } => format!(
+                "Update services · {account_id} (mail={mail_enabled}, cal={calendar_enabled})"
+            ),
+            Effect::AccountDisconnect { account_id, .. } => {
+                format!("Disconnect account · {account_id}")
+            }
+            Effect::CalendarSync { account_id } => match account_id {
+                Some(id) => format!("Sync calendar · {id}"),
+                None => "Sync all calendars".into(),
+            },
+            Effect::CalendarEnsureRange {
+                start_date,
+                end_date,
+            } => format!("Load calendar range · {start_date}..{end_date}"),
+            Effect::CalendarSetSourceVisible { source_id, visible } => format!(
+                "{} calendar · {}",
+                if *visible { "Show" } else { "Hide" },
+                short_id(source_id)
+            ),
+            Effect::CalendarSaveDraft { draft } => {
+                format!("Save calendar draft · {}", draft.form.title)
+            }
+            Effect::CalendarConvertDraftZone {
+                draft_id, to_zone, ..
+            } => format!("Convert draft {} → {to_zone}", short_id(draft_id)),
+            Effect::CalendarDiscardDraft { draft_id } => {
+                format!("Discard calendar draft · {}", short_id(draft_id))
+            }
+            Effect::CalendarCommitDraft { draft_id, revision } => {
+                format!("Save event to Google · {} (r{revision})", short_id(draft_id))
+            }
+            Effect::CalendarQuickReschedule {
+                event_id,
+                new_start,
+                ..
+            } => format!("Reschedule {} → {}", short_id(event_id), new_start),
+            Effect::CalendarDeleteEvent { event_id, scope, .. } => {
+                format!("Delete event {} ({})", short_id(event_id), scope.label())
+            }
+            Effect::CalendarRespond { event_id, response } => {
+                format!("RSVP {} → {}", short_id(event_id), response.short_label())
+            }
+            Effect::CalendarRetryOp { op_id } => {
+                format!("Retry calendar op · {}", short_id(op_id))
+            }
+            Effect::CalendarDismissDraftError { draft_id } => {
+                format!("Dismiss calendar error · {}", short_id(draft_id))
+            }
+            Effect::CalendarCheckAvailability { date, guests, .. } => {
+                format!("Check availability · {} ({} guest(s))", date, guests.len())
+            }
         }
     }
 
@@ -809,6 +1009,45 @@ impl Effect {
             Effect::TerminalClose { session_id } => {
                 format!("Terminate & reap PTY session · {session_id}")
             }
+            Effect::AccountStartGoogleOAuth { .. } => {
+                "Google OAuth 2.0 PKCE union-scope consent".into()
+            }
+            Effect::AccountSetServices { account_id, .. } => account_id.clone(),
+            Effect::AccountDisconnect {
+                account_id,
+                force_discard_pending,
+            } => format!("{account_id} (force={force_discard_pending})"),
+            Effect::CalendarSync { .. } => "Google Calendar v3 window refresh".into(),
+            Effect::CalendarEnsureRange {
+                start_date,
+                end_date,
+            } => format!("{start_date} to {end_date}"),
+            Effect::CalendarSetSourceVisible { source_id, .. } => source_id.clone(),
+            Effect::CalendarSaveDraft { draft } => {
+                format!("{} · {}–{}", draft.form.zone, draft.form.start, draft.form.end)
+            }
+            Effect::CalendarConvertDraftZone {
+                from_zone, to_zone, ..
+            } => format!("{from_zone} → {to_zone}"),
+            Effect::CalendarDiscardDraft { draft_id } => draft_id.clone(),
+            Effect::CalendarCommitDraft { draft_id, revision } => {
+                format!("draft={} · rev={revision}", short_id(draft_id))
+            }
+            Effect::CalendarQuickReschedule {
+                new_start, new_end, ..
+            } => format!("{new_start} → {new_end}"),
+            Effect::CalendarDeleteEvent { scope, notify, .. } => {
+                format!("scope={} · notify={notify}", scope.as_str())
+            }
+            Effect::CalendarRespond { response, .. } => response.as_str().to_string(),
+            Effect::CalendarRetryOp { op_id } => op_id.clone(),
+            Effect::CalendarDismissDraftError { draft_id } => draft_id.clone(),
+            Effect::CalendarCheckAvailability {
+                date,
+                duration_mins,
+                zone,
+                ..
+            } => format!("{date} · {duration_mins}m ({zone})"),
         }
     }
 
@@ -1181,6 +1420,121 @@ impl Effect {
             Effect::TerminalClose { session_id } => {
                 format!("kind: terminal.close\nsession_id: {session_id}")
             }
+            Effect::AccountStartGoogleOAuth {
+                account_id,
+                client_id,
+                client_secret,
+                enable_mail,
+                enable_calendar,
+            } => {
+                let mut out = format!(
+                    "kind: accounts.google_oauth\nmail_enabled: {enable_mail}\ncalendar_enabled: {enable_calendar}"
+                );
+                if let Some(aid) = account_id {
+                    out.push_str(&format!("\naccount_id: {aid}"));
+                }
+                if let Some(cid) = client_id {
+                    out.push_str(&format!("\nclient_id: {cid}"));
+                }
+                if client_secret.is_some() {
+                    out.push_str("\nclient_secret: [redacted]");
+                }
+                out
+            }
+            Effect::AccountSetServices {
+                account_id,
+                mail_enabled,
+                calendar_enabled,
+            } => format!(
+                "kind: accounts.set_services\naccount_id: {account_id}\nmail_enabled: {mail_enabled}\ncalendar_enabled: {calendar_enabled}"
+            ),
+            Effect::AccountDisconnect {
+                account_id,
+                force_discard_pending,
+            } => format!(
+                "kind: accounts.disconnect\naccount_id: {account_id}\nforce_discard_pending: {force_discard_pending}"
+            ),
+            Effect::CalendarSync { account_id } => {
+                format!("kind: calendar.sync\naccount_id: {account_id:?}")
+            }
+            Effect::CalendarEnsureRange {
+                start_date,
+                end_date,
+            } => format!(
+                "kind: calendar.ensure_range\nstart_date: {start_date}\nend_date: {end_date}"
+            ),
+            Effect::CalendarSetSourceVisible { source_id, visible } => format!(
+                "kind: calendar.source.visible\nsource_id: {source_id}\nvisible: {visible}"
+            ),
+            Effect::CalendarSaveDraft { draft } => format!(
+                "kind: calendar.draft.save\ndraft_id: {}\nrevision: {}\ntitle: {}\nstart: {}\nend: {}\nzone: {}",
+                draft.id,
+                draft.revision,
+                draft.form.title,
+                draft.form.start,
+                draft.form.end,
+                draft.form.zone
+            ),
+            Effect::CalendarConvertDraftZone {
+                draft_id,
+                expected_revision,
+                from_zone,
+                to_zone,
+                start_local,
+                end_local,
+            } => format!(
+                "kind: calendar.draft.convert_zone\ndraft_id: {draft_id}\nexpected_revision: {expected_revision}\nfrom_zone: {from_zone}\nto_zone: {to_zone}\nstart_local: {start_local}\nend_local: {end_local}"
+            ),
+            Effect::CalendarDiscardDraft { draft_id } => {
+                format!("kind: calendar.draft.discard\ndraft_id: {draft_id}")
+            }
+            Effect::CalendarCommitDraft { draft_id, revision } => format!(
+                "kind: calendar.draft.commit\ndraft_id: {draft_id}\nrevision: {revision}"
+            ),
+            Effect::CalendarQuickReschedule {
+                event_id,
+                new_start,
+                new_end,
+                zone,
+                scope,
+                notify,
+                ..
+            } => format!(
+                "kind: calendar.event.reschedule\nevent_id: {event_id}\nstart: {new_start}\nend: {new_end}\nzone: {zone}\nscope: {}\nnotify: {notify}",
+                scope.as_str()
+            ),
+            Effect::CalendarDeleteEvent {
+                event_id,
+                scope,
+                notify,
+                ..
+            } => format!(
+                "kind: calendar.event.delete\nevent_id: {event_id}\nscope: {}\nnotify: {notify}",
+                scope.as_str()
+            ),
+            Effect::CalendarRespond { event_id, response } => format!(
+                "kind: calendar.event.rsvp\nevent_id: {event_id}\nresponse: {}",
+                response.as_str()
+            ),
+            Effect::CalendarRetryOp { op_id } => {
+                format!("kind: calendar.op.retry\nop_id: {op_id}")
+            }
+            Effect::CalendarDismissDraftError { draft_id } => {
+                format!("kind: calendar.draft.dismiss_error\ndraft_id: {draft_id}")
+            }
+            Effect::CalendarCheckAvailability {
+                request_id,
+                draft_id,
+                account_id,
+                date,
+                duration_mins,
+                zone,
+                guests,
+                ..
+            } => format!(
+                "kind: calendar.availability\nrequest_id: {request_id}\ndraft_id: {draft_id}\naccount_id: {account_id}\ndate: {date}\nduration_mins: {duration_mins}\nzone: {zone}\nguests: {}",
+                guests.join(", ")
+            ),
         }
     }
 }

@@ -238,6 +238,7 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
     let deps = ShellDeps {
         initial_state: state,
         mail_mode: MailRuntimeMode::Disabled,
+        calendar_mode: super::deps::CalendarRuntimeMode::Disabled,
         agent_mode: super::deps::AgentRuntimeMode::Disabled,
         custom_panel_mode: super::deps::CustomPanelRuntimeMode::Disabled,
         notes_mode: super::deps::NotesRuntimeMode::Disabled,

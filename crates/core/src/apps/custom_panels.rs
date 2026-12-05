@@ -212,6 +212,7 @@ pub fn panels_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<FilterTagDef>
                     &p.slug,
                     p.title.clone(),
                 )),
+                section_header: None,
                 server_matched: false,
                 server_ordered: false,
             }
@@ -260,6 +261,7 @@ fn project_custom_list_rows(def: &CustomListDef) -> (Vec<ListRow>, Vec<FilterTag
                 r.search_blob.clone()
             },
             target: r.target.clone(),
+            section_header: None,
             server_matched: false,
             server_ordered: false,
         })

@@ -23,10 +23,12 @@ use std::time::Instant;
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jlong, jstring};
+use superapp_accounts::GoogleTokenManager;
 use superapp_agents::{
     AgentEngine, AgentEngineConfig, AgentEvent, CallbackAgentCredentialStore,
     migrate_agents_schema_at_startup,
 };
+use superapp_calendar::{CalendarEngine, CalendarEvent};
 use superapp_core::{CustomPanelMountSpec, Effect, PanelId, PanelState, ShellState};
 use superapp_custom_panels::{CustomPanelConfig, CustomPanelEngine, CustomPanelEvent};
 use superapp_mail::{CallbackCredentialStore, MailEngine, MailEngineConfig, MailEvent};
@@ -71,6 +73,33 @@ fn refresh_mail_fts(
     }
 }
 
+fn refresh_calendar_fts(
+    state: &mut ShellState,
+    engine: Option<&Arc<CalendarEngine>>,
+    panel_id: PanelId,
+) {
+    if !state.store.calendar.live_mode {
+        return;
+    }
+    let filter_text = match state.panels.get(&panel_id).map(|p| &p.state) {
+        Some(PanelState::CalendarGrid { filter_text, .. }) => filter_text.clone(),
+        Some(PanelState::CalendarMonth { filter_text, .. }) => filter_text.clone(),
+        Some(PanelState::CalendarAgenda { list, .. }) => list.filter_text.clone(),
+        _ => return,
+    };
+    let free_text: String = filter_text
+        .split_whitespace()
+        .filter(|tok| !tok.starts_with('@'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if free_text.is_empty() {
+        state.set_calendar_fts_matches(None);
+    } else if let Some(engine) = engine {
+        let hits = engine.search_events_fts(&free_text);
+        state.set_calendar_fts_matches(Some(hits.into_iter().collect()));
+    }
+}
+
 type PendingSqlPagesMap = HashMap<u64, (u64, superapp_core::SqlTablePageData)>;
 type PendingSqlRowsMap = HashMap<(String, String), (u64, superapp_core::SqlRowDetail)>;
 type LatestSqlRowReqMap = HashMap<(String, String), u64>;
@@ -83,6 +112,7 @@ pub struct BridgeRuntime {
     pub(crate) engine: Option<Arc<MailEngine>>,
     pub(crate) notes_engine: Option<Arc<NotesEngine>>,
     pub(crate) notes_events: Arc<Mutex<Vec<NotesEvent>>>,
+    pub(crate) calendar_engine: Option<Arc<CalendarEngine>>,
     pub(crate) agent_engine: Option<Arc<AgentEngine>>,
     pub(crate) custom_panel_engine: Option<Arc<CustomPanelEngine>>,
     pub(crate) sync_engine: Option<Arc<SyncEngine>>,
@@ -127,6 +157,7 @@ impl BridgeRuntime {
             engine: None,
             notes_engine: None,
             notes_events: Arc::new(Mutex::new(Vec::new())),
+            calendar_engine: None,
             agent_engine: None,
             custom_panel_engine: None,
             sync_engine: None,
@@ -415,6 +446,7 @@ impl BridgeRuntime {
         let seq_before_drain = self.wake_seq.load(Ordering::Acquire);
         let drained_any_engine = self.engine.is_some()
             || self.notes_engine.is_some()
+            || self.calendar_engine.is_some()
             || self.agent_engine.is_some()
             || self.custom_panel_engine.is_some()
             || self.sync_engine.is_some();
@@ -484,6 +516,12 @@ impl BridgeRuntime {
                         });
                         changed = true;
                     }
+                    MailEvent::CalendarAccountsChanged => {
+                        if let Some(ref cal) = self.calendar_engine {
+                            cal.notify_accounts_changed();
+                        }
+                        changed = true;
+                    }
                     MailEvent::OpenMailto(payload) => {
                         self.state.open_mailto_draft(payload);
                         changed = true;
@@ -521,6 +559,30 @@ impl BridgeRuntime {
             }
         }
 
+        if let Some(cal_engine) = self.calendar_engine.clone() {
+            self.state.update_calendar_wall_clock(cal_engine.now_ms());
+            for ev in cal_engine.drain_events() {
+                match ev {
+                    CalendarEvent::Hydrated(hydration) => {
+                        self.state.apply_calendar_hydration(*hydration);
+                        changed = true;
+                    }
+                    CalendarEvent::EffectOutcome {
+                        effect_id,
+                        ok,
+                        message,
+                    } => {
+                        self.state
+                            .apply_mail_effect_outcome(effect_id, ok, message);
+                        changed = true;
+                    }
+                    CalendarEvent::AvailabilityUpdated { .. } => {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         if let Some(agent_engine) = self.agent_engine.clone() {
             for ev in agent_engine.drain_events() {
                 match ev {
@@ -548,6 +610,9 @@ impl BridgeRuntime {
                         // Guard against stale queued actions from timed-out, stopped, or deleted runs.
                         if !agent_engine.is_call_live(&run_id, &call_id) {
                             continue;
+                        }
+                        if let Some(ref cal) = self.calendar_engine {
+                            self.state.update_calendar_wall_clock(cal.now_ms());
                         }
                         // §5.6 Off-UI-Thread Draft Upsert Law: `execute_agent_core_action` embeds
                         // any mutated draft directly inside `Effect::AgentCoreActionResult.draft_to_persist`
@@ -975,6 +1040,9 @@ impl BridgeRuntime {
         if self.state.tick_draft_autosave(now_ms) > 0 {
             changed = true;
         }
+        if self.state.enqueue_dirty_calendar_draft_saves() > 0 {
+            changed = true;
+        }
         if self.state.tick_auto_read(now_ms, window_active) {
             changed = true;
         }
@@ -1016,11 +1084,13 @@ impl BridgeRuntime {
     fn forward_mail_effects(&mut self) {
         let mail_engine = self.engine.clone();
         let notes_engine = self.notes_engine.clone();
+        let calendar_engine = self.calendar_engine.clone();
         let agent_engine = self.agent_engine.clone();
         let custom_panel_engine = self.custom_panel_engine.clone();
         let sync_engine = self.sync_engine.clone();
         if mail_engine.is_none()
             && notes_engine.is_none()
+            && calendar_engine.is_none()
             && agent_engine.is_none()
             && custom_panel_engine.is_none()
             && sync_engine.is_none()
@@ -1125,7 +1195,10 @@ impl BridgeRuntime {
                 | Effect::MailLoadThread { .. }
                 | Effect::MailAddFastmailAccount { .. }
                 | Effect::MailStartGmailOAuth { .. }
-                | Effect::MailDisconnectAccount { .. } => {
+                | Effect::MailDisconnectAccount { .. }
+                | Effect::AccountStartGoogleOAuth { .. }
+                | Effect::AccountSetServices { .. }
+                | Effect::AccountDisconnect { .. } => {
                     if matches!(
                         eff,
                         Effect::MailMoveFolder { .. }
@@ -1136,6 +1209,23 @@ impl BridgeRuntime {
                     }
                     if let Some(ref engine) = mail_engine {
                         engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
+                Effect::CalendarSync { .. }
+                | Effect::CalendarEnsureRange { .. }
+                | Effect::CalendarSetSourceVisible { .. }
+                | Effect::CalendarSaveDraft { .. }
+                | Effect::CalendarConvertDraftZone { .. }
+                | Effect::CalendarDiscardDraft { .. }
+                | Effect::CalendarCommitDraft { .. }
+                | Effect::CalendarQuickReschedule { .. }
+                | Effect::CalendarDeleteEvent { .. }
+                | Effect::CalendarRespond { .. }
+                | Effect::CalendarRetryOp { .. }
+                | Effect::CalendarDismissDraftError { .. }
+                | Effect::CalendarCheckAvailability { .. } => {
+                    if let Some(ref cal) = calendar_engine {
+                        cal.enqueue_effect(Some(eid), eff);
                     }
                 }
                 Effect::AgentCoreActionResult { .. } => {
@@ -1164,6 +1254,8 @@ impl BridgeRuntime {
                                     .to_string(),
                                     summary_label,
                                     draft_to_persist: None,
+                                    calendar_draft_to_persist: None,
+                                    calendar_draft_to_discard: None,
                                 },
                                 (other, _) => other,
                             };
@@ -1538,6 +1630,7 @@ pub(crate) fn lock_runtime_with(
             let prev_engine = guard.engine.clone();
             let prev_notes = guard.notes_engine.clone();
             let prev_notes_events = Arc::clone(&guard.notes_events);
+            let prev_calendar = guard.calendar_engine.clone();
             let prev_agent = guard.agent_engine.clone();
             let prev_custom = guard.custom_panel_engine.clone();
             let prev_posture = guard.viewport_posture.clone();
@@ -1549,6 +1642,7 @@ pub(crate) fn lock_runtime_with(
             fresh.engine = prev_engine;
             fresh.notes_engine = prev_notes;
             fresh.notes_events = prev_notes_events;
+            fresh.calendar_engine = prev_calendar;
             fresh.agent_engine = prev_agent;
             fresh.custom_panel_engine = prev_custom;
             fresh.viewport_posture = prev_posture;
@@ -1574,6 +1668,7 @@ pub(crate) fn serialize_and_clear_pending(
     rt.sync_open_notes();
     if rt.engine.is_some()
         || rt.notes_engine.is_some()
+        || rt.calendar_engine.is_some()
         || rt.agent_engine.is_some()
         || rt.custom_panel_engine.is_some()
         || rt.sync_engine.is_some()
@@ -1710,6 +1805,7 @@ pub fn dispatch_on_runtime(
                 cmd,
                 CoreCommand::SetFormField { .. }
                     | CoreCommand::SelectFormOption { .. }
+                    | CoreCommand::ToggleFormField { .. }
                     | CoreCommand::EditPanelText { .. }
                     | CoreCommand::EditFocusedText { .. }
                     | CoreCommand::AddDraftAttachment { .. }
@@ -1718,7 +1814,8 @@ pub fn dispatch_on_runtime(
             let fts_panel_id = match &cmd {
                 CoreCommand::SetListFilter { panel_id, .. }
                 | CoreCommand::ClearListFilter { panel_id, .. }
-                | CoreCommand::InsertListTag { panel_id, .. } => Some(PanelId(*panel_id)),
+                | CoreCommand::InsertListTag { panel_id, .. }
+                | CoreCommand::CalendarSetFilter { panel_id, .. } => Some(PanelId(*panel_id)),
                 _ => None,
             };
             let inspect_live_pill_key = match &cmd {
@@ -1771,6 +1868,9 @@ pub fn dispatch_on_runtime(
                 }
                 _ => false,
             };
+            if let Some(ref cal) = rt.calendar_engine {
+                rt.state.update_calendar_wall_clock(cal.now_ms());
+            }
             if !handled_secret_field {
                 dispatch::apply_command_at(&mut rt.state, cmd, now_ms);
             }
@@ -1801,6 +1901,8 @@ pub fn dispatch_on_runtime(
             if let Some(pid) = fts_panel_id {
                 let eng = rt.engine.clone();
                 refresh_mail_fts(&mut rt.state, eng.as_ref(), pid);
+                let cal_eng = rt.calendar_engine.clone();
+                refresh_calendar_fts(&mut rt.state, cal_eng.as_ref(), pid);
             }
             if marks_draft_dirty {
                 rt.state.note_draft_edited(now_ms);
@@ -2285,6 +2387,7 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
 
         let (
             need_mail,
+            need_cal,
             need_sync,
             need_agent,
             need_notes,
@@ -2297,6 +2400,7 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             rt.android_creds_bridge = Some((Arc::clone(&jvm), Arc::clone(&bridge_ref)));
             (
                 rt.engine.is_none(),
+                rt.calendar_engine.is_none(),
                 rt.sync_engine.is_none(),
                 rt.agent_engine.is_none(),
                 rt.notes_engine.is_none(),
@@ -2329,6 +2433,37 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                 rt.engine = Some(eng);
             }
         }
+
+        let active_cal_engine = if need_cal {
+            let ws = Arc::clone(&wake_seq);
+            let token_manager = {
+                let (rt, _) = lock_runtime_with(runtime());
+                rt.engine
+                    .as_ref()
+                    .map(|m| m.token_manager())
+                    .unwrap_or_else(|| Arc::new(GoogleTokenManager::new(Arc::clone(&creds))))
+            };
+            match CalendarEngine::start(
+                db_path.clone(),
+                token_manager,
+                Arc::new(move || {
+                    ws.fetch_add(1, Ordering::Release);
+                }),
+            ) {
+                Ok(ceng) => {
+                    let ceng = Arc::new(ceng);
+                    let (mut rt, _) = lock_runtime_with(runtime());
+                    if rt.calendar_engine.is_none() {
+                        rt.calendar_engine = Some(Arc::clone(&ceng));
+                    }
+                    rt.calendar_engine.clone()
+                }
+                Err(_) => None,
+            }
+        } else {
+            let (rt, _) = lock_runtime_with(runtime());
+            rt.calendar_engine.clone()
+        };
 
         // 2) Start SyncEngine BEFORE AgentEngine so `startup_catchup_required` arms the
         //    deferred startup sweep barrier before AgentEngine inspects interrupted runs!
@@ -2394,6 +2529,9 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                     if let Some(ref seng) = active_sync_engine {
                         let s = Arc::clone(seng);
                         aeng.set_on_db_mutated(Arc::new(move || s.kick()));
+                    }
+                    if let Some(ref ceng) = active_cal_engine {
+                        aeng.set_calendar_engine(Arc::clone(ceng));
                     }
                     let aeng = Arc::new(aeng);
                     let adb_path = aeng.db_path().to_path_buf();

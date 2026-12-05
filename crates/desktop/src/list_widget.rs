@@ -122,6 +122,7 @@ where
             .rows
             .iter()
             .any(|r| !r.subtitle.is_empty() || r.badge.is_some());
+    let has_section_headers = !is_tabular && vm.rows.iter().any(|r| r.section_header.is_some());
 
     let is_composite_list = panel_has_composite_list(view);
     let mut root = div()
@@ -669,8 +670,37 @@ where
                                 )
                             };
                             // Fixed 2px bottom spacing inside uniform slot for exact item height.
-                            // Identical element tree in production and `test-harness` (zero wrapper divs!).
-                            let slot = div().w_full().pb(px(2.0)).child(inner).into_any_element();
+                            // When date section headers are present (e.g. Calendar Agenda), reserve a
+                            // uniform 18px eyebrow band above every row so `uniform_list` stays O(visible) 120 FPS!
+                            let slot = if has_section_headers {
+                                let hdr_el = if let Some(ref hdr) = row.section_header {
+                                    div()
+                                        .w_full()
+                                        .h(px(18.0))
+                                        .px(px(6.0))
+                                        .border_b_1()
+                                        .border_color(theme_c.border_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme_c.ink_secondary)
+                                        .child(sanitize_single_line(&hdr.to_uppercase()))
+                                } else {
+                                    div().w_full().h(px(18.0))
+                                };
+                                div()
+                                    .w_full()
+                                    .pb(px(2.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(hdr_el)
+                                    .child(inner)
+                                    .into_any_element()
+                            } else {
+                                div().w_full().pb(px(2.0)).child(inner).into_any_element()
+                            };
                             #[cfg(feature = "test-harness")]
                             let slot = {
                                 let row_key = row.key.clone();

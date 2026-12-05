@@ -80,6 +80,7 @@ impl SuperappShell {
                     &self.editor_cursor,
                     &self.filter_cursor,
                     &self.form_cursor,
+                    &self.calendar_interaction,
                     list_scrolls.as_ref(),
                     Some(&panel_scroll),
                     Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),

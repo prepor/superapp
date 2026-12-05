@@ -1762,6 +1762,7 @@ where
                         .next()
                         .unwrap_or("")
                         .trim()
+                        .trim_start_matches('?')
                         .to_ascii_lowercase();
                     if tail.is_empty() {
                         Vec::new()
@@ -1919,6 +1920,106 @@ where
                 }
 
                 field_col.into_any_element()
+            }
+            FormField::Toggle {
+                id,
+                label,
+                checked,
+                detail,
+                read_only,
+            } => {
+                let fid = id.clone();
+                let on_toggle = on_event.clone();
+                let enabled = *checked;
+                let disabled = *read_only;
+                let detail_text = detail
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if enabled { "On" } else { "Off" })
+                    .to_string();
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(86.0))
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink_muted)
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{bid}-tog{idx}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(interactive && !disabled, |d| {
+                                d.cursor_pointer().on_click(move |_, window, cx| {
+                                    on_toggle(
+                                        BlockEvent::ToggleFormField {
+                                            panel_id,
+                                            field_id: fid.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })
+                            })
+                            .child(
+                                div()
+                                    .w(px(34.0))
+                                    .h(px(18.0))
+                                    .p(px(2.0))
+                                    .rounded(px(99.0))
+                                    .bg(if enabled {
+                                        theme.ink
+                                    } else {
+                                        theme.inset_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if enabled {
+                                        theme.ink
+                                    } else {
+                                        theme.border
+                                    })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_start()
+                                    .when(enabled, |d| d.justify_end())
+                                    .child(
+                                        div()
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .rounded(px(99.0))
+                                            .bg(if enabled {
+                                                theme.panel_focused_bg
+                                            } else {
+                                                theme.ink_muted
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(if disabled {
+                                        theme.ink_muted
+                                    } else if enabled {
+                                        theme.ink
+                                    } else {
+                                        theme.ink_secondary
+                                    })
+                                    .child(detail_text),
+                            ),
+                    )
+                    .into_any_element()
             }
             FormField::AttachmentList {
                 label,

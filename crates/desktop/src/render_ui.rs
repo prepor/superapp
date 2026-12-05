@@ -17,6 +17,9 @@ use superapp_core::{
 
 use crate::list_widget::{ListWidgetEvent, render_list_view};
 use crate::render_agent::{render_composer_brick, render_conversation_brick};
+use crate::render_calendar::{
+    SharedCalendarInteraction, render_month_grid, render_time_grid, render_time_tracks,
+};
 use crate::render_custom::render_custom_node;
 use crate::render_rich::{render_attachments_strip, render_form, render_rich_doc};
 use crate::render_terminal::{SharedTerminalViewState, render_terminal_brick};
@@ -68,6 +71,10 @@ pub enum BlockEvent {
         panel_id: PanelId,
         field_id: String,
         value: String,
+    },
+    ToggleFormField {
+        panel_id: PanelId,
+        field_id: String,
     },
     AcceptFormSuggestion {
         panel_id: PanelId,
@@ -156,6 +163,38 @@ pub enum BlockEvent {
     TerminalCloseFind {
         panel_id: PanelId,
     },
+    CalendarSelectEvent {
+        panel_id: PanelId,
+        event_id: String,
+    },
+    CalendarSelectDate {
+        panel_id: PanelId,
+        date: String,
+    },
+    CalendarGridDragCreate {
+        panel_id: PanelId,
+        date: String,
+        start_min: u16,
+        end_min: u16,
+    },
+    CalendarGridDragReschedule {
+        panel_id: PanelId,
+        event_id: String,
+        new_date: String,
+        new_start_min: u16,
+        new_end_min: u16,
+    },
+    CalendarTracksSelectSlot {
+        panel_id: PanelId,
+        start_min: u16,
+        duration_mins: u16,
+    },
+    CalendarFocusFilter {
+        panel_id: PanelId,
+    },
+    CalendarClearFilter {
+        panel_id: PanelId,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,6 +214,7 @@ pub fn render_document<F>(
     editor_cursor: &SharedCursor,
     filter_cursor: &SharedCursor,
     form_cursor: &SharedCursor,
+    calendar_interaction: &SharedCalendarInteraction,
     list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
     panel_scroll: Option<&ScrollHandle>,
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
@@ -207,6 +247,7 @@ where
                 editor_cursor,
                 filter_cursor,
                 form_cursor,
+                calendar_interaction,
                 list_scrolls,
                 panel_scroll,
                 caret_scroll,
@@ -250,6 +291,7 @@ fn render_brick<F>(
     editor_cursor: &SharedCursor,
     filter_cursor: &SharedCursor,
     form_cursor: &SharedCursor,
+    calendar_interaction: &SharedCalendarInteraction,
     list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
     panel_scroll: Option<&ScrollHandle>,
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
@@ -1371,5 +1413,38 @@ where
                 div().into_any_element()
             }
         }
+        Brick::TimeGrid(model) => render_time_grid(
+            panel_id,
+            &bid,
+            model,
+            is_focused,
+            interactive,
+            allow_hover,
+            theme,
+            filter_cursor,
+            calendar_interaction,
+            on_event,
+        ),
+        Brick::MonthGrid(model) => render_month_grid(
+            panel_id,
+            &bid,
+            model,
+            is_focused,
+            interactive,
+            allow_hover,
+            theme,
+            filter_cursor,
+            on_event,
+        ),
+        Brick::TimeTracks(model) => render_time_tracks(
+            panel_id,
+            &bid,
+            model,
+            interactive,
+            allow_hover,
+            theme,
+            calendar_interaction,
+            on_event,
+        ),
     }
 }

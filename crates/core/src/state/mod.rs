@@ -10,6 +10,7 @@
 //! - Dedicated Navigational History & Panel-Local Undo dispatch
 
 mod agent_ops;
+mod calendar_ops;
 mod custom_panel_ops;
 mod fuzzy;
 mod history_ops;
@@ -1526,8 +1527,9 @@ mod tests {
         };
 
         // Title matches must beat incidental subtitle matches (`@account:`, `@agent`, `@mail`).
-        assert_eq!(top_title(&mut state, "account").as_deref(), Some("Mail Accounts"));
-        assert_eq!(top_title(&mut state, "gmail").as_deref(), Some("Mail Accounts"));
+        assert_eq!(top_title(&mut state, "account").as_deref(), Some("Accounts"));
+        assert_eq!(top_title(&mut state, "gmail").as_deref(), Some("Accounts"));
+        assert_eq!(top_title(&mut state, "calendar").as_deref(), Some("Calendar"));
         assert_eq!(top_title(&mut state, "agents").as_deref(), Some("Agents"));
         assert_eq!(top_title(&mut state, "effects").as_deref(), Some("Effects"));
 
@@ -1557,7 +1559,7 @@ mod tests {
         );
         assert_eq!(
             top_title(&mut state, "connect gmail").as_deref(),
-            Some("Mail Accounts")
+            Some("Accounts")
         );
 
         // Typo tolerance (transpositions & dropped letters) without noisy false positives.
@@ -1573,7 +1575,7 @@ mod tests {
             Some("Agent Settings")
         );
         assert_eq!(top_title(&mut state, "effcts").as_deref(), Some("Effects"));
-        assert_eq!(top_title(&mut state, "gamil").as_deref(), Some("Mail Accounts"));
+        assert_eq!(top_title(&mut state, "gamil").as_deref(), Some("Accounts"));
         assert_eq!(top_title(&mut state, "zzzzqqqq"), None);
 
         // Prototype panels must be completely absent from Launcher results.

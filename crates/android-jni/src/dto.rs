@@ -163,6 +163,15 @@ pub enum BrickDto {
         #[serde(rename = "desktopSupported")]
         desktop_supported: bool,
     },
+    TimeGrid {
+        model: TimeGridModelDto,
+    },
+    MonthGrid {
+        model: MonthGridModelDto,
+    },
+    TimeTracks {
+        model: TimeTracksModelDto,
+    },
 }
 
 #[derive(Serialize)]
@@ -504,6 +513,14 @@ pub enum FormFieldDto {
         items: Vec<AttachmentChipDto>,
         can_add: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    Toggle {
+        id: String,
+        label: String,
+        checked: bool,
+        detail: Option<String>,
+        read_only: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -662,6 +679,165 @@ pub struct ProjectedRowDto {
     pub is_cursor: bool,
     pub is_marked: bool,
     pub is_retained: bool,
+    pub section_header: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeGridDayColDto {
+    pub date: String,
+    pub weekday_short: String,
+    pub day_num: String,
+    pub is_today: bool,
+    pub is_weekend: bool,
+    pub is_selected: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeGridAllDayItemDto {
+    pub event_id: String,
+    pub title: String,
+    pub calendar_label: String,
+    pub start_col: u8,
+    pub span_cols: u8,
+    pub row_slot: u8,
+    pub is_selected: bool,
+    pub needs_reply: bool,
+    pub declined: bool,
+    pub read_only: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeGridBlockDto {
+    pub event_id: String,
+    pub title: String,
+    pub time_label: String,
+    pub calendar_label: String,
+    pub video_provider: Option<String>,
+    pub col: u8,
+    pub start_min: u16,
+    pub end_min: u16,
+    pub lane: u8,
+    pub lane_count: u8,
+    pub is_selected: bool,
+    pub is_primary_cal: bool,
+    pub is_transparent: bool,
+    pub needs_reply: bool,
+    pub declined: bool,
+    pub read_only: bool,
+    pub can_drag: bool,
+    pub is_recurring: bool,
+    pub is_draft: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeGridModelDto {
+    pub days: Vec<TimeGridDayColDto>,
+    pub all_day_items: Vec<TimeGridAllDayItemDto>,
+    pub all_day_overflow: u16,
+    pub all_day_expanded: bool,
+    pub blocks: Vec<TimeGridBlockDto>,
+    pub now_col: Option<u8>,
+    pub now_min: Option<u16>,
+    pub display_zone: String,
+    pub filter_text: String,
+    pub filter_focused: bool,
+    pub filter_errors: Vec<String>,
+    pub day_count_label: String,
+    pub status_line: String,
+    pub loading: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthEventChipDto {
+    pub event_id: String,
+    pub title: String,
+    pub time_prefix: String,
+    pub is_selected: bool,
+    pub is_primary_cal: bool,
+    pub needs_reply: bool,
+    pub declined: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthDayCellDto {
+    pub date: String,
+    pub day_num: u8,
+    pub in_month: bool,
+    pub is_today: bool,
+    pub is_weekend: bool,
+    pub is_selected: bool,
+    pub events: Vec<MonthEventChipDto>,
+    pub overflow_count: u16,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthGridModelDto {
+    pub year: i32,
+    pub month: u32,
+    pub month_label: String,
+    pub cells: Vec<MonthDayCellDto>,
+    pub filter_text: String,
+    pub filter_focused: bool,
+    pub filter_errors: Vec<String>,
+    pub status_line: String,
+    pub loading: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackBusyBlockDto {
+    pub start_min: u16,
+    pub end_min: u16,
+    pub title: String,
+    pub time_label: String,
+    pub location: String,
+    pub calendar_label: String,
+    pub is_private: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailabilityTrackDto {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    pub coverage: String,
+    pub optional: bool,
+    pub busy: Vec<TrackBusyBlockDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedTimeSlotDto {
+    pub start_min: u16,
+    pub end_min: u16,
+    pub label: String,
+    pub all_checked: bool,
+    pub is_selected: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeTracksModelDto {
+    pub date: String,
+    pub window_start_min: u16,
+    pub window_end_min: u16,
+    pub selected_start_min: u16,
+    pub duration_mins: u16,
+    pub display_zone: String,
+    pub coverage_summary: String,
+    pub overlap_warnings: Vec<String>,
+    pub stale: bool,
+    pub loading: bool,
+    pub tracks: Vec<AvailabilityTrackDto>,
+    pub suggestions: Vec<SuggestedTimeSlotDto>,
 }
 
 #[derive(Serialize)]

@@ -14,6 +14,7 @@
 use crate::agent_model::{
     AgentCallStatus, AgentStreamTail, ContextPillRef, FrozenContextPill, PanelPickerOption,
 };
+use crate::calendar_model::{MonthGridModel, TimeGridModel, TimeTracksModel};
 use crate::custom_panel_model::CustomUiNode;
 use crate::listview::ListViewModel;
 use crate::notes_model::{EditorPresentation, EditorSyntax, SourceStyleSpan};
@@ -356,6 +357,15 @@ pub enum FormField {
         #[cfg_attr(feature = "serde", serde(default))]
         can_add: bool,
     },
+    Toggle {
+        id: String,
+        label: String,
+        checked: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        detail: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        read_only: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -554,6 +564,12 @@ pub enum Brick {
     Custom(CustomUiNode),
     /// 12. Local interactive PTY terminal surface (macOS Desktop native VT grid; Android desktop-only notice).
     Terminal(TerminalBrickModel),
+    /// 13. Spatial vertical-time × horizontal-days schedule grid (Day / N-Day / Week).
+    TimeGrid(TimeGridModel),
+    /// 14. Spatial Monday-first 6-week calendar month grid (42 cells).
+    MonthGrid(MonthGridModel),
+    /// 15. Horizontal-time × vertical-participant/resource availability tracks (Find a Time).
+    TimeTracks(TimeTracksModel),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -59,9 +59,17 @@ impl ShellState {
         if self.focused_panel_id() != Some(panel_id) {
             self.focus_panel(panel_id);
         }
-        self.panels
+        let changed = self
+            .panels
             .get_mut(&panel_id)
-            .is_some_and(|p| p.set_form_field(field_id, value))
+            .is_some_and(|p| p.set_form_field(field_id, value));
+        if changed
+            && let Some(PanelState::CalendarDraft { draft, .. }) =
+                self.panels.get(&panel_id).map(|p| &p.state)
+        {
+            crate::apps::calendar::upsert_store_draft(&mut self.store, draft);
+        }
+        changed
     }
 
     pub fn select_panel_form_option(
@@ -82,6 +90,12 @@ impl ShellState {
             .get_mut(&panel_id)
             .map(|p| p.select_form_option(field_id, value, store))
             .unwrap_or((false, None));
+        if changed
+            && let Some(PanelState::CalendarDraft { draft, .. }) =
+                self.panels.get(&panel_id).map(|p| &p.state)
+        {
+            crate::apps::calendar::upsert_store_draft(&mut self.store, draft);
+        }
         if let Some(eff) = orphan_effect {
             self.effects.push(eff);
         }
@@ -667,6 +681,18 @@ impl ShellState {
     pub fn apply_mail_hydration(&mut self, mut hydration: MailHydration) {
         let was_live = self.store.mail_live_mode;
         let prev_account_count = self.store.mail.accounts.len();
+        let prev_account_services: std::collections::HashMap<String, (bool, bool, usize)> = self
+            .store
+            .mail
+            .accounts
+            .iter()
+            .map(|a| {
+                (
+                    a.id.clone(),
+                    (a.mail_enabled, a.calendar_enabled, a.granted_scopes.len()),
+                )
+            })
+            .collect();
 
         // Preserve already-loaded full message bodies for threads that arrived as lightweight
         // summaries in this hydration snapshot (and haven't changed message_count/last_message_at).
@@ -826,8 +852,17 @@ impl ShellState {
 
         self.reconcile_open_draft_panels();
 
-        // If a newly connected account succeeded, close any submitted setup panels.
-        if self.store.mail.accounts.len() > prev_account_count {
+        // If a newly connected account succeeded, or an existing account completed
+        // re-consent (adding Calendar/Mail scopes), close any submitted setup panels.
+        let account_upgraded = self.store.mail.accounts.len() > prev_account_count
+            || self.store.mail.accounts.iter().any(|a| {
+                prev_account_services.get(&a.id).is_some_and(|&(m, c, sc)| {
+                    (a.mail_enabled && !m)
+                        || (a.calendar_enabled && !c)
+                        || a.granted_scopes.len() > sc
+                })
+            });
+        if account_upgraded {
             let setup_pids: Vec<PanelId> = self
                 .panels
                 .iter()
@@ -1285,6 +1320,40 @@ impl ShellState {
     }
 
     pub(crate) fn flush_closing_panel_draft(&mut self, panel_id: PanelId) {
+        // Handle closing CalendarDraft panels first:
+        // - If it was an untouched, untitled in-memory drag-create draft, drop its preview block
+        //   from `store.calendar.drafts` immediately so abandoned drag-creates don't clutter the grid!
+        // - If it has unsaved local edits in live mode, flush them to SQLite cleanly.
+        if let Some(panel) = self.panels.get_mut(&panel_id)
+            && let PanelState::CalendarDraft {
+                draft,
+                notes,
+                dirty,
+                ..
+            } = &mut panel.state
+        {
+            let untouched_untitled_new = draft.event_id.is_none()
+                && draft.revision <= 1
+                && !*dirty
+                && draft.lifecycle == crate::calendar_model::CalendarDraftLifecycle::Draft
+                && draft.form.title.trim().is_empty()
+                && notes.current().trim().is_empty();
+            if untouched_untitled_new {
+                let did = draft.id.clone();
+                self.store.calendar.drafts.retain(|d| d.id != did);
+            } else if *dirty && !draft.is_locked() && self.store.calendar.live_mode {
+                draft.form.notes = notes.current().clone();
+                draft.revision = draft.revision.saturating_add(1);
+                draft.updated_at_ms = self.store.calendar.now_ms;
+                *dirty = false;
+                let snap = (**draft).clone();
+                crate::apps::calendar::upsert_store_draft(&mut self.store, &snap);
+                self.effects.push(Effect::CalendarSaveDraft {
+                    draft: Box::new(snap),
+                });
+            }
+            return;
+        }
         if !self.store.mail_live_mode {
             return;
         }

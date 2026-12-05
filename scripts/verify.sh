@@ -162,11 +162,17 @@ run_fast_gate() {
   run_step "Layer 1/2: superapp-sync unit & adversarial convergence suite" \
     run_cargo_test_nonempty "superapp-sync" -p superapp-sync
 
+  run_step "Layer 1: superapp-accounts shared Google OAuth & accounts schema tests" \
+    run_cargo_test_nonempty "superapp-accounts" -p superapp-accounts --features test-harness
+
   run_step "Layer 1: superapp-mail unit tests (HTML/SSRF/DB/MIME)" \
     run_cargo_test_nonempty "superapp-mail --lib" -p superapp-mail --lib
 
   run_step "Layer 1/2: superapp-notes SQLite, FTS5, SyncTx & NotesEngine suite" \
     run_cargo_test_nonempty "superapp-notes" -p superapp-notes
+
+  run_step "Layer 1: superapp-calendar unit tests (IANA TZ/DST, HTML, SQLite schema parity)" \
+    run_cargo_test_nonempty "superapp-calendar --lib" -p superapp-calendar --lib
 
   run_step "Layer 1/2: superapp-custom-panels QuickJS-NG runtime, DB, check & hot-reload suite" \
     run_cargo_test_nonempty "superapp-custom-panels" -p superapp-custom-panels
@@ -186,6 +192,9 @@ run_fast_gate() {
   run_step "Layer 2: superapp-mail mock JMAP/Gmail/Media integration suite" \
     run_cargo_test_nonempty "superapp-mail --test suite" -p superapp-mail --test suite --features test-harness
 
+  run_step "Layer 2: superapp-calendar mock Google Calendar v3 integration suite" \
+    run_cargo_test_nonempty "superapp-calendar --test suite" -p superapp-calendar --test suite --features test-harness
+
   run_step "Layer 2: superapp-android-jni live MailEngine bridge test" \
     run_cargo_test_nonempty "superapp-android-jni --test mail_bridge" -p superapp-android-jni --test mail_bridge --features test-harness
 
@@ -196,14 +205,16 @@ run_fast_gate() {
     run_cargo_test_nonempty "superapp-desktop --test suite" -p superapp-desktop --test suite --features test-harness
 
   run_step "Static gate: cargo clippy (production non-test-harness default)" \
-    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-mail -p superapp-notes -p superapp-custom-panels -p superapp-agents -p superapp-terminal -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
+    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-accounts -p superapp-mail -p superapp-notes -p superapp-calendar -p superapp-custom-panels -p superapp-agents -p superapp-terminal -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
 
-  run_step "Static gate: cargo clippy (all targets + test-harness + mail-test-support)" \
+  run_step "Static gate: cargo clippy (all targets + test-harness + test-support)" \
     bash -c '
       set -euo pipefail
-      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-notes -p superapp-agents -p superapp-terminal -p mail-test-support --all-targets --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-notes -p superapp-agents -p superapp-terminal -p mail-test-support -p calendar-test-support --all-targets --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-accounts --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-custom-panels --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-mail --all-targets --features test-harness --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-calendar --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-desktop --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-android-jni --all-targets --features test-harness --offline --locked -- -D warnings
     '

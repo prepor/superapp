@@ -153,6 +153,8 @@ impl MailDb {
              PRAGMA busy_timeout = 5000;",
         )?;
 
+        superapp_accounts::migrate_accounts_schema(&self.conn)?;
+
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY,
@@ -3212,6 +3214,9 @@ impl MailDb {
                     MailSyncPhase::Idle
                 }
             });
+            let shared = superapp_accounts::get_account(&self.conn, &a.id)
+                .ok()
+                .flatten();
             accounts.push(MailAccount {
                 id: a.id,
                 provider: a.provider,
@@ -3227,6 +3232,11 @@ impl MailDb {
                 remote_total: (a.remote_total > 0).then_some(a.remote_total),
                 backfill_done: a.backfill_done,
                 pending_ops,
+                google_sub: shared.as_ref().map(|s| s.google_sub.clone()).unwrap_or_default(),
+                granted_scopes: shared.as_ref().map(|s| s.granted_scopes.clone()).unwrap_or_default(),
+                mail_enabled: shared.as_ref().is_none_or(|s| s.mail_enabled),
+                calendar_enabled: shared.as_ref().is_some_and(|s| s.calendar_enabled),
+                calendar_last_error: shared.and_then(|s| s.calendar_last_error),
             });
         }
 
@@ -4652,6 +4662,12 @@ mod tests {
         if let Err(errs) = superapp_storage::verify_schema_parity(db.conn(), reg, "mail") {
             panic!(
                 "Mail SQLite schema drifted from declarative MAIL_TABLES in crates/core/src/registry.rs:\n{}",
+                errs.join("\n")
+            );
+        }
+        if let Err(errs) = superapp_storage::verify_schema_parity(db.conn(), reg, "accounts") {
+            panic!(
+                "Accounts SQLite schema drifted from declarative ACCOUNTS_TABLES in crates/core/src/registry.rs:\n{}",
                 errs.join("\n")
             );
         }

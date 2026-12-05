@@ -21,4 +21,5 @@ pub use model::{
     AutocompleteItem, FilterTagDef, ListRow, ListViewModel, ProjectedRow, TagKind,
     sanitize_single_line,
 };
+pub(crate) use query::{FilterTerm, parse_filter};
 pub use state::ListState;

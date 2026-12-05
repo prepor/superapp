@@ -1,0 +1,32 @@
+[package]
+name = "superapp-calendar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+test-harness = ["superapp-accounts/test-harness"]
+
+[dependencies]
+superapp-core = { path = "../core", features = ["serde"] }
+superapp-storage = { path = "../storage" }
+superapp-accounts = { path = "../accounts" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "gzip", "charset", "http2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+thiserror = "2"
+regex = "1"
+percent-encoding = "2"
+
+[dev-dependencies]
+calendar-test-support = { path = "../calendar-test-support" }
+superapp-calendar = { path = ".", features = ["test-harness"] }
+tempfile = "3"

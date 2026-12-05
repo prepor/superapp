@@ -73,6 +73,7 @@ impl SuperappShell {
                             let aid = act.id.clone();
                             cx.listener(move |this, _, window, cx| {
                                 window.focus(&this.focus_handle);
+                                this.refresh_calendar_clock();
                                 if let Some(pid) = focused_id {
                                     if aid == "notes.toggle_mode" {
                                         this.toggle_note_mode_for_panel(pid);
@@ -121,6 +122,7 @@ impl SuperappShell {
                                     let aid = act.id.clone();
                                     cx.listener(move |this, _, window, cx| {
                                         window.focus(&this.focus_handle);
+                                        this.refresh_calendar_clock();
                                         if let Some(pid) = preview_id {
                                             this.state.run_panel_action(pid, &aid);
                                             this.flush_effects(cx);

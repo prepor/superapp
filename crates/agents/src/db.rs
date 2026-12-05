@@ -1484,6 +1484,292 @@ impl AgentDb {
                     &parsed,
                 )
             }
+            "calendar.commit_draft" => {
+                let draft_id = parsed.get("draft_id").and_then(Value::as_str).unwrap_or("");
+                let loaded = superapp_calendar::db::load_draft_for_approval(&self.conn, draft_id);
+                let mut fields = Vec::new();
+                if let Some((draft, fp)) = loaded {
+                    let cal_title: String = self
+                        .conn
+                        .query_row(
+                            "SELECT title FROM calendar_sources WHERE id = ?1",
+                            params![draft.form.source_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| draft.form.source_id.clone());
+                    fields.push(("Calendar".into(), cal_title));
+                    fields.push((
+                        "Event".into(),
+                        if draft.form.title.trim().is_empty() {
+                            "(untitled)".into()
+                        } else {
+                            draft.form.title.clone()
+                        },
+                    ));
+                    fields.push((
+                        "When".into(),
+                        if draft.form.all_day {
+                            format!("{} → {} (All day)", draft.form.start, draft.form.end)
+                        } else {
+                            format!(
+                                "{} → {} ({})",
+                                draft.form.start, draft.form.end, draft.form.zone
+                            )
+                        },
+                    ));
+                    if draft.is_recurring_event {
+                        fields.push(("Scope".into(), draft.form.scope.as_str().to_string()));
+                    }
+                    if !draft.form.recurrence.trim().is_empty() {
+                        fields.push((
+                            "Recurrence".into(),
+                            clip_chars(draft.form.recurrence.trim(), 120),
+                        ));
+                    }
+                    if !draft.form.location.trim().is_empty() {
+                        fields.push((
+                            "Location".into(),
+                            clip_chars(draft.form.location.trim(), 120),
+                        ));
+                    }
+                    if draft.form.meet {
+                        fields.push(("Video call".into(), "Google Meet".into()));
+                    }
+                    if !draft.form.guests.trim().is_empty() {
+                        fields.push(("Guests".into(), clip_chars(draft.form.guests.trim(), 400)));
+                    }
+                    if !draft.form.notes.trim().is_empty() {
+                        fields.push(("Notes".into(), clip_chars(draft.form.notes.trim(), 240)));
+                    }
+                    fields.push((
+                        "Notify guests".into(),
+                        if draft.form.notify {
+                            "Yes (send invites)"
+                        } else {
+                            "No"
+                        }
+                        .into(),
+                    ));
+                    fields.push(("Revision".into(), draft.revision.to_string()));
+                    ApprovalMeta {
+                        fields,
+                        draft_fingerprint: Some(fp),
+                        ..Default::default()
+                    }
+                } else {
+                    fields.push(("Warning".into(), format!("Calendar draft `{draft_id}` not found")));
+                    ApprovalMeta {
+                        fields,
+                        draft_fingerprint: Some("__draft_not_found_at_approval__".into()),
+                        ..Default::default()
+                    }
+                }
+            }
+            "calendar.create_event" => {
+                let source_id = parsed.get("source_id").and_then(Value::as_str).unwrap_or("");
+                let cal_title: String = self
+                    .conn
+                    .query_row(
+                        "SELECT title FROM calendar_sources WHERE id = ?1",
+                        params![source_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| source_id.to_string());
+                let all_day = parsed.get("all_day").and_then(Value::as_bool).unwrap_or(false);
+                let mut fields = vec![
+                    ("Calendar".into(), cal_title),
+                    (
+                        "Event".into(),
+                        parsed.get("title").and_then(Value::as_str).unwrap_or("").into(),
+                    ),
+                    (
+                        "When".into(),
+                        if all_day {
+                            format!(
+                                "{} → {} (All day)",
+                                parsed.get("start").and_then(Value::as_str).unwrap_or(""),
+                                parsed.get("end").and_then(Value::as_str).unwrap_or(""),
+                            )
+                        } else {
+                            format!(
+                                "{} → {} ({})",
+                                parsed.get("start").and_then(Value::as_str).unwrap_or(""),
+                                parsed.get("end").and_then(Value::as_str).unwrap_or(""),
+                                parsed.get("zone").and_then(Value::as_str).unwrap_or("UTC"),
+                            )
+                        },
+                    ),
+                ];
+                if let Some(rec) = parsed.get("recurrence").and_then(Value::as_str)
+                    && !rec.trim().is_empty()
+                {
+                    fields.push(("Recurrence".into(), clip_chars(rec.trim(), 120)));
+                }
+                if let Some(loc) = parsed.get("location").and_then(Value::as_str)
+                    && !loc.trim().is_empty()
+                {
+                    fields.push(("Location".into(), clip_chars(loc.trim(), 120)));
+                }
+                if parsed.get("meet").and_then(Value::as_bool) == Some(true) {
+                    fields.push(("Video call".into(), "Google Meet".into()));
+                }
+                if let Some(g) = parsed.get("guests").and_then(Value::as_str)
+                    && !g.trim().is_empty()
+                {
+                    fields.push(("Guests".into(), clip_chars(g.trim(), 400)));
+                }
+                if let Some(notes) = parsed.get("notes").and_then(Value::as_str)
+                    && !notes.trim().is_empty()
+                {
+                    fields.push(("Notes".into(), clip_chars(notes.trim(), 240)));
+                }
+                if let Some(rem) = parsed.get("reminders").and_then(Value::as_str)
+                    && !rem.trim().is_empty()
+                    && rem.trim() != "default"
+                {
+                    fields.push(("Reminders".into(), rem.trim().to_string()));
+                }
+                if let Some(vis) = parsed.get("visibility").and_then(Value::as_str)
+                    && !vis.trim().is_empty()
+                    && vis.trim() != "default"
+                {
+                    fields.push(("Visibility".into(), vis.trim().to_string()));
+                }
+                if parsed.get("busy").and_then(Value::as_bool) == Some(false) {
+                    fields.push(("Show as".into(), "Free".into()));
+                }
+                let notify = parsed.get("notify").and_then(Value::as_bool).unwrap_or(true);
+                fields.push((
+                    "Notify guests".into(),
+                    if notify { "Yes" } else { "No" }.into(),
+                ));
+                ApprovalMeta {
+                    fields,
+                    draft_fingerprint: None,
+                    ..Default::default()
+                }
+            }
+            "calendar.update_event" | "calendar.delete_event" | "calendar.respond" => {
+                let eid = parsed.get("event_id").and_then(Value::as_str).unwrap_or("");
+                let ev_row: Option<(String, String, String, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT e.title, e.start_date, s.title, e.event_tz
+                         FROM calendar_events e
+                         JOIN calendar_sources s ON s.id = e.source_id
+                         WHERE e.id = ?1",
+                        params![eid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                let mut fields = Vec::new();
+                let ev_tz = ev_row
+                    .as_ref()
+                    .map(|(_, _, _, tz)| tz.clone())
+                    .unwrap_or_default();
+                if let Some((title, date, cal_title, _)) = ev_row {
+                    fields.push(("Event".into(), format!("{title} ({date})")));
+                    fields.push(("Calendar".into(), cal_title));
+                } else {
+                    fields.push(("Event ID".into(), eid.to_string()));
+                }
+                if action_name == "calendar.update_event" {
+                    if let Some(t) = parsed.get("title").and_then(Value::as_str) {
+                        fields.push(("New title".into(), clip_chars(t.trim(), 120)));
+                    }
+                    if parsed.get("start").is_some() || parsed.get("end").is_some() {
+                        let s = parsed.get("start").and_then(Value::as_str).unwrap_or("");
+                        let e = parsed.get("end").and_then(Value::as_str).unwrap_or("");
+                        let explicit_z = parsed
+                            .get("zone")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let resolved_z = if !explicit_z.is_empty() {
+                            explicit_z
+                        } else {
+                            ev_tz.as_str()
+                        };
+                        let when = if resolved_z.is_empty() {
+                            format!("{s} → {e}")
+                        } else {
+                            format!("{s} → {e} ({resolved_z})")
+                        };
+                        fields.push(("New time".into(), when));
+                    }
+                    if let Some(all_day) = parsed.get("all_day").and_then(Value::as_bool) {
+                        fields.push(("All day".into(), if all_day { "Yes" } else { "No" }.into()));
+                    }
+                    if let Some(loc) = parsed.get("location").and_then(Value::as_str) {
+                        fields.push(("Location".into(), clip_chars(loc.trim(), 120)));
+                    }
+                    if let Some(g) = parsed.get("guests").and_then(Value::as_str) {
+                        fields.push(("Guests".into(), clip_chars(g.trim(), 400)));
+                    }
+                    if let Some(notes) = parsed.get("notes").and_then(Value::as_str) {
+                        fields.push(("Notes".into(), clip_chars(notes.trim(), 240)));
+                    }
+                    if let Some(rec) = parsed.get("recurrence").and_then(Value::as_str) {
+                        fields.push(("Recurrence".into(), clip_chars(rec.trim(), 120)));
+                    }
+                    if let Some(rem) = parsed.get("reminders").and_then(Value::as_str) {
+                        fields.push(("Reminders".into(), rem.trim().to_string()));
+                    }
+                    if let Some(vis) = parsed.get("visibility").and_then(Value::as_str) {
+                        fields.push(("Visibility".into(), vis.trim().to_string()));
+                    }
+                    if let Some(busy) = parsed.get("busy").and_then(Value::as_bool) {
+                        fields.push(("Show as".into(), if busy { "Busy" } else { "Free" }.into()));
+                    }
+                    if let Some(meet) = parsed.get("meet").and_then(Value::as_bool) {
+                        fields.push(("Google Meet".into(), if meet { "Add" } else { "No" }.into()));
+                    }
+                }
+                if let Some(scope) = parsed.get("scope").and_then(Value::as_str) {
+                    fields.push(("Scope".into(), scope.to_string()));
+                }
+                if let Some(resp) = parsed.get("response").and_then(Value::as_str) {
+                    fields.push(("RSVP".into(), resp.to_string()));
+                }
+                if let Some(notify) = parsed.get("notify").and_then(Value::as_bool) {
+                    fields.push(("Notify guests".into(), if notify { "Yes" } else { "No" }.into()));
+                }
+                ApprovalMeta {
+                    fields,
+                    draft_fingerprint: None,
+                    ..Default::default()
+                }
+            }
+            "calendar.retry_op" => {
+                let op_id = parsed.get("op_id").and_then(Value::as_str).unwrap_or("");
+                let row: Option<(String, String, Option<String>, Option<String>)> = self
+                    .conn
+                    .query_row(
+                        "SELECT op_kind, state, event_id, last_error FROM calendar_pending_ops WHERE id = ?1",
+                        params![op_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                let mut fields = vec![("Op ID".into(), op_id.to_string())];
+                if let Some((kind, state, ev_id, err)) = row {
+                    fields.push(("Operation".into(), format!("{kind} ({state})")));
+                    if let Some(eid) = ev_id {
+                        fields.push(("Event ID".into(), eid));
+                    }
+                    if let Some(e) = err {
+                        fields.push(("Last error".into(), clip_chars(&e, 140)));
+                    }
+                }
+                ApprovalMeta {
+                    fields,
+                    draft_fingerprint: None,
+                    ..Default::default()
+                }
+            }
             _ => ApprovalMeta {
                 fields: extract_input_fields(input_json),
                 draft_fingerprint: None,

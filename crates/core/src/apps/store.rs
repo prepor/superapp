@@ -1,8 +1,9 @@
 //! In-memory seeded store and domain records for Superapp v2 (Mail, Agents, SQL Explorer).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::agent_model::AgentHydration;
+use crate::calendar_model::{CalendarHydration, demo_calendar_hydration};
 use crate::custom_panel_model::{
     CustomPanelSnapshot, CustomPanelsHydration, TransientCustomPanelMeta,
 };
@@ -661,6 +662,8 @@ pub struct DemoStore {
     pub mail: MailHydration,
     pub mail_live_mode: bool,
     pub mail_fts_matches: Option<Vec<String>>,
+    pub calendar: CalendarHydration,
+    pub calendar_fts_matches: Option<HashSet<String>>,
     pub sql_tables: Vec<SqlTableData>,
     pub sql_live_mode: bool,
     pub sql_db_total_bytes: Option<u64>,
@@ -1156,6 +1159,8 @@ impl DemoStore {
             mail: MailHydration::default(),
             mail_live_mode: false,
             mail_fts_matches: None,
+            calendar: demo_calendar_hydration(),
+            calendar_fts_matches: None,
             sql_tables,
             sql_live_mode: false,
             sql_db_total_bytes: Some(64 * 1024),

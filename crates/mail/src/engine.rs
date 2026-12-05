@@ -79,6 +79,9 @@ pub enum MailEvent {
         state: String,
     },
     GmailOAuthFinished,
+    /// Emitted when shared Google Accounts state changes (Calendar enabled/disabled/reconnected/disconnected)
+    /// so host shells wake `CalendarEngine` immediately.
+    CalendarAccountsChanged,
     DraftCreated {
         draft: Box<MailDraftRecord>,
     },
@@ -284,6 +287,9 @@ struct PendingOAuth {
     client_secret: Option<String>,
     redirect_uri: String,
     pkce: PkceChallenge,
+    target_account_id: Option<String>,
+    enable_mail: bool,
+    enable_calendar: bool,
 }
 
 struct FenceCallback(Option<Box<dyn FnOnce() + Send>>);
@@ -425,6 +431,8 @@ impl MailEngineConfig {
 pub struct MailEngine {
     tx: mpsc::UnboundedSender<EngineCmd>,
     db_path: PathBuf,
+    creds: Arc<dyn CredentialStore>,
+    token_manager: Arc<superapp_accounts::GoogleTokenManager>,
     events: Arc<Mutex<Vec<MailEvent>>>,
     #[allow(dead_code)]
     event_seq: Arc<AtomicU64>,
@@ -478,13 +486,33 @@ impl MailEngine {
         let worker_jobs = jobs.clone();
         let worker_wake = Arc::clone(&on_wake);
         let worker_tx = tx.clone();
+        let token_url = {
+            #[cfg(feature = "test-harness")]
+            {
+                config
+                    .gmail_token_url
+                    .clone()
+                    .unwrap_or_else(|| GOOGLE_TOKEN_URL.to_string())
+            }
+            #[cfg(not(feature = "test-harness"))]
+            {
+                GOOGLE_TOKEN_URL.to_string()
+            }
+        };
+        let token_manager = Arc::new(superapp_accounts::GoogleTokenManager::with_token_url(
+            Arc::clone(&creds),
+            token_url,
+        ));
+        let worker_creds = Arc::clone(&creds);
+        let worker_token_manager = Arc::clone(&token_manager);
         // Track startup recovery so immediate `wait_idle()` waits for QueuedSend/Sending recovery.
         let startup_job = jobs.begin();
 
         rt.spawn(async move {
             run_worker(
                 config,
-                creds,
+                worker_creds,
+                worker_token_manager,
                 rx,
                 worker_tx,
                 worker_events,
@@ -501,6 +529,8 @@ impl MailEngine {
         Ok(Self {
             tx,
             db_path,
+            creds,
+            token_manager,
             events,
             event_seq,
             hydration_count,
@@ -508,6 +538,14 @@ impl MailEngine {
             on_wake,
             runtime: Mutex::new(Some(rt)),
         })
+    }
+
+    pub fn token_manager(&self) -> Arc<superapp_accounts::GoogleTokenManager> {
+        Arc::clone(&self.token_manager)
+    }
+
+    pub fn credential_store(&self) -> Arc<dyn CredentialStore> {
+        Arc::clone(&self.creds)
     }
 
     pub fn db_path(&self) -> &std::path::Path {
@@ -708,6 +746,7 @@ struct WorkerEnv {
     #[cfg(feature = "test-harness")]
     fastmail_session_url: Option<String>,
     creds: Arc<dyn CredentialStore>,
+    token_manager: Arc<superapp_accounts::GoogleTokenManager>,
     img_sem: Arc<Semaphore>,
     inflight_images: Arc<Mutex<HashSet<String>>>,
     inflight_draft_atts: Arc<Mutex<HashSet<String>>>,
@@ -894,17 +933,7 @@ impl WorkerEnv {
     }
 
     async fn get_gmail_token(&self, account_id: &str) -> Result<String, String> {
-        let secret = self
-            .creds
-            .get(account_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Gmail credentials missing from Keychain".to_string())?;
-        let (access, refreshed) =
-            gmail::ensure_fresh_access_token_at(&secret, self.gmail_token_endpoint()).await?;
-        if let Some(updated) = refreshed {
-            let _ = self.creds.set(account_id, &updated);
-        }
-        Ok(access)
+        self.token_manager.ensure_access_token(account_id).await
     }
 }
 
@@ -921,6 +950,7 @@ async fn next_optional_tick(timer: &mut Option<tokio::time::Interval>) {
 async fn run_worker(
     config: MailEngineConfig,
     creds: Arc<dyn CredentialStore>,
+    token_manager: Arc<superapp_accounts::GoogleTokenManager>,
     mut rx: mpsc::UnboundedReceiver<EngineCmd>,
     self_tx: mpsc::UnboundedSender<EngineCmd>,
     events: Arc<Mutex<Vec<MailEvent>>>,
@@ -959,6 +989,7 @@ async fn run_worker(
         #[cfg(feature = "test-harness")]
         fastmail_session_url: config.fastmail_session_url,
         creds,
+        token_manager,
         img_sem: Arc::new(Semaphore::new(6)),
         inflight_images: Arc::new(Mutex::new(HashSet::new())),
         inflight_draft_atts: Arc::new(Mutex::new(HashSet::new())),
@@ -1064,13 +1095,16 @@ async fn run_worker(
                             } else {
                                 let env_c = Arc::clone(&env);
                                 env.spawn_tracked(async move {
-                                    finish_gmail_oauth(
+                                    finish_google_oauth(
                                         &env_c,
                                         &p.client_id,
                                         p.client_secret.as_deref(),
                                         &p.redirect_uri,
                                         &code,
                                         &p.pkce.verifier,
+                                        p.target_account_id.as_deref(),
+                                        p.enable_mail,
+                                        p.enable_calendar,
                                         None,
                                     )
                                     .await;
@@ -1333,6 +1367,62 @@ async fn prepare_reply_or_forward_task(
     }
 }
 
+fn disconnect_account_guarded(
+    env: &Arc<WorkerEnv>,
+    effect_id: Option<u64>,
+    account_id: String,
+    force_discard_pending: bool,
+    queued_sends: &mut HashMap<String, (MailDraftRecord, i64, Option<u64>)>,
+) {
+    if !force_discard_pending
+        && let Ok(db) = MailDb::open(&env.db_path)
+    {
+        let (mail_ops, cal_ops) =
+            superapp_accounts::count_pending_ops_for_account(db.conn(), &account_id);
+        let queued_count = queued_sends
+            .values()
+            .filter(|(d, _, _)| d.account_id == account_id)
+            .count() as u64;
+        if mail_ops + queued_count > 0 || cal_ops > 0 {
+            env.push(MailEvent::EffectOutcome {
+                effect_id,
+                ok: false,
+                message: format!(
+                    "Cannot disconnect {account_id} while {} mail and {cal_ops} calendar writes are pending",
+                    mail_ops + queued_count
+                ),
+            });
+            env.emit_hydration(env.sync_in_flight.load(Ordering::Acquire));
+            return;
+        }
+    }
+    let cancelled: Vec<String> = queued_sends
+        .iter()
+        .filter(|(_, (d, _, _))| d.account_id == account_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for did in cancelled {
+        queued_sends.remove(&did);
+        env.push(MailEvent::PendingSendCleared { draft_id: did });
+    }
+    let _ = env.creds.delete(&account_id);
+    if let Ok(db) = MailDb::open(&env.db_path)
+        && let Ok(files) = db.delete_account_and_collect_files(&account_id)
+    {
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+    env.hydrate_scope.clear_phase(&account_id);
+    env.push(MailEvent::EffectOutcome {
+        effect_id,
+        ok: true,
+        message: format!("Disconnected {account_id}"),
+    });
+    env.emit_hydration(env.sync_in_flight.load(Ordering::Acquire));
+    env.push(MailEvent::CalendarAccountsChanged);
+}
+
 async fn handle_effect(
     env: &Arc<WorkerEnv>,
     effect_id: Option<u64>,
@@ -1397,152 +1487,79 @@ async fn handle_effect(
             client_id,
             client_secret,
         } => {
-            let cid = client_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    env.default_gmail_client_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_default();
-            if cid.is_empty() {
-                env.push(MailEvent::EffectOutcome {
-                    effect_id,
-                    ok: false,
-                    message: "Enter your Google OAuth Client ID (Desktop/Android PKCE) first"
-                        .into(),
-                });
-                return;
+            start_google_oauth_effect(
+                env,
+                effect_id,
+                None,
+                client_id,
+                client_secret,
+                true,
+                false,
+                pending_oauth,
+                oauth_task,
+            )
+            .await;
+        }
+        Effect::AccountStartGoogleOAuth {
+            account_id,
+            client_id,
+            client_secret,
+            enable_mail,
+            enable_calendar,
+        } => {
+            start_google_oauth_effect(
+                env,
+                effect_id,
+                account_id,
+                client_id,
+                client_secret,
+                enable_mail,
+                enable_calendar,
+                pending_oauth,
+                oauth_task,
+            )
+            .await;
+        }
+        Effect::AccountSetServices {
+            account_id,
+            mail_enabled,
+            calendar_enabled,
+        } => {
+            if let Ok(db) = MailDb::open(&env.db_path) {
+                let _ = superapp_accounts::set_account_services(
+                    db.conn(),
+                    &account_id,
+                    mail_enabled,
+                    calendar_enabled,
+                );
             }
-            let csecret = client_secret
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    env.default_gmail_client_secret
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                });
-            if let Some(prev) = oauth_task.take() {
-                prev.abort();
-            }
-            let pkce = PkceChallenge::generate();
-            let use_custom_android_uri = env.is_android
-                && !env.android_oauth_redirect_uri.is_empty()
-                && !env.android_oauth_redirect_uri.starts_with("superapp://");
-            if use_custom_android_uri {
-                let redirect = env.android_oauth_redirect_uri.clone();
-                match gmail::build_oauth_url(&cid, &redirect, &pkce) {
-                    Ok(auth_url) => {
-                        let state = pkce.state.clone();
-                        *pending_oauth.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(PendingOAuth {
-                                client_id: cid,
-                                client_secret: csecret,
-                                redirect_uri: redirect,
-                                pkce,
-                            });
-                        env.push(MailEvent::GmailOAuthLaunch { auth_url, state });
-                    }
-                    Err(e) => {
-                        env.push(MailEvent::EffectOutcome {
-                            effect_id,
-                            ok: false,
-                            message: e,
-                        });
-                    }
-                }
-            } else {
-                match gmail::bind_loopback_listener().await {
-                    Ok((listener, redirect_uri)) => {
-                        match gmail::build_oauth_url(&cid, &redirect_uri, &pkce) {
-                            Ok(auth_url) => {
-                                if env.is_android {
-                                    env.push(MailEvent::GmailOAuthLaunch {
-                                        auth_url,
-                                        state: pkce.state.clone(),
-                                    });
-                                } else {
-                                    env.push(MailEvent::OpenUrl(auth_url));
-                                }
-                                let env_c = Arc::clone(env);
-                                let return_link = env
-                                    .is_android
-                                    .then_some("dev.superapp.v2:/oauth2complete");
-                                *oauth_task = Some(tokio::spawn(async move {
-                                    match gmail::await_loopback_code_with_return(
-                                        listener,
-                                        &pkce.state,
-                                        return_link,
-                                    )
-                                    .await
-                                    {
-                                        Ok(code) => {
-                                            finish_gmail_oauth(
-                                                &env_c,
-                                                &cid,
-                                                csecret.as_deref(),
-                                                &redirect_uri,
-                                                &code,
-                                                &pkce.verifier,
-                                                effect_id,
-                                            )
-                                            .await;
-                                        }
-                                        Err(e) => {
-                                            env_c.push(MailEvent::EffectOutcome {
-                                                effect_id,
-                                                ok: false,
-                                                message: e,
-                                            });
-                                            env_c.push(MailEvent::GmailOAuthFinished);
-                                        }
-                                    }
-                                }));
-                            }
-                            Err(e) => {
-                                env.push(MailEvent::EffectOutcome {
-                                    effect_id,
-                                    ok: false,
-                                    message: e,
-                                });
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        env.push(MailEvent::EffectOutcome {
-                            effect_id,
-                            ok: false,
-                            message: e,
-                        });
-                    }
-                }
+            env.push(MailEvent::EffectOutcome {
+                effect_id,
+                ok: true,
+                message: format!(
+                    "Updated services for {account_id} (mail={mail_enabled}, calendar={calendar_enabled})"
+                ),
+            });
+            env.emit_hydration(env.sync_in_flight.load(Ordering::Acquire));
+            env.push(MailEvent::CalendarAccountsChanged);
+            if mail_enabled {
+                env.trigger_sync_tracked();
             }
         }
+        Effect::AccountDisconnect {
+            account_id,
+            force_discard_pending,
+        } => {
+            disconnect_account_guarded(
+                env,
+                effect_id,
+                account_id,
+                force_discard_pending,
+                queued_sends,
+            );
+        }
         Effect::MailDisconnectAccount { account_id } => {
-            let cancelled: Vec<String> = queued_sends
-                .iter()
-                .filter(|(_, (d, _, _))| d.account_id == account_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for did in cancelled {
-                queued_sends.remove(&did);
-                env.push(MailEvent::PendingSendCleared { draft_id: did });
-            }
-            let _ = env.creds.delete(&account_id);
-            if let Ok(db) = MailDb::open(&env.db_path)
-                && let Ok(files) = db.delete_account_and_collect_files(&account_id)
-            {
-                for f in files {
-                    let _ = std::fs::remove_file(f);
-                }
-            }
-            env.hydrate_scope.clear_phase(&account_id);
-            env.emit_hydration(env.sync_in_flight.load(Ordering::Acquire));
+            disconnect_account_guarded(env, effect_id, account_id, false, queued_sends);
         }
         Effect::MailSync { .. } => {
             spawn_sync(env);
@@ -2450,16 +2467,202 @@ async fn handle_effect(
     }
 }
 
-async fn finish_gmail_oauth(
+#[allow(clippy::too_many_arguments)]
+async fn start_google_oauth_effect(
+    env: &Arc<WorkerEnv>,
+    effect_id: Option<u64>,
+    target_account_id: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    enable_mail: bool,
+    enable_calendar: bool,
+    pending_oauth: &Arc<Mutex<Option<PendingOAuth>>>,
+    oauth_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    let existing_creds = target_account_id
+        .as_deref()
+        .and_then(|aid| env.creds.get(aid).ok().flatten());
+    let (existing_cid, existing_csec) = match existing_creds {
+        Some(StoredSecret::GmailOAuth {
+            client_id,
+            client_secret,
+            ..
+        }) => (Some(client_id), client_secret),
+        _ => (None, None),
+    };
+    let existing_row = target_account_id.as_deref().and_then(|aid| {
+        MailDb::open(&env.db_path)
+            .ok()
+            .and_then(|db| superapp_accounts::get_account(db.conn(), aid).ok().flatten())
+    });
+    let cid = client_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(existing_cid.filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            env.default_gmail_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    if cid.is_empty() {
+        env.push(MailEvent::EffectOutcome {
+            effect_id,
+            ok: false,
+            message: "Enter your Google OAuth Client ID (Desktop/Android PKCE) first".into(),
+        });
+        return;
+    }
+    let csecret = client_secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(existing_csec.filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            env.default_gmail_client_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    if let Some(prev) = oauth_task.take() {
+        prev.abort();
+    }
+    let req_mail = enable_mail || existing_row.as_ref().is_some_and(|r| r.mail_enabled);
+    let req_cal = enable_calendar || existing_row.as_ref().is_some_and(|r| r.calendar_enabled);
+    let scopes = superapp_accounts::union_scopes(req_mail, req_cal);
+    let login_hint = existing_row.as_ref().map(|r| r.email.as_str());
+    let pkce_acc = superapp_accounts::PkceChallenge::generate();
+    let pkce = PkceChallenge {
+        verifier: pkce_acc.verifier.clone(),
+        challenge: pkce_acc.challenge.clone(),
+        state: pkce_acc.state.clone(),
+    };
+    let use_custom_android_uri = env.is_android
+        && !env.android_oauth_redirect_uri.is_empty()
+        && !env.android_oauth_redirect_uri.starts_with("superapp://");
+    if use_custom_android_uri {
+        let redirect = env.android_oauth_redirect_uri.clone();
+        match superapp_accounts::build_oauth_url_with_scopes(
+            &cid,
+            &redirect,
+            &pkce_acc,
+            &scopes,
+            login_hint,
+        ) {
+            Ok(auth_url) => {
+                let state = pkce.state.clone();
+                *pending_oauth.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingOAuth {
+                    client_id: cid,
+                    client_secret: csecret,
+                    redirect_uri: redirect,
+                    pkce,
+                    target_account_id,
+                    enable_mail: req_mail,
+                    enable_calendar: req_cal,
+                });
+                env.push(MailEvent::GmailOAuthLaunch { auth_url, state });
+            }
+            Err(e) => {
+                env.push(MailEvent::EffectOutcome {
+                    effect_id,
+                    ok: false,
+                    message: e,
+                });
+            }
+        }
+    } else {
+        match superapp_accounts::bind_loopback_listener().await {
+            Ok((listener, redirect_uri)) => {
+                match superapp_accounts::build_oauth_url_with_scopes(
+                    &cid,
+                    &redirect_uri,
+                    &pkce_acc,
+                    &scopes,
+                    login_hint,
+                ) {
+                    Ok(auth_url) => {
+                        if env.is_android {
+                            env.push(MailEvent::GmailOAuthLaunch {
+                                auth_url,
+                                state: pkce.state.clone(),
+                            });
+                        } else {
+                            env.push(MailEvent::OpenUrl(auth_url));
+                        }
+                        let env_c = Arc::clone(env);
+                        let return_link = env
+                            .is_android
+                            .then_some("dev.superapp.v2:/oauth2complete");
+                        *oauth_task = Some(tokio::spawn(async move {
+                            match superapp_accounts::await_loopback_code_with_return(
+                                listener,
+                                &pkce.state,
+                                return_link,
+                            )
+                            .await
+                            {
+                                Ok(code) => {
+                                    finish_google_oauth(
+                                        &env_c,
+                                        &cid,
+                                        csecret.as_deref(),
+                                        &redirect_uri,
+                                        &code,
+                                        &pkce.verifier,
+                                        target_account_id.as_deref(),
+                                        req_mail,
+                                        req_cal,
+                                        effect_id,
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    env_c.push(MailEvent::EffectOutcome {
+                                        effect_id,
+                                        ok: false,
+                                        message: e,
+                                    });
+                                    env_c.push(MailEvent::GmailOAuthFinished);
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) => {
+                        env.push(MailEvent::EffectOutcome {
+                            effect_id,
+                            ok: false,
+                            message: e,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                env.push(MailEvent::EffectOutcome {
+                    effect_id,
+                    ok: false,
+                    message: e,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_google_oauth(
     env: &Arc<WorkerEnv>,
     client_id: &str,
     client_secret: Option<&str>,
     redirect_uri: &str,
     code: &str,
     verifier: &str,
+    target_account_id: Option<&str>,
+    want_mail: bool,
+    want_calendar: bool,
     effect_id: Option<u64>,
 ) {
-    match gmail::exchange_oauth_code_at(
+    let exchange = match superapp_accounts::exchange_oauth_code_at(
         client_id,
         client_secret,
         redirect_uri,
@@ -2469,45 +2672,7 @@ async fn finish_gmail_oauth(
     )
     .await
     {
-        Ok(secret) => {
-            let access = match &secret {
-                StoredSecret::GmailOAuth { access_token, .. } => access_token.clone(),
-                _ => String::new(),
-            };
-            match gmail::fetch_profile_and_aliases(&access).await {
-                Ok((acc, aliases)) => {
-                    if let Err(e) = env.creds.set(&acc.id, &secret) {
-                        env.push(MailEvent::EffectOutcome {
-                            effect_id,
-                            ok: false,
-                            message: format!("Keychain save failed: {e}"),
-                        });
-                        env.push(MailEvent::GmailOAuthFinished);
-                        return;
-                    }
-                    if let Ok(db) = MailDb::open(&env.db_path) {
-                        let _ = db.upsert_account(&acc);
-                        let _ = db.replace_aliases(&acc.id, &aliases);
-                    }
-                    env.push(MailEvent::EffectOutcome {
-                        effect_id,
-                        ok: true,
-                        message: format!("Connected Gmail ({})", acc.email),
-                    });
-                    env.push(MailEvent::GmailOAuthFinished);
-                    env.emit_hydration(true);
-                    env.trigger_sync_tracked();
-                }
-                Err(err) => {
-                    env.push(MailEvent::EffectOutcome {
-                        effect_id,
-                        ok: false,
-                        message: err,
-                    });
-                    env.push(MailEvent::GmailOAuthFinished);
-                }
-            }
-        }
+        Ok(ex) => ex,
         Err(err) => {
             env.push(MailEvent::EffectOutcome {
                 effect_id,
@@ -2515,7 +2680,145 @@ async fn finish_gmail_oauth(
                 message: err,
             });
             env.push(MailEvent::GmailOAuthFinished);
+            return;
         }
+    };
+    let access = match &exchange.secret {
+        StoredSecret::GmailOAuth { access_token, .. } => access_token.clone(),
+        _ => String::new(),
+    };
+
+    let userinfo =
+        superapp_accounts::fetch_google_userinfo_at(&access, superapp_accounts::GOOGLE_USERINFO_URL)
+            .await
+            .ok();
+    let gmail_profile = if want_mail {
+        gmail::fetch_profile_and_aliases(&access).await.ok()
+    } else {
+        None
+    };
+
+    let identity = match (userinfo, &gmail_profile) {
+        (Some(ui), _) => ui,
+        (None, Some((acc, _))) => superapp_accounts::GoogleIdentity {
+            sub: String::new(),
+            email: acc.email.clone(),
+            name: acc.display_name.clone(),
+        },
+        (None, None) => {
+            env.push(MailEvent::EffectOutcome {
+                effect_id,
+                ok: false,
+                message: "Could not verify Google account identity after OAuth".into(),
+            });
+            env.push(MailEvent::GmailOAuthFinished);
+            return;
+        }
+    };
+
+    let existing_row = MailDb::open(&env.db_path).ok().and_then(|db| {
+        if let Some(tid) = target_account_id {
+            superapp_accounts::get_account(db.conn(), tid).ok().flatten()
+        } else {
+            superapp_accounts::find_account_by_google_sub(db.conn(), &identity.sub)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    superapp_accounts::find_account_by_email(
+                        db.conn(),
+                        MailProviderKind::Gmail,
+                        &identity.email,
+                    )
+                    .ok()
+                    .flatten()
+                })
+        }
+    });
+
+    let reconsent_target = existing_row.as_ref().map(|r| superapp_accounts::ReconsentTarget {
+        account_id: r.id.clone(),
+        existing_google_sub: r.google_sub.clone(),
+        existing_email: r.email.clone(),
+        existing_granted_scopes: r.granted_scopes.clone(),
+        existing_mail_enabled: r.mail_enabled,
+        existing_calendar_enabled: r.calendar_enabled,
+        existing_secret: env.creds.get(&r.id).ok().flatten(),
+    });
+
+    let validated = match superapp_accounts::validate_and_merge_reconsent(
+        reconsent_target.as_ref(),
+        &identity,
+        &exchange,
+        want_mail,
+        want_calendar,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            env.push(MailEvent::EffectOutcome {
+                effect_id,
+                ok: false,
+                message: err,
+            });
+            env.push(MailEvent::GmailOAuthFinished);
+            return;
+        }
+    };
+
+    let account_id = existing_row
+        .as_ref()
+        .map(|r| r.id.clone())
+        .or_else(|| gmail_profile.as_ref().map(|(a, _)| a.id.clone()))
+        .unwrap_or_else(|| format!("gm:{}", identity.email.to_ascii_lowercase()));
+
+    if let Err(e) = env
+        .token_manager
+        .store_secret_locked(&account_id, &validated.merged_secret)
+        .await
+    {
+        env.push(MailEvent::EffectOutcome {
+            effect_id,
+            ok: false,
+            message: format!("Keychain save failed: {e}"),
+        });
+        env.push(MailEvent::GmailOAuthFinished);
+        return;
+    }
+
+    if let Ok(db) = MailDb::open(&env.db_path) {
+        let display_name = if !identity.name.is_empty() {
+            identity.name.clone()
+        } else {
+            identity.email.clone()
+        };
+        let _ = superapp_accounts::upsert_google_account(
+            db.conn(),
+            &account_id,
+            &identity.email,
+            &display_name,
+            &identity.sub,
+            &validated.granted_scopes,
+            validated.mail_enabled,
+            validated.calendar_enabled,
+        );
+        if let Some((_, aliases)) = gmail_profile {
+            let _ = db.replace_aliases(&account_id, &aliases);
+        }
+    }
+
+    let msg = match validated.partial_warning {
+        Some(w) => format!("Connected {} ({w})", identity.email),
+        None => format!("Connected Google ({})", identity.email),
+    };
+    env.push(MailEvent::EffectOutcome {
+        effect_id,
+        ok: true,
+        message: msg,
+    });
+    env.push(MailEvent::GmailOAuthFinished);
+    env.emit_hydration(true);
+    env.push(MailEvent::CalendarAccountsChanged);
+    if validated.mail_enabled {
+        env.trigger_sync_tracked();
     }
 }
 
@@ -2580,7 +2883,22 @@ async fn sync_all_accounts(env: &Arc<WorkerEnv>) {
     // First drain due offline `pending_ops`.
     drain_pending_ops(env).await;
 
+    let enabled_mail_ids: Option<HashSet<String>> = MailDb::open(&env.db_path)
+        .ok()
+        .and_then(|db| superapp_accounts::list_accounts(db.conn()).ok())
+        .map(|rows| {
+            rows.into_iter()
+                .filter(|r| r.mail_enabled)
+                .map(|r| r.id)
+                .collect()
+        });
+
     for acc in accounts {
+        if let Some(ref enabled) = enabled_mail_ids
+            && !enabled.contains(&acc.id)
+        {
+            continue;
+        }
         // Phase 1: Incremental delta sync first so new mail, moves, and flag updates appear immediately.
         if !acc.sync_cursor.is_empty() {
             env.hydrate_scope.set_phase(&acc.id, MailSyncPhase::Syncing);
@@ -3994,6 +4312,9 @@ mod tests {
             #[cfg(feature = "test-harness")]
             fastmail_session_url: None,
             creds: Arc::new(MemoryCredentialStore::default()),
+            token_manager: Arc::new(superapp_accounts::GoogleTokenManager::new(Arc::new(
+                MemoryCredentialStore::default(),
+            ))),
             img_sem: Arc::new(Semaphore::new(2)),
             inflight_images: Arc::new(Mutex::new(HashSet::new())),
             inflight_draft_atts: Arc::new(Mutex::new(HashSet::new())),

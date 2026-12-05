@@ -77,6 +77,9 @@ impl SuperappShell {
             let s = Arc::clone(sync_eng);
             engine.set_on_db_mutated(Arc::new(move || s.kick()));
         }
+        if let Some(ref cal_eng) = self.calendar_engine {
+            engine.set_calendar_engine(Arc::clone(cal_eng));
+        }
         self.agent_engine = Some(engine);
         self.wire_agent_terminal_reader();
         self.sync_open_agent_chats();
@@ -141,6 +144,9 @@ impl SuperappShell {
                     if action_name == "panels.context" {
                         self.refresh_all_terminal_context_excerpts();
                     }
+                    // Refresh wall-clock BEFORE executing calendar CoreShell actions so
+                    // `calendar.apply_availability_slot` always enforces exact 5-minute freshness.
+                    self.refresh_calendar_clock();
                     // §5.6 Off-UI-Thread Draft Upsert Law: `execute_agent_core_action` embeds any
                     // mutated draft directly inside `Effect::AgentCoreActionResult.draft_to_persist`
                     // so `AgentEngine` persists it off the UI thread strictly BEFORE resolving

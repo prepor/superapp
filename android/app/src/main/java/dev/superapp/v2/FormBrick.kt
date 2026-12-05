@@ -15,8 +15,12 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -160,7 +164,7 @@ internal fun FormBrick(
                         if (!focused || field.suggestions.isEmpty()) {
                             emptyList()
                         } else {
-                            val tail = fieldValue.text.substringAfterLast(',').trim().lowercase()
+                            val tail = fieldValue.text.substringAfterLast(',').trim().removePrefix("?").lowercase()
                             if (tail.isEmpty()) {
                                 emptyList()
                             } else {
@@ -295,12 +299,22 @@ internal fun FormBrick(
                                             .background(SuperappColors.Surface)
                                             .border(1.dp, SuperappColors.Border, chipShape)
                                             .clickable {
-                                                val head = if (fieldValue.text.contains(',')) {
-                                                    fieldValue.text.substringBeforeLast(',').trimEnd() + ", "
+                                                val isCsvField = field.id == "to" ||
+                                                    field.id == "cc" ||
+                                                    field.id == "guests" ||
+                                                    field.id == "reminders"
+                                                val updated = if (!isCsvField) {
+                                                    sug
                                                 } else {
-                                                    ""
+                                                    val rawTail = fieldValue.text.substringAfterLast(',').trimStart()
+                                                    val optPrefix = if (field.id == "guests" && rawTail.startsWith('?')) "?" else ""
+                                                    val head = if (fieldValue.text.contains(',')) {
+                                                        fieldValue.text.substringBeforeLast(',').trimEnd() + ", "
+                                                    } else {
+                                                        ""
+                                                    }
+                                                    "$head$optPrefix$sug, "
                                                 }
-                                                val updated = "$head$sug, "
                                                 val nextVal = TextFieldValue(updated, TextRange(updated.length))
                                                 fieldValue = nextVal
                                                 scrollStore.updateTextFieldValue(panelId, fieldKey, nextVal)
@@ -316,6 +330,65 @@ internal fun FormBrick(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                is FormFieldDto.Toggle -> {
+                    val enabled = field.checked
+                    val detailText = field.detail?.takeIf { it.isNotEmpty() }
+                        ?: if (enabled) "On" else "Off"
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(7.dp))
+                            .then(
+                                if (interactive && !field.readOnly) {
+                                    Modifier.clickable { store.toggleFormField(panelId, field.id) }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = field.label,
+                                fontFamily = SuperappColors.Mono,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SuperappColors.InkMuted,
+                            )
+                            Text(
+                                text = detailText,
+                                fontSize = 12.5.sp,
+                                color = if (field.readOnly) SuperappColors.InkMuted else SuperappColors.Ink,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(38.dp)
+                                .height(22.dp)
+                                .clip(CircleShape)
+                                .background(if (enabled) SuperappColors.Ink else SuperappColors.Surface)
+                                .border(
+                                    1.dp,
+                                    if (enabled) SuperappColors.Ink else SuperappColors.Border,
+                                    CircleShape,
+                                )
+                                .padding(3.dp),
+                            contentAlignment = if (enabled) Alignment.CenterEnd else Alignment.CenterStart,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(if (enabled) SuperappColors.InkInverse else SuperappColors.InkMuted),
+                            )
                         }
                     }
                 }

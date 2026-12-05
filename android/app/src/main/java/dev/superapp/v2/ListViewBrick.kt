@@ -620,6 +620,19 @@ internal fun ListViewBrick(
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 items(items = model.rows, key = { it.key }) { row ->
+                    val section = row.sectionHeader
+                    if (!section.isNullOrEmpty()) {
+                        Text(
+                            text = section.uppercase(),
+                            fontFamily = SuperappColors.Mono,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SuperappColors.InkSecondary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 6.dp, end = 6.dp, top = 8.dp, bottom = 3.dp),
+                        )
+                    }
                     ListRowItem(
                         row = row,
                         columns = model.columns,

@@ -9,6 +9,7 @@ pub mod macos;
 pub mod overlays;
 pub mod overview;
 pub mod render_agent;
+pub mod render_calendar;
 pub mod render_custom;
 pub mod render_rich;
 pub mod render_terminal;
@@ -27,8 +28,8 @@ pub use crate::render_rich::{ImageViewState, classify_image_view_state};
 #[cfg(feature = "test-harness")]
 pub use crate::shell::deps::RecordingOsHooks;
 pub use crate::shell::deps::{
-    AgentRuntimeMode, AnimMode, CustomPanelRuntimeMode, MailRuntimeMode, NotesRuntimeMode,
-    OsHooks, ProductionOsHooks, ShellDeps, SyncRuntimeMode, TerminalRuntimeMode,
+    AgentRuntimeMode, AnimMode, CalendarRuntimeMode, CustomPanelRuntimeMode, MailRuntimeMode,
+    NotesRuntimeMode, OsHooks, ProductionOsHooks, ShellDeps, SyncRuntimeMode, TerminalRuntimeMode,
 };
 pub use crate::shell::SuperappShell;
 #[cfg(feature = "test-harness")]

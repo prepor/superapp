@@ -516,6 +516,11 @@ mod tests {
             remote_total: None,
             backfill_done: true,
             pending_ops: 0,
+            mail_enabled: true,
+            calendar_enabled: false,
+            google_sub: String::new(),
+            granted_scopes: String::new(),
+            calendar_last_error: None,
         });
         let prev_close_count = s
             .effects
