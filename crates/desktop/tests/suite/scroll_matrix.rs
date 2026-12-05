@@ -39,8 +39,8 @@ enum PanelScrollClass {
     ScrollableDocument,
 }
 
-const PANEL_STATE_VARIANT_SLOTS: [usize; 18] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+const PANEL_STATE_VARIANT_SLOTS: [usize; 20] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
 ];
 
 fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
@@ -63,6 +63,8 @@ fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
         PanelState::CustomPanelDetail { .. } => (PanelScrollClass::ScrollableDocument, 15),
         PanelState::CustomPanel { .. } => (PanelScrollClass::ScrollableDocument, 16),
         PanelState::SystemSync { .. } => (PanelScrollClass::ScrollableDocument, 17),
+        PanelState::NotesList { .. } => (PanelScrollClass::ListView, 18),
+        PanelState::NotesEditor { .. } => (PanelScrollClass::ScrollableDocument, 19),
     }
 }
 
@@ -297,6 +299,57 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
         panels: cp_panels,
         details: vec![detail_00],
     });
+
+    // Seed 40 active notes + overflowing Markdown body on `note-scroll-00` for `notes.list` & `notes.editor`
+    let mut active_notes = Vec::new();
+    let mut loaded_notes = std::collections::HashMap::new();
+    let long_note_body = format!(
+        "# Note Scroll #00\n\n{}",
+        long_text("Markdown **bold** *italic* `code` paragraph", 55)
+    );
+    for i in 0..40 {
+        let id = format!("note-scroll-{i:02}");
+        let body = if i == 0 {
+            long_note_body.clone()
+        } else {
+            format!("# Scroll Note #{i:02}\n\nSummary body {i:02}")
+        };
+        let rev = superapp_core::compute_note_revision(&id, &body);
+        let ts = 1_730_000_000_000 - (i as i64) * 60_000;
+        active_notes.push(superapp_core::NoteSummary {
+            id: id.clone(),
+            title: superapp_core::derive_note_title(&body),
+            excerpt: superapp_core::derive_note_excerpt(&body),
+            revision: rev.clone(),
+            body_bytes: body.len(),
+            created_ms: ts,
+            updated_ms: ts,
+            trashed_ms: None,
+            time_label: "10:00".into(),
+        });
+        if i == 0 {
+            loaded_notes.insert(
+                id.clone(),
+                superapp_core::NoteRecord {
+                    id,
+                    title: superapp_core::derive_note_title(&body),
+                    excerpt: superapp_core::derive_note_excerpt(&body),
+                    body,
+                    revision: rev,
+                    created_ms: ts,
+                    updated_ms: ts,
+                    trashed_ms: None,
+                    deleted_ms: None,
+                    time_label: "10:00".into(),
+                },
+            );
+        }
+    }
+    state.store.notes = superapp_core::NotesHydration {
+        active_notes,
+        trashed_notes: Vec::new(),
+        loaded_notes,
+    };
 
     state
 }
@@ -784,7 +837,8 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("system.effects", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("system.history", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("custom.panels", "all"), PanelScrollClass::ListView, 640.0),
-        // 9 ScrollableDocument variants
+        (PanelKey::new("notes.list", "active"), PanelScrollClass::ListView, 640.0),
+        // 11 ScrollableDocument variants
         (PanelKey::new("mail.thread", "fm:test:t:0000"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.draft", "draft:draft-scroll-00"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.account_setup", "fastmail"), PanelScrollClass::ScrollableDocument, 280.0),
@@ -795,6 +849,7 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("custom.panel_detail", "scroll-panel-00"), PanelScrollClass::ScrollableDocument, 420.0),
         (PanelKey::new("custom.scroll-panel-00", ""), PanelScrollClass::ScrollableDocument, 420.0),
         (PanelKey::new("system.sync", "overview"), PanelScrollClass::ScrollableDocument, 280.0),
+        (PanelKey::new("notes.editor", "note-scroll-00"), PanelScrollClass::ScrollableDocument, 480.0),
     ];
 
     let mut seen_slots = HashSet::new();
@@ -1757,7 +1812,7 @@ fn send_panel_to_sidebar_preserves_panel_and_text_input_focus(cx: &mut TestAppCo
 
     // 1. Non-text child panel in non-empty Main (`[Inbox, Thread]`): `⇧⌘S` keeps focus on Thread in Sidebar.
     let inbox_pid = shell.read_with(cx, |s, _| s.state().loci[0].main.panels[0]);
-    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("cmd-right");
     cx.simulate_frame();
     let thread_pid = shell.read_with(cx, |s, _| s.state().focused_panel_id().unwrap());
     assert_ne!(thread_pid, inbox_pid);

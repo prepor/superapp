@@ -48,7 +48,7 @@ where
                 ("⌃Tab / ⌃⇧Tab", "Switch recent Locus (hold ⌃)"),
                 ("⌘K", "Launcher (new locus by default, ⌘⏎ sidebar)"),
                 ("⌘1 .. ⌘9", "Switch active Locus"),
-                ("← → / h l", "Move focus Parent ↔ Child"),
+                ("⌘← / ⌘→", "Move focus Parent ↔ Child (works in text inputs)"),
                 ("⌘[ / ⌘]", "Navigational History Back / Forward"),
                 ("⌘Y", "Open Navigational History"),
                 ("⌘W", "Close focused panel"),
@@ -88,7 +88,7 @@ where
             &[
                 ("⌘\\ / ⌘B", "Toggle right 1/3 sidebar"),
                 ("⇧⌘\\", "Cross focus Main ↔ Sidebar"),
-                ("⌥⌘↑ / ↓", "Cycle sidebar hierarchies"),
+                ("⌘↑ / ⌘↓", "Cycle sidebar hierarchies (works in text inputs)"),
                 ("⌥⌘1..9", "Jump to sidebar hierarchy"),
                 ("⇧⌘S", "Move panel (+ children) to sidebar"),
                 ("⇧⌘M", "Move panel (+ children) to main"),

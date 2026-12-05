@@ -30,6 +30,10 @@ const GUARDED_AGENT_TABLES: &[&str] = &[
     "agent_turn_contexts",
 ];
 
+/// Guarded notes table whose permanently-deleted tombstones (`deleted_ms IS NOT NULL`)
+/// must NEVER be exposed to `sql.query`.
+const GUARDED_NOTES_TABLES: &[&str] = &["notes"];
+
 /// Internal / FTS / sync tables unconditionally blocked from `sql.query` (`docs/SYNC_SPEC.md` §6.3).
 const UNCONDITIONALLY_DENIED_TABLES: &[&str] = &[
     "agent_turns_fts",
@@ -41,6 +45,14 @@ const UNCONDITIONALLY_DENIED_TABLES: &[&str] = &[
     "agent_turns_fts_config",
     "agent_chat_local_state",
     "agent_chat_sync_scope",
+    "notes_local_state",
+    "notes_fts_map",
+    "notes_fts",
+    "notes_fts_data",
+    "notes_fts_idx",
+    "notes_fts_content",
+    "notes_fts_docsize",
+    "notes_fts_config",
     "sync_self",
     "sync_col_hlc",
     "sync_outbox",
@@ -142,8 +154,10 @@ pub(crate) fn open_guarded_ro(
         .map_err(|e| e.to_string())?;
     let _ = crate::explorer::register_explorer_functions(&conn);
 
-    let guard = if agent_chats_has_deleted_ms(&conn) {
-        Some(install_agent_privacy_views(&conn)?)
+    let guard_agents = agent_chats_has_deleted_ms(&conn);
+    let guard_notes = notes_has_deleted_ms(&conn);
+    let guard = if guard_agents || guard_notes {
+        Some(install_privacy_views(&conn, guard_agents, guard_notes)?)
     } else {
         None
     };
@@ -161,14 +175,23 @@ pub(crate) fn open_guarded_ro(
 }
 
 fn agent_chats_has_deleted_ms(conn: &Connection) -> bool {
-    let Ok(mut stmt) = conn.prepare("PRAGMA main.table_info('agent_chats')") else {
+    table_has_column(conn, "agent_chats", "deleted_ms")
+}
+
+fn notes_has_deleted_ms(conn: &Connection) -> bool {
+    table_has_column(conn, "notes", "deleted_ms")
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    let sql = format!("PRAGMA main.table_info('{table}')");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
         return false;
     };
     let Ok(iter) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
         return false;
     };
     iter.flatten()
-        .any(|col| col.eq_ignore_ascii_case("deleted_ms"))
+        .any(|col| col.eq_ignore_ascii_case(column))
 }
 
 fn main_table_exists(conn: &Connection, table_name: &str) -> bool {
@@ -183,37 +206,50 @@ fn main_table_exists(conn: &Connection, table_name: &str) -> bool {
     .is_some()
 }
 
-fn install_agent_privacy_views(conn: &Connection) -> Result<AgentPrivacyGuard, String> {
+fn install_privacy_views(
+    conn: &Connection,
+    guard_agents: bool,
+    guard_notes: bool,
+) -> Result<AgentPrivacyGuard, String> {
     let mut nonce_bytes = [0u8; 16];
     getrandom::getrandom(&mut nonce_bytes)
         .map_err(|e| format!("CSPRNG failure creating sql.query guard nonce: {e}"))?;
     let prefix = format!("{GUARD_VIEW_PREFIX}{}_", hex_encode(&nonce_bytes));
-    let mut inner_views = Vec::with_capacity(GUARDED_AGENT_TABLES.len());
+    let mut inner_views = Vec::with_capacity(GUARDED_AGENT_TABLES.len() + GUARDED_NOTES_TABLES.len());
 
-    let view_specs: &[(&str, &str)] = &[
-        (
-            "agent_chats",
-            "SELECT * FROM main.agent_chats WHERE deleted_ms IS NULL",
-        ),
-        (
-            "agent_runs",
-            "SELECT r.* FROM main.agent_runs r WHERE EXISTS (SELECT 1 FROM main.agent_chats c WHERE c.id = r.chat_id AND c.deleted_ms IS NULL)",
-        ),
-        (
-            "agent_turns",
-            "SELECT t.* FROM main.agent_turns t WHERE EXISTS (SELECT 1 FROM main.agent_chats c WHERE c.id = t.chat_id AND c.deleted_ms IS NULL)",
-        ),
-        (
-            "agent_calls",
-            "SELECT cl.* FROM main.agent_calls cl WHERE EXISTS (SELECT 1 FROM main.agent_runs r JOIN main.agent_chats c ON c.id = r.chat_id WHERE r.id = cl.run_id AND c.deleted_ms IS NULL)",
-        ),
-        (
-            "agent_turn_contexts",
-            "SELECT ctx.* FROM main.agent_turn_contexts ctx WHERE EXISTS (SELECT 1 FROM main.agent_turns t JOIN main.agent_chats c ON c.id = t.chat_id WHERE t.id = ctx.turn_id AND c.deleted_ms IS NULL)",
-        ),
-    ];
+    let mut view_specs: Vec<(&str, &str)> = Vec::new();
+    if guard_agents {
+        view_specs.extend_from_slice(&[
+            (
+                "agent_chats",
+                "SELECT * FROM main.agent_chats WHERE deleted_ms IS NULL",
+            ),
+            (
+                "agent_runs",
+                "SELECT r.* FROM main.agent_runs r WHERE EXISTS (SELECT 1 FROM main.agent_chats c WHERE c.id = r.chat_id AND c.deleted_ms IS NULL)",
+            ),
+            (
+                "agent_turns",
+                "SELECT t.* FROM main.agent_turns t WHERE EXISTS (SELECT 1 FROM main.agent_chats c WHERE c.id = t.chat_id AND c.deleted_ms IS NULL)",
+            ),
+            (
+                "agent_calls",
+                "SELECT cl.* FROM main.agent_calls cl WHERE EXISTS (SELECT 1 FROM main.agent_runs r JOIN main.agent_chats c ON c.id = r.chat_id WHERE r.id = cl.run_id AND c.deleted_ms IS NULL)",
+            ),
+            (
+                "agent_turn_contexts",
+                "SELECT ctx.* FROM main.agent_turn_contexts ctx WHERE EXISTS (SELECT 1 FROM main.agent_turns t JOIN main.agent_chats c ON c.id = t.chat_id WHERE t.id = ctx.turn_id AND c.deleted_ms IS NULL)",
+            ),
+        ]);
+    }
+    if guard_notes {
+        view_specs.push((
+            "notes",
+            "SELECT * FROM main.notes WHERE deleted_ms IS NULL",
+        ));
+    }
 
-    for &(tbl, query_body) in view_specs {
+    for (tbl, query_body) in view_specs {
         if !main_table_exists(conn, tbl) {
             continue;
         }
@@ -238,7 +274,8 @@ fn execute_readonly_on_conn_inner(
     opts: &ReadOnlyQueryOpts,
     guard: Option<&AgentPrivacyGuard>,
 ) -> Result<SqlQueryOutput, String> {
-    let require_agent_guard = guard.is_some() || agent_chats_has_deleted_ms(conn);
+    let require_agent_guard = agent_chats_has_deleted_ms(conn);
+    let require_notes_guard = notes_has_deleted_ms(conn);
     let owned_guard = guard.cloned();
 
     // Defense-in-depth: cap per-value allocation (4 MiB) + max result columns (64) so worst-case
@@ -274,13 +311,19 @@ fn execute_readonly_on_conn_inner(
                 return Authorization::Deny;
             }
 
-            // 3. Guard inner `__sa_ro_<nonce>_*` views in `temp`: only accessible via the five
-            //    public shadow views (never directly!).
+            // 3. Guard inner `__sa_ro_<nonce>_*` views in `temp`: only accessible via their
+            //    matching public shadow views (never directly!).
             if table_name.to_ascii_lowercase().starts_with(GUARD_VIEW_PREFIX) {
                 let allowed_public = ctx.accessor.is_some_and(|acc| {
                     GUARDED_AGENT_TABLES
                         .iter()
-                        .any(|&pub_view| acc.eq_ignore_ascii_case(pub_view))
+                        .chain(GUARDED_NOTES_TABLES.iter())
+                        .any(|&pub_view| {
+                            acc.eq_ignore_ascii_case(pub_view)
+                                && table_name
+                                    .to_ascii_lowercase()
+                                    .ends_with(&format!("_{}", pub_view.to_ascii_lowercase()))
+                        })
                 });
                 return if allowed_public {
                     Authorization::Allow
@@ -289,16 +332,22 @@ fn execute_readonly_on_conn_inner(
                 };
             }
 
-            // 4. Enforce strict allowlist on `main.agent_*` whenever soft-delete tombstones exist:
-            //    allow ONLY when `ctx.accessor` equals one of THIS connection's exact CSPRNG
-            //    inner views (blocks `main.agent_chats`, `WITH leak AS (...)`, `WITH agent_chats AS (...)`, etc.).
+            // 4. Enforce strict allowlist on `main.agent_*` and `main.notes` whenever soft-delete
+            //    tombstones exist: allow ONLY when `ctx.accessor` equals one of THIS connection's
+            //    exact CSPRNG inner views (blocks `main.notes`, `WITH leak AS (...)`, etc.).
             let is_guarded_agent_tbl = GUARDED_AGENT_TABLES
+                .iter()
+                .any(|&t| table_name.eq_ignore_ascii_case(t));
+            let is_guarded_notes_tbl = GUARDED_NOTES_TABLES
                 .iter()
                 .any(|&t| table_name.eq_ignore_ascii_case(t));
             let is_temp_db = ctx
                 .database_name
                 .is_some_and(|db| db.eq_ignore_ascii_case("temp"));
-            if require_agent_guard && is_guarded_agent_tbl && !is_temp_db {
+            if !is_temp_db
+                && ((require_agent_guard && is_guarded_agent_tbl)
+                    || (require_notes_guard && is_guarded_notes_tbl))
+            {
                 if let Some(ref g) = owned_guard
                     && g.is_authorized_inner_view(ctx.accessor)
                 {

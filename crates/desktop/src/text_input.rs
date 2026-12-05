@@ -4,16 +4,17 @@
 //! (`Cmd+A/C/X/V`, `Cmd+Arrows/Backspace/Delete`, `Opt+Arrows/Backspace/Delete`,
 //! `Ctrl+A/E/B/F/P/N/H/D/K/U/W/T/O/Y`, `Shift` selection, `Home`/`End`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText, Window, fill,
-    point, px, size,
+    App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FontStyle, FontWeight,
+    GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle,
+    SharedString, StyledText, Window, fill, point, px, size,
 };
+use superapp_core::{SourceStyle, SourceStyleSpan};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextCursorState {
@@ -71,6 +72,7 @@ pub struct TextKeyInput<'a> {
     pub alt: bool,
     pub shift: bool,
     pub multiline: bool,
+    pub tab_inserts_literal: bool,
     pub clipboard_text: Option<&'a str>,
 }
 
@@ -587,7 +589,8 @@ pub fn apply_macos_text_key(
                 out.handled = true;
             }
             "tab" if input.multiline => {
-                out.text_changed = replace_selection(text, cursor, "  ");
+                let ins = if input.tab_inserts_literal { "\t" } else { "  " };
+                out.text_changed = replace_selection(text, cursor, ins);
                 out.handled = true;
             }
             "space" => {
@@ -616,29 +619,266 @@ pub fn apply_macos_text_key(
 type FocusCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 const MASK_BULLET: &str = "•";
+const TAB_STOP_COLS: usize = 4;
+
+fn expand_tabs_for_display(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut col = 0usize;
+    for ch in raw.chars() {
+        if ch == '\t' {
+            let spaces = TAB_STOP_COLS - (col % TAB_STOP_COLS);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else if ch == '\n' {
+            out.push('\n');
+            col = 0;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    out
+}
 
 fn raw_to_display_byte(raw: &str, raw_idx: usize, masked: bool) -> usize {
     let clamped = clamp_char_boundary(raw, raw_idx);
-    if !masked {
+    if masked {
+        return raw[..clamped].chars().count() * MASK_BULLET.len();
+    }
+    if !raw.contains('\t') {
         return clamped;
     }
-    raw[..clamped].chars().count() * MASK_BULLET.len()
+    let mut disp = 0usize;
+    let mut col = 0usize;
+    for (i, ch) in raw.char_indices() {
+        if i >= clamped {
+            break;
+        }
+        if ch == '\t' {
+            let spaces = TAB_STOP_COLS - (col % TAB_STOP_COLS);
+            disp += spaces;
+            col += spaces;
+        } else if ch == '\n' {
+            disp += 1;
+            col = 0;
+        } else {
+            disp += ch.len_utf8();
+            col += 1;
+        }
+    }
+    disp
 }
 
 fn display_to_raw_byte(raw: &str, display_idx: usize, masked: bool) -> usize {
-    if !masked {
+    if masked {
+        let char_offset = (display_idx + MASK_BULLET.len() / 2) / MASK_BULLET.len();
+        return raw
+            .char_indices()
+            .nth(char_offset)
+            .map(|(byte_idx, _)| byte_idx)
+            .unwrap_or(raw.len());
+    }
+    if !raw.contains('\t') {
         return clamp_char_boundary(raw, display_idx);
     }
-    let char_offset = (display_idx + MASK_BULLET.len() / 2) / MASK_BULLET.len();
-    raw.char_indices()
-        .nth(char_offset)
-        .map(|(byte_idx, _)| byte_idx)
-        .unwrap_or(raw.len())
+    let mut disp = 0usize;
+    let mut col = 0usize;
+    for (i, ch) in raw.char_indices() {
+        if disp >= display_idx {
+            return i;
+        }
+        if ch == '\t' {
+            let spaces = TAB_STOP_COLS - (col % TAB_STOP_COLS);
+            let next_disp = disp + spaces;
+            if display_idx < next_disp {
+                // Snap to left/right edge of the tab stop based on midpoint.
+                return if display_idx - disp < spaces.div_ceil(2) {
+                    i
+                } else {
+                    i + 1
+                };
+            }
+            disp = next_disp;
+            col += spaces;
+        } else if ch == '\n' {
+            disp += 1;
+            col = 0;
+        } else {
+            let len = ch.len_utf8();
+            disp += len;
+            col += 1;
+        }
+    }
+    raw.len()
+}
+
+/// Projects sorted raw-byte `SourceStyleSpan`s into display-byte ranges in a single O(N + S log S)
+/// pass (or O(S) when `raw` contains no `\t`), avoiding quadratic rescanning on large tabbed notes.
+fn project_style_spans_to_display(
+    raw: &str,
+    display_len: usize,
+    style_spans: &[SourceStyleSpan],
+) -> Vec<(Range<usize>, SourceStyle)> {
+    if style_spans.is_empty() {
+        return Vec::new();
+    }
+    if !raw.contains('\t') {
+        return style_spans
+            .iter()
+            .filter_map(|s| {
+                let start = s.start.min(raw.len()).min(display_len);
+                let end = s.end.min(raw.len()).min(display_len);
+                (start < end).then_some((start..end, s.style))
+            })
+            .collect();
+    }
+
+    let mut endpoints: Vec<usize> = Vec::with_capacity(style_spans.len() * 2);
+    for s in style_spans {
+        if s.start < s.end && s.start < raw.len() {
+            endpoints.push(s.start);
+            endpoints.push(s.end.min(raw.len()));
+        }
+    }
+    if endpoints.is_empty() {
+        return Vec::new();
+    }
+    endpoints.sort_unstable();
+    endpoints.dedup();
+
+    let mut mapped: Vec<usize> = vec![display_len; endpoints.len()];
+    let mut ep = 0usize;
+    let mut disp = 0usize;
+    let mut col = 0usize;
+    for (i, ch) in raw.char_indices() {
+        while ep < endpoints.len() && endpoints[ep] <= i {
+            mapped[ep] = disp.min(display_len);
+            ep += 1;
+        }
+        if ep >= endpoints.len() {
+            break;
+        }
+        if ch == '\t' {
+            let spaces = TAB_STOP_COLS - (col % TAB_STOP_COLS);
+            disp += spaces;
+            col += spaces;
+        } else if ch == '\n' {
+            disp += 1;
+            col = 0;
+        } else {
+            disp += ch.len_utf8();
+            col += 1;
+        }
+    }
+    while ep < endpoints.len() {
+        mapped[ep] = disp.min(display_len);
+        ep += 1;
+    }
+
+    let lookup = |raw_idx: usize| -> usize {
+        match endpoints.binary_search(&raw_idx) {
+            Ok(idx) => mapped[idx],
+            Err(idx) => mapped.get(idx).copied().unwrap_or(display_len),
+        }
+    };
+
+    style_spans
+        .iter()
+        .filter_map(|s| {
+            if s.start >= s.end || s.start >= raw.len() {
+                return None;
+            }
+            let ds = lookup(s.start);
+            let de = lookup(s.end.min(raw.len()));
+            (ds < de).then_some((ds..de, s.style))
+        })
+        .collect()
+}
+
+fn merge_style_and_selection_highlights(
+    raw: &str,
+    display_len: usize,
+    masked: bool,
+    style_spans: &[SourceStyleSpan],
+    selection_disp: Option<Range<usize>>,
+    dim_color: Hsla,
+    selection_bg: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let projected: Vec<(Range<usize>, SourceStyle)> = if masked || style_spans.is_empty() {
+        Vec::new()
+    } else {
+        project_style_spans_to_display(raw, display_len, style_spans)
+    };
+
+    if projected.is_empty() {
+        if let Some(sel) = selection_disp
+            && sel.start < sel.end
+        {
+            return vec![(
+                sel,
+                HighlightStyle {
+                    background_color: Some(selection_bg),
+                    ..Default::default()
+                },
+            )];
+        }
+        return Vec::new();
+    }
+
+    let mut points: Vec<usize> = Vec::with_capacity(projected.len() * 2 + 2);
+    for (r, _) in &projected {
+        points.push(r.start);
+        points.push(r.end);
+    }
+    if let Some(ref sel) = selection_disp
+        && sel.start < sel.end
+    {
+        points.push(sel.start);
+        points.push(sel.end);
+    }
+    points.sort_unstable();
+    points.dedup();
+
+    let mut runs = Vec::new();
+    let mut span_idx = 0usize;
+    for w in points.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        if a >= b {
+            continue;
+        }
+        while span_idx < projected.len() && projected[span_idx].0.end <= a {
+            span_idx += 1;
+        }
+        let style = projected
+            .get(span_idx)
+            .filter(|(r, _)| r.start <= a && r.end >= b)
+            .map(|(_, st)| *st)
+            .unwrap_or_default();
+        let selected = selection_disp
+            .as_ref()
+            .is_some_and(|sel| sel.start <= a && sel.end >= b);
+        if style.is_plain() && !selected {
+            continue;
+        }
+        let hl = HighlightStyle {
+            color: style.dim.then_some(dim_color),
+            font_weight: style.bold.then_some(FontWeight::BOLD),
+            font_style: style.italic.then_some(FontStyle::Italic),
+            background_color: selected.then_some(selection_bg),
+            ..Default::default()
+        };
+        runs.push((a..b, hl));
+    }
+    runs
 }
 
 /// Interactive GPUI text element for editable multiline bodies (`Editor`) and
 /// single-line inputs (`Filter`, `Launcher`) with real painted caret, monochrome
-/// selection highlight, and click/drag/double-click/triple-click placement.
+/// selection highlight, optional CommonMark source spans, 4-col tab stops,
+/// caret-following auto-scroll, and click/drag/double-click/triple-click placement.
 pub struct EditableText {
     block_id: String,
     text: SharedString,
@@ -647,9 +887,12 @@ pub struct EditableText {
     cursor: SharedCursor,
     show_caret: bool,
     masked: bool,
+    style_spans: Vec<SourceStyleSpan>,
+    dim_color: Hsla,
     highlight_bg: Hsla,
     caret_color: Hsla,
     placeholder_color: Hsla,
+    scroll_follow: Option<(ScrollHandle, u64, Rc<Cell<u64>>)>,
     on_focus: Option<FocusCallback>,
 }
 
@@ -680,9 +923,12 @@ impl EditableText {
             cursor,
             show_caret,
             masked: false,
+            style_spans: Vec::new(),
+            dim_color: placeholder_color,
             highlight_bg,
             caret_color,
             placeholder_color,
+            scroll_follow: None,
             on_focus: None,
         }
     }
@@ -690,6 +936,25 @@ impl EditableText {
     /// Masks rendered glyphs with `•` while keeping cursor byte offsets aligned with raw `text`.
     pub fn masked(mut self, masked: bool) -> Self {
         self.masked = masked;
+        self
+    }
+
+    /// Applies monochrome CommonMark source spans (`bold`, `italic`, `dim`) merged with selection.
+    pub fn style_spans(mut self, spans: Vec<SourceStyleSpan>, dim_color: Hsla) -> Self {
+        self.style_spans = spans;
+        self.dim_color = dim_color;
+        self
+    }
+
+    /// Scrolls `scroll` smoothly when `desired_epoch != applied_epoch.get()` so keyboard caret
+    /// movement stays in view without fighting manual trackpad scrolling.
+    pub fn caret_autoscroll(
+        mut self,
+        scroll: ScrollHandle,
+        desired_epoch: u64,
+        applied_epoch: Rc<Cell<u64>>,
+    ) -> Self {
+        self.scroll_follow = Some((scroll, desired_epoch, applied_epoch));
         self
     }
 
@@ -743,25 +1008,36 @@ impl Element for EditableText {
         } else {
             let display: SharedString = if self.masked {
                 MASK_BULLET.repeat(self.text.chars().count()).into()
+            } else if self.text.contains('\t') {
+                expand_tabs_for_display(&self.text).into()
             } else {
                 self.text.clone()
             };
-            let mut styled = StyledText::new(display);
-            if self.show_caret {
+            let display_len = display.len();
+            let sel_disp = if self.show_caret {
                 let raw_range = self.cursor.borrow().selection_range(&self.text);
                 if raw_range.start < raw_range.end {
                     let disp_start = raw_to_display_byte(&self.text, raw_range.start, self.masked);
                     let disp_end = raw_to_display_byte(&self.text, raw_range.end, self.masked);
-                    if disp_start < disp_end {
-                        styled = styled.with_highlights(vec![(
-                            disp_start..disp_end,
-                            HighlightStyle {
-                                background_color: Some(self.highlight_bg),
-                                ..Default::default()
-                            },
-                        )]);
-                    }
+                    (disp_start < disp_end).then_some(disp_start..disp_end)
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            let runs = merge_style_and_selection_highlights(
+                &self.text,
+                display_len,
+                self.masked,
+                &self.style_spans,
+                sel_disp,
+                self.dim_color,
+                self.highlight_bg,
+            );
+            let mut styled = StyledText::new(display);
+            if !runs.is_empty() {
+                styled = styled.with_highlights(runs);
             }
             self.styled = styled;
         }
@@ -900,25 +1176,50 @@ impl Element for EditableText {
         self.styled
             .paint(None, inspector_id, bounds, state, &mut (), window, cx);
 
-        // Paint crisp 1.5px monochrome caret when active and selection is collapsed.
+        // Paint crisp 1.5px monochrome caret when active and selection is collapsed, and
+        // smoothly auto-scroll the host scroll container when keyboard movement changed caret epoch.
         if self.show_caret {
             let cur = self.cursor.borrow();
             let sel = cur.selection_range(&self.text);
+            let lh = layout.line_height();
+            let head_pos = if self.text.is_empty() {
+                bounds.origin
+            } else {
+                let disp_head = raw_to_display_byte(&self.text, cur.head, self.masked);
+                layout
+                    .position_for_index(disp_head)
+                    .unwrap_or(bounds.origin)
+            };
+            if let Some((ref scroll, desired_epoch, ref applied_epoch)) = self.scroll_follow
+                && desired_epoch != applied_epoch.get()
+            {
+                applied_epoch.set(desired_epoch);
+                let vp = scroll.bounds();
+                let vp_h: f32 = vp.size.height.into();
+                if vp_h > 40.0 {
+                    let margin = px(28.0);
+                    let caret_top = head_pos.y;
+                    let caret_bot = head_pos.y + lh;
+                    let cur_off = scroll.offset();
+                    let max_off = scroll.max_offset();
+                    let mut next_y = cur_off.y;
+                    if caret_top < vp.top() + margin {
+                        next_y += (vp.top() + margin) - caret_top;
+                    } else if caret_bot > vp.bottom() - margin {
+                        next_y -= caret_bot - (vp.bottom() - margin);
+                    }
+                    let clamped_y = next_y.clamp(-max_off.height, px(0.0));
+                    if (clamped_y - cur_off.y).abs() > px(0.5) {
+                        scroll.set_offset(point(cur_off.x, clamped_y));
+                    }
+                }
+            }
             if sel.start == sel.end {
-                let lh = layout.line_height();
-                let caret_pos = if self.text.is_empty() {
-                    bounds.origin
-                } else {
-                    let disp_idx = raw_to_display_byte(&self.text, sel.start, self.masked);
-                    layout
-                        .position_for_index(disp_idx)
-                        .unwrap_or(bounds.origin)
-                };
                 let caret_h = (lh - px(2.0)).max(px(12.0));
                 let max_x = (bounds.right() - px(1.5)).max(bounds.left());
-                let caret_x = caret_pos.x.clamp(bounds.left(), max_x);
+                let caret_x = head_pos.x.clamp(bounds.left(), max_x);
                 let caret_bounds = Bounds::new(
-                    point(caret_x, caret_pos.y + px(1.0)),
+                    point(caret_x, head_pos.y + px(1.0)),
                     size(px(1.5), caret_h),
                 );
                 window.paint_quad(fill(caret_bounds, self.caret_color));
@@ -1156,6 +1457,7 @@ mod tests {
             alt: false,
             shift: false,
             multiline: true,
+            tab_inserts_literal: false,
             clipboard_text: None,
         }
     }
@@ -1358,5 +1660,60 @@ mod tests {
         let disp_end = raw_to_display_byte(raw, raw.len(), true);
         assert_eq!(disp_end, raw.chars().count() * MASK_BULLET.len());
         assert_eq!(display_to_raw_byte(raw, disp_end, true), raw.len());
+    }
+
+    #[test]
+    fn four_column_tab_stops_and_literal_tab_input_roundtrip_cleanly() {
+        let raw = "\tab\tc\n12\td";
+        assert_eq!(expand_tabs_for_display(raw), "    ab  c\n12  d");
+        assert_eq!(raw_to_display_byte(raw, 0, false), 0);
+        assert_eq!(raw_to_display_byte(raw, 1, false), 4);
+        assert_eq!(raw_to_display_byte(raw, 3, false), 6);
+        assert_eq!(raw_to_display_byte(raw, 4, false), 8);
+        assert_eq!(display_to_raw_byte(raw, 0, false), 0);
+        assert_eq!(display_to_raw_byte(raw, 4, false), 1);
+        assert_eq!(display_to_raw_byte(raw, 8, false), 4);
+
+        let mut text = "a".to_string();
+        let mut cur = TextCursorState::default();
+        cur.move_to_end(&text);
+        let mut kill = String::new();
+        let mut kt = key("tab");
+        kt.tab_inserts_literal = true;
+        let out = apply_macos_text_key(&mut text, &mut cur, &mut kill, kt);
+        assert!(out.handled && out.text_changed);
+        assert_eq!(text, "a\t");
+    }
+
+    #[test]
+    fn merged_markdown_and_selection_highlights_never_overlap() {
+        let raw = "**bold** plain";
+        let spans = superapp_core::markdown_source_spans(raw);
+        let dim = gpui::hsla(0.0, 0.0, 0.4, 1.0);
+        let bg = gpui::hsla(0.0, 0.0, 0.85, 1.0);
+        let runs = merge_style_and_selection_highlights(raw, raw.len(), false, &spans, Some(4..12), dim, bg);
+        assert!(runs.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+        // Inside **bold** & selection -> BOTH bold and selection bg present!
+        assert!(runs.iter().any(|(r, hl)| r.start == 4 && r.end == 8 && hl.font_weight == Some(FontWeight::BOLD) && hl.background_color == Some(bg)));
+    }
+
+    #[test]
+    fn tabbed_style_span_projection_matches_exact_mapping_and_stays_linear() {
+        let mut raw = String::new();
+        for i in 0..500 {
+            raw.push_str(&format!("- **item {i}**\t*em {i}*\t`code`\n"));
+        }
+        let disp = expand_tabs_for_display(&raw);
+        let spans = superapp_core::markdown_source_spans(&raw);
+        assert!(spans.len() >= 1_500, "got {} spans", spans.len());
+        let projected = project_style_spans_to_display(&raw, disp.len(), &spans);
+        assert_eq!(projected.len(), spans.len());
+        // Spot-check exact match with reference scalar mapper at start, middle, and end.
+        for idx in [0, spans.len() / 2, spans.len() - 1] {
+            let s = &spans[idx];
+            let exp_start = raw_to_display_byte(&raw, s.start, false);
+            let exp_end = raw_to_display_byte(&raw, s.end, false);
+            assert_eq!(projected[idx].0, exp_start..exp_end);
+        }
     }
 }

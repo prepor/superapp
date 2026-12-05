@@ -240,6 +240,7 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
         mail_mode: MailRuntimeMode::Disabled,
         agent_mode: super::deps::AgentRuntimeMode::Disabled,
         custom_panel_mode: super::deps::CustomPanelRuntimeMode::Disabled,
+        notes_mode: super::deps::NotesRuntimeMode::Disabled,
         sync_mode: super::deps::SyncRuntimeMode::Disabled,
         os_hooks: Arc::new(NoopSmokeOsHooks),
         anim_mode: AnimMode::Instant,

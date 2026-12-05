@@ -55,12 +55,16 @@ impl SuperappShell {
 
     pub(super) fn flush_effects(&mut self, cx: &mut Context<Self>) {
         let mut dispatched_mail_local_write = false;
+        let mut dispatched_notes_local_write = false;
         for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
                 Effect::CopyToClipboard { text, .. } => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
                 Effect::QuitApp => {
+                    if !self.flush_notes_on_quit() {
+                        continue;
+                    }
                     if let Some(ref engine) = self.custom_panel_engine {
                         engine.shutdown();
                     }
@@ -111,14 +115,48 @@ impl SuperappShell {
                 }
                 Effect::AgentCoreActionResult { .. } => {
                     if let Some(agent_engine) = self.agent_engine.clone() {
-                        if dispatched_mail_local_write
-                            && let Some(mail_engine) = self.mail_engine.clone()
-                        {
-                            mail_engine.after_local_writes(move || {
-                                agent_engine.dispatch_effect(Some(eid), eff);
-                            });
-                        } else {
-                            agent_engine.dispatch_effect(Some(eid), eff);
+                        let mail_fence = dispatched_mail_local_write
+                            .then(|| self.mail_engine.clone())
+                            .flatten();
+                        let notes_fence = dispatched_notes_local_write
+                            .then(|| self.notes_engine.clone())
+                            .flatten();
+                        let finish = move |flush_res: Result<(), String>| {
+                            let final_eff = match (eff, flush_res) {
+                                (
+                                    Effect::AgentCoreActionResult {
+                                        call_id,
+                                        summary_label,
+                                        ..
+                                    },
+                                    Err(err),
+                                ) => {
+                                    let escaped = err
+                                        .replace('\\', "\\\\")
+                                        .replace('"', "\\\"")
+                                        .replace('\n', "\\n")
+                                        .replace('\r', "");
+                                    Effect::AgentCoreActionResult {
+                                        call_id,
+                                        ok: false,
+                                        output_json: format!(
+                                            "{{\"error\":\"Pending local Notes edits failed to flush: {escaped}\"}}"
+                                        ),
+                                        summary_label,
+                                        draft_to_persist: None,
+                                    }
+                                }
+                                (other, _) => other,
+                            };
+                            agent_engine.dispatch_effect(Some(eid), final_eff);
+                        };
+                        match (mail_fence, notes_fence) {
+                            (Some(m), Some(n)) => m.after_local_writes(move || {
+                                n.after_local_writes(finish);
+                            }),
+                            (Some(m), None) => m.after_local_writes(move || finish(Ok(()))),
+                            (None, Some(n)) => n.after_local_writes(finish),
+                            (None, None) => finish(Ok(())),
                         }
                     }
                 }
@@ -189,14 +227,42 @@ impl SuperappShell {
                 }
                 Effect::CustomPanelCoreActionResult { .. } => {
                     if let Some(cp_engine) = self.custom_panel_engine.clone() {
-                        if dispatched_mail_local_write
-                            && let Some(mail_engine) = self.mail_engine.clone()
-                        {
-                            mail_engine.after_local_writes(move || {
-                                cp_engine.dispatch_effect(Some(eid), eff);
-                            });
-                        } else {
-                            cp_engine.dispatch_effect(Some(eid), eff);
+                        let mail_fence = dispatched_mail_local_write
+                            .then(|| self.mail_engine.clone())
+                            .flatten();
+                        let notes_fence = dispatched_notes_local_write
+                            .then(|| self.notes_engine.clone())
+                            .flatten();
+                        let finish = move |flush_res: Result<(), String>| {
+                            let final_eff = match (eff, flush_res) {
+                                (
+                                    Effect::CustomPanelCoreActionResult { request_id, .. },
+                                    Err(err),
+                                ) => {
+                                    let escaped = err
+                                        .replace('\\', "\\\\")
+                                        .replace('"', "\\\"")
+                                        .replace('\n', "\\n")
+                                        .replace('\r', "");
+                                    Effect::CustomPanelCoreActionResult {
+                                        request_id,
+                                        ok: false,
+                                        output_json: format!(
+                                            "{{\"error\":\"Pending local Notes edits failed to flush: {escaped}\"}}"
+                                        ),
+                                    }
+                                }
+                                (other, _) => other,
+                            };
+                            cp_engine.dispatch_effect(Some(eid), final_eff);
+                        };
+                        match (mail_fence, notes_fence) {
+                            (Some(m), Some(n)) => m.after_local_writes(move || {
+                                n.after_local_writes(finish);
+                            }),
+                            (Some(m), None) => m.after_local_writes(move || finish(Ok(()))),
+                            (None, Some(n)) => n.after_local_writes(finish),
+                            (None, None) => finish(Ok(())),
                         }
                     }
                 }
@@ -223,6 +289,32 @@ impl SuperappShell {
                 | Effect::SyncImportRebaseBuffer
                 | Effect::SyncDiscardRebaseBuffer => {
                     self.dispatch_sync_effect(eid, eff, cx);
+                }
+                Effect::NotesCreate { .. }
+                | Effect::NotesLoad { .. }
+                | Effect::NotesSaveBody { .. }
+                | Effect::NotesFlush { .. }
+                | Effect::NotesUpdateConflict { .. }
+                | Effect::NotesDiscardConflict { .. }
+                | Effect::NotesTrash { .. }
+                | Effect::NotesRestore { .. }
+                | Effect::NotesPermanentDelete { .. }
+                | Effect::NotesEmptyTrash { .. }
+                | Effect::NotesSearch { .. } => {
+                    if matches!(
+                        eff,
+                        Effect::NotesCreate { .. }
+                            | Effect::NotesSaveBody { .. }
+                            | Effect::NotesUpdateConflict { .. }
+                            | Effect::NotesDiscardConflict { .. }
+                            | Effect::NotesTrash { .. }
+                            | Effect::NotesRestore { .. }
+                            | Effect::NotesPermanentDelete { .. }
+                            | Effect::NotesEmptyTrash { .. }
+                    ) {
+                        dispatched_notes_local_write = true;
+                    }
+                    self.dispatch_notes_effect(eid, eff);
                 }
                 Effect::CustomPanelAudit { .. }
                 | Effect::SendMail { .. }
@@ -618,6 +710,11 @@ impl SuperappShell {
                 panel_id,
                 action_id,
             } => {
+                if action_id == "notes.toggle_mode" {
+                    self.toggle_note_mode_for_panel(panel_id);
+                    self.animate_camera_to_focus();
+                    return;
+                }
                 if action_id == "draft.discard" || action_id.starts_with("thread.discard_draft") {
                     self.active_form_field = None;
                     self.editing_panel = None;
@@ -642,9 +739,13 @@ impl SuperappShell {
                 let expected_gen = self.inspect_preview_gen;
                 if let Some(ref eng) = self.agent_engine {
                     let db_path = eng.db_path().to_path_buf();
+                    let notes_eng = self.notes_engine.clone();
                     let send_pill = self.state.capture_send_pill(&key);
                     let expected_key = key.clone();
                     let bg = cx.background_executor().spawn(async move {
+                        if let Some(notes) = notes_eng {
+                            let _ = notes.flush_blocking(std::time::Duration::from_secs(2));
+                        }
                         superapp_agents::freeze_context_pill(&db_path, &send_pill)
                             .rendered_markdown
                     });

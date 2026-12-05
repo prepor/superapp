@@ -24,8 +24,8 @@ pub use crate::render_rich::{ImageViewState, classify_image_view_state};
 #[cfg(feature = "test-harness")]
 pub use crate::shell::deps::RecordingOsHooks;
 pub use crate::shell::deps::{
-    AgentRuntimeMode, AnimMode, CustomPanelRuntimeMode, MailRuntimeMode, OsHooks,
-    ProductionOsHooks, ShellDeps, SyncRuntimeMode,
+    AgentRuntimeMode, AnimMode, CustomPanelRuntimeMode, MailRuntimeMode, NotesRuntimeMode,
+    OsHooks, ProductionOsHooks, ShellDeps, SyncRuntimeMode,
 };
 pub use crate::shell::SuperappShell;
 #[cfg(feature = "test-harness")]

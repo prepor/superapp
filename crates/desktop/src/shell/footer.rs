@@ -74,7 +74,11 @@ impl SuperappShell {
                             cx.listener(move |this, _, window, cx| {
                                 window.focus(&this.focus_handle);
                                 if let Some(pid) = focused_id {
-                                    this.state.run_panel_action(pid, &aid);
+                                    if aid == "notes.toggle_mode" {
+                                        this.toggle_note_mode_for_panel(pid);
+                                    } else {
+                                        this.state.run_panel_action(pid, &aid);
+                                    }
                                     if aid == "draft.append_bullet"
                                         && this.editing_panel == Some(pid)
                                         && let Some(text) = this

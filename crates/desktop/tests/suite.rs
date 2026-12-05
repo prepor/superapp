@@ -13,5 +13,7 @@ mod agent_e2e_desktop;
 mod custom_panel_e2e_desktop;
 #[path = "suite/mail_e2e_desktop.rs"]
 mod mail_e2e_desktop;
+#[path = "suite/notes_e2e_desktop.rs"]
+mod notes_e2e_desktop;
 #[path = "suite/scroll_matrix.rs"]
 mod scroll_matrix;

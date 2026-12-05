@@ -431,6 +431,8 @@ fn is_valid_panel_link_kind(kind: &str) -> bool {
             | "mail.thread"
             | "mail.draft"
             | "mail.accounts"
+            | "notes.list"
+            | "notes.editor"
             | "sql.tables"
             | "sql.query"
             | "sql.row"

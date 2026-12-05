@@ -57,6 +57,7 @@ pub const QUARANTINE_MULTIPART_JSON_PREFIX: u8 = 0x00;
 pub const REPLICATED_TABLE_ORDER: &[&str] = &[
     "sync_devices",
     "app_prefs",
+    "notes",
     "agent_chats",
     "agent_runs",
     "agent_turns",
@@ -1099,6 +1100,78 @@ impl<'a> SyncTx<'a> {
         }
 
         Ok(max_stamped)
+    }
+
+    /// Atomically stamps all `cols` in a single `SetCols` op with ONE shared causal HLC so an
+    /// entire logical content group (e.g. `notes`: `title`, `body`, `revision`, `updated_ms`)
+    /// wins or loses LWW together across peers even under clock skew or HLC ties.
+    pub fn record_set_cols_atomic(
+        &mut self,
+        tbl: &str,
+        row_id: &str,
+        cols: Vec<(&str, Value)>,
+        chat_scope_id: Option<&str>,
+    ) -> StorageResult<i64> {
+        if cols.is_empty() {
+            return Ok(self.self_row.last_hlc);
+        }
+        let device_id = self.self_row.device_id.clone();
+        let mut bounds = Vec::with_capacity(cols.len());
+        for (col, _) in &cols {
+            if let Some(existing) = self
+                .tx
+                .query_row(
+                    "SELECT hlc FROM sync_col_hlc WHERE tbl = ?1 AND row_id = ?2 AND col = ?3",
+                    params![tbl, row_id, *col],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                bounds.push(existing);
+            }
+        }
+        let base = self.issue_hlc()?;
+        let op_hlc = if bounds.is_empty() {
+            base
+        } else {
+            causal_next_hlc(base, &bounds)?
+        };
+
+        let mut cells = Vec::with_capacity(cols.len());
+        for (col, val) in cols {
+            self.tx.execute(
+                "INSERT INTO sync_col_hlc (tbl, row_id, col, hlc, writer_origin, synced)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)
+                 ON CONFLICT(tbl, row_id, col) DO UPDATE SET
+                    hlc = excluded.hlc,
+                    writer_origin = excluded.writer_origin,
+                    synced = 0",
+                params![tbl, row_id, col, op_hlc, &device_id],
+            )?;
+            let wire_val = sanitize_wire_cell_value(tbl, col, val);
+            cells.push(LwwCell {
+                col: col.to_string(),
+                val: wire_val,
+                hlc: op_hlc,
+                writer_origin: None,
+            });
+        }
+
+        let excluded = match chat_scope_id {
+            Some(cid) => self.is_chat_sync_excluded(cid)?,
+            None => false,
+        };
+        if !excluded {
+            let op = SyncOp::SetCols {
+                tbl: tbl.to_string(),
+                row_id: row_id.to_string(),
+                cells,
+            };
+            enforce_single_op_bounds(&op)?;
+            self.ops.push(op);
+        }
+
+        Ok(op_hlc)
     }
 
     /// Queues an already-provenanced `SetCols` op (used by backfill, `409` re-announce, and
@@ -3028,6 +3101,53 @@ fn post_apply_lww_projection(
                     .optional()
             {
                 report.touched_chat_ids.insert(cid);
+            }
+        }
+        "notes" => {
+            let is_deleted: bool = if table_exists_raw(tx, "notes")? {
+                tx.query_row(
+                    "SELECT deleted_ms IS NOT NULL FROM notes WHERE id = ?1",
+                    params![row_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if is_deleted {
+                // Locally scrub tombstoned plaintext even if a concurrent remote body edit had a
+                // newer HLC than `deleted_ms` (zero sync ops emitted; preserves tombstone privacy).
+                tx.execute(
+                    "UPDATE notes SET title = '', body = '', revision = '', trashed_ms = NULL WHERE id = ?1",
+                    params![row_id],
+                )?;
+                if table_exists_raw(tx, "notes_fts")?
+                    && table_exists_raw(tx, "notes_fts_map")?
+                    && let Some(fts_rowid) = tx
+                        .query_row(
+                            "SELECT rowid_id FROM notes_fts_map WHERE note_id = ?1",
+                            params![row_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?
+                {
+                    let _ = tx.execute("DELETE FROM notes_fts WHERE rowid = ?1", params![fts_rowid]);
+                    let _ = tx.execute("DELETE FROM notes_fts_map WHERE note_id = ?1", params![row_id]);
+                }
+                if table_exists_raw(tx, "notes_local_state")? {
+                    let _ = tx.execute(
+                        "DELETE FROM notes_local_state WHERE note_id = ?1",
+                        params![row_id],
+                    );
+                }
+            } else if table_exists_raw(tx, "notes_local_state")? {
+                tx.execute(
+                    "INSERT INTO notes_local_state (note_id, fts_dirty) VALUES (?1, 1)
+                     ON CONFLICT(note_id) DO UPDATE SET fts_dirty = 1",
+                    params![row_id],
+                )?;
             }
         }
         _ => {}
@@ -5517,9 +5637,59 @@ pub fn import_rebase_buffer_with_fresh_clocks(
                         continue;
                     }
 
+                    // Permanent note tombstones are strictly irreversible: never allow a rebased
+                    // pre-tombstone create/edit buffer to resurrect or un-scrub a deleted note.
+                    if tbl == "notes" {
+                        let already_deleted: bool = tx
+                            .query_row(
+                                "SELECT deleted_ms IS NOT NULL FROM notes WHERE id = ?1",
+                                params![&row_id],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .optional()?
+                            .unwrap_or(false);
+                        if already_deleted {
+                            continue;
+                        }
+                    }
+
                     let mut fresh_cells = Vec::with_capacity(cells.len());
+                    let mut notes_group_hlc: Option<i64> = None;
+                    if tbl == "notes" {
+                        let mut bounds = Vec::new();
+                        for cell in &cells {
+                            if !known_cols.contains(&cell.col.as_str()) {
+                                continue;
+                            }
+                            if cell.col == "deleted_ms" && cell.val.is_null() {
+                                continue;
+                            }
+                            let existing_hlc: i64 = tx
+                                .query_row(
+                                    "SELECT hlc FROM sync_col_hlc
+                                     WHERE tbl = ?1 AND row_id = ?2 AND col = ?3",
+                                    params![&tbl, &row_id, &cell.col],
+                                    |r| r.get(0),
+                                )
+                                .optional()?
+                                .unwrap_or(0);
+                            if adopted_hlc > 0 && existing_hlc > adopted_hlc {
+                                continue;
+                            }
+                            bounds.push(existing_hlc);
+                        }
+                        if !bounds.is_empty() {
+                            cur_hlc = next_hlc(cur_hlc, now_ms)?;
+                            let grp = causal_next_hlc(cur_hlc, &bounds)?;
+                            cur_hlc = cur_hlc.max(grp);
+                            notes_group_hlc = Some(grp);
+                        }
+                    }
                     for cell in cells {
                         if !known_cols.contains(&cell.col.as_str()) {
+                            continue;
+                        }
+                        if tbl == "notes" && cell.col == "deleted_ms" && cell.val.is_null() {
                             continue;
                         }
                         let existing_hlc: i64 = tx
@@ -5537,9 +5707,14 @@ pub fn import_rebase_buffer_with_fresh_clocks(
                         if adopted_hlc > 0 && existing_hlc > adopted_hlc {
                             continue;
                         }
-                        cur_hlc = next_hlc(cur_hlc, now_ms)?;
-                        let fresh_cell_hlc = causal_next_hlc(cur_hlc, &[existing_hlc])?;
-                        cur_hlc = cur_hlc.max(fresh_cell_hlc);
+                        let fresh_cell_hlc = if let Some(grp) = notes_group_hlc {
+                            grp
+                        } else {
+                            cur_hlc = next_hlc(cur_hlc, now_ms)?;
+                            let h = causal_next_hlc(cur_hlc, &[existing_hlc])?;
+                            cur_hlc = cur_hlc.max(h);
+                            h
+                        };
 
                         // Remap any HLC-bearing domain value so pre-rebase MAX_VALID_HLC never re-enters!
                         let remapped_val = if matches!(

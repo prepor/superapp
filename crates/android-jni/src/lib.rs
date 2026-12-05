@@ -30,6 +30,7 @@ use superapp_agents::{
 use superapp_core::{CustomPanelMountSpec, Effect, PanelId, PanelState, ShellState};
 use superapp_custom_panels::{CustomPanelConfig, CustomPanelEngine, CustomPanelEvent};
 use superapp_mail::{CallbackCredentialStore, MailEngine, MailEngineConfig, MailEvent};
+use superapp_notes::{NotesEngine, NotesEvent};
 use superapp_sync::{
     CallbackSyncCredentialStore, GetSecretResult, HttpWsTransport, SyncCommand, SyncEngine,
     SyncEngineConfig, SyncEvent, SyncJoinMode, SyncSecretVault, hash_install_fingerprint,
@@ -80,6 +81,8 @@ pub struct BridgeRuntime {
     pub revision: u64,
     pub(crate) host_effects: Vec<EffectDto>,
     pub(crate) engine: Option<Arc<MailEngine>>,
+    pub(crate) notes_engine: Option<Arc<NotesEngine>>,
+    pub(crate) notes_events: Arc<Mutex<Vec<NotesEvent>>>,
     pub(crate) agent_engine: Option<Arc<AgentEngine>>,
     pub(crate) custom_panel_engine: Option<Arc<CustomPanelEngine>>,
     pub(crate) sync_engine: Option<Arc<SyncEngine>>,
@@ -87,6 +90,7 @@ pub struct BridgeRuntime {
     pub(crate) sync_secret_vault: Arc<SyncSecretVault>,
     pub(crate) android_creds_bridge: Option<(Arc<jni::JavaVM>, Arc<GlobalRef>)>,
     pub(crate) last_open_agent_chats: Vec<String>,
+    pub(crate) last_open_notes: Vec<String>,
     pub(crate) last_custom_panel_mounts: Vec<CustomPanelMountSpec>,
     pub(crate) viewport_posture: String,
     pub(crate) wake_seq: Arc<AtomicU64>,
@@ -120,6 +124,8 @@ impl BridgeRuntime {
             revision,
             host_effects: Vec::new(),
             engine: None,
+            notes_engine: None,
+            notes_events: Arc::new(Mutex::new(Vec::new())),
             agent_engine: None,
             custom_panel_engine: None,
             sync_engine: None,
@@ -127,6 +133,7 @@ impl BridgeRuntime {
             sync_secret_vault: Arc::new(SyncSecretVault::new()),
             android_creds_bridge: None,
             last_open_agent_chats: Vec::new(),
+            last_open_notes: Vec::new(),
             last_custom_panel_mounts: Vec::new(),
             viewport_posture: "fold_inner".into(),
             wake_seq,
@@ -321,10 +328,14 @@ impl BridgeRuntime {
             return;
         };
         let db_path = eng.db_path().to_path_buf();
+        let notes_eng = self.notes_engine.clone();
         let send_pill = self.state.capture_send_pill(&key);
         let slot = Arc::clone(&self.pending_live_preview);
         let wake = Arc::clone(&self.wake_seq);
         std::thread::spawn(move || {
+            if let Some(notes) = notes_eng {
+                let _ = notes.flush_blocking(std::time::Duration::from_secs(2));
+            }
             let md = superapp_agents::freeze_context_pill(&db_path, &send_pill).rendered_markdown;
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((expected_gen, key, md));
             wake.fetch_add(1, Ordering::Release);
@@ -338,6 +349,19 @@ impl BridgeRuntime {
     ) -> Self {
         let mut rt = Self::fresh_with_wake(revision, wake_seq);
         rt.engine = Some(engine);
+        rt
+    }
+
+    pub fn with_notes_engine(
+        revision: u64,
+        notes_engine: Arc<NotesEngine>,
+        notes_events: Arc<Mutex<Vec<NotesEvent>>>,
+        wake_seq: Arc<AtomicU64>,
+    ) -> Self {
+        let mut rt = Self::fresh_with_wake(revision, wake_seq);
+        rt.state.enter_notes_live_mode();
+        rt.notes_engine = Some(notes_engine);
+        rt.notes_events = notes_events;
         rt
     }
 
@@ -389,6 +413,7 @@ impl BridgeRuntime {
         // (eliminating the lost-wake race on shared `wake_seq`).
         let seq_before_drain = self.wake_seq.load(Ordering::Acquire);
         let drained_any_engine = self.engine.is_some()
+            || self.notes_engine.is_some()
             || self.agent_engine.is_some()
             || self.custom_panel_engine.is_some()
             || self.sync_engine.is_some();
@@ -617,7 +642,47 @@ impl BridgeRuntime {
                         action_name,
                         input_json,
                     } => {
-                        if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
+                        if action_name.starts_with("notes.") {
+                            if action_name == "notes.permanent_delete" {
+                                cp_engine.dispatch_effect(
+                                    None,
+                                    Effect::CustomPanelCoreActionResult {
+                                        request_id,
+                                        ok: false,
+                                        output_json: r#"{"error":"notes.permanent_delete requires user approval and cannot be called directly by a custom panel"}"#.into(),
+                                    },
+                                );
+                            } else if let Some(notes_eng) = self.notes_engine.clone() {
+                                let cp_eng = Arc::clone(&cp_engine);
+                                let act = action_name.clone();
+                                let raw_input = input_json.clone();
+                                std::thread::spawn(move || {
+                                    let outcome = notes_eng.execute_agent_tool_json_blocking(
+                                        act,
+                                        &raw_input,
+                                        None,
+                                    );
+                                    cp_eng.dispatch_effect(
+                                        None,
+                                        Effect::CustomPanelCoreActionResult {
+                                            request_id,
+                                            ok: outcome.ok,
+                                            output_json: outcome.output_json,
+                                        },
+                                    );
+                                });
+                            } else {
+                                cp_engine.dispatch_effect(
+                                    None,
+                                    Effect::CustomPanelCoreActionResult {
+                                        request_id,
+                                        ok: false,
+                                        output_json: r#"{"error":"Notes engine is not running"}"#
+                                            .into(),
+                                    },
+                                );
+                            }
+                        } else if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
                             request_id,
                             PanelId(panel_id),
                             &action_name,
@@ -654,6 +719,119 @@ impl BridgeRuntime {
             }
         }
 
+        // Drain queued `NotesEvent`s from `NotesEngine`!
+        let notes_evs: Vec<NotesEvent> = {
+            let mut q = self
+                .notes_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        };
+        if !notes_evs.is_empty() {
+            let mut need_sql_refresh = false;
+            for ev in notes_evs {
+                match ev {
+                    NotesEvent::Hydrated(hyd) => {
+                        self.state.apply_notes_hydration(hyd);
+                    }
+                    NotesEvent::Created { note } => {
+                        self.state.apply_notes_created(note);
+                        need_sql_refresh = true;
+                    }
+                    NotesEvent::NoteLoaded {
+                        note_id,
+                        note,
+                        permanently_deleted,
+                        load_error,
+                        precomputed_spans,
+                    } => {
+                        self.state.apply_notes_loaded(
+                            &note_id,
+                            note,
+                            permanently_deleted,
+                            load_error,
+                            precomputed_spans,
+                        );
+                    }
+                    NotesEvent::Saved {
+                        note_id,
+                        seq,
+                        title,
+                        excerpt,
+                        revision,
+                        updated_ms,
+                        time_label,
+                        precomputed_spans,
+                    } => {
+                        self.state.apply_notes_saved(
+                            &note_id,
+                            seq,
+                            title,
+                            excerpt,
+                            revision,
+                            updated_ms,
+                            time_label,
+                            precomputed_spans,
+                        );
+                    }
+                    NotesEvent::SaveFailed {
+                        note_id,
+                        seq,
+                        error,
+                        conflict_remote,
+                    } => {
+                        self.state.apply_notes_save_failed(
+                            &note_id,
+                            seq,
+                            error,
+                            conflict_remote,
+                        );
+                    }
+                    NotesEvent::ExternalNoteUpdated {
+                        note_id,
+                        note,
+                        permanently_deleted,
+                        precomputed_spans,
+                    } => {
+                        self.state.apply_external_note_updated(
+                            &note_id,
+                            note,
+                            permanently_deleted,
+                            precomputed_spans,
+                        );
+                        need_sql_refresh = true;
+                    }
+                    NotesEvent::SearchResults {
+                        scope,
+                        query,
+                        request_id,
+                        matching_ids,
+                    } => {
+                        self.state
+                            .apply_notes_search_results(scope, query, request_id, matching_ids);
+                    }
+                    NotesEvent::TrashUndoExpired { note_ids } => {
+                        self.state.apply_notes_trash_undo_expired(&note_ids);
+                    }
+                    NotesEvent::EffectOutcome {
+                        effect_id,
+                        ok,
+                        detail,
+                    } => {
+                        self.state
+                            .apply_notes_effect_outcome(effect_id, ok, detail);
+                        if ok {
+                            need_sql_refresh = true;
+                        }
+                    }
+                }
+                changed = true;
+            }
+            if need_sql_refresh && let Some(db_path) = self.sql_db_path() {
+                self.spawn_sql_explorer_refresh_async(db_path);
+            }
+        }
+
         // Drain queued `SyncEvent`s from `SyncEngine`!
         let sync_evs: Vec<SyncEvent> = {
             let mut q = self
@@ -674,6 +852,11 @@ impl BridgeRuntime {
                         touched_tables,
                         touched_chat_ids,
                     } => {
+                        if let Some(ref notes) = self.notes_engine {
+                            notes.notify_external_db_change(
+                                touched_tables.iter().cloned().collect(),
+                            );
+                        }
                         if let Some(ref agent) = self.agent_engine {
                             agent.notify_external_db_change(touched_tables, touched_chat_ids);
                         }
@@ -819,12 +1002,24 @@ impl BridgeRuntime {
         }
     }
 
+    fn sync_open_notes(&mut self) {
+        if let Some(ref eng) = self.notes_engine {
+            let open = self.state.open_note_ids();
+            if open != self.last_open_notes {
+                self.last_open_notes = open.clone();
+                eng.set_open_note_ids(open);
+            }
+        }
+    }
+
     fn forward_mail_effects(&mut self) {
         let mail_engine = self.engine.clone();
+        let notes_engine = self.notes_engine.clone();
         let agent_engine = self.agent_engine.clone();
         let custom_panel_engine = self.custom_panel_engine.clone();
         let sync_engine = self.sync_engine.clone();
         if mail_engine.is_none()
+            && notes_engine.is_none()
             && agent_engine.is_none()
             && custom_panel_engine.is_none()
             && sync_engine.is_none()
@@ -833,8 +1028,85 @@ impl BridgeRuntime {
         }
         let mut remaining_host = Vec::new();
         let mut dispatched_mail_local_write = false;
+        let mut dispatched_notes_local_write = false;
         for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
+                Effect::NotesCreate { note_id, body } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        engine.create_note(eid, note_id, body);
+                    }
+                }
+                Effect::NotesLoad { note_id } => {
+                    if let Some(ref engine) = notes_engine {
+                        engine.load_note(note_id);
+                    }
+                }
+                Effect::NotesSaveBody {
+                    note_id,
+                    body,
+                    seq,
+                    base_revision,
+                } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        engine.save_body(note_id, body, seq, base_revision);
+                    }
+                }
+                Effect::NotesFlush { note_id, on_close } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        match note_id {
+                            Some(id) => engine.flush_note(id, on_close),
+                            None => engine.flush_all(),
+                        }
+                    }
+                }
+                Effect::NotesUpdateConflict { note_id, body, seq } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        engine.update_conflict_body(note_id, body, seq);
+                    }
+                }
+                Effect::NotesDiscardConflict { note_id } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        engine.discard_conflict(note_id);
+                    }
+                }
+                Effect::NotesTrash { note_ids } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        engine.trash_notes(eid, note_ids);
+                    }
+                }
+                Effect::NotesRestore { note_ids } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        engine.restore_notes(eid, note_ids);
+                    }
+                }
+                Effect::NotesPermanentDelete { note_ids } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        engine.permanent_delete_notes(eid, note_ids);
+                    }
+                }
+                Effect::NotesEmptyTrash { note_ids } => {
+                    dispatched_notes_local_write = true;
+                    if let Some(ref engine) = notes_engine {
+                        engine.empty_trash(eid, note_ids);
+                    }
+                }
+                Effect::NotesSearch {
+                    scope,
+                    query,
+                    request_id,
+                } => {
+                    if let Some(ref engine) = notes_engine {
+                        engine.search(scope, query, request_id);
+                    }
+                }
                 Effect::MailMoveFolder { .. }
                 | Effect::MailSetFlags { .. }
                 | Effect::MailPermanentDelete { .. }
@@ -867,14 +1139,42 @@ impl BridgeRuntime {
                 }
                 Effect::AgentCoreActionResult { .. } => {
                     if let Some(engine) = agent_engine.clone() {
-                        if dispatched_mail_local_write
-                            && let Some(mail_eng) = mail_engine.clone()
-                        {
-                            mail_eng.after_local_writes(move || {
-                                engine.dispatch_effect(Some(eid), eff);
-                            });
-                        } else {
-                            engine.dispatch_effect(Some(eid), eff);
+                        let mail_fence = dispatched_mail_local_write
+                            .then(|| mail_engine.clone())
+                            .flatten();
+                        let notes_fence = dispatched_notes_local_write
+                            .then(|| notes_engine.clone())
+                            .flatten();
+                        let finish = move |flush_res: Result<(), String>| {
+                            let final_eff = match (eff, flush_res) {
+                                (
+                                    Effect::AgentCoreActionResult {
+                                        call_id,
+                                        summary_label,
+                                        ..
+                                    },
+                                    Err(err),
+                                ) => Effect::AgentCoreActionResult {
+                                    call_id,
+                                    ok: false,
+                                    output_json: serde_json::json!({
+                                        "error": format!("Pending local Notes edits failed to flush: {err}")
+                                    })
+                                    .to_string(),
+                                    summary_label,
+                                    draft_to_persist: None,
+                                },
+                                (other, _) => other,
+                            };
+                            engine.dispatch_effect(Some(eid), final_eff);
+                        };
+                        match (mail_fence, notes_fence) {
+                            (Some(m), Some(n)) => m.after_local_writes(move || {
+                                n.after_local_writes(finish);
+                            }),
+                            (Some(m), None) => m.after_local_writes(move || finish(Ok(()))),
+                            (None, Some(n)) => n.after_local_writes(finish),
+                            (None, None) => finish(Ok(())),
                         }
                     }
                 }
@@ -904,14 +1204,36 @@ impl BridgeRuntime {
                 }
                 Effect::CustomPanelCoreActionResult { .. } => {
                     if let Some(engine) = custom_panel_engine.clone() {
-                        if dispatched_mail_local_write
-                            && let Some(mail_eng) = mail_engine.clone()
-                        {
-                            mail_eng.after_local_writes(move || {
-                                engine.dispatch_effect(Some(eid), eff);
-                            });
-                        } else {
-                            engine.dispatch_effect(Some(eid), eff);
+                        let mail_fence = dispatched_mail_local_write
+                            .then(|| mail_engine.clone())
+                            .flatten();
+                        let notes_fence = dispatched_notes_local_write
+                            .then(|| notes_engine.clone())
+                            .flatten();
+                        let finish = move |flush_res: Result<(), String>| {
+                            let final_eff = match (eff, flush_res) {
+                                (
+                                    Effect::CustomPanelCoreActionResult { request_id, .. },
+                                    Err(err),
+                                ) => Effect::CustomPanelCoreActionResult {
+                                    request_id,
+                                    ok: false,
+                                    output_json: serde_json::json!({
+                                        "error": format!("Pending local Notes edits failed to flush: {err}")
+                                    })
+                                    .to_string(),
+                                },
+                                (other, _) => other,
+                            };
+                            engine.dispatch_effect(Some(eid), final_eff);
+                        };
+                        match (mail_fence, notes_fence) {
+                            (Some(m), Some(n)) => m.after_local_writes(move || {
+                                n.after_local_writes(finish);
+                            }),
+                            (Some(m), None) => m.after_local_writes(move || finish(Ok(()))),
+                            (None, Some(n)) => n.after_local_writes(finish),
+                            (None, None) => finish(Ok(())),
                         }
                     }
                 }
@@ -1213,6 +1535,8 @@ pub(crate) fn lock_runtime_with(
             let mut guard = poisoned.into_inner();
             let next_rev = guard.revision.wrapping_add(1).max(1);
             let prev_engine = guard.engine.clone();
+            let prev_notes = guard.notes_engine.clone();
+            let prev_notes_events = Arc::clone(&guard.notes_events);
             let prev_agent = guard.agent_engine.clone();
             let prev_custom = guard.custom_panel_engine.clone();
             let prev_posture = guard.viewport_posture.clone();
@@ -1222,6 +1546,8 @@ pub(crate) fn lock_runtime_with(
             let prev_wake = Arc::clone(&guard.wake_seq);
             let mut fresh = BridgeRuntime::fresh_with_wake(next_rev, prev_wake);
             fresh.engine = prev_engine;
+            fresh.notes_engine = prev_notes;
+            fresh.notes_events = prev_notes_events;
             fresh.agent_engine = prev_agent;
             fresh.custom_panel_engine = prev_custom;
             fresh.viewport_posture = prev_posture;
@@ -1244,7 +1570,9 @@ pub(crate) fn serialize_and_clear_pending(
 ) -> Result<String, String> {
     rt.sync_open_agent_chats();
     rt.sync_open_custom_panels();
+    rt.sync_open_notes();
     if rt.engine.is_some()
+        || rt.notes_engine.is_some()
         || rt.agent_engine.is_some()
         || rt.custom_panel_engine.is_some()
         || rt.sync_engine.is_some()
@@ -1319,10 +1647,18 @@ pub fn dispatch_on_runtime(
             let mut changed = active != prev;
             if !active {
                 rt.state.pause_auto_read_dwell();
-                // Immediately flush dirty draft edits when backgrounded/unfocused so a quick
-                // Home press within the 1500ms autosave debounce window never loses user edits!
+                // Immediately dispatch pending effects and flush dirty draft & note edits when
+                // backgrounded/unfocused so a quick Home press right after creating/typing never
+                // loses user edits!
                 if rt.state.enqueue_dirty_draft_autosaves() > 0 {
                     changed = true;
+                }
+                rt.forward_mail_effects();
+                if let Some(ref notes) = rt.notes_engine
+                    && let Err(err) =
+                        notes.flush_blocking_for_pause(std::time::Duration::from_secs(2))
+                {
+                    last_error = Some(format!("Notes pause flush warning: {err}"));
                 }
                 if rt.drain_mail_into_state_at(now_ms, false) {
                     changed = true;
@@ -1435,7 +1771,7 @@ pub fn dispatch_on_runtime(
                 _ => false,
             };
             if !handled_secret_field {
-                apply_command(&mut rt.state, cmd);
+                dispatch::apply_command_at(&mut rt.state, cmd, now_ms);
             }
             if invalidates_live_preview {
                 rt.inspect_preview_gen = rt.inspect_preview_gen.wrapping_add(1);
@@ -1946,16 +2282,27 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let (need_mail, need_sync, need_agent, need_custom, wake_seq, sync_events_q) = {
+        let (
+            need_mail,
+            need_sync,
+            need_agent,
+            need_notes,
+            need_custom,
+            wake_seq,
+            sync_events_q,
+            notes_events_q,
+        ) = {
             let (mut rt, _) = lock_runtime_with(runtime());
             rt.android_creds_bridge = Some((Arc::clone(&jvm), Arc::clone(&bridge_ref)));
             (
                 rt.engine.is_none(),
                 rt.sync_engine.is_none(),
                 rt.agent_engine.is_none(),
+                rt.notes_engine.is_none(),
                 rt.custom_panel_engine.is_none(),
                 Arc::clone(&rt.wake_seq),
                 Arc::clone(&rt.sync_events),
+                Arc::clone(&rt.notes_events),
             )
         };
 
@@ -2060,6 +2407,41 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                 }
             }
         }
+        // 4) Start NotesEngine AFTER SyncEngine & AgentEngine, wiring `set_sync_kick` and
+        //    `agent_engine.set_notes_engine` so autosaves sync immediately and agents read fresh text!
+        let mut notes_init_err: Option<String> = None;
+        if need_notes {
+            let nev_q = Arc::clone(&notes_events_q);
+            let ws = Arc::clone(&wake_seq);
+            match NotesEngine::start(db_path.clone(), move |ev| {
+                nev_q.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+                ws.fetch_add(1, Ordering::Release);
+            }) {
+                Ok(neng) => {
+                    if let Some(ref seng) = active_sync_engine {
+                        let s = Arc::clone(seng);
+                        neng.set_sync_kick(Arc::new(move || s.kick()));
+                    }
+                    let (mut rt, _) = lock_runtime_with(runtime());
+                    rt.state.enter_notes_live_mode();
+                    if let Some(ref aeng) = rt.agent_engine {
+                        aeng.set_notes_engine(Arc::clone(&neng));
+                    }
+                    if let Some(ref ceng) = rt.custom_panel_engine {
+                        let n = Arc::clone(&neng);
+                        ceng.set_before_sql_hook(Arc::new(move || {
+                            n.flush_blocking(std::time::Duration::from_secs(2))
+                        }));
+                    }
+                    if rt.notes_engine.is_none() {
+                        rt.notes_engine = Some(neng);
+                    }
+                }
+                Err(err) => {
+                    notes_init_err = Some(format!("Notes engine failed to start: {err}"));
+                }
+            }
+        }
         let (started_custom, custom_start_err) = if need_custom {
             let ws = Arc::clone(&wake_seq);
             let cp_cfg = CustomPanelConfig::android(data_path);
@@ -2083,9 +2465,18 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
         if let Some(err) = agent_init_err {
             rt.state.apply_agent_effect_outcome(None, false, err);
         }
+        if let Some(err) = notes_init_err {
+            rt.state.apply_notes_effect_outcome(0, false, err);
+        }
         if rt.custom_panel_engine.is_none()
             && let Some(ceng) = started_custom
         {
+            if let Some(ref neng) = rt.notes_engine {
+                let n = Arc::clone(neng);
+                ceng.set_before_sql_hook(Arc::new(move || {
+                    n.flush_blocking(std::time::Duration::from_secs(2))
+                }));
+            }
             rt.custom_panel_engine = Some(ceng);
         }
         if let Some(err) = custom_start_err {

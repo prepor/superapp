@@ -52,6 +52,7 @@ pub fn check_panel(
         allow_exec,
         checking: true,
         shutdown_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        before_sql_hook: Default::default(),
     };
 
     let (vm, init_turn) = match QuickJsPanelVm::mount(cfg, code_js, 1) {

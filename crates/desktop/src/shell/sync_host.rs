@@ -151,6 +151,9 @@ impl SuperappShell {
                 touched_tables,
                 touched_chat_ids,
             } => {
+                if let Some(ref notes) = self.notes_engine {
+                    notes.notify_external_db_change(touched_tables.iter().cloned().collect());
+                }
                 if let Some(ref agent) = self.agent_engine {
                     agent.notify_external_db_change(touched_tables, touched_chat_ids);
                 }

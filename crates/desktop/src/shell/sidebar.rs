@@ -70,6 +70,8 @@ impl SuperappShell {
                     &self.filter_cursor,
                     &self.form_cursor,
                     list_scrolls.as_ref(),
+                    Some(&panel_scroll),
+                    Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
                     move |ev, window, cx| {
                         entity.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);

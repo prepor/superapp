@@ -199,8 +199,9 @@ impl AgentDb {
             let prefs = path.parent().map(|p| p.join("agent_prefs.json"));
             ensure_v3_schema_on_conn(&conn, prefs.as_deref())?;
         }
-        // Ensure custom_panels tables exist on unified superapp.db before approval previews read them.
+        // Ensure custom_panels and notes tables exist on unified superapp.db before approval previews read them.
         let _ = superapp_custom_panels::CustomPanelsDb::open(path);
+        let _ = superapp_notes::NotesDb::open(path);
         Ok(Self { conn })
     }
 
@@ -1413,6 +1414,54 @@ impl AgentDb {
                 ApprovalMeta {
                     fields,
                     draft_fingerprint: None,
+                }
+            }
+            "notes.permanent_delete" => {
+                let id = parsed
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let mut fields = Vec::new();
+                let mut fingerprint = None;
+                if let Ok(Some((title, body, trashed_ms))) = self
+                    .conn
+                    .query_row(
+                        "SELECT title, body, trashed_ms FROM notes WHERE id = ?1 AND deleted_ms IS NULL",
+                        params![id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?)),
+                    )
+                    .optional()
+                {
+                    let rev = superapp_core::compute_note_revision(id, &body);
+                    let excerpt = superapp_core::derive_note_excerpt(&body);
+                    let status_tag = if trashed_ms.is_some() {
+                        "trashed"
+                    } else {
+                        "active"
+                    };
+                    fields.push(("Note".into(), clip_chars(&title, 100)));
+                    fields.push((
+                        "Status".into(),
+                        if trashed_ms.is_some() {
+                            "In Trash".into()
+                        } else {
+                            "Active".into()
+                        },
+                    ));
+                    fields.push(("Length".into(), format!("{} bytes", body.len())));
+                    if !excerpt.is_empty() {
+                        fields.push(("Excerpt".into(), clip_chars(&excerpt, 120)));
+                    }
+                    // Bind approval fingerprint to BOTH body revision AND trashed/active state so a
+                    // remote restore from Trash before clicking Allow fails closed!
+                    fingerprint = Some(format!("{rev}:{status_tag}"));
+                } else {
+                    fields.push(("Note".into(), format!("{id} (not found or already deleted)")));
+                }
+                ApprovalMeta {
+                    fields,
+                    draft_fingerprint: fingerprint,
                 }
             }
             "custom_panels.open_transient"

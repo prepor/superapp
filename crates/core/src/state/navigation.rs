@@ -382,6 +382,7 @@ impl ShellState {
         }
 
         let thread_to_load = (target.kind == "mail.thread").then(|| target.arg.clone());
+        let note_to_load = (target.kind == "notes.editor").then(|| target.arg.clone());
         let is_sql_row = target.kind == "sql.row";
         let child_id = self.spawn_panel(PanelKey::new(target.kind, target.arg));
         let replaced = match side {
@@ -409,6 +410,7 @@ impl ShellState {
                 self.fullscreen_panel = None;
             }
             self.flush_closing_panel_draft(dead);
+            self.flush_closing_panel_note(dead);
             self.panels.remove(&dead);
             self.store.sql_panel_pages.remove(&dead.0);
             self.store.sql_panel_desired.remove(&dead.0);
@@ -429,6 +431,9 @@ impl ShellState {
         }
         if is_sql_row {
             self.request_sql_row_detail_for_panel(child_id);
+        }
+        if let Some(nid) = note_to_load {
+            self.request_note_load_if_needed(&nid);
         }
 
         if effective_preview {
@@ -472,6 +477,7 @@ impl ShellState {
                         self.fullscreen_panel = None;
                     }
                     self.flush_closing_panel_draft(id);
+                    self.flush_closing_panel_note(id);
                     self.panels.remove(&id);
                     self.store.sql_panel_pages.remove(&id.0);
                     self.store.sql_panel_desired.remove(&id.0);
@@ -491,6 +497,7 @@ impl ShellState {
                         self.fullscreen_panel = None;
                     }
                     self.flush_closing_panel_draft(id);
+                    self.flush_closing_panel_note(id);
                     self.panels.remove(&id);
                     self.store.sql_panel_pages.remove(&id.0);
                     self.store.sql_panel_desired.remove(&id.0);

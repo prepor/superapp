@@ -87,6 +87,7 @@ impl ShellState {
         if let Some(l_idx) = self.loci.iter().position(|l| l.id == entry.locus_id) {
             self.active_locus = l_idx;
         }
+        let note_to_load = (entry.panel_key.kind == "notes.editor").then(|| entry.panel_key.arg.clone());
         let pid = self.spawn_panel(entry.panel_key);
         let hid = self.alloc_hierarchy_id();
         let locus = self.current_locus_mut();
@@ -98,5 +99,8 @@ impl ShellState {
         self.touch_active_locus_mru();
         self.history
             .update_current_location(active_id, active_idx, hid, pid);
+        if let Some(nid) = note_to_load {
+            self.request_note_load_if_needed(&nid);
+        }
     }
 }

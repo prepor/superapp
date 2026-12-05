@@ -875,6 +875,9 @@ impl QuickJsPanelVm {
                 }
                 let params: Vec<serde_json::Value> =
                     serde_json::from_str(&params_json).unwrap_or_default();
+                if let Err(e) = br.cfg.before_sql_hook.run() {
+                    return err_json("sql_error", &format!("Pre-SQL flush failed: {e}"));
+                }
                 match run_sql_query(&br.cfg.db_path, &sql, &params) {
                     Ok(v) => ok_json(&v),
                     Err(e) => err_json("sql_error", &e),

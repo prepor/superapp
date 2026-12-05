@@ -3,13 +3,17 @@
 //! Current bricks: `Header`, `ListView`, `Meta`, `Text`, `Feed`, `Editor`.
 //! True monochrome palette + default multi-line text selection everywhere.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, FontWeight, MouseButton, SharedString, UniformListScrollHandle, div, prelude::*,
-    px, relative,
+    AnyElement, FontWeight, MouseButton, ScrollHandle, SharedString, UniformListScrollHandle, div,
+    prelude::*, px, relative,
 };
-use superapp_core::{Brick, FrozenContextPill, NavTarget, PanelId, PanelKey, PanelView, TextKind, Tone};
+use superapp_core::{
+    Brick, EditorPresentation, FrozenContextPill, NavTarget, PanelId, PanelKey, PanelView,
+    TextKind, Tone,
+};
 
 use crate::list_widget::{ListWidgetEvent, render_list_view};
 use crate::render_agent::{render_composer_brick, render_conversation_brick};
@@ -141,6 +145,8 @@ pub fn render_document<F>(
     filter_cursor: &SharedCursor,
     form_cursor: &SharedCursor,
     list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
+    panel_scroll: Option<&ScrollHandle>,
+    caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
     on_event: F,
 ) -> Vec<AnyElement>
 where
@@ -170,6 +176,8 @@ where
                 filter_cursor,
                 form_cursor,
                 list_scrolls,
+                panel_scroll,
+                caret_scroll,
                 on_event.clone(),
             )
         })
@@ -210,6 +218,8 @@ fn render_brick<F>(
     filter_cursor: &SharedCursor,
     form_cursor: &SharedCursor,
     list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
+    panel_scroll: Option<&ScrollHandle>,
+    caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
     on_event: F,
 ) -> AnyElement
 where
@@ -1046,20 +1056,141 @@ where
             on_event,
         ),
 
-        // 6. Editor (live editable surface with native macOS shortcuts & local Cmd+Z)
+        // 6. Editor (live editable surface with native macOS shortcuts, CommonMark source spans, & local Cmd+Z)
         Brick::Editor {
             label,
             content,
             placeholder,
             status,
+            presentation,
+            syntax: _,
+            style_spans,
+            read_only,
+            error,
             ..
         } => {
-            let can_edit = interactive && is_editable;
+            let can_edit = interactive && is_editable && !*read_only;
             let show_editing = can_edit && is_editing_active;
             let on_body_down = on_event.clone();
             let on_caret_focus = on_event.clone();
 
-            div()
+            let build_editor_child = || -> AnyElement {
+                if can_edit {
+                    let mut ed = EditableText::new(
+                        format!("{}-ed-txt", bid),
+                        content.clone(),
+                        Some(SharedString::from(placeholder.clone())),
+                        editor_cursor.clone(),
+                        show_editing,
+                        theme.text_selection_bg,
+                        theme.ink,
+                        theme.ink_muted,
+                    )
+                    .style_spans(style_spans.clone(), theme.ink_secondary)
+                    .on_focus(move |window, cx| {
+                        on_caret_focus(
+                            BlockEvent::FocusEditorAtCaret { panel_id },
+                            window,
+                            cx,
+                        );
+                    });
+                    if show_editing
+                        && let (Some(scroll), Some((desired, applied))) =
+                            (panel_scroll, caret_scroll)
+                    {
+                        ed = ed.caret_autoscroll(scroll.clone(), desired, applied.clone());
+                    }
+                    ed.into_any_element()
+                } else {
+                    let readonly_text = if content.is_empty() {
+                        placeholder.clone()
+                    } else {
+                        content.clone()
+                    };
+                    text_node(
+                        format!("{}-ed-txt", bid),
+                        readonly_text,
+                        interactive,
+                        selection,
+                        theme,
+                    )
+                }
+            };
+
+            let error_banner = error.as_ref().map(|err| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(11.0))
+                    .py(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(theme.tone_soft_bg(Tone::Alert))
+                    .border_1()
+                    .border_color(theme.alert)
+                    .text_size(px(12.0))
+                    .line_height(relative(1.45))
+                    .text_color(theme.alert)
+                    .child(err.clone())
+            });
+
+            if matches!(presentation, EditorPresentation::Document) {
+                let mut root = div()
+                    .id(SharedString::from(format!("{}-ed", bid)))
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0));
+                if let Some(banner) = error_banner {
+                    root = root.child(banner);
+                }
+                if !status.is_empty() {
+                    root = root.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .text_size(px(10.5))
+                            .font_family(FONT_MONO)
+                            .text_color(theme.ink_muted)
+                            .child(status.clone()),
+                    );
+                }
+                root = root.child(
+                    div()
+                        .id(SharedString::from(format!("{}-ed-body", bid)))
+                        .w_full()
+                        .min_w_0()
+                        .min_h(px(280.0))
+                        .pb(px(12.0))
+                        .font_family(FONT_MONO)
+                        .text_size(px(13.5))
+                        .line_height(relative(1.65))
+                        .text_color(if !can_edit && content.is_empty() {
+                            theme.ink_muted
+                        } else if !is_editable || *read_only {
+                            theme.ink_secondary
+                        } else {
+                            theme.ink
+                        })
+                        .when(can_edit, |d| {
+                            d.cursor_text().on_mouse_down(
+                                MouseButton::Left,
+                                move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_body_down(BlockEvent::FocusEditor { panel_id }, window, cx);
+                                },
+                            )
+                        })
+                        .child(build_editor_child()),
+                );
+                return root.into_any_element();
+            }
+
+            let mut card = div()
                 .id(SharedString::from(format!("{}-ed", bid)))
                 .flex_none()
                 .w_full()
@@ -1113,67 +1244,38 @@ where
                                     .child(status.clone()),
                             )
                         }),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{}-ed-body", bid)))
-                        .w_full()
-                        .min_w_0()
-                        .p(px(14.0))
-                        .min_h(px(220.0))
-                        .text_size(px(14.0))
-                        .line_height(relative(1.62))
-                        .text_color(if !can_edit && content.is_empty() {
-                            theme.ink_muted
-                        } else if !is_editable {
-                            theme.ink_secondary
-                        } else {
-                            theme.ink
-                        })
-                        .when(can_edit, |d| {
-                            d.cursor_text().on_mouse_down(
-                                MouseButton::Left,
-                                move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    on_body_down(BlockEvent::FocusEditor { panel_id }, window, cx);
-                                },
-                            )
-                        })
-                        .child(if can_edit {
-                            EditableText::new(
-                                format!("{}-ed-txt", bid),
-                                content.clone(),
-                                Some(SharedString::from(placeholder.clone())),
-                                editor_cursor.clone(),
-                                show_editing,
-                                theme.text_selection_bg,
-                                theme.ink,
-                                theme.ink_muted,
-                            )
-                            .on_focus(move |window, cx| {
-                                on_caret_focus(
-                                    BlockEvent::FocusEditorAtCaret { panel_id },
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .into_any_element()
-                        } else {
-                            let readonly_text = if content.is_empty() {
-                                placeholder.clone()
-                            } else {
-                                content.clone()
-                            };
-                            text_node(
-                                format!("{}-ed-txt", bid),
-                                readonly_text,
-                                interactive,
-                                selection,
-                                theme,
-                            )
-                        }),
-                )
-                .into_any_element()
+                );
+            if let Some(banner) = error_banner {
+                card = card.child(div().px(px(12.0)).pt(px(10.0)).child(banner));
+            }
+            card.child(
+                div()
+                    .id(SharedString::from(format!("{}-ed-body", bid)))
+                    .w_full()
+                    .min_w_0()
+                    .p(px(14.0))
+                    .min_h(px(220.0))
+                    .text_size(px(14.0))
+                    .line_height(relative(1.62))
+                    .text_color(if !can_edit && content.is_empty() {
+                        theme.ink_muted
+                    } else if !is_editable || *read_only {
+                        theme.ink_secondary
+                    } else {
+                        theme.ink
+                    })
+                    .when(can_edit, |d| {
+                        d.cursor_text().on_mouse_down(
+                            MouseButton::Left,
+                            move |_, window, cx| {
+                                cx.stop_propagation();
+                                on_body_down(BlockEvent::FocusEditor { panel_id }, window, cx);
+                            },
+                        )
+                    })
+                    .child(build_editor_child()),
+            )
+            .into_any_element()
         }
         Brick::Conversation(conv) => render_conversation_brick(
             panel_id,

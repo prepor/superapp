@@ -248,6 +248,9 @@ impl ShellState {
     /// Cold-boot hydration never triggers auto-read until this has been called at least once.
     pub fn note_user_interaction(&mut self, now_ms: u64) {
         self.has_user_interacted = true;
+        if now_ms > self.logical_now_ms {
+            self.logical_now_ms = now_ms;
+        }
         self.schedule_auto_read_dwell(now_ms);
     }
 

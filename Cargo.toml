@@ -5,6 +5,7 @@ members = [
     "crates/storage",
     "crates/sync",
     "crates/mail",
+    "crates/notes",
     "crates/agents",
     "crates/custom-panels",
     "crates/desktop",

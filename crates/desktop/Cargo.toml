@@ -22,6 +22,7 @@ smol = "2"
 superapp-core = { path = "../core" }
 superapp-storage = { path = "../storage" }
 superapp-mail = { path = "../mail" }
+superapp-notes = { path = "../notes" }
 superapp-agents = { path = "../agents" }
 superapp-custom-panels = { path = "../custom-panels" }
 superapp-sync = { path = "../sync" }

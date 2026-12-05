@@ -127,6 +127,19 @@ pub enum BrickDto {
         can_undo: bool,
         #[serde(rename = "canRedo")]
         can_redo: bool,
+        presentation: String,
+        syntax: String,
+        #[serde(rename = "styleSpans")]
+        style_spans: Vec<SourceStyleSpanDto>,
+        #[serde(rename = "readOnly")]
+        read_only: bool,
+        error: Option<String>,
+        #[serde(rename = "restoredSelectionStart")]
+        restored_selection_start: Option<usize>,
+        #[serde(rename = "restoredSelectionEnd")]
+        restored_selection_end: Option<usize>,
+        #[serde(rename = "restoredSelectionEpoch")]
+        restored_selection_epoch: u64,
     },
     RichDocument {
         doc: RichDocDto,
@@ -143,6 +156,16 @@ pub enum BrickDto {
     Custom {
         node: CustomUiNodeDto,
     },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStyleSpanDto {
+    pub start: usize,
+    pub end: usize,
+    pub bold: bool,
+    pub italic: bool,
+    pub dim: bool,
 }
 
 #[derive(Serialize)]

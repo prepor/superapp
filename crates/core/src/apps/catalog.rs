@@ -86,6 +86,27 @@ fn build_launch_catalog(
             default_width: PanelWidth::new(5),
         },
         LaunchTemplate {
+            key: PanelKey::new("notes.list", "active"),
+            title: "Notes".into(),
+            kind_label: "Notes".into(),
+            subtitle: "Plain-Markdown notes · @in:active @in:trash · instant FTS5 search".into(),
+            default_width: PanelWidth::new(4),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("notes.new", ""),
+            title: "New Note".into(),
+            kind_label: "Notes".into(),
+            subtitle: "Create an autosaved synced Markdown note".into(),
+            default_width: PanelWidth::new(6),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("notes.list", "trash"),
+            title: "Notes · Trash".into(),
+            kind_label: "Notes".into(),
+            subtitle: "Trashed notes · restore or delete forever".into(),
+            default_width: PanelWidth::new(4),
+        },
+        LaunchTemplate {
             key: PanelKey::new("sql.tables", "local"),
             title: "SQL Explorer".into(),
             kind_label: "Data".into(),
@@ -172,6 +193,27 @@ fn build_launch_catalog(
                 default_width: PanelWidth::new(cp.default_width),
             });
         }
+    }
+
+    // Surface active notes in ⌘K Launcher (bounded in default view; all active notes when searching).
+    let note_limit = if include_threads {
+        live_thread_limit.unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
+    for note in store.notes.active_notes.iter().take(note_limit) {
+        let subtitle = if note.excerpt.is_empty() {
+            format!("Note · {}", note.time_label)
+        } else {
+            format!("{} · {}", note.excerpt, note.time_label)
+        };
+        items.push(LaunchTemplate {
+            key: PanelKey::new("notes.editor", &note.id),
+            title: note.title.clone(),
+            kind_label: "Note".into(),
+            subtitle,
+            default_width: PanelWidth::new(6),
+        });
     }
 
     if include_threads {

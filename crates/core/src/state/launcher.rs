@@ -254,8 +254,15 @@ impl ShellState {
     }
 
     pub fn launch_into_main(&mut self, key: PanelKey) {
+        if key.kind == "notes.new" {
+            self.overlay = OverlayMode::None;
+            self.launcher_query.clear();
+            let _ = self.launch_new_note(false, true);
+            return;
+        }
         self.blur_all_list_filters(None);
         self.fullscreen_panel = None;
+        let note_to_load = (key.kind == "notes.editor").then(|| key.arg.clone());
         let pid = self.spawn_panel(key);
         let h_id = self.alloc_hierarchy_id();
         let h = Hierarchy::new(h_id, pid);
@@ -265,12 +272,21 @@ impl ShellState {
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.request_sql_row_detail_for_panel(pid);
+        if let Some(nid) = note_to_load {
+            self.request_note_load_if_needed(&nid);
+        }
         self.record_current_nav(NavEventKind::OpenedPanel);
     }
 
     pub(super) fn launch_into_sidebar_id(&mut self, key: PanelKey, focus_sidebar: bool) -> PanelId {
+        if key.kind == "notes.new" {
+            self.overlay = OverlayMode::None;
+            self.launcher_query.clear();
+            return self.launch_new_note(true, focus_sidebar);
+        }
         self.blur_all_list_filters(None);
         self.fullscreen_panel = None;
+        let note_to_load = (key.kind == "notes.editor").then(|| key.arg.clone());
         let pid = self.spawn_panel(key);
         let h_id = self.alloc_hierarchy_id();
         let h = Hierarchy::new(h_id, pid);
@@ -287,6 +303,9 @@ impl ShellState {
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.request_sql_row_detail_for_panel(pid);
+        if let Some(nid) = note_to_load {
+            self.request_note_load_if_needed(&nid);
+        }
         if focus_sidebar {
             self.record_current_nav(NavEventKind::OpenedPanel);
         }
@@ -298,8 +317,14 @@ impl ShellState {
     }
 
     pub(super) fn launch_into_new_locus_id(&mut self, key: PanelKey) -> PanelId {
+        if key.kind == "notes.new" {
+            self.overlay = OverlayMode::None;
+            self.launcher_query.clear();
+            return self.launch_new_note(false, true);
+        }
         self.blur_all_list_filters(None);
         self.fullscreen_panel = None;
+        let note_to_load = (key.kind == "notes.editor").then(|| key.arg.clone());
         let pid = self.spawn_panel(key);
         let h_id = self.alloc_hierarchy_id();
         let l_id = self.alloc_locus_id();
@@ -310,6 +335,9 @@ impl ShellState {
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
         self.request_sql_row_detail_for_panel(pid);
+        if let Some(nid) = note_to_load {
+            self.request_note_load_if_needed(&nid);
+        }
         self.record_current_nav(NavEventKind::ExtractedToLocus);
         pid
     }

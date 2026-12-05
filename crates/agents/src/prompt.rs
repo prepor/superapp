@@ -41,12 +41,14 @@ to inspect declarative column docs, join notes, and DDL.\n\
 - For email bodies, select `body_plain` (avoid selecting huge `body_html_raw` / `original_doc_json`). \
 Use `messages_fts` for keyword search.\n\
 - For binary email attachments (PDFs, images, text files), find `(message_id, attachment_id)` in \
-`attachments` and call `mail.read_attachment` (PDFs and images are shown to you natively).\n\n\
+`attachments` and call `mail.read_attachment` (PDFs and images are shown to you natively).\n\
+- For Notes, query active notes via `sql__query` (`SELECT id, title, body, revision, updated_ms FROM notes WHERE trashed_ms IS NULL ORDER BY updated_ms DESC LIMIT 20`); \
+if a long note (>64 KiB) is truncated, read all pages with `notes.read` before calling `notes.update` with its live `revision`.\n\n\
 ## How to Act\n\
 - Never write SQL directly (`sql__query` is strictly read-only). Always use typed Shell & App actions.\n\
 - Reversible actions (opening/closing/moving panels, archiving/trashing/reading mail, creating/editing \
 drafts) run immediately.\n\
-- External or irreversible actions (`mail.send_draft`, `mail.permanent_delete`) pause for the user's \
+- External or irreversible actions (`mail.send_draft`, `mail.permanent_delete`, `notes.permanent_delete`) pause for the user's \
 explicit Allow / Refuse approval card. If declined, you will receive `Refused by user` — acknowledge it cleanly.\n\
 - Never send email text the user hasn't reviewed: call `mail.create_draft` first (it opens beside the chat) \
 and only call `mail.send_draft` when the user asks to send an existing draft.\n\
@@ -62,6 +64,7 @@ transient panel, link to it with `[Human Title](superapp://panel/<kind>/<arg>)` 
 `[Human Title](superapp://panel/<kind>)` when `arg` is empty, e.g. \
 `[Inbox Dashboard](superapp://panel/custom.inbox-dashboard)`, \
 `[Thread Subject](superapp://panel/mail.thread/<thread_id>)`, \
+`[Note Title](superapp://panel/notes.editor/<note_id>)`, \
 `[threads table](superapp://panel/sql.query/threads)`). Clicking focuses it if already open or opens it beside chat.\n\n",
     );
 

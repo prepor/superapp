@@ -7,6 +7,10 @@ use crate::custom_panel_model::{
     CustomPanelSnapshot, CustomPanelsHydration, TransientCustomPanelMeta,
 };
 use crate::mail_model::MailHydration;
+use crate::notes_model::{
+    NoteRecord, NotesHydration, NotesScope, compute_note_revision, derive_note_excerpt,
+    derive_note_title,
+};
 use crate::sync_model::SyncHydration;
 use crate::ui::FeedEntry;
 
@@ -679,6 +683,16 @@ pub struct DemoStore {
     pub transient_custom_panels: HashMap<String, TransientCustomPanelMeta>,
     pub custom_snapshots: HashMap<u64, CustomPanelSnapshot>,
     pub sync: SyncHydration,
+    pub notes: NotesHydration,
+    pub notes_live_mode: bool,
+    pub notes_search_results: HashMap<u64, (NotesScope, String, Vec<String>)>,
+    pub notes_search_desired: HashMap<u64, (NotesScope, String, u64)>,
+    pub notes_next_seq: u64,
+    /// Shared per-note monotonic save sequence counter across all open editors viewing the same note.
+    pub notes_save_seqs: HashMap<String, u64>,
+    /// Authoritative last-committed DB revision per `note_id` (never overwritten by optimistic typing).
+    pub notes_committed_revs: HashMap<String, String>,
+    pub notes_in_flight_mutations: std::collections::HashSet<u64>,
 }
 
 impl Default for DemoStore {
@@ -1096,6 +1110,41 @@ impl DemoStore {
             },
         ];
 
+        let seed_note = |id: &str, body: &str, updated_ms: i64, time_label: &str| -> NoteRecord {
+            NoteRecord {
+                id: id.into(),
+                title: derive_note_title(body),
+                body: body.into(),
+                excerpt: derive_note_excerpt(body),
+                revision: compute_note_revision(id, body),
+                created_ms: updated_ms,
+                updated_ms,
+                trashed_ms: None,
+                deleted_ms: None,
+                time_label: time_label.into(),
+            }
+        };
+        let n1 = seed_note(
+            "note-demo-1",
+            "# Superapp v2 Notes\n\nPlain **Markdown** source with *live styling*, `inline code`, and automatic E2EE sync.\n\n- Press `V` or `⌘E` for rendered Read mode\n- Everything saves automatically",
+            1_764_888_000_000,
+            "Just now",
+        );
+        let n2 = seed_note(
+            "note-demo-2",
+            "# Weekly Checklist\n\n- Review cross-model feedback\n- Test Galaxy Fold 8 Cover and Inner postures\n- Verify offline `--locked` builds",
+            1_764_884_000_000,
+            "1h",
+        );
+        let mut loaded_notes = HashMap::new();
+        loaded_notes.insert(n1.id.clone(), n1.clone());
+        loaded_notes.insert(n2.id.clone(), n2.clone());
+        let notes = NotesHydration {
+            active_notes: vec![n1.summary(), n2.summary()],
+            trashed_notes: Vec::new(),
+            loaded_notes,
+        };
+
         Self {
             threads,
             mail: MailHydration::default(),
@@ -1118,6 +1167,14 @@ impl DemoStore {
             transient_custom_panels: HashMap::new(),
             custom_snapshots: HashMap::new(),
             sync: SyncHydration::default(),
+            notes,
+            notes_live_mode: false,
+            notes_search_results: HashMap::new(),
+            notes_search_desired: HashMap::new(),
+            notes_next_seq: 0,
+            notes_save_seqs: HashMap::new(),
+            notes_committed_revs: HashMap::new(),
+            notes_in_flight_mutations: std::collections::HashSet::new(),
         }
     }
 }

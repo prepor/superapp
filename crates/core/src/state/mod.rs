@@ -18,6 +18,7 @@ mod listview_ops;
 mod mail_ops;
 mod mru;
 mod navigation;
+mod notes_ops;
 mod relocate;
 mod sync_ops;
 mod types;
@@ -82,6 +83,7 @@ pub struct ShellState {
     pub(super) has_user_interacted: bool,
     pub(super) pending_auto_read: Option<(String, u64)>,
     pub(super) last_draft_edit_ms: Option<u64>,
+    pub(super) logical_now_ms: u64,
     /// Remote image URLs already requested via `Effect::MailFetchImages` in this session.
     pub(super) requested_image_urls: HashSet<String>,
     /// Threads already checked for missing inline `cid:` parts at `(thread_id, last_message_at, message_count)`.
@@ -136,6 +138,7 @@ impl ShellState {
             has_user_interacted: false,
             pending_auto_read: None,
             last_draft_edit_ms: None,
+            logical_now_ms: 0,
             requested_image_urls: HashSet::new(),
             requested_cid_threads: HashSet::new(),
             pending_thread_loads: HashSet::new(),
@@ -245,6 +248,7 @@ impl ShellState {
             None
         };
         self.panels.insert(id, inst);
+        self.sync_new_note_editor_from_peer(id);
         if let Some(draft_id) = draft_to_restore {
             self.effects
                 .push(Effect::MailEnsureDraftAttachments { draft_id });
@@ -314,6 +318,9 @@ impl ShellState {
                 } else {
                     self.launch_into_sidebar(key, true);
                 }
+            }
+            GlobalAlertAction::RestoreTrashedNotes { note_ids } => {
+                self.restore_trashed_notes_from_alert(note_ids);
             }
         }
     }
@@ -454,6 +461,14 @@ impl ShellState {
                 }
                 Some(crate::apps::PanelState::SqlRowInspector { .. }) => {
                     self.request_sql_row_detail_for_panel(pid);
+                }
+                Some(crate::apps::PanelState::NotesEditor {
+                    note_id,
+                    loaded: false,
+                    ..
+                }) => {
+                    let nid = note_id.clone();
+                    self.request_note_load_if_needed(&nid);
                 }
                 _ => {}
             }
@@ -638,6 +653,7 @@ impl ShellState {
         };
         match p.key.kind.as_str() {
             k if k.starts_with("mail.") => "Mail".into(),
+            k if k.starts_with("notes.") => "Notes".into(),
             k if k.starts_with("sql.") => "Data".into(),
             k if k.starts_with("agent.") => "Agents".into(),
             k if k.starts_with("system.") => "System".into(),
