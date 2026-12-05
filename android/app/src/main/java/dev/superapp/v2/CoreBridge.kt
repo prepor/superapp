@@ -232,6 +232,15 @@ sealed interface BrickDto {
     data class Custom(
         val node: CustomUiNodeDto,
     ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("terminal")
+    data class Terminal(
+        val title: String,
+        val status: String? = null,
+        val desktopSupported: Boolean = false,
+    ) : BrickDto
 }
 
 @Immutable

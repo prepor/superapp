@@ -146,6 +146,190 @@ enum EngineCmd {
     Shutdown,
 }
 
+/// Read-only terminal output request routed from `terminal.read` to the host platform bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalReadRequest {
+    pub session_id: Option<String>,
+    pub panel_id: Option<u64>,
+    pub tail_lines: usize,
+    pub max_bytes: usize,
+    pub screen_only: bool,
+}
+
+/// Read-only terminal output payload returned by the host platform bridge.
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct TerminalReadResponse {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub total_rows: usize,
+    pub returned_rows: usize,
+    pub truncated: bool,
+    pub password_input: bool,
+    pub text: String,
+}
+
+/// Live terminal inspection payload returned by the desktop bridge for pre-flight checks
+/// and `terminal.exec` approval previews.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalInspectResponse {
+    pub session_id: String,
+    pub title: String,
+    pub foreground_command: String,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub running: bool,
+    pub status: Option<String>,
+    pub alt_screen: bool,
+    pub password_input: bool,
+    pub foreground_is_child: bool,
+}
+
+/// Command injection request routed from `terminal.exec` (post-approval) to the desktop bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalExecRequest {
+    pub session_id: String,
+    pub command: String,
+    pub enter: bool,
+}
+
+/// Immediate start snapshot returned when a command is injected into a live PTY session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalExecStartResponse {
+    pub session_id: String,
+    pub output_seq_before: u64,
+    pub output_seq_after: u64,
+    pub foreground_is_child: bool,
+}
+
+/// Lightweight poll snapshot used while waiting asynchronously for a command to settle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalExecPollResponse {
+    pub output_seq: u64,
+    pub foreground_is_child: bool,
+    pub finished: bool,
+    pub alt_screen: bool,
+    pub password_input: bool,
+    pub foreground_command: String,
+}
+
+/// Structured result payload returned by `terminal.exec` to the agent.
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct TerminalExecResponse {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    pub foreground_command: String,
+    pub running: bool,
+    pub still_running: bool,
+    pub settled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub total_rows: usize,
+    pub returned_rows: usize,
+    pub truncated: bool,
+    pub password_input: bool,
+    pub text: String,
+}
+
+/// Platform-injected terminal bridge (`Some` on macOS desktop, `None` on Android).
+/// Kept behind a trait so `superapp-agents` and `superapp-android-jni` carry zero dependency on
+/// `superapp-terminal`, `libghostty-vt`, or `portable-pty`.
+pub trait TerminalReadBridge: Send + Sync {
+    fn read_terminal(&self, req: TerminalReadRequest) -> Result<TerminalReadResponse, String>;
+
+    fn inspect_terminal(
+        &self,
+        _session_id: Option<String>,
+        _panel_id: Option<u64>,
+    ) -> Result<TerminalInspectResponse, String> {
+        Err("Terminal inspection is not supported on this platform.".into())
+    }
+
+    fn exec_terminal(&self, _req: TerminalExecRequest) -> Result<TerminalExecStartResponse, String> {
+        Err("Terminal command execution is not supported on this platform.".into())
+    }
+
+    fn poll_terminal_exec(&self, _session_id: &str) -> Result<TerminalExecPollResponse, String> {
+        Err("Terminal state polling is not supported on this platform.".into())
+    }
+}
+
+fn validate_terminal_exec_command(command: &str) -> Result<(), String> {
+    if command.is_empty() {
+        return Err("Command must not be empty.".into());
+    }
+    if command.len() > 8192 {
+        return Err("Command exceeds maximum allowed length (8192 bytes).".into());
+    }
+    if let Some(bad) = command
+        .chars()
+        .find(|&c| c.is_control() && c != '\t' && c != '\n')
+    {
+        return Err(format!(
+            "Command contains disallowed control character (U+{:04X}); only printable text, tabs, and newlines are allowed.",
+            bad as u32
+        ));
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = superapp_storage::sync_meta::sha256_bytes(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn build_terminal_exec_approval_meta(
+    info: &TerminalInspectResponse,
+    panel_id: Option<u64>,
+    command: &str,
+    enter: bool,
+) -> ApprovalMeta {
+    let cmd_preview = if command.chars().count() > 2000 {
+        let clipped: String = command.chars().take(2000).collect();
+        format!("{clipped}… ({} bytes total)", command.len())
+    } else {
+        command.to_string()
+    };
+    let mut fields = vec![("Command".into(), cmd_preview)];
+    if !enter {
+        fields.push(("Enter".into(), "no (send text without pressing Enter)".into()));
+    }
+    let term_label = match panel_id {
+        Some(pid) => format!("{} ({}) · panel #{pid}", info.title, info.session_id),
+        None => format!("{} ({})", info.title, info.session_id),
+    };
+    fields.push(("Terminal".into(), term_label));
+    if !info.cwd.trim().is_empty() {
+        fields.push(("Directory".into(), info.cwd.clone()));
+    }
+    if info.foreground_is_child && !info.foreground_command.trim().is_empty() {
+        fields.push((
+            "Foreground".into(),
+            format!("{} (currently running)", info.foreground_command),
+        ));
+    }
+    ApprovalMeta {
+        fields,
+        draft_fingerprint: None,
+        target_session_id: Some(info.session_id.clone()),
+        command_sha256: Some(sha256_hex(command.as_bytes())),
+    }
+}
+
 struct CoreActionReply {
     ok: bool,
     output_json: String,
@@ -162,6 +346,7 @@ struct SharedState {
     on_wake: Arc<dyn Fn() + Send + Sync>,
     on_db_mutated: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     notes_engine: Mutex<Option<Arc<superapp_notes::NotesEngine>>>,
+    terminal_reader: Mutex<Option<Arc<dyn TerminalReadBridge>>>,
     defer_startup_sweep: AtomicBool,
     fts_drain_running: AtomicBool,
     open_chats: Mutex<HashSet<String>>,
@@ -606,6 +791,7 @@ impl AgentEngine {
             on_wake: Arc::new(on_wake),
             on_db_mutated: Mutex::new(None),
             notes_engine: Mutex::new(None),
+            terminal_reader: Mutex::new(None),
             defer_startup_sweep: AtomicBool::new(config.defer_startup_sweep),
             fts_drain_running: AtomicBool::new(false),
             open_chats: Mutex::new(HashSet::new()),
@@ -663,6 +849,16 @@ impl AgentEngine {
             .notes_engine
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(notes);
+    }
+
+    /// Registers the desktop terminal bridge used by `terminal.read` and `terminal.exec`.
+    /// Left unset (`None`) on Android so terminal actions return `platform_unsupported`.
+    pub fn set_terminal_reader(&self, reader: Arc<dyn TerminalReadBridge>) {
+        *self
+            .shared
+            .terminal_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reader);
     }
 
     /// Returns `true` iff `call_id` is still actively awaited by an uncancelled, non-deleted `run_id`
@@ -2188,6 +2384,138 @@ async fn run_call_with_gate(
         }
     }
 
+    // Pre-flight validation + live terminal inspection for `terminal.exec` BEFORE pausing on
+    // `AskApproval`, so invalid commands, Android calls, or exited/TUI/password terminals fail
+    // fast without showing a pointless Allow/Refuse card, and live approvals pin `session_id` +
+    // command SHA-256 to prevent TOCTOU redirection.
+    let mut precomputed_approval_meta: Option<ApprovalMeta> = None;
+    if effective_call.action_name == "terminal.exec" {
+        let parsed: Value =
+            serde_json::from_str(&effective_call.input_json).unwrap_or_else(|_| json!({}));
+        let session_id = parsed
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let panel_id = parsed.get("panel_id").and_then(Value::as_u64);
+        let command = parsed
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let enter = parsed.get("enter").and_then(Value::as_bool).unwrap_or(true);
+
+        let reader = shared
+            .terminal_reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(bridge) = reader else {
+            record_call_outcome(
+                shared,
+                chat_id,
+                &effective_call.id,
+                false,
+                "platform_unsupported: Terminal is desktop-only (macOS) and is not available on Android.",
+                Some("Terminal unavailable (desktop only)"),
+                &[],
+            );
+            return true;
+        };
+        if session_id.is_none() && panel_id.is_none() {
+            record_call_outcome(
+                shared,
+                chat_id,
+                &effective_call.id,
+                false,
+                "Either session_id or panel_id is required (call terminal.list or terminal.open first).",
+                Some("Missing terminal target"),
+                &[],
+            );
+            return true;
+        }
+        if let Err(err) = validate_terminal_exec_command(&command) {
+            record_call_outcome(
+                shared,
+                chat_id,
+                &effective_call.id,
+                false,
+                &err,
+                Some("Invalid command"),
+                &[],
+            );
+            return true;
+        }
+        let sid_probe = session_id.clone();
+        let inspect_res = tokio::task::spawn_blocking(move || {
+            bridge.inspect_terminal(sid_probe, panel_id)
+        })
+        .await
+        .map_err(|e| format!("Terminal worker error: {e}"))
+        .and_then(|r| r);
+        let info = match inspect_res {
+            Ok(info) => info,
+            Err(err) => {
+                record_call_outcome(
+                    shared,
+                    chat_id,
+                    &effective_call.id,
+                    false,
+                    &err,
+                    Some("Terminal unavailable"),
+                    &[],
+                );
+                return true;
+            }
+        };
+        if !info.running {
+            record_call_outcome(
+                shared,
+                chat_id,
+                &effective_call.id,
+                false,
+                &format!(
+                    "Terminal session '{}' has already exited (open a new terminal or restart it first).",
+                    info.session_id
+                ),
+                Some("Terminal exited"),
+                &[],
+            );
+            return true;
+        }
+        if info.alt_screen {
+            record_call_outcome(
+                shared,
+                chat_id,
+                &effective_call.id,
+                false,
+                &format!(
+                    "Terminal session '{}' is currently running a full-screen TUI app ('{}' in alternate screen); open a fresh terminal with terminal.open instead of typing into an interactive TUI.",
+                    info.session_id, info.foreground_command
+                ),
+                Some("Blocked (TUI active)"),
+                &[],
+            );
+            return true;
+        }
+        if info.password_input {
+            record_call_outcome(
+                shared,
+                chat_id,
+                &effective_call.id,
+                false,
+                "Terminal is waiting for hidden password input; refusing to inject commands.",
+                Some("Blocked (password prompt)"),
+                &[],
+            );
+            return true;
+        }
+        precomputed_approval_meta = Some(build_terminal_exec_approval_meta(
+            &info, panel_id, &command, enter,
+        ));
+    }
+
     // Approval Gate: resolve human-readable preview + content fingerprint from unified `superapp.db`,
     // then pause run until the user clicks Allow or Refuse (or stops/deletes the run).
     if effective_call.gate == ActionGate::AskApproval {
@@ -2230,7 +2558,9 @@ async fn run_call_with_gate(
             }
         }
         if let Ok(db) = AgentDb::open(&shared.db_path) {
-            let mut meta = db.build_approval_meta(&effective_call.action_name, &effective_call.input_json);
+            let mut meta = precomputed_approval_meta.unwrap_or_else(|| {
+                db.build_approval_meta(&effective_call.action_name, &effective_call.input_json)
+            });
             if let Some(err) = notes_flush_err {
                 meta.draft_fingerprint = None;
                 meta.fields.push(("Warning".into(), format!("Pending edits did not flush ({err})")));
@@ -2593,6 +2923,399 @@ async fn execute_single_call(
                     &[],
                 );
             }
+            "terminal.read" => {
+                let session_id = input
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let panel_id = input.get("panel_id").and_then(Value::as_u64);
+                let tail_lines = input
+                    .get("tail_lines")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 1000) as usize)
+                    .unwrap_or(200);
+                let max_bytes = input
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(256, 65_536) as usize)
+                    .unwrap_or(32_768);
+                let screen_only = input
+                    .get("screen_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                let reader = shared
+                    .terminal_reader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some(bridge) = reader else {
+                    record_call_outcome(
+                        shared,
+                        chat_id,
+                        &call.id,
+                        false,
+                        "platform_unsupported: Terminal is desktop-only (macOS) and is not available on Android.",
+                        None,
+                        &[],
+                    );
+                    return;
+                };
+                if session_id.is_none() && panel_id.is_none() {
+                    record_call_outcome(
+                        shared,
+                        chat_id,
+                        &call.id,
+                        false,
+                        "Either session_id or panel_id is required (call terminal.list first).",
+                        None,
+                        &[],
+                    );
+                    return;
+                }
+                let req = TerminalReadRequest {
+                    session_id,
+                    panel_id,
+                    tail_lines,
+                    max_bytes,
+                    screen_only,
+                };
+                let res = tokio::task::spawn_blocking(move || bridge.read_terminal(req))
+                    .await
+                    .map_err(|e| format!("Terminal worker error: {e}"))
+                    .and_then(|r| r);
+                match res {
+                    Ok(resp) => {
+                        let summary = format!(
+                            "Read terminal {} ({} lines)",
+                            resp.session_id, resp.returned_rows
+                        );
+                        let body =
+                            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            true,
+                            &body,
+                            Some(&summary),
+                            &[],
+                        );
+                    }
+                    Err(e) => {
+                        record_call_outcome(shared, chat_id, &call.id, false, &e, None, &[]);
+                    }
+                }
+            }
+            "terminal.exec" => {
+                let session_id = input
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let panel_id = input.get("panel_id").and_then(Value::as_u64);
+                let command = input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let enter = input.get("enter").and_then(Value::as_bool).unwrap_or(true);
+                let wait_ms = input
+                    .get("wait_ms")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(30_000))
+                    .unwrap_or(5_000);
+                let tail_lines = input
+                    .get("tail_lines")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 1000) as usize)
+                    .unwrap_or(200);
+                let max_bytes = input
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(256, 65_536) as usize)
+                    .unwrap_or(32_768);
+
+                let reader = shared
+                    .terminal_reader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some(bridge) = reader else {
+                    record_call_outcome(
+                        shared,
+                        chat_id,
+                        &call.id,
+                        false,
+                        "platform_unsupported: Terminal is desktop-only (macOS) and is not available on Android.",
+                        None,
+                        &[],
+                    );
+                    return;
+                };
+                if let Err(err) = validate_terminal_exec_command(&command) {
+                    record_call_outcome(shared, chat_id, &call.id, false, &err, None, &[]);
+                    return;
+                }
+
+                // Verify TOCTOU approval binding: target session_id and command SHA-256 MUST
+                // match what was presented on the Allow / Refuse card.
+                let meta_json = call.approval_meta_json.clone().or_else(|| {
+                    AgentDb::open(&shared.db_path)
+                        .ok()
+                        .and_then(|db| db.get_call(&call.id).ok().flatten())
+                        .and_then(|c| c.approval_meta_json)
+                });
+                let parsed_meta = meta_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ApprovalMeta>(s).ok());
+                let expected_hash = sha256_hex(command.as_bytes());
+                let pinned_sid = match parsed_meta {
+                    Some(m)
+                        if m.command_sha256.as_deref() == Some(expected_hash.as_str())
+                            && m.target_session_id
+                                .as_deref()
+                                .is_some_and(|s| !s.is_empty()) =>
+                    {
+                        m.target_session_id.unwrap()
+                    }
+                    _ => {
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            false,
+                            "Approval metadata missing or mismatched — please request approval again before running this command.",
+                            Some("Command blocked (unverified approval)"),
+                            &[],
+                        );
+                        return;
+                    }
+                };
+
+                // Re-resolve `(session_id, panel_id)` and ensure it STILL points to `pinned_sid`
+                // (prevents panel_id reuse redirecting an approved command to a different shell).
+                let bridge_verify = Arc::clone(&bridge);
+                let verify_res = tokio::task::spawn_blocking(move || {
+                    bridge_verify.inspect_terminal(session_id, panel_id)
+                })
+                .await
+                .map_err(|e| format!("Terminal worker error: {e}"))
+                .and_then(|r| r);
+                match verify_res {
+                    Ok(live) if live.session_id == pinned_sid => {}
+                    Ok(live) => {
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            false,
+                            &format!(
+                                "Target terminal changed during approval (expected session '{pinned_sid}', found '{}') — command blocked for safety.",
+                                live.session_id
+                            ),
+                            Some("Command blocked (target changed)"),
+                            &[],
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        record_call_outcome(shared, chat_id, &call.id, false, &err, None, &[]);
+                        return;
+                    }
+                }
+
+                // Inject the approved command on the terminal worker thread (atomically re-checking
+                // `!finished && !alt_screen && !password_input`).
+                let bridge_exec = Arc::clone(&bridge);
+                let exec_req = TerminalExecRequest {
+                    session_id: pinned_sid.clone(),
+                    command: command.clone(),
+                    enter,
+                };
+                let start_res = tokio::task::spawn_blocking(move || bridge_exec.exec_terminal(exec_req))
+                    .await
+                    .map_err(|e| format!("Terminal worker error: {e}"))
+                    .and_then(|r| r);
+                let start = match start_res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        record_call_outcome(shared, chat_id, &call.id, false, &err, None, &[]);
+                        return;
+                    }
+                };
+
+                // Asynchronously wait up to `wait_ms` for command output to settle while staying
+                // 100% cancellable on Stop and never blocking the UI or VT worker thread.
+                let mut settled = false;
+                let mut last_seq = start.output_seq_after;
+                let mut saw_any_output = start.output_seq_after != start.output_seq_before;
+                let mut saw_child = start.foreground_is_child;
+                let mut last_fg_child = start.foreground_is_child;
+                let mut last_fg_cmd = String::new();
+                let mut last_change_at = Instant::now();
+                let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                let mut cancel_watch = cancel_rx.clone();
+
+                if wait_ms > 0 {
+                    loop {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let step = (deadline - now).min(Duration::from_millis(40));
+                        tokio::select! {
+                            _ = cancel_watch.changed() => {
+                                return;
+                            }
+                            _ = tokio::time::sleep(step) => {}
+                        }
+                        if *cancel_rx.borrow() {
+                            return;
+                        }
+                        let bridge_poll = Arc::clone(&bridge);
+                        let sid_poll = pinned_sid.clone();
+                        let poll_res = tokio::task::spawn_blocking(move || {
+                            bridge_poll.poll_terminal_exec(&sid_poll)
+                        })
+                        .await
+                        .map_err(|e| format!("Terminal worker error: {e}"))
+                        .and_then(|r| r);
+                        let poll = match poll_res {
+                            Ok(p) => p,
+                            Err(_) => {
+                                record_call_outcome(
+                                    shared,
+                                    chat_id,
+                                    &call.id,
+                                    false,
+                                    &format!(
+                                        "Terminal session '{pinned_sid}' was closed while command was running."
+                                    ),
+                                    Some("Terminal closed"),
+                                    &[],
+                                );
+                                return;
+                            }
+                        };
+                        if poll.output_seq != last_seq {
+                            last_seq = poll.output_seq;
+                            saw_any_output = true;
+                            last_change_at = Instant::now();
+                        }
+                        if poll.foreground_is_child {
+                            saw_child = true;
+                        }
+                        last_fg_child = poll.foreground_is_child;
+                        last_fg_cmd = poll.foreground_command;
+
+                        if poll.finished {
+                            settled = true;
+                            break;
+                        }
+                        if poll.alt_screen || poll.password_input {
+                            settled = false;
+                            break;
+                        }
+                        if saw_child
+                            && !poll.foreground_is_child
+                            && last_change_at.elapsed() >= Duration::from_millis(200)
+                        {
+                            settled = true;
+                            break;
+                        }
+                        if !saw_child
+                            && !poll.foreground_is_child
+                            && saw_any_output
+                            && last_change_at.elapsed() >= Duration::from_millis(350)
+                        {
+                            settled = true;
+                            break;
+                        }
+                    }
+                }
+
+                if *cancel_rx.borrow() {
+                    return;
+                }
+
+                let read_req = TerminalReadRequest {
+                    session_id: Some(pinned_sid.clone()),
+                    panel_id: None,
+                    tail_lines,
+                    max_bytes,
+                    screen_only: false,
+                };
+                let read_res = tokio::task::spawn_blocking(move || bridge.read_terminal(read_req))
+                    .await
+                    .map_err(|e| format!("Terminal worker error: {e}"))
+                    .and_then(|r| r);
+                match read_res {
+                    Ok(read_out) => {
+                        let still_running = read_out.running && last_fg_child;
+                        let fg_cmd = if last_fg_cmd.is_empty() {
+                            read_out.title.clone()
+                        } else {
+                            last_fg_cmd
+                        };
+                        let resp = TerminalExecResponse {
+                            session_id: read_out.session_id.clone(),
+                            title: read_out.title,
+                            cwd: read_out.cwd,
+                            foreground_command: fg_cmd,
+                            running: read_out.running,
+                            still_running,
+                            settled,
+                            status: read_out.status,
+                            cols: read_out.cols,
+                            rows: read_out.rows,
+                            total_rows: read_out.total_rows,
+                            returned_rows: read_out.returned_rows,
+                            truncated: read_out.truncated,
+                            password_input: read_out.password_input,
+                            text: read_out.text,
+                        };
+                        let summary = if !resp.running {
+                            format!(
+                                "Ran in {} (exited, {} lines)",
+                                resp.session_id, resp.returned_rows
+                            )
+                        } else if resp.password_input {
+                            format!(
+                                "Ran in {} (awaiting password)",
+                                resp.session_id
+                            )
+                        } else if resp.still_running {
+                            format!(
+                                "Running in {} ({} lines)",
+                                resp.session_id, resp.returned_rows
+                            )
+                        } else {
+                            format!(
+                                "Ran in {} ({} lines)",
+                                resp.session_id, resp.returned_rows
+                            )
+                        };
+                        let body =
+                            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            true,
+                            &body,
+                            Some(&summary),
+                            &[],
+                        );
+                    }
+                    Err(err) => {
+                        record_call_outcome(shared, chat_id, &call.id, false, &err, None, &[]);
+                    }
+                }
+            }
             name if name.starts_with("custom_panels.") => {
                 let db_path = shared.db_path.clone();
                 let action_name = name.to_string();
@@ -2736,6 +3459,98 @@ async fn execute_single_call(
                 {
                     map.insert("_prepared_draft".into(), prep_val);
                     serde_json::to_string(&obj).unwrap_or_else(|_| call.input_json.clone())
+                } else {
+                    call.input_json.clone()
+                }
+            } else if call.action_name == "terminal.open" {
+                let has_terminal = shared
+                    .terminal_reader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if !has_terminal {
+                    record_call_outcome(
+                        shared,
+                        chat_id,
+                        &call.id,
+                        false,
+                        "platform_unsupported: Terminal is desktop-only (macOS) and is not available on Android.",
+                        Some("Terminal unavailable (desktop only)"),
+                        &[],
+                    );
+                    return;
+                }
+                if let Some(dir) = input
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                {
+                    if dir.contains('\0') {
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            false,
+                            "Invalid cwd path (contains NUL byte)",
+                            Some("Invalid cwd"),
+                            &[],
+                        );
+                        return;
+                    }
+                    let dir_for_io = dir.clone();
+                    let canon_res =
+                        tokio::task::spawn_blocking(move || -> Result<String, String> {
+                            let expanded = if dir_for_io == "~" {
+                                std::env::var("HOME").unwrap_or_else(|_| "/".into())
+                            } else if let Some(rest) = dir_for_io.strip_prefix("~/") {
+                                let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+                                format!("{}/{rest}", home.trim_end_matches('/'))
+                            } else {
+                                dir_for_io.clone()
+                            };
+                            let canon =
+                                std::path::Path::new(&expanded).canonicalize().map_err(|_| {
+                                    format!(
+                                        "cwd directory does not exist or is inaccessible: {dir_for_io}"
+                                    )
+                                })?;
+                            if !canon.is_dir() {
+                                return Err(format!("cwd is not a directory: {dir_for_io}"));
+                            }
+                            Ok(canon.to_string_lossy().into_owned())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("cwd validation task failed: {e}")));
+                    if *cancel_rx.borrow() {
+                        return;
+                    }
+                    match canon_res {
+                        Ok(canon) => {
+                            if let Ok(mut obj) = serde_json::from_str::<Value>(&call.input_json)
+                                && let Some(map) = obj.as_object_mut()
+                            {
+                                map.insert("cwd".into(), Value::String(canon));
+                                serde_json::to_string(&obj)
+                                    .unwrap_or_else(|_| call.input_json.clone())
+                            } else {
+                                call.input_json.clone()
+                            }
+                        }
+                        Err(msg) => {
+                            record_call_outcome(
+                                shared,
+                                chat_id,
+                                &call.id,
+                                false,
+                                &msg,
+                                Some("Invalid terminal cwd"),
+                                &[],
+                            );
+                            return;
+                        }
+                    }
                 } else {
                     call.input_json.clone()
                 }

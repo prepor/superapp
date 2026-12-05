@@ -137,6 +137,14 @@ pub struct ChildRef {
     pub is_preview: bool,
 }
 
+/// Optional domain-specific Markdown section appended to `PanelContext` (e.g., Terminal output tail).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PanelContextSection {
+    pub heading: String,
+    pub body_markdown: String,
+}
+
 /// Complete provenance and introspection record for a Panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -150,6 +158,8 @@ pub struct PanelContext {
     pub parent: Option<PanelRef>,
     pub child: Option<ChildRef>,
     pub sql_queries: Vec<SqlQuery>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extra_sections: Vec<PanelContextSection>,
     pub available_actions: Vec<PanelAction>,
 }
 
@@ -270,6 +280,13 @@ impl PanelContext {
                     "\n### {} ({} rows)\n```sql\n{}\n```\n",
                     q.name, q.rows_returned, q.sql
                 ));
+            }
+        }
+
+        for sec in &self.extra_sections {
+            out.push_str(&format!("\n## {}\n{}", sec.heading, sec.body_markdown));
+            if !sec.body_markdown.ends_with('\n') {
+                out.push('\n');
             }
         }
 
@@ -563,6 +580,7 @@ mod tests {
             parent: None,
             child: None,
             sql_queries: Vec::new(),
+            extra_sections: Vec::new(),
             available_actions: vec![
                 PanelAction::new("thread.archive", "Archive")
                     .shortcut("e")

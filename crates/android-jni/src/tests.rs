@@ -1212,8 +1212,14 @@ fn golden_snapshots_match_or_update() {
     );
     goldens.insert("notes_editor", build_snapshot(&rt7.state, 9, None));
 
-    // Compile-time exhaustive variant coverage check across all 46 polymorphic DTO variants
-    // (11 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto + 18 CustomNodeKindDto).
+    // 10. Terminal panel on Android -> renders desktop-only fallback BrickDto::Terminal
+    let mut rt8 = BridgeRuntime::fresh(10);
+    rt8.state
+        .launch_into_new_locus(superapp_core::PanelKey::new("terminal.session", "new"));
+    goldens.insert("terminal_desktop_only", build_snapshot(&rt8.state, 10, None));
+
+    // Compile-time exhaustive variant coverage check across all 47 polymorphic DTO variants
+    // (12 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto + 18 CustomNodeKindDto).
     let mut seen_bricks = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_forms = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_spans = std::collections::BTreeSet::<&'static str>::new();
@@ -1402,11 +1408,14 @@ fn golden_snapshots_match_or_update() {
                         seen_bricks.insert("Custom");
                         record_custom_node(node, &mut seen_custom_nodes);
                     }
+                    BrickDto::Terminal { .. } => {
+                        seen_bricks.insert("Terminal");
+                    }
                 }
             }
         }
     }
-    assert_eq!(seen_bricks.len(), 11, "missing BrickDto variants: {seen_bricks:?}");
+    assert_eq!(seen_bricks.len(), 12, "missing BrickDto variants: {seen_bricks:?}");
     assert_eq!(seen_forms.len(), 3, "missing FormFieldDto variants: {seen_forms:?}");
     assert_eq!(seen_spans.len(), 3, "missing InlineSpanDto variants: {seen_spans:?}");
     assert_eq!(seen_blocks.len(), 11, "missing DocBlockDto variants: {seen_blocks:?}");

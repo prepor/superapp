@@ -62,6 +62,10 @@ pub struct StoredMediaRef {
 pub struct ApprovalMeta {
     pub fields: Vec<(String, String)>,
     pub draft_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1335,6 +1339,7 @@ impl AgentDb {
                     return ApprovalMeta {
                         fields,
                         draft_fingerprint: Some(fp),
+                        ..Default::default()
                     };
                 }
 
@@ -1347,6 +1352,7 @@ impl AgentDb {
                         ("Draft".into(), draft_id.to_string()),
                     ],
                     draft_fingerprint: Some("__draft_not_found_at_approval__".into()),
+                    ..Default::default()
                 }
             }
             "mail.permanent_delete" => {
@@ -1414,6 +1420,7 @@ impl AgentDb {
                 ApprovalMeta {
                     fields,
                     draft_fingerprint: None,
+                    ..Default::default()
                 }
             }
             "notes.permanent_delete" => {
@@ -1462,6 +1469,7 @@ impl AgentDb {
                 ApprovalMeta {
                     fields,
                     draft_fingerprint: fingerprint,
+                    ..Default::default()
                 }
             }
             "custom_panels.open_transient"
@@ -1479,6 +1487,7 @@ impl AgentDb {
             _ => ApprovalMeta {
                 fields: extract_input_fields(input_json),
                 draft_fingerprint: None,
+                ..Default::default()
             },
         }
     }

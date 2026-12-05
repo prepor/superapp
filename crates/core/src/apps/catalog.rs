@@ -171,6 +171,16 @@ fn build_launch_catalog(
         },
     ];
 
+    if store.terminal_supported {
+        items.push(LaunchTemplate {
+            key: PanelKey::new("terminal.session", "new"),
+            title: "New Terminal".into(),
+            kind_label: "Terminal".into(),
+            subtitle: "Local login shell in PTY · desktop only".into(),
+            default_width: PanelWidth::new(6),
+        });
+    }
+
     // Surface all enabled launcher-visible agent-authored custom panels dynamically in ⌘K!
     for cp in &store.custom_panels.panels {
         if cp.enabled && cp.launcher_visible {

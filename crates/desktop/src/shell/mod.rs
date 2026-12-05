@@ -20,6 +20,7 @@ mod notes_host;
 mod sidebar;
 pub mod smoke;
 mod sync_host;
+mod terminal_host;
 mod workspace;
 
 use std::cell::{Cell, RefCell};
@@ -30,8 +31,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, FocusHandle, Focusable, Menu, Pixels, Point, ScrollHandle, ScrollStrategy,
-    Subscription, Task, UniformListScrollHandle, Window, div, point, prelude::*, px,
+    AnyElement, Bounds, Context, EntityInputHandler, FocusHandle, Focusable, Menu, Pixels, Point,
+    ScrollHandle, ScrollStrategy, Subscription, Task, UTF16Selection, UniformListScrollHandle,
+    Window, div, point, prelude::*, px,
 };
 use superapp_core::{
     Brick, FooterSnapshot, HierarchyId, LocusId, OverlayMode, PanelId, PanelView, ShellState,
@@ -78,6 +80,7 @@ pub struct SuperappShell {
     pub(super) filter_cursor: SharedCursor,
     pub(super) form_cursor: SharedCursor,
     pub(super) launcher_cursor: SharedCursor,
+    pub(super) terminal_find_cursor: SharedCursor,
     pub(super) mail_engine: Option<Arc<superapp_mail::MailEngine>>,
     pub(super) notes_engine: Option<Arc<superapp_notes::NotesEngine>>,
     pub(super) agent_engine: Option<Arc<superapp_agents::AgentEngine>>,
@@ -86,6 +89,11 @@ pub struct SuperappShell {
     pub(super) custom_panel_engine: Option<Arc<superapp_custom_panels::CustomPanelEngine>>,
     pub(super) sync_engine: Option<Arc<superapp_sync::SyncEngine>>,
     pub(super) sync_secret_vault: Arc<superapp_sync::SyncSecretVault>,
+    pub(super) terminal_manager: Option<Arc<superapp_terminal::TerminalManager>>,
+    pub(super) terminal_panel_map: Arc<std::sync::RwLock<HashMap<u64, String>>>,
+    pub(super) terminal_views: RefCell<HashMap<PanelId, crate::render_terminal::SharedTerminalViewState>>,
+    pub(super) terminal_ime_marked: Option<String>,
+    pub(super) last_focused_terminal_session: Option<String>,
     pub(super) os_hooks: Arc<dyn OsHooks>,
     pub(super) anim_mode: AnimMode,
     pub(super) clock_base: Instant,
@@ -98,6 +106,7 @@ pub struct SuperappShell {
     pub(super) _agent_host_task: Option<Task<()>>,
     pub(super) _custom_panel_host_task: Option<Task<()>>,
     pub(super) _sync_host_task: Option<Task<()>>,
+    pub(super) _terminal_host_task: Option<Task<()>>,
     pub(super) _clipboard_clear_task: Option<Task<()>>,
     pub(super) _sql_refresh_task: Option<Task<()>>,
     pub(super) sql_refresh_in_flight: bool,
@@ -106,6 +115,8 @@ pub struct SuperappShell {
     pub(super) sql_row_gen: u64,
     pub(super) _inspect_preview_task: Option<Task<()>>,
     pub(super) inspect_preview_gen: u64,
+    pub(super) _terminal_copy_task: Option<Task<()>>,
+    pub(super) terminal_copy_gen: u64,
     pub(super) last_open_agent_chats: Vec<String>,
     pub(super) last_open_notes: Vec<String>,
     pub(super) saved_editor_cursors: HashMap<PanelId, TextCursorState>,
@@ -195,6 +206,7 @@ impl SuperappShell {
         cx: &mut Context<Self>,
         deps: ShellDeps,
     ) -> Self {
+        crate::fonts::register_terminal_fonts(cx);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
         let ShellDeps {
@@ -204,6 +216,7 @@ impl SuperappShell {
             agent_mode,
             custom_panel_mode,
             sync_mode,
+            terminal_mode,
             os_hooks,
             anim_mode,
             bench_overview,
@@ -264,6 +277,8 @@ impl SuperappShell {
                     this.notify_ui_only_changed(cx);
                 }
             }
+            // Emit DECSET 1004 focus gained/lost to active terminals immediately on Cmd+Tab.
+            this.reconcile_terminal_sessions();
         });
 
         let app_quit_sub = cx.on_app_quit(|this, _cx| {
@@ -274,6 +289,7 @@ impl SuperappShell {
             if let Some(ref engine) = this.custom_panel_engine {
                 engine.shutdown();
             }
+            this.shutdown_terminals();
             async {}
         });
 
@@ -288,6 +304,7 @@ impl SuperappShell {
             filter_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             form_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             launcher_cursor: Rc::new(RefCell::new(TextCursorState::default())),
+            terminal_find_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             mail_engine: None,
             notes_engine: None,
             agent_engine: None,
@@ -296,6 +313,11 @@ impl SuperappShell {
             custom_panel_engine: None,
             sync_engine: None,
             sync_secret_vault: Arc::new(superapp_sync::SyncSecretVault::new()),
+            terminal_manager: None,
+            terminal_panel_map: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            terminal_views: RefCell::new(HashMap::new()),
+            terminal_ime_marked: None,
+            last_focused_terminal_session: None,
             os_hooks,
             anim_mode,
             clock_base,
@@ -308,6 +330,7 @@ impl SuperappShell {
             _agent_host_task: None,
             _custom_panel_host_task: None,
             _sync_host_task: None,
+            _terminal_host_task: None,
             _clipboard_clear_task: None,
             _sql_refresh_task: None,
             sql_refresh_in_flight: false,
@@ -316,6 +339,8 @@ impl SuperappShell {
             sql_row_gen: 0,
             _inspect_preview_task: None,
             inspect_preview_gen: 0,
+            _terminal_copy_task: None,
+            terminal_copy_gen: 0,
             last_open_agent_chats: Vec::new(),
             last_open_notes: Vec::new(),
             saved_editor_cursors: HashMap::new(),
@@ -375,7 +400,9 @@ impl SuperappShell {
             _window_activation_sub: window_activation_sub,
             _app_quit_sub: app_quit_sub,
         };
+        shell.state.set_home_dir(std::env::var("HOME").ok());
         shell.sync_macos_menu_bar(cx);
+        shell.init_terminal_host(terminal_mode, cx);
         let defer_startup_sweep = shell.start_sync_runtime(sync_mode, cx);
         shell.start_mail_runtime(mail_mode, cx);
         shell.start_agent_runtime(agent_mode, defer_startup_sweep, cx);
@@ -726,6 +753,7 @@ impl SuperappShell {
         self.sync_open_agent_chats();
         self.sync_open_notes();
         self.sync_open_custom_panels();
+        self.reconcile_terminal_sessions();
         self.flush_effects(cx);
         let now_ms = self.now_ms(cx);
         self.reconcile_focus_state(now_ms);
@@ -750,6 +778,7 @@ impl SuperappShell {
     pub(super) fn notify_ui_only_changed(&mut self, cx: &mut Context<Self>) {
         let now_ms = self.now_ms(cx);
         self.reconcile_focus_state(now_ms);
+        self.reconcile_terminal_sessions();
         self.reschedule_core_timers(cx);
         self.sync_sidebar_spring();
         self.sync_macos_menu_bar(cx);
@@ -1124,6 +1153,34 @@ impl SuperappShell {
     }
 
     #[cfg(feature = "test-harness")]
+    pub fn poll_terminal_metadata_now(&mut self, cx: &mut Context<Self>) {
+        self.poll_terminal_metadata(cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn terminal_session_for_panel(
+        &self,
+        panel_id: PanelId,
+    ) -> Option<Arc<superapp_terminal::TerminalSession>> {
+        let superapp_core::PanelState::Terminal { session_id, .. } =
+            &self.state.panels.get(&panel_id)?.state
+        else {
+            return None;
+        };
+        self.terminal_session_for(session_id)
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn terminal_grid_geometry(
+        &self,
+        panel_id: PanelId,
+    ) -> Option<(gpui::Bounds<Pixels>, (f32, f32))> {
+        let views = self.terminal_views.borrow();
+        let vs = views.get(&panel_id)?.borrow();
+        Some((vs.last_grid_bounds?, vs.last_cell_size?))
+    }
+
+    #[cfg(feature = "test-harness")]
     pub fn set_form_field_for_test(&mut self, panel_id: PanelId, field_id: &str, value: String) -> bool {
         self.set_form_field_or_secret(panel_id, field_id, value)
     }
@@ -1425,6 +1482,184 @@ impl Render for SuperappShell {
         }
 
         root
+    }
+}
+
+impl SuperappShell {
+    pub(super) fn terminal_render_ctx_for(
+        &self,
+        panel_id: PanelId,
+        view: &PanelView,
+        is_zoomed: bool,
+        corner_radius: f32,
+        card_is_bright: bool,
+        cx: &Context<Self>,
+    ) -> Option<crate::render_ui::TerminalRenderCtx> {
+        let session_id = view.document.bricks.iter().find_map(|b| match b {
+            Brick::Terminal(m) => Some(m.session_id.as_str()),
+            _ => None,
+        })?;
+        let view_state = self
+            .terminal_views
+            .borrow_mut()
+            .entry(panel_id)
+            .or_insert_with(|| {
+                Rc::new(RefCell::new(crate::render_terminal::TerminalViewState::default()))
+            })
+            .clone();
+        Some(crate::render_ui::TerminalRenderCtx {
+            session: self.terminal_session_for(session_id),
+            view_state,
+            shell_entity: cx.entity().clone(),
+            focus_handle: self.focus_handle.clone(),
+            ime_marked: self.terminal_ime_marked.clone(),
+            find_cursor: self.terminal_find_cursor.clone(),
+            is_zoomed,
+            allow_ime: self.state.overlay == OverlayMode::None
+                && !self.state.overview_open
+                && self.state.locus_switcher.is_none(),
+            is_animating: self.was_animating,
+            corner_radius,
+            card_is_bright,
+        })
+    }
+}
+
+impl EntityInputHandler for SuperappShell {
+    fn text_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.terminal_ime_marked.clone()
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .terminal_ime_marked
+            .as_deref()
+            .map_or(0, |s| s.encode_utf16().count());
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let marked = self.terminal_ime_marked.as_deref()?;
+        if marked.is_empty() {
+            None
+        } else {
+            Some(0..marked.encode_utf16().count())
+        }
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_ime_marked.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_ime_marked = None;
+        if text.is_empty() {
+            cx.notify();
+            return;
+        }
+        if self.state.overlay != OverlayMode::None
+            || self.state.overview_open
+            || self.state.locus_switcher.is_some()
+        {
+            return;
+        }
+        // Native CJK IME & macOS dead-key commits when the inline Terminal Find bar is focused.
+        if self.state.focused_terminal_find_focused()
+            && let Some((pid, sid)) = self.state.focused_terminal_session()
+        {
+            let clean = crate::text_input::sanitize_single_line_paste(text);
+            if !clean.is_empty() {
+                let mut query = self
+                    .state
+                    .terminal_find_query(pid)
+                    .unwrap_or("")
+                    .to_string();
+                {
+                    let mut cur = self.terminal_find_cursor.borrow_mut();
+                    cur.clamp(&query);
+                    let r = cur.selection_range(&query);
+                    query.replace_range(r.clone(), &clean);
+                    let new_pos = r.start + clean.len();
+                    cur.anchor = new_pos;
+                    cur.head = new_pos;
+                    cur.goal_col = None;
+                }
+                self.state.terminal_set_find_query(pid, query.clone());
+                if let Some(sess) = self.terminal_session_for(&sid) {
+                    sess.find(query);
+                }
+                self.notify_state_changed(cx);
+            }
+            return;
+        }
+        if let Some((_, sid)) = self.state.focused_terminal_session()
+            && let Some(sess) = self.terminal_session_for(&sid)
+        {
+            self.pointer_hover_enabled = false;
+            sess.send_text(text.to_string(), false);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if new_text.is_empty() {
+            self.terminal_ime_marked = None;
+        } else {
+            self.terminal_ime_marked = Some(new_text.to_string());
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 

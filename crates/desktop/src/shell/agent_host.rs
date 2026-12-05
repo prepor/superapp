@@ -78,6 +78,7 @@ impl SuperappShell {
             engine.set_on_db_mutated(Arc::new(move || s.kick()));
         }
         self.agent_engine = Some(engine);
+        self.wire_agent_terminal_reader();
         self.sync_open_agent_chats();
         self.refresh_sql_explorer_snapshot_async(cx);
         self.poll_agent_runtime(cx);
@@ -136,6 +137,9 @@ impl SuperappShell {
                     // Guard against stale queued actions from timed-out, stopped, or deleted runs.
                     if !engine.is_call_live(&run_id, &call_id) {
                         continue;
+                    }
+                    if action_name == "panels.context" {
+                        self.refresh_all_terminal_context_excerpts();
                     }
                     // §5.6 Off-UI-Thread Draft Upsert Law: `execute_agent_core_action` embeds any
                     // mutated draft directly inside `Effect::AgentCoreActionResult.draft_to_persist`

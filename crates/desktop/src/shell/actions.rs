@@ -59,6 +59,10 @@ impl SuperappShell {
         for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
                 Effect::CopyToClipboard { text, .. } => {
+                    // Any newer clipboard write anywhere in the app supersedes an earlier pending
+                    // async terminal selection copy so it can never overwrite the clipboard out of order.
+                    self.terminal_copy_gen = self.terminal_copy_gen.wrapping_add(1);
+                    self._terminal_copy_task = None;
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
                 Effect::QuitApp => {
@@ -315,6 +319,11 @@ impl SuperappShell {
                         dispatched_notes_local_write = true;
                     }
                     self.dispatch_notes_effect(eid, eff);
+                }
+                Effect::TerminalClear { .. }
+                | Effect::TerminalRestart { .. }
+                | Effect::TerminalClose { .. } => {
+                    self.dispatch_terminal_effect(&eff);
                 }
                 Effect::CustomPanelAudit { .. }
                 | Effect::SendMail { .. }
@@ -725,10 +734,15 @@ impl SuperappShell {
                 ) {
                     self.sync_secret_vault.clear_panel(panel_id.0);
                 }
-                self.state.run_panel_action(panel_id, &action_id);
-                self.animate_camera_to_focus();
+                if action_id == "terminal.find" {
+                    self.open_terminal_find_bar(panel_id);
+                } else {
+                    self.state.run_panel_action(panel_id, &action_id);
+                    self.animate_camera_to_focus();
+                }
             }
             BlockEvent::InspectLivePill { key } => {
+                self.refresh_all_terminal_context_excerpts();
                 self.editing_panel = None;
                 self.active_form_field = None;
                 Self::scroll_handle_to_top(&self.context_scroll);
@@ -793,6 +807,7 @@ impl SuperappShell {
                 self.state.set_agent_chat_model(panel_id, model_id);
             }
             BlockEvent::SendAgentComposer { panel_id } => {
+                self.refresh_all_terminal_context_excerpts();
                 self.state.focus_panel(panel_id);
                 if self.state.send_agent_composer(panel_id) {
                     self.editor_cursor.borrow_mut().move_to_end("");
@@ -832,6 +847,39 @@ impl SuperappShell {
                     callback_id,
                     payload_json,
                 );
+            }
+            BlockEvent::TerminalFocusGrid { panel_id } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+                self.state.terminal_blur_find(panel_id);
+            }
+            BlockEvent::TerminalFocusFind { panel_id } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+                self.state.terminal_focus_find(panel_id);
+                // Preserve `terminal_find_cursor` placed by `EditableText::mouse_down` so click
+                // positioning, double-click word select, and drag-select work naturally.
+                if let Some(q) = self.state.terminal_find_query(panel_id) {
+                    self.terminal_find_cursor.borrow_mut().clamp(q);
+                }
+            }
+            BlockEvent::TerminalFindStep { panel_id, older } => {
+                self.state.focus_panel(panel_id);
+                if let Some(superapp_core::PanelState::Terminal { session_id, .. }) =
+                    self.state.panels.get(&panel_id).map(|p| &p.state)
+                    && let Some(sess) = self.terminal_session_for(session_id)
+                {
+                    sess.find_step(older);
+                }
+            }
+            BlockEvent::TerminalCloseFind { panel_id } => {
+                if let Some(sid) = self.state.terminal_close_find(panel_id)
+                    && let Some(sess) = self.terminal_session_for(&sid)
+                {
+                    sess.find_clear();
+                }
             }
         }
         self.flush_effects(cx);

@@ -13547,5 +13547,1217 @@
     "effectsFailed": 0,
     "pendingEffects": [],
     "mailWakeSeq": 0
+  },
+  "terminal_desktop_only": {
+    "revision": 10,
+    "activeLocus": 3,
+    "locusMru": [
+      4,
+      1,
+      2,
+      3
+    ],
+    "overviewOpen": false,
+    "overlay": "None",
+    "launcherQuery": "",
+    "launcherSelected": 0,
+    "launcherItems": [],
+    "loci": [
+      {
+        "id": 1,
+        "index": 0,
+        "mainTitle": "inbox",
+        "mainPanelIds": [
+          1,
+          2
+        ],
+        "mainFocusedIndex": 0,
+        "mainPreviewIndex": 1,
+        "sidebarOpen": false,
+        "sidebarCount": 2,
+        "focusInSidebar": false,
+        "sidebarInfo": {
+          "activePanel": 4,
+          "activeHierarchyId": 2,
+          "isFocused": false,
+          "leftParentId": 3,
+          "leftParentTitle": "agents",
+          "rightChildId": null,
+          "rightChildTitle": null,
+          "depthIndex": 1,
+          "depthLen": 2,
+          "tabs": [
+            {
+              "id": 2,
+              "index": 0,
+              "label": "agents",
+              "depth": 2,
+              "isActive": true,
+              "activePanelId": 4,
+              "depthIndex": 1,
+              "leftParentTitle": "agents",
+              "rightChildTitle": null
+            },
+            {
+              "id": 3,
+              "index": 1,
+              "label": "Re: v2 UI Language & Windows Phone typography",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 5,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            }
+          ]
+        }
+      },
+      {
+        "id": 2,
+        "index": 1,
+        "mainTitle": "tables",
+        "mainPanelIds": [
+          6,
+          7,
+          8
+        ],
+        "mainFocusedIndex": 1,
+        "mainPreviewIndex": 2,
+        "sidebarOpen": false,
+        "sidebarCount": 1,
+        "focusInSidebar": false,
+        "sidebarInfo": {
+          "activePanel": 9,
+          "activeHierarchyId": 5,
+          "isFocused": false,
+          "leftParentId": null,
+          "leftParentTitle": null,
+          "rightChildId": null,
+          "rightChildTitle": null,
+          "depthIndex": 0,
+          "depthLen": 1,
+          "tabs": [
+            {
+              "id": 5,
+              "index": 0,
+              "label": "mail accounts",
+              "depth": 1,
+              "isActive": true,
+              "activePanelId": 9,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            }
+          ]
+        }
+      },
+      {
+        "id": 3,
+        "index": 2,
+        "mainTitle": "effects",
+        "mainPanelIds": [
+          10,
+          11
+        ],
+        "mainFocusedIndex": 0,
+        "mainPreviewIndex": 1,
+        "sidebarOpen": false,
+        "sidebarCount": 2,
+        "focusInSidebar": false,
+        "sidebarInfo": {
+          "activePanel": 12,
+          "activeHierarchyId": 7,
+          "isFocused": false,
+          "leftParentId": null,
+          "leftParentTitle": null,
+          "rightChildId": null,
+          "rightChildTitle": null,
+          "depthIndex": 0,
+          "depthLen": 1,
+          "tabs": [
+            {
+              "id": 7,
+              "index": 0,
+              "label": "Agent Settings",
+              "depth": 1,
+              "isActive": true,
+              "activePanelId": 12,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            },
+            {
+              "id": 8,
+              "index": 1,
+              "label": "device sync",
+              "depth": 1,
+              "isActive": false,
+              "activePanelId": 13,
+              "depthIndex": 0,
+              "leftParentTitle": null,
+              "rightChildTitle": null
+            }
+          ]
+        }
+      },
+      {
+        "id": 4,
+        "index": 3,
+        "mainTitle": "Terminal (Desktop only)",
+        "mainPanelIds": [
+          14
+        ],
+        "mainFocusedIndex": 0,
+        "mainPreviewIndex": null,
+        "sidebarOpen": false,
+        "sidebarCount": 0,
+        "focusInSidebar": false,
+        "sidebarInfo": null
+      }
+    ],
+    "panels": {
+      "1": {
+        "id": 1,
+        "kind": "mail.inbox",
+        "arg": "primary",
+        "kindLabel": "Mail Inbox",
+        "eyebrow": "MAIL",
+        "title": "inbox",
+        "about": "Primary inbox (3 unread, 0 marked)",
+        "widthUnits": 5,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "MAIL",
+            "title": "inbox",
+            "stats": [
+              {
+                "label": "unread",
+                "value": "3",
+                "tone": "signal"
+              },
+              {
+                "label": "shown",
+                "value": "5/5",
+                "tone": "neutral"
+              }
+            ]
+          },
+          {
+            "type": "listView",
+            "model": {
+              "id": "inbox",
+              "placeholder": "Filter (@unread @from:)",
+              "columns": [],
+              "columnWeights": [],
+              "filterText": "",
+              "filterFocused": false,
+              "filterErrors": [],
+              "autocomplete": [],
+              "autocompleteSelected": 0,
+              "totalCount": 5,
+              "matchedCount": 5,
+              "markedCount": 0,
+              "rows": [
+                {
+                  "key": "thr-101",
+                  "title": "v2 UI Language & Windows Phone typography",
+                  "subtitle": "Elena Rostova — And inside the right 1/3 sidebar, children should open right inside the sidebar itself with quiet left/right indicators and a hierarchy switcher.",
+                  "meta": "16:42",
+                  "badgeLabel": "Design",
+                  "badgeTone": "neutral",
+                  "unread": true,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": true,
+                  "isCursor": true,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "thr-102",
+                  "title": "GPUI 0.2.2 Metal rendering & selectable prose",
+                  "subtitle": "Marcus Chen — GPUI's TextLayout exposes exact byte-index hit testing across wrapped lines via index_for_position(). Pairing that with StyledText highlights gives native multi-line text selection everywhere by default.",
+                  "meta": "14:15",
+                  "badgeLabel": "Engine",
+                  "badgeTone": "neutral",
+                  "unread": true,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "thr-103",
+                  "title": "Linear Locus hierarchies vs freeform grids",
+                  "subtitle": "Soren Lindqvist — Enforcing at most one parent and one child per panel removes 80% of spatial bookkeeping. Any panel detaches with its child chain into the Locus sidebar or a brand-new Locus.",
+                  "meta": "11:08",
+                  "badgeLabel": "Architecture",
+                  "badgeTone": "neutral",
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "thr-104",
+                  "title": "SQLite provenance queries for Panel Context",
+                  "subtitle": "Nadia Okafor — Every panel declares the SQL queries populating its rows. Cmd+I copies identity, parent/child graph, SQL queries, and available actions as Markdown.",
+                  "meta": "Yesterday",
+                  "badgeLabel": "Data",
+                  "badgeTone": "neutral",
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "thr-105",
+                  "title": "Zoom-out overview ergonomics on desktop & touch",
+                  "subtitle": "Hanna Berg — Smooth camera zoom-out keeps spatial continuity instead of breaking context with a modal popup. Dragging a panel carries its child chain cleanly onto any Locus stage or sidebar.",
+                  "meta": "Mon",
+                  "badgeLabel": "Design",
+                  "badgeTone": "neutral",
+                  "unread": true,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                }
+              ],
+              "hiddenMarked": [],
+              "availableTags": [
+                "@unread",
+                "@from:",
+                "@tag:"
+              ]
+            }
+          }
+        ]
+      },
+      "10": {
+        "id": 10,
+        "kind": "system.effects",
+        "arg": "all",
+        "kindLabel": "Effects",
+        "eyebrow": "SYSTEM",
+        "title": "effects",
+        "about": "Isolated side-effect log (0 recorded, 0 failed)",
+        "widthUnits": 5,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "SYSTEM",
+            "title": "effects",
+            "stats": [
+              {
+                "label": "recorded",
+                "value": "0",
+                "tone": "neutral"
+              }
+            ]
+          },
+          {
+            "type": "listView",
+            "model": {
+              "id": "effects",
+              "placeholder": "Filter (@mail @agent @clipboard @system @failed @applied @kind:)",
+              "columns": [],
+              "columnWeights": [],
+              "filterText": "",
+              "filterFocused": false,
+              "filterErrors": [],
+              "autocomplete": [],
+              "autocompleteSelected": 0,
+              "totalCount": 0,
+              "matchedCount": 0,
+              "markedCount": 0,
+              "rows": [],
+              "hiddenMarked": [],
+              "availableTags": [
+                "@failed",
+                "@applied",
+                "@mail",
+                "@agent",
+                "@custom_panel",
+                "@clipboard",
+                "@system",
+                "@kind:"
+              ]
+            }
+          }
+        ]
+      },
+      "11": {
+        "id": 11,
+        "kind": "system.history",
+        "arg": "all",
+        "kindLabel": "History",
+        "eyebrow": "SYSTEM",
+        "title": "navigation history",
+        "about": "Navigational timeline (2/2 entries)",
+        "widthUnits": 5,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "SYSTEM",
+            "title": "navigation history",
+            "stats": [
+              {
+                "label": "entries",
+                "value": "2",
+                "tone": "neutral"
+              },
+              {
+                "label": "position",
+                "value": "2/2",
+                "tone": "strong"
+              }
+            ]
+          },
+          {
+            "type": "listView",
+            "model": {
+              "id": "history",
+              "placeholder": "Filter (@current @past @future @kind: @locus:)",
+              "columns": [],
+              "columnWeights": [],
+              "filterText": "",
+              "filterFocused": false,
+              "filterErrors": [],
+              "autocomplete": [],
+              "autocompleteSelected": 0,
+              "totalCount": 2,
+              "matchedCount": 2,
+              "markedCount": 0,
+              "rows": [
+                {
+                  "key": "nav-2",
+                  "title": "Terminal (Desktop only)",
+                  "subtitle": "Extracted locus · terminal.session(term-1)",
+                  "meta": "locus 4",
+                  "badgeLabel": "NOW",
+                  "badgeTone": "strong",
+                  "unread": true,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": false,
+                  "isCursor": true,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "nav-1",
+                  "title": "inbox",
+                  "subtitle": "Start · mail.inbox(primary)",
+                  "meta": "locus 1",
+                  "badgeLabel": null,
+                  "badgeTone": null,
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": false,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                }
+              ],
+              "hiddenMarked": [],
+              "availableTags": [
+                "@current",
+                "@past",
+                "@future",
+                "@kind:",
+                "@locus:"
+              ]
+            }
+          }
+        ]
+      },
+      "12": {
+        "id": 12,
+        "kind": "agent.settings",
+        "arg": "anthropic",
+        "kindLabel": "Agent Settings",
+        "eyebrow": "AGENTS",
+        "title": "Agent Settings",
+        "about": "Configure Anthropic API key (macOS Keychain / Android Keystore) and default Claude 5.5 model",
+        "widthUnits": 5,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "AGENTS",
+            "title": "Agent Settings",
+            "stats": [
+              {
+                "label": "Anthropic API",
+                "value": "missing",
+                "tone": "alert"
+              }
+            ]
+          },
+          {
+            "type": "meta",
+            "entries": [
+              {
+                "key": "PROVIDER",
+                "value": "Anthropic Messages API (direct HTTPS)",
+                "link": null
+              },
+              {
+                "key": "KEY STATUS",
+                "value": "Not configured — paste your sk-ant-… key below (or set ANTHROPIC_API_KEY)",
+                "link": null
+              },
+              {
+                "key": "TOOL MODE",
+                "value": "Native defer_loading + tool_search_tool_regex (auto 4-tool fallback)",
+                "link": null
+              }
+            ]
+          },
+          {
+            "type": "form",
+            "fields": [
+              {
+                "type": "textLine",
+                "id": "api_key",
+                "label": "API KEY",
+                "value": "",
+                "placeholder": "sk-ant-api03-…",
+                "secret": true,
+                "readOnly": false,
+                "suggestions": []
+              },
+              {
+                "type": "select",
+                "id": "default_model",
+                "label": "DEFAULT MODEL",
+                "selectedValue": "claude-opus-5-5",
+                "options": [
+                  {
+                    "value": "claude-opus-5-5",
+                    "label": "Opus 5.5",
+                    "detail": "effort: medium"
+                  },
+                  {
+                    "value": "claude-sonnet-5-5",
+                    "label": "Sonnet 5.5",
+                    "detail": "effort: medium"
+                  },
+                  {
+                    "value": "claude-haiku-5-5",
+                    "label": "Haiku 5.5",
+                    "detail": "effort: low"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "14": {
+        "id": 14,
+        "kind": "terminal.session",
+        "arg": "term-1",
+        "kindLabel": "Terminal",
+        "eyebrow": "TERMINAL",
+        "title": "Terminal (Desktop only)",
+        "about": "Local interactive shell is desktop-only (macOS) and unavailable on Android.",
+        "widthUnits": 6,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "terminal",
+            "title": "Terminal",
+            "status": "Terminal is available on macOS Desktop only.",
+            "desktopSupported": false
+          }
+        ]
+      },
+      "2": {
+        "id": 2,
+        "kind": "mail.thread",
+        "arg": "thr-101",
+        "kindLabel": "Mail Thread",
+        "eyebrow": "THREAD",
+        "title": "v2 UI Language & Windows Phone typography",
+        "about": "Thread from Elena Rostova (3 messages)",
+        "widthUnits": 6,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "DESIGN",
+            "title": "v2 UI Language & Windows Phone typography",
+            "stats": [
+              {
+                "label": "messages",
+                "value": "3",
+                "tone": "neutral"
+              }
+            ]
+          },
+          {
+            "type": "meta",
+            "entries": [
+              {
+                "key": "FROM",
+                "value": "Elena Rostova <elena@atelier.studio>",
+                "link": null
+              },
+              {
+                "key": "STATUS",
+                "value": "Unread",
+                "link": null
+              }
+            ]
+          },
+          {
+            "type": "feed",
+            "entries": [
+              {
+                "id": "m1",
+                "author": "Elena Rostova",
+                "role": "Design Partner",
+                "timestamp": "Today, 15:18",
+                "body": "Removing actions from inside panels into a shared footer transforms the silhouette. Panels stop feeling like browser windows and start reading like architectural pages.\n\nKeep display headings oversized and light—let type carry hierarchy instead of heavy chrome.",
+                "emphasized": false,
+                "richBody": null,
+                "collapsed": false,
+                "previewSnippet": "",
+                "recipientsSummary": null,
+                "attachments": [],
+                "isDraft": false,
+                "draftStatus": null,
+                "draftTarget": null
+              },
+              {
+                "id": "m2",
+                "author": "You",
+                "role": "Author",
+                "timestamp": "Today, 16:05",
+                "body": "Agreed. And keeping the palette strictly monochrome—reserving color strictly for real signals and destructive actions—makes everything immediately calmer.",
+                "emphasized": true,
+                "richBody": null,
+                "collapsed": false,
+                "previewSnippet": "",
+                "recipientsSummary": null,
+                "attachments": [],
+                "isDraft": false,
+                "draftStatus": null,
+                "draftTarget": null
+              },
+              {
+                "id": "m3",
+                "author": "Elena Rostova",
+                "role": "Design Partner",
+                "timestamp": "Today, 16:42",
+                "body": "And inside the right 1/3 sidebar, children should open right inside the sidebar itself with quiet left/right indicators and a hierarchy switcher.",
+                "emphasized": false,
+                "richBody": null,
+                "collapsed": false,
+                "previewSnippet": "",
+                "recipientsSummary": null,
+                "attachments": [],
+                "isDraft": false,
+                "draftStatus": null,
+                "draftTarget": null
+              }
+            ]
+          }
+        ]
+      },
+      "4": {
+        "id": 4,
+        "kind": "agent.session",
+        "arg": "ag-layout",
+        "kindLabel": "Agent",
+        "eyebrow": "AGENT",
+        "title": "Layout Engine Audit",
+        "about": "Verified 12-unit bounds, right 1/3 live sidebar, and non-snapping horizontal scroll.",
+        "widthUnits": 6,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "CLAUDE",
+            "title": "Layout Engine Audit",
+            "stats": [
+              {
+                "label": "status",
+                "value": "Ready",
+                "tone": "neutral"
+              }
+            ]
+          },
+          {
+            "type": "meta",
+            "entries": [
+              {
+                "key": "CONTEXT",
+                "value": "mail.inbox(primary) -> mail.thread(thr-101) [preview]",
+                "link": null
+              }
+            ]
+          },
+          {
+            "type": "feed",
+            "entries": [
+              {
+                "id": "at1",
+                "author": "You",
+                "role": "Context: mail.inbox(primary)",
+                "timestamp": "16:20",
+                "body": "Verify that manual horizontal scrolling pans freely across a 3-panel chain while focus hops restore full focus + preview visibility.",
+                "emphasized": false,
+                "richBody": null,
+                "collapsed": false,
+                "previewSnippet": "",
+                "recipientsSummary": null,
+                "attachments": [],
+                "isDraft": false,
+                "draftStatus": null,
+                "draftTarget": null
+              },
+              {
+                "id": "at2",
+                "author": "Shell Auditor",
+                "role": "Headless verifier",
+                "timestamp": "16:21",
+                "body": "Confirmed: manual scroll passes ensure_focus_visible=false and persists camera_x across frames; navigation commands pass ensure_focus_visible=true and keep focused + preview 100% on screen.",
+                "emphasized": true,
+                "richBody": null,
+                "collapsed": false,
+                "previewSnippet": "",
+                "recipientsSummary": null,
+                "attachments": [],
+                "isDraft": false,
+                "draftStatus": null,
+                "draftTarget": null
+              }
+            ]
+          }
+        ]
+      },
+      "6": {
+        "id": 6,
+        "kind": "sql.tables",
+        "arg": "local",
+        "kindLabel": "SQL Tables",
+        "eyebrow": "SQL",
+        "title": "tables",
+        "about": "Local SQLite tables (3 visible, 11 total rows, 64.0 KB on disk)",
+        "widthUnits": 4,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "SQLITE",
+            "title": "tables",
+            "stats": [
+              {
+                "label": "tables",
+                "value": "3",
+                "tone": "neutral"
+              },
+              {
+                "label": "db",
+                "value": "64.0 KB",
+                "tone": "strong"
+              },
+              {
+                "label": "rows",
+                "value": "11",
+                "tone": "neutral"
+              }
+            ]
+          },
+          {
+            "type": "listView",
+            "model": {
+              "id": "sql-tables",
+              "placeholder": "Filter tables (@app: @large @wide @empty @virtual)",
+              "columns": [],
+              "columnWeights": [],
+              "filterText": "",
+              "filterFocused": false,
+              "filterErrors": [],
+              "autocomplete": [],
+              "autocompleteSelected": 0,
+              "totalCount": 3,
+              "matchedCount": 3,
+              "markedCount": 0,
+              "rows": [
+                {
+                  "key": "effects_log",
+                  "title": "effects_log",
+                  "subtitle": "Isolated side-effect stream emitted by pure core transitions.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "20.0 KB",
+                  "badgeTone": "neutral",
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": true,
+                  "isCursor": true,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "loci_state",
+                  "title": "loci_state",
+                  "subtitle": "Persistent Locus main chain and sidebar hierarchies.",
+                  "meta": "shell · 5 cols · 3 rows",
+                  "badgeLabel": "12.0 KB",
+                  "badgeTone": "neutral",
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "mail_threads",
+                  "title": "mail_threads",
+                  "subtitle": "Normalized email threads synced across local devices.",
+                  "meta": "mail · 5 cols · 5 rows",
+                  "badgeLabel": "32.0 KB",
+                  "badgeTone": "neutral",
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [],
+                  "cellNulls": [],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                }
+              ],
+              "hiddenMarked": [],
+              "availableTags": [
+                "@app:",
+                "@large",
+                "@wide",
+                "@empty",
+                "@virtual"
+              ]
+            }
+          }
+        ]
+      },
+      "7": {
+        "id": 7,
+        "kind": "sql.query",
+        "arg": "mail_threads",
+        "kindLabel": "SQL Table",
+        "eyebrow": "TABLE",
+        "title": "mail_threads",
+        "about": "mail_threads (5 rows, 5 cols, 32.0 KB) — Normalized email threads synced across local devices.",
+        "widthUnits": 7,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "SQL TABLE",
+            "title": "mail_threads",
+            "stats": [
+              {
+                "label": "rows",
+                "value": "5",
+                "tone": "neutral"
+              },
+              {
+                "label": "cols",
+                "value": "1–3/5",
+                "tone": "strong"
+              },
+              {
+                "label": "size",
+                "value": "32.0 KB",
+                "tone": "neutral"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "blocks": [
+              {
+                "kind": "body",
+                "language": null,
+                "caption": null,
+                "tone": null,
+                "content": "Normalized email threads synced across local devices."
+              }
+            ]
+          },
+          {
+            "type": "listView",
+            "model": {
+              "id": "sql-mail_threads",
+              "placeholder": "Filter rows (text or @col:value)",
+              "columns": [
+                "id",
+                "sender",
+                "subject"
+              ],
+              "columnWeights": [
+                95,
+                150,
+                220
+              ],
+              "filterText": "",
+              "filterFocused": false,
+              "filterErrors": [],
+              "autocomplete": [],
+              "autocompleteSelected": 0,
+              "totalCount": 5,
+              "matchedCount": 5,
+              "markedCount": 0,
+              "rows": [
+                {
+                  "key": "pk:1;2:idt7:thr-101",
+                  "title": "thr-101",
+                  "subtitle": "",
+                  "meta": "",
+                  "badgeLabel": null,
+                  "badgeTone": null,
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [
+                    "thr-101",
+                    "Elena Rostova",
+                    "v2 UI Language & Windows Phone typography"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
+                  ],
+                  "hasTarget": true,
+                  "isCursor": true,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "pk:1;2:idt7:thr-102",
+                  "title": "thr-102",
+                  "subtitle": "",
+                  "meta": "",
+                  "badgeLabel": null,
+                  "badgeTone": null,
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [
+                    "thr-102",
+                    "Marcus Chen",
+                    "GPUI 0.2.2 Metal rendering & selectable prose"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
+                  ],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "pk:1;2:idt7:thr-103",
+                  "title": "thr-103",
+                  "subtitle": "",
+                  "meta": "",
+                  "badgeLabel": null,
+                  "badgeTone": null,
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [
+                    "thr-103",
+                    "Soren Lindqvist",
+                    "Linear Locus hierarchies vs freeform grids"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
+                  ],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "pk:1;2:idt7:thr-104",
+                  "title": "thr-104",
+                  "subtitle": "",
+                  "meta": "",
+                  "badgeLabel": null,
+                  "badgeTone": null,
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [
+                    "thr-104",
+                    "Nadia Okafor",
+                    "SQLite provenance queries for Panel Context"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
+                  ],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                },
+                {
+                  "key": "pk:1;2:idt7:thr-105",
+                  "title": "thr-105",
+                  "subtitle": "",
+                  "meta": "",
+                  "badgeLabel": null,
+                  "badgeTone": null,
+                  "unread": false,
+                  "starred": false,
+                  "checked": null,
+                  "cells": [
+                    "thr-105",
+                    "Hanna Berg",
+                    "Zoom-out overview ergonomics on desktop & touch"
+                  ],
+                  "cellNulls": [
+                    false,
+                    false,
+                    false
+                  ],
+                  "hasTarget": true,
+                  "isCursor": false,
+                  "isMarked": false,
+                  "isRetained": false
+                }
+              ],
+              "hiddenMarked": [],
+              "availableTags": [
+                "@subject:",
+                "@status:",
+                "@id:",
+                "@sender:",
+                "@time:"
+              ]
+            }
+          }
+        ]
+      },
+      "8": {
+        "id": 8,
+        "kind": "sql.row",
+        "arg": "mail_threads:0",
+        "kindLabel": "Row",
+        "eyebrow": "ROW",
+        "title": "mail_threads · #1",
+        "about": "Record #1 from mail_threads (5/5 populated)",
+        "widthUnits": 5,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "MAIL_THREADS",
+            "title": "#1",
+            "stats": [
+              {
+                "label": "populated",
+                "value": "5/5",
+                "tone": "neutral"
+              },
+              {
+                "label": "id",
+                "value": "thr-101",
+                "tone": "strong"
+              },
+              {
+                "label": "",
+                "value": "Mail",
+                "tone": "neutral"
+              }
+            ]
+          },
+          {
+            "type": "meta",
+            "entries": [
+              {
+                "key": "ID",
+                "value": "thr-101",
+                "link": null
+              },
+              {
+                "key": "SENDER",
+                "value": "Elena Rostova",
+                "link": null
+              },
+              {
+                "key": "SUBJECT",
+                "value": "v2 UI Language & Windows Phone typography",
+                "link": null
+              },
+              {
+                "key": "STATUS",
+                "value": "unread · ★",
+                "link": null
+              },
+              {
+                "key": "TIME",
+                "value": "16:42",
+                "link": null
+              }
+            ]
+          }
+        ]
+      },
+      "9": {
+        "id": 9,
+        "kind": "mail.accounts",
+        "arg": "all",
+        "kindLabel": "Mail Accounts",
+        "eyebrow": "MAIL",
+        "title": "accounts",
+        "about": "0 connected mail account(s)",
+        "widthUnits": 5,
+        "supportsLocalUndo": false,
+        "isEditable": false,
+        "customPanelGeneration": 0,
+        "bricks": [
+          {
+            "type": "header",
+            "eyebrow": "MAIL",
+            "title": "accounts",
+            "stats": [
+              {
+                "label": "connected",
+                "value": "0",
+                "tone": "neutral"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "blocks": [
+              {
+                "kind": "callout",
+                "language": null,
+                "caption": null,
+                "tone": "neutral",
+                "content": "Connect Fastmail (JMAP API token) or Gmail (OAuth 2.0 PKCE). Credentials are stored in OS Keychain / Android Keystore."
+              }
+            ]
+          },
+          {
+            "type": "listView",
+            "model": {
+              "id": "accounts",
+              "placeholder": "Filter accounts...",
+              "columns": [],
+              "columnWeights": [],
+              "filterText": "",
+              "filterFocused": false,
+              "filterErrors": [],
+              "autocomplete": [],
+              "autocompleteSelected": 0,
+              "totalCount": 0,
+              "matchedCount": 0,
+              "markedCount": 0,
+              "rows": [],
+              "hiddenMarked": [],
+              "availableTags": [
+                "@provider:"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "focusedPanelId": 14,
+    "previewPanelId": null,
+    "fullscreenPanelId": null,
+    "footer": {
+      "focusedActions": [],
+      "hasPreview": false,
+      "previewActions": [],
+      "globalAlerts": []
+    },
+    "focusedContext": null,
+    "history": [],
+    "historyCount": 2,
+    "historyCursor": 1,
+    "canNavBack": true,
+    "canNavForward": false,
+    "effectsTotal": 0,
+    "effectsFailed": 0,
+    "pendingEffects": [],
+    "mailWakeSeq": 0
   }
 }

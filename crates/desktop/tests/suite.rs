@@ -17,3 +17,5 @@ mod mail_e2e_desktop;
 mod notes_e2e_desktop;
 #[path = "suite/scroll_matrix.rs"]
 mod scroll_matrix;
+#[path = "suite/terminal_e2e_desktop.rs"]
+mod terminal_e2e_desktop;

@@ -491,6 +491,7 @@ pub fn build_custom_panel_approval_meta(
                     "Failed to read custom panel snapshot for approval verification".into(),
                 )],
                 draft_fingerprint: Some(MISSING_AT_APPROVAL_SENTINEL.into()),
+                ..Default::default()
             };
         }
     };
@@ -628,6 +629,7 @@ pub fn build_custom_panel_approval_meta(
     ApprovalMeta {
         fields,
         draft_fingerprint: Some(fp),
+        ..Default::default()
     }
 }
 

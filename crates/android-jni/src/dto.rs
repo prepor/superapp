@@ -156,6 +156,13 @@ pub enum BrickDto {
     Custom {
         node: CustomUiNodeDto,
     },
+    Terminal {
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(rename = "desktopSupported")]
+        desktop_supported: bool,
+    },
 }
 
 #[derive(Serialize)]

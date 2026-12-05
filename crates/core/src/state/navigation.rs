@@ -1,6 +1,7 @@
 //! Focus transitions, Sidebar in-place navigation, child opening, and panel closing.
 
-use crate::hierarchy::HierarchyId;
+use crate::effects::Effect;
+use crate::hierarchy::{Hierarchy, HierarchyId};
 use crate::history::NavEventKind;
 use crate::locus::FocusRegion;
 use crate::panel::{PanelId, PanelKey};
@@ -406,14 +407,17 @@ impl ShellState {
         };
 
         for dead in replaced {
-            if self.fullscreen_panel == Some(dead) {
-                self.fullscreen_panel = None;
+            let is_terminal = self
+                .panels
+                .get(&dead)
+                .is_some_and(|p| matches!(p.state, crate::apps::PanelState::Terminal { .. }));
+            if is_terminal {
+                // Never silently terminate a running shell when a parent opens a new child;
+                // park the displaced Terminal panel in this Locus's Sidebar instead.
+                self.park_terminal_in_locus_sidebar(l_idx, dead);
+            } else {
+                self.cleanup_detached_panel(dead);
             }
-            self.flush_closing_panel_draft(dead);
-            self.flush_closing_panel_note(dead);
-            self.panels.remove(&dead);
-            self.store.sql_panel_pages.remove(&dead.0);
-            self.store.sql_panel_desired.remove(&dead.0);
         }
 
         if let Some(tid) = thread_to_load {
@@ -473,14 +477,7 @@ impl ShellState {
                     return;
                 };
                 for id in detached {
-                    if self.fullscreen_panel == Some(id) {
-                        self.fullscreen_panel = None;
-                    }
-                    self.flush_closing_panel_draft(id);
-                    self.flush_closing_panel_note(id);
-                    self.panels.remove(&id);
-                    self.store.sql_panel_pages.remove(&id.0);
-                    self.store.sql_panel_desired.remove(&id.0);
+                    self.cleanup_detached_panel(id);
                 }
                 if !survives {
                     let hid = self.loci[l_idx].sidebar[s_idx].id;
@@ -493,15 +490,132 @@ impl ShellState {
                     return;
                 };
                 for id in detached {
-                    if self.fullscreen_panel == Some(id) {
-                        self.fullscreen_panel = None;
-                    }
-                    self.flush_closing_panel_draft(id);
-                    self.flush_closing_panel_note(id);
-                    self.panels.remove(&id);
-                    self.store.sql_panel_pages.remove(&id.0);
-                    self.store.sql_panel_desired.remove(&id.0);
+                    self.cleanup_detached_panel(id);
                 }
+            }
+        }
+        self.cleanup_locus_after_detach(locus_id);
+        self.record_current_nav(NavEventKind::ClosedPanel);
+    }
+
+    /// Tears down one detached panel (`close_panel` or `open_child_from` replacement), preserving
+    /// any closed Terminal's live CWD for history reopen and refcounting `session_id` before
+    /// emitting `Effect::TerminalClose`.
+    fn cleanup_detached_panel(&mut self, id: PanelId) {
+        if self.fullscreen_panel == Some(id) {
+            self.fullscreen_panel = None;
+        }
+        self.flush_closing_panel_draft(id);
+        self.flush_closing_panel_note(id);
+        if let Some(removed) = self.panels.remove(&id)
+            && let crate::apps::PanelState::Terminal {
+                session_id, cwd, ..
+            } = removed.state
+        {
+            let live_cwd = self
+                .store
+                .terminals
+                .get(&session_id)
+                .map(|m| m.cwd.clone())
+                .filter(|d| !d.trim().is_empty() && d != "~")
+                .or(cwd);
+            if let Some(dir) = live_cwd {
+                if self.closed_terminal_cwds.len() >= 64 {
+                    self.closed_terminal_cwds.clear();
+                }
+                self.closed_terminal_cwds.insert(session_id.clone(), dir);
+            }
+            let still_referenced = self.panels.values().any(|p| {
+                matches!(
+                    &p.state,
+                    crate::apps::PanelState::Terminal { session_id: s, .. } if s == &session_id
+                )
+            });
+            if !still_referenced {
+                self.store.terminals.remove(&session_id);
+                self.effects.push(Effect::TerminalClose { session_id });
+            }
+        }
+        self.store.sql_panel_pages.remove(&id.0);
+        self.store.sql_panel_desired.remove(&id.0);
+    }
+
+    /// Returns `true` if any panel strictly downstream of `parent_id` in its hierarchy is a `Terminal`.
+    pub(super) fn panel_has_downstream_terminal(&self, parent_id: PanelId) -> bool {
+        self.locate_panel(parent_id)
+            .and_then(|(l_idx, side, p_idx)| {
+                self.hierarchy_at(l_idx, side).map(|h| {
+                    h.panels.get(p_idx + 1..).is_some_and(|downstream| {
+                        downstream.iter().any(|desc_id| {
+                            self.panels.get(desc_id).is_some_and(|p| {
+                                matches!(p.state, crate::apps::PanelState::Terminal { .. })
+                            })
+                        })
+                    })
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn park_terminal_in_locus_sidebar(&mut self, l_idx: usize, panel_id: PanelId) {
+        if self.fullscreen_panel == Some(panel_id) {
+            self.fullscreen_panel = None;
+        }
+        let hid = self.alloc_hierarchy_id();
+        let locus = &mut self.loci[l_idx];
+        let activate = locus.sidebar.is_empty();
+        locus.push_sidebar_hierarchy(Hierarchy::new(hid, panel_id), activate);
+        locus.sidebar_open = true;
+    }
+
+    /// Closes `panel_id` just like [`Self::close_panel`], except any downstream `Terminal`
+    /// panels in the detached subtree are parked safely in this Locus's Sidebar instead of being
+    /// terminated. Used by agent and custom-panel automated closes so they can never kill a user's
+    /// shell indirectly.
+    pub(super) fn close_panel_preserving_terminals(&mut self, panel_id: PanelId) {
+        if matches!(
+            self.panels.get(&panel_id).map(|p| &p.state),
+            Some(crate::apps::PanelState::Terminal { .. })
+        ) {
+            return;
+        }
+        let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
+            return;
+        };
+
+        self.blur_all_list_filters(None);
+        let locus_id = self.loci[l_idx].id;
+        let detached = match side {
+            Some(s_idx) => {
+                let Some((detached, survives)) =
+                    self.loci[l_idx].sidebar[s_idx].close_panel(panel_id)
+                else {
+                    return;
+                };
+                if !survives {
+                    let hid = self.loci[l_idx].sidebar[s_idx].id;
+                    self.loci[l_idx].remove_sidebar_hierarchy(hid);
+                }
+                detached
+            }
+            None => {
+                let Some((detached, _survives)) = self.loci[l_idx].main.close_panel(panel_id)
+                else {
+                    return;
+                };
+                detached
+            }
+        };
+        for id in detached {
+            if id != panel_id
+                && self
+                    .panels
+                    .get(&id)
+                    .is_some_and(|p| matches!(p.state, crate::apps::PanelState::Terminal { .. }))
+            {
+                self.park_terminal_in_locus_sidebar(l_idx, id);
+            } else {
+                self.cleanup_detached_panel(id);
             }
         }
         self.cleanup_locus_after_detach(locus_id);

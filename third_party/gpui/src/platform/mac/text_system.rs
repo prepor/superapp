@@ -234,12 +234,23 @@ impl MacTextSystemState {
                 // Therefore, we check up front that the font has the necessary glyph.
                 let has_m_glyph = font.glyph_for_char('m').is_some();
 
-                // HACK: The 'Segoe Fluent Icons' font does not have an 'm' glyph,
-                // but we need to be able to load it for rendering Windows icons in
-                // the Storybook (on macOS).
-                let is_segoe_fluent_icons = font.full_name() == "Segoe Fluent Icons";
+                // HACK: Symbol/icon fonts such as 'Segoe Fluent Icons' and 'Symbols Nerd Font Mono'
+                // intentionally omit ASCII letters like 'm', but we still need to load them for
+                // rendering icons and terminal Nerd Font / Unicode symbol glyphs.
+                let full_name = font.full_name();
+                let family_name = font.family_name();
+                let is_symbol_or_icon_font = matches!(
+                    full_name.as_str(),
+                    "Segoe Fluent Icons"
+                        | "Symbols Nerd Font Mono"
+                        | "Symbols Nerd Font"
+                        | "Noto Sans Symbols 2"
+                ) || matches!(
+                    family_name.as_str(),
+                    "Symbols Nerd Font Mono" | "Symbols Nerd Font" | "Noto Sans Symbols 2"
+                );
 
-                if !has_m_glyph && !is_segoe_fluent_icons {
+                if !has_m_glyph && !is_symbol_or_icon_font {
                     // I spent far too long trying to track down why a font missing the 'm'
                     // character wasn't loading. This log statement will hopefully save
                     // someone else from suffering the same fate.
@@ -967,6 +978,97 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_symbols_nerd_font_mono_loads_shapes_and_rasterizes_without_m_glyph() {
+        let fonts = MacTextSystem::new();
+        let nerd_bytes: &'static [u8] =
+            include_bytes!("../../../../../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
+        fonts
+            .add_fonts(vec![Cow::Borrowed(nerd_bytes)])
+            .expect("register Symbols Nerd Font Mono");
+
+        let nerd_font = Font {
+            family: "Symbols Nerd Font Mono".into(),
+            features: Default::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        };
+        let font_id = fonts
+            .font_id(&nerd_font)
+            .expect("Symbols Nerd Font Mono must load even though it has no 'm' glyph");
+
+        // Probe real nvim / devicons / git / Material Design (astral-plane) Nerd Font codepoints.
+        for ch in [
+            '\u{E7A8}', // Rust icon
+            '\u{E62B}', // Neovim icon
+            '\u{F115}', // Open folder icon
+            '\u{E725}', // Git branch icon
+            '\u{F024B}', // Astral-plane Material Design folder icon (Nerd Font v3)
+            '\u{F0214}', // Astral-plane Material Design file icon (Nerd Font v3)
+        ] {
+            let glyph_id = fonts
+                .glyph_for_char(font_id, ch)
+                .unwrap_or_else(|| panic!("missing glyph_for_char for U+{:04X}", ch as u32));
+            let adv = fonts
+                .advance(font_id, glyph_id)
+                .unwrap_or_else(|e| panic!("advance failed for U+{:04X}: {e}", ch as u32));
+            assert!(
+                adv.width > 0.0,
+                "expected positive advance for U+{:04X}, got {:?}",
+                ch as u32,
+                adv
+            );
+
+            let text = ch.to_string();
+            let layout = fonts.layout_line(
+                &text,
+                px(13.0),
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            );
+            assert!(
+                !layout.runs.is_empty() && !layout.runs[0].glyphs.is_empty(),
+                "layout_line produced no glyphs for U+{:04X}",
+                ch as u32
+            );
+            assert_eq!(
+                layout.runs[0].font_id, font_id,
+                "U+{:04X} unexpectedly fell back away from Symbols Nerd Font Mono",
+                ch as u32
+            );
+
+            let shaped_glyph = layout.runs[0].glyphs[0].id;
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: shaped_glyph,
+                font_size: px(13.0),
+                subpixel_variant: point(0, 0),
+                scale_factor: 2.0,
+                is_emoji: false,
+            };
+            let bounds = fonts
+                .glyph_raster_bounds(&params)
+                .expect("glyph_raster_bounds");
+            assert!(
+                !bounds.is_zero(),
+                "raster bounds empty for Nerd icon U+{:04X}",
+                ch as u32
+            );
+            let (_, bytes) = fonts
+                .rasterize_glyph(&params, bounds)
+                .expect("rasterize Nerd icon");
+            let ink: u64 = bytes.iter().map(|&b| b as u64).sum();
+            assert!(
+                ink > 0,
+                "rasterized Nerd icon U+{:04X} produced blank bitmap",
+                ch as u32
+            );
         }
     }
 }

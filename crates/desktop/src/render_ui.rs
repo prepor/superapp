@@ -19,9 +19,27 @@ use crate::list_widget::{ListWidgetEvent, render_list_view};
 use crate::render_agent::{render_composer_brick, render_conversation_brick};
 use crate::render_custom::render_custom_node;
 use crate::render_rich::{render_attachments_strip, render_form, render_rich_doc};
+use crate::render_terminal::{SharedTerminalViewState, render_terminal_brick};
 use crate::selectable::{SelectableText, SharedSelection};
+use crate::shell::SuperappShell;
 use crate::text_input::{EditableText, SharedCursor};
 use crate::theme::{FONT_MONO, Theme};
+
+/// Optional desktop-only context passed down to `Brick::Terminal` rendering.
+#[derive(Clone)]
+pub struct TerminalRenderCtx {
+    pub session: Option<std::sync::Arc<superapp_terminal::TerminalSession>>,
+    pub view_state: SharedTerminalViewState,
+    pub shell_entity: gpui::Entity<SuperappShell>,
+    pub focus_handle: gpui::FocusHandle,
+    pub ime_marked: Option<String>,
+    pub find_cursor: SharedCursor,
+    pub is_zoomed: bool,
+    pub allow_ime: bool,
+    pub is_animating: bool,
+    pub corner_radius: f32,
+    pub card_is_bright: bool,
+}
 
 #[derive(Clone, Debug)]
 pub enum BlockEvent {
@@ -125,6 +143,19 @@ pub enum BlockEvent {
         callback_id: u64,
         payload_json: String,
     },
+    TerminalFocusGrid {
+        panel_id: PanelId,
+    },
+    TerminalFocusFind {
+        panel_id: PanelId,
+    },
+    TerminalFindStep {
+        panel_id: PanelId,
+        older: bool,
+    },
+    TerminalCloseFind {
+        panel_id: PanelId,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -147,6 +178,7 @@ pub fn render_document<F>(
     list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
     panel_scroll: Option<&ScrollHandle>,
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
+    terminal_ctx: Option<&TerminalRenderCtx>,
     on_event: F,
 ) -> Vec<AnyElement>
 where
@@ -178,6 +210,7 @@ where
                 list_scrolls,
                 panel_scroll,
                 caret_scroll,
+                terminal_ctx,
                 on_event.clone(),
             )
         })
@@ -220,6 +253,7 @@ fn render_brick<F>(
     list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
     panel_scroll: Option<&ScrollHandle>,
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
+    terminal_ctx: Option<&TerminalRenderCtx>,
     on_event: F,
 ) -> AnyElement
 where
@@ -1312,5 +1346,30 @@ where
             form_cursor,
             on_event,
         ),
+        Brick::Terminal(term) => {
+            if let Some(tctx) = terminal_ctx {
+                render_terminal_brick(
+                    panel_id,
+                    term,
+                    tctx.session.clone(),
+                    tctx.view_state.clone(),
+                    tctx.shell_entity.clone(),
+                    tctx.focus_handle.clone(),
+                    tctx.ime_marked.clone(),
+                    &tctx.find_cursor,
+                    is_focused,
+                    interactive,
+                    tctx.is_zoomed,
+                    tctx.allow_ime,
+                    tctx.is_animating,
+                    tctx.corner_radius,
+                    tctx.card_is_bright,
+                    theme,
+                    on_event,
+                )
+            } else {
+                div().into_any_element()
+            }
+        }
     }
 }

@@ -20,5 +20,9 @@ pub use credentials::{
 #[cfg(target_os = "macos")]
 pub use credentials::MacAgentKeychainStore;
 pub use db::{AgentDb, migrate_agents_schema_at_startup};
-pub use engine::{AgentEngine, AgentEngineConfig, AgentEvent};
+pub use engine::{
+    AgentEngine, AgentEngineConfig, AgentEvent, TerminalExecPollResponse, TerminalExecRequest,
+    TerminalExecResponse, TerminalExecStartResponse, TerminalInspectResponse, TerminalReadBridge,
+    TerminalReadRequest, TerminalReadResponse,
+};
 pub use prompt::{ToolWireMode, build_anthropic_tools, build_system_prompt, freeze_context_pill};

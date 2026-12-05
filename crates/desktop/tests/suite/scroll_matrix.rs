@@ -37,10 +37,11 @@ fn classify_overlay(mode: OverlayMode) -> OverlayScrollClass {
 enum PanelScrollClass {
     ListView,
     ScrollableDocument,
+    TerminalSurface,
 }
 
-const PANEL_STATE_VARIANT_SLOTS: [usize; 20] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+const PANEL_STATE_VARIANT_SLOTS: [usize; 21] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
 ];
 
 fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
@@ -65,6 +66,7 @@ fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
         PanelState::SystemSync { .. } => (PanelScrollClass::ScrollableDocument, 17),
         PanelState::NotesList { .. } => (PanelScrollClass::ListView, 18),
         PanelState::NotesEditor { .. } => (PanelScrollClass::ScrollableDocument, 19),
+        PanelState::Terminal { .. } => (PanelScrollClass::TerminalSurface, 20),
     }
 }
 
@@ -850,6 +852,8 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("custom.scroll-panel-00", ""), PanelScrollClass::ScrollableDocument, 420.0),
         (PanelKey::new("system.sync", "overview"), PanelScrollClass::ScrollableDocument, 280.0),
         (PanelKey::new("notes.editor", "note-scroll-00"), PanelScrollClass::ScrollableDocument, 480.0),
+        // Terminal surface (edge-to-edge non-scrolling outer body; VT owns vertical scrollback)
+        (PanelKey::new("terminal.session", "new"), PanelScrollClass::TerminalSurface, 480.0),
     ];
 
     let mut seen_slots = HashSet::new();
@@ -985,6 +989,14 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
                 assert!(
                     y_home.abs() < 1.0,
                     "[{label}] Home must reset scroll to 0, got {y_home}"
+                );
+            }
+            PanelScrollClass::TerminalSurface => {
+                // Terminal body MUST NOT be wrapped in an outer scrolling container (no double scroll).
+                let (y0, max_h) = shell.read_with(cx, |s, _| s.panel_scroll_offset(pid));
+                assert!(
+                    y0.abs() < 1.0 && max_h <= 1.0,
+                    "[{label}] Terminal outer panel must not double-scroll: y0={y0}, max_h={max_h}"
                 );
             }
         }

@@ -14,7 +14,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="$ROOT_DIR/scripts/zig-wrapper:$HOME/.cargo/bin:$PATH"
 CARGO="${CARGO_BIN:-cargo}"
 CARGO_TOOLCHAIN="+stable"
 SENTINEL="SUPERAPP_TEST_HARNESS_LINKED_DO_NOT_SHIP"
@@ -174,6 +174,9 @@ run_fast_gate() {
   run_step "Layer 1/2: superapp-agents unit & Mock Anthropic Claude 5.5 SSE E2E suite" \
     run_cargo_test_nonempty "superapp-agents" -p superapp-agents
 
+  run_step "Layer 1/2: superapp-terminal VT engine & real-PTY suite" \
+    run_cargo_test_nonempty "superapp-terminal" -p superapp-terminal
+
   run_step "Layer 1: superapp-android-jni unit & golden tests (production feature set)" \
     run_cargo_test_nonempty "superapp-android-jni --lib (default)" -p superapp-android-jni --lib
 
@@ -193,12 +196,12 @@ run_fast_gate() {
     run_cargo_test_nonempty "superapp-desktop --test suite" -p superapp-desktop --test suite --features test-harness
 
   run_step "Static gate: cargo clippy (production non-test-harness default)" \
-    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-mail -p superapp-notes -p superapp-custom-panels -p superapp-agents -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
+    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-mail -p superapp-notes -p superapp-custom-panels -p superapp-agents -p superapp-terminal -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
 
   run_step "Static gate: cargo clippy (all targets + test-harness + mail-test-support)" \
     bash -c '
       set -euo pipefail
-      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-notes -p superapp-agents -p mail-test-support --all-targets --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-notes -p superapp-agents -p superapp-terminal -p mail-test-support --all-targets --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-custom-panels --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-mail --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-desktop --all-targets --features test-harness --offline --locked -- -D warnings
@@ -298,7 +301,26 @@ run_release_security_guards() {
       check_tree "superapp-desktop (host)" -p superapp-desktop
       check_tree "superapp-android-jni (host)" -p superapp-android-jni
       check_tree "superapp-android-jni (aarch64-linux-android)" -p superapp-android-jni --target aarch64-linux-android
-      echo "cargo tree verified: zero test-harness / test-support / mail-test-support in desktop & Android release graphs."
+      check_android_no_terminal() {
+        local label="$1"
+        shift
+        local tmp_tree
+        tmp_tree="$(mktemp)"
+        if ! "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" tree "$@" -e features,no-dev --offline --locked > "$tmp_tree"; then
+          rm -f "$tmp_tree"
+          echo "FAIL: cargo tree failed for $label" >&2
+          exit 1
+        fi
+        if grep -Eq "superapp-terminal|libghostty|portable-pty" "$tmp_tree"; then
+          rm -f "$tmp_tree"
+          echo "PLATFORM VIOLATION: $label pulls desktop-only terminal dependencies!" >&2
+          exit 1
+        fi
+        rm -f "$tmp_tree"
+      }
+      check_android_no_terminal "superapp-android-jni (host)" -p superapp-android-jni
+      check_android_no_terminal "superapp-android-jni (aarch64-linux-android)" -p superapp-android-jni --target aarch64-linux-android
+      echo "cargo tree verified: zero test-harness / test-support / mail-test-support, and zero terminal deps on Android."
     '
 
   run_step "Release build: superapp-desktop --release (signed)" \

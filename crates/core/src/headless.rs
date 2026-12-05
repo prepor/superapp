@@ -627,5 +627,123 @@ pub fn run_builtin_headless_suite() -> Result<Vec<String>, String> {
         report.push("PASS filter_lifecycle_preview_survival_and_nav_history".into());
     }
 
+    // 8. Terminal app: fresh Launcher spawning, dynamic titles, Find bar, PanelContext excerpt,
+    //    close effect emission, read-only Agent boundary, and Android desktop-only gating.
+    {
+        let mut h = HeadlessSession::new(1440.0);
+        // Launch two independent terminals using the fresh `"new"` sentinel
+        h.state
+            .launch_into_new_locus(PanelKey::new("terminal.session", "new"));
+        let term1 = h.state.focused_panel_id().ok_or("Missing first terminal")?;
+        let (_, sid1) = h
+            .state
+            .focused_terminal_session()
+            .ok_or("Focused panel must be terminal 1")?;
+
+        h.state
+            .launch_into_sidebar(PanelKey::new("terminal.session", "new"), true);
+        let term2 = h.state.focused_panel_id().ok_or("Missing second terminal")?;
+        let (_, sid2) = h
+            .state
+            .focused_terminal_session()
+            .ok_or("Focused panel must be terminal 2")?;
+        check!(sid1 != sid2, "Each New Terminal must allocate a unique session_id");
+
+        // Launcher keeps `"New Terminal"` fresh AND surfaces both live open terminals
+        let results = h.state.launcher_results();
+        let new_entry = results
+            .iter()
+            .find(|r| r.template.key.kind == "terminal.session" && r.template.key.arg == "new")
+            .ok_or("Missing New Terminal in Launcher")?;
+        check!(
+            new_entry.existing.is_none(),
+            "New Terminal must stay fresh even when terminals are already open"
+        );
+        let live_entries = results
+            .iter()
+            .filter(|r| r.template.key.kind == "terminal.session" && r.existing.is_some())
+            .count();
+        check!(live_entries == 2, "Launcher must surface both open terminals");
+
+        // Demo shell + Find bar + PanelContext excerpt
+        check!(
+            h.state.terminal_demo_submit(term2, "echo hello v2 terminal"),
+            "Demo command failed"
+        );
+        let ctx = h
+            .state
+            .build_panel_context(term2)
+            .ok_or("Missing terminal context")?;
+        let md = ctx.to_markdown();
+        check!(
+            md.contains("## Terminal Output (tail)") && md.contains("hello v2 terminal"),
+            "Terminal PanelContext must embed output excerpt"
+        );
+
+        check!(h.state.terminal_open_find(term2).is_some(), "open find failed");
+        check!(h.state.focused_terminal_find_focused(), "find must own focus");
+        check!(h.state.terminal_close_find(term2).is_some(), "close find failed");
+        check!(!h.state.focused_terminal_find_focused(), "find focus must clear");
+
+        // Agent `panels.close` must refuse closing a user's terminal
+        h.state.effects.drain_pending();
+        h.state.execute_agent_core_action(
+            "",
+            "c-close".into(),
+            "panels.close",
+            &format!(r#"{{"panel_id":{}}}"#, term1.0),
+        );
+        let close_res = h.state.effects.drain_pending();
+        check!(
+            close_res.iter().any(|e| matches!(
+                e,
+                Effect::AgentCoreActionResult { call_id, ok: false, .. } if call_id == "c-close"
+            )),
+            "Agent panels.close must never terminate a user's terminal"
+        );
+
+        // Agent `terminal.list` sees both terminals
+        h.state.execute_agent_core_action("", "c-list".into(), "terminal.list", "{}");
+        let list_res = h.state.effects.drain_pending();
+        check!(
+            list_res.iter().any(|e| matches!(
+                e,
+                Effect::AgentCoreActionResult { call_id, ok: true, output_json, .. }
+                    if call_id == "c-list" && output_json.contains(&sid1) && output_json.contains(&sid2)
+            )),
+            "terminal.list must report both live terminals"
+        );
+
+        // User closing terminal emits Effect::TerminalClose
+        h.state.close_panel(term2);
+        let pending = h.state.effects.drain_pending();
+        check!(
+            pending.iter().any(|e| matches!(e, Effect::TerminalClose { session_id } if session_id == &sid2)),
+            "Closing a terminal panel must emit Effect::TerminalClose"
+        );
+
+        // Android desktop-only gating hides New Terminal and blocks terminal.open
+        h.state.set_terminal_supported(false);
+        let android_results = h.state.launcher_results();
+        check!(
+            !android_results
+                .iter()
+                .any(|r| r.template.key.kind == "terminal.session"),
+            "Android Launcher must hide Terminal entries"
+        );
+        h.state.execute_agent_core_action("", "c-open".into(), "terminal.open", "{}");
+        let open_res = h.state.effects.drain_pending();
+        check!(
+            open_res.iter().any(|e| matches!(
+                e,
+                Effect::AgentCoreActionResult { call_id, ok: false, .. } if call_id == "c-open"
+            )),
+            "terminal.open must fail cleanly when terminal_supported=false"
+        );
+
+        h.assert_shell_invariants()?;
+        report.push("PASS terminal_lifecycle_launcher_context_and_android_boundary".into());
+    }
+
     Ok(report)
 }

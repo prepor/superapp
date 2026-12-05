@@ -26,6 +26,7 @@ superapp-notes = { path = "../notes" }
 superapp-agents = { path = "../agents" }
 superapp-custom-panels = { path = "../custom-panels" }
 superapp-sync = { path = "../sync" }
+superapp-terminal = { path = "../terminal" }
 zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

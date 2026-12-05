@@ -693,6 +693,12 @@ pub struct DemoStore {
     /// Authoritative last-committed DB revision per `note_id` (never overwritten by optimistic typing).
     pub notes_committed_revs: HashMap<String, String>,
     pub notes_in_flight_mutations: std::collections::HashSet<u64>,
+    /// True on macOS Desktop; false on Android Galaxy Fold 8 (hides Terminal from Launcher).
+    pub terminal_supported: bool,
+    /// Optional host home directory injected once at startup for pure `~` path formatting.
+    pub home_dir: Option<String>,
+    /// Live metadata hydrated from desktop `TerminalHost`, keyed by `session_id`.
+    pub terminals: HashMap<String, crate::terminal_model::TerminalRuntimeMeta>,
 }
 
 impl Default for DemoStore {
@@ -1175,6 +1181,9 @@ impl DemoStore {
             notes_save_seqs: HashMap::new(),
             notes_committed_revs: HashMap::new(),
             notes_in_flight_mutations: std::collections::HashSet::new(),
+            terminal_supported: true,
+            home_dir: None,
+            terminals: HashMap::new(),
         }
     }
 }

@@ -671,7 +671,7 @@ impl ShellState {
                     *dirty = false;
                     *sent = true;
                 }
-                self.close_panel(stale_pid);
+                self.close_panel_preserving_terminals(stale_pid);
             }
         }
 
@@ -763,10 +763,10 @@ impl ShellState {
                                 }
                             } else {
                                 // In Sidebar, close stale archived/deleted child rather than leaving it attached.
-                                self.close_panel(child_id);
+                                self.close_panel_preserving_terminals(child_id);
                             }
                         } else {
-                            self.close_panel(child_id);
+                            self.close_panel_preserving_terminals(child_id);
                         }
                     }
                 }
@@ -791,10 +791,10 @@ impl ShellState {
                             self.mark_thread_read(tid);
                         }
                     } else {
-                        self.close_panel(panel_id);
+                        self.close_panel_preserving_terminals(panel_id);
                     }
                 } else {
-                    self.close_panel(panel_id);
+                    self.close_panel_preserving_terminals(panel_id);
                 }
             }
             ActionEffect::ItemMutated { key } => {
@@ -808,7 +808,7 @@ impl ShellState {
                 }
             }
             ActionEffect::CloseSelf => {
-                self.close_panel(panel_id);
+                self.close_panel_preserving_terminals(panel_id);
             }
             ActionEffect::RetryEffect(eid) => {
                 if self.effects.retry(eid).is_some() {

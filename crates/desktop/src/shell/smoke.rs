@@ -242,6 +242,7 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
         custom_panel_mode: super::deps::CustomPanelRuntimeMode::Disabled,
         notes_mode: super::deps::NotesRuntimeMode::Disabled,
         sync_mode: super::deps::SyncRuntimeMode::Disabled,
+        terminal_mode: super::deps::TerminalRuntimeMode::Demo,
         os_hooks: Arc::new(NoopSmokeOsHooks),
         anim_mode: AnimMode::Instant,
         bench_overview: false,
@@ -585,9 +586,104 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
             std::process::exit(1);
         }
 
+        // Verify bundled terminal fonts (`Geist Mono`, `Symbols Nerd Font Mono`, `Noto Sans Symbols 2`)
+        // load, resolve, and shape real `nvim` BMP + astral-plane Nerd Font v3 icons through macOS CoreText,
+        // while preserving macOS default CJK/Emoji system fallbacks (`open_type.rs`).
+        let nerd_check = win_handle
+            .update(cx, |_, window, cx| -> Result<usize, String> {
+                use crate::fonts::{GlyphFontChoice, ResolvedTerminalFonts, TERMINAL_FONT_SIZE_PX};
+                let fonts = ResolvedTerminalFonts::cached(window, cx);
+                let nerd_id = fonts.nerd_id.ok_or_else(|| {
+                    "Symbols Nerd Font Mono failed to load in MacTextSystem (nerd_id=None)".to_string()
+                })?;
+                if fonts.symbols_id.is_none() {
+                    return Err("Noto Sans Symbols 2 failed to load in MacTextSystem (symbols_id=None)".to_string());
+                }
+                let ts = window.text_system();
+                let probes = [
+                    '\u{E7A8}',  // Rust devicon
+                    '\u{E62B}',  // Neovim icon
+                    '\u{F115}',  // Open folder icon
+                    '\u{E725}',  // Git branch icon
+                    '\u{EA60}',  // Codicon
+                    '\u{F024B}', // Astral-plane Material Design v3 folder
+                    '\u{F0214}', // Astral-plane Material Design v3 file
+                ];
+                for ch in probes {
+                    let (chosen, kind) = fonts.font_for_char(window, ch, false, false);
+                    if kind != GlyphFontChoice::Nerd {
+                        return Err(format!(
+                            "expected GlyphFontChoice::Nerd for U+{:04X}, got {:?}",
+                            ch as u32, kind
+                        ));
+                    }
+                    let text = ch.to_string();
+                    let run = gpui::TextRun {
+                        len: text.len(),
+                        font: chosen.clone(),
+                        color: gpui::rgb(0x111111).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = ts.shape_line(
+                        text.into(),
+                        gpui::px(TERMINAL_FONT_SIZE_PX),
+                        &[run],
+                        None,
+                    );
+                    if shaped.runs.len() != 1
+                        || shaped.runs[0].font_id != nerd_id
+                        || shaped.runs[0].glyphs.is_empty()
+                        || format!("{:?}", shaped.runs[0].glyphs[0].id) == "GlyphId(0)"
+                    {
+                        return Err(format!(
+                            "Nerd icon U+{:04X} failed CoreText shaping (runs={}, expected font_id={:?}, first={:?})",
+                            ch as u32,
+                            shaped.runs.len(),
+                            nerd_id,
+                            shaped.runs.first().and_then(|r| r.glyphs.first()).map(|g| g.id)
+                        ));
+                    }
+                }
+                // Verify macOS system fallback cascade is preserved on `Geist Mono` (CJK `'漢'`).
+                let cjk = "漢";
+                let cjk_run = gpui::TextRun {
+                    len: cjk.len(),
+                    font: fonts.regular.clone(),
+                    color: gpui::rgb(0x111111).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped_cjk = ts.shape_line(
+                    cjk.into(),
+                    gpui::px(TERMINAL_FONT_SIZE_PX),
+                    &[cjk_run],
+                    None,
+                );
+                if shaped_cjk.runs.is_empty()
+                    || shaped_cjk.runs[0].font_id == fonts.regular_id
+                    || shaped_cjk.runs[0].glyphs.is_empty()
+                    || format!("{:?}", shaped_cjk.runs[0].glyphs[0].id) == "GlyphId(0)"
+                {
+                    return Err("macOS CJK system fallback broken on terminal primary font".to_string());
+                }
+                Ok(probes.len())
+            })
+            .unwrap_or_else(|e| Err(format!("window update failed during nerd font check: {e}")));
+
+        let nerd_count = match nerd_check {
+            Ok(n) => n,
+            Err(msg) => {
+                eprintln!("SMOKE_WINDOW_FAIL: {msg}");
+                std::process::exit(1);
+            }
+        };
+
         let _ = this.update(cx, |_shell, cx| {
             println!(
-                "SMOKE_WINDOW_OK: viewport={vw:.0}x{vh:.0} list_off_y={off_y:.1} max_h={max_h:.1} cursor={cursor_idx} m_toggle=ok painted_images={} vermilion=160x120 gpu_readback_bgra={:02x}{:02x}{:02x}{:02x} tall_tile=64x4600 tiles={tiles_verified}/24",
+                "SMOKE_WINDOW_OK: viewport={vw:.0}x{vh:.0} list_off_y={off_y:.1} max_h={max_h:.1} cursor={cursor_idx} m_toggle=ok painted_images={} vermilion=160x120 gpu_readback_bgra={:02x}{:02x}{:02x}{:02x} tall_tile=64x4600 tiles={tiles_verified}/24 nerd_fonts={nerd_count}/{nerd_count}",
                 painted_images.len(),
                 gpu_bgra[0],
                 gpu_bgra[1],

@@ -18,6 +18,7 @@ use crate::custom_panel_model::CustomUiNode;
 use crate::listview::ListViewModel;
 use crate::notes_model::{EditorPresentation, EditorSyntax, SourceStyleSpan};
 use crate::registry::ActionGate;
+use crate::terminal_model::TerminalBrickModel;
 
 /// Semantic priority tone. True monochrome is used everywhere by default;
 /// `Alert` and `Signal` are reserved strictly for genuinely important markers.
@@ -551,6 +552,8 @@ pub enum Brick {
     Composer(ComposerView),
     /// 11. Agent-authored custom panel curated monochrome UI tree (native GPUI & Compose).
     Custom(CustomUiNode),
+    /// 12. Local interactive PTY terminal surface (macOS Desktop native VT grid; Android desktop-only notice).
+    Terminal(TerminalBrickModel),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -151,6 +151,12 @@ impl ShellState {
             })
         });
 
+        let extra_sections = self
+            .panels
+            .get(&panel_id)
+            .map(|p| p.context_sections(&self.store))
+            .unwrap_or_default();
+
         Some(PanelContext {
             panel_id,
             key: view.key,
@@ -161,6 +167,7 @@ impl ShellState {
             parent,
             child,
             sql_queries: view.sql_queries,
+            extra_sections,
             available_actions: view.actions,
         })
     }

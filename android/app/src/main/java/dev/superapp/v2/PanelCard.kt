@@ -237,6 +237,10 @@ fun PanelCard(
                             interactive = interactive,
                             store = store,
                         )
+                        is BrickDto.Terminal -> TerminalDesktopOnlyNotice(
+                            title = brick.title,
+                            status = brick.status,
+                        )
                     }
                 }
                 if (!hasListView || hasCompositeList) {
@@ -696,5 +700,34 @@ private fun AgentChatAutoScrollEffect(
                 scrollState.scrollTo(sample.maxValue)
             }
         }
+    }
+}
+
+@Composable
+private fun TerminalDesktopOnlyNotice(
+    title: String,
+    status: String?,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        androidx.compose.foundation.text.BasicText(
+            text = title.ifBlank { "Terminal" },
+            style = androidx.compose.ui.text.TextStyle(
+                color = SuperappColors.Ink,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Light,
+            ),
+        )
+        androidx.compose.foundation.text.BasicText(
+            text = status ?: "Terminal is available on macOS Desktop only.",
+            style = androidx.compose.ui.text.TextStyle(
+                color = SuperappColors.InkSecondary,
+                fontSize = 14.sp,
+            ),
+        )
     }
 }

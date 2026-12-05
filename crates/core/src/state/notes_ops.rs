@@ -1594,7 +1594,7 @@ impl ShellState {
             })
             .collect();
         for pid in to_close {
-            self.close_panel(pid);
+            self.close_panel_preserving_terminals(pid);
         }
     }
 

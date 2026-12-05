@@ -119,6 +119,7 @@ impl BridgeRuntime {
     pub(crate) fn fresh_with_wake(revision: u64, wake_seq: Arc<AtomicU64>) -> Self {
         let mut state = ShellState::demo();
         state.mobile_compact_slots = true;
+        state.set_terminal_supported(false);
         Self {
             state,
             revision,

@@ -26,19 +26,27 @@ impl SuperappShell {
         let entity = cx.entity().clone();
         let sb_w = (self.last_viewport_width / 3.0).max(320.0);
         let view_opt = self.cached_panel_view(pid);
+        let is_terminal = view_opt.as_ref().is_some_and(|view| {
+            view.document
+                .bricks
+                .iter()
+                .any(|b| matches!(b, Brick::Terminal(_)))
+        });
         let has_list_view = view_opt.as_ref().is_some_and(|view| {
             view.document
                 .bricks
                 .iter()
                 .any(|b| matches!(b, Brick::ListView(_)))
         });
-        let body_scrolls = !has_list_view
-            || view_opt
-                .as_ref()
-                .is_some_and(|v| crate::list_widget::panel_has_composite_list(v));
+        let body_scrolls = !is_terminal
+            && (!has_list_view
+                || view_opt
+                    .as_ref()
+                    .is_some_and(|v| crate::list_widget::panel_has_composite_list(v)));
         let panel_scroll = self.panel_scroll_handle(pid);
         if interactive
             && !has_list_view
+            && !is_terminal
             && let Some(ref view) = view_opt
         {
             self.sync_agent_autoscroll(pid, view, &panel_scroll, sb_w);
@@ -50,6 +58,9 @@ impl SuperappShell {
                     .map(|view| self.list_scroll_handles_for_view(pid, view))
             })
             .flatten();
+        let terminal_ctx = view_opt
+            .as_ref()
+            .and_then(|v| self.terminal_render_ctx_for(pid, v, is_zoomed, 11.0, is_focused, cx));
         let doc_elements = view_opt
             .as_ref()
             .map(|view| {
@@ -72,6 +83,7 @@ impl SuperappShell {
                     list_scrolls.as_ref(),
                     Some(&panel_scroll),
                     Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
+                    terminal_ctx.as_ref(),
                     move |ev, window, cx| {
                         entity.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);
@@ -201,11 +213,9 @@ impl SuperappShell {
                     d
                 })
                 .when(!interactive || !body_scrolls, |d| d.overflow_hidden())
-                .px(px(20.0))
-                .py(px(18.0))
+                .when(!is_terminal, |d| d.px(px(20.0)).py(px(18.0)).gap(px(14.0)))
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
                 .children(rest_elements)
                 .into_any_element()
         };

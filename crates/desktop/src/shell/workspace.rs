@@ -184,17 +184,24 @@ impl SuperappShell {
     ) -> Option<AnyElement> {
         let view = self.cached_panel_view(panel_id)?;
         let card_w = (vw - 12.0).max(200.0);
+        let is_terminal = view
+            .document
+            .bricks
+            .iter()
+            .any(|b| matches!(b, Brick::Terminal(_)));
         let has_list_view = view
             .document
             .bricks
             .iter()
             .any(|b| matches!(b, Brick::ListView(_)));
-        let body_scrolls = !has_list_view || crate::list_widget::panel_has_composite_list(&view);
+        let body_scrolls =
+            !is_terminal && (!has_list_view || crate::list_widget::panel_has_composite_list(&view));
         let panel_scroll = self.panel_scroll_handle(panel_id);
-        if !has_list_view {
+        if !has_list_view && !is_terminal {
             self.sync_agent_autoscroll(panel_id, &view, &panel_scroll, card_w);
         }
         let list_scrolls = has_list_view.then(|| self.list_scroll_handles_for_view(panel_id, &view));
+        let terminal_ctx = self.terminal_render_ctx_for(panel_id, &view, false, 6.0, true, cx);
         let entity = cx.entity().clone();
         let doc_elements = render_document(
             panel_id,
@@ -215,6 +222,7 @@ impl SuperappShell {
             list_scrolls.as_ref(),
             Some(&panel_scroll),
             Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
+            terminal_ctx.as_ref(),
             move |ev, window, cx| {
                 entity.update(cx, |shell, cx| {
                     shell.handle_block_event(ev, window, cx);
@@ -329,11 +337,9 @@ impl SuperappShell {
                     d
                 })
                 .when(!body_scrolls, |d| d.overflow_hidden())
-                .px(px(24.0))
-                .py(px(18.0))
+                .when(!is_terminal, |d| d.px(px(24.0)).py(px(18.0)).gap(px(14.0)))
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
                 .children(rest_elements)
                 .into_any_element()
         };
@@ -472,19 +478,32 @@ impl SuperappShell {
                 let has_preview_child = hierarchy.preview_index() == Some(placement.index + 1);
                 let child_count = hierarchy.panels.len().saturating_sub(placement.index + 1);
 
+                let is_terminal = view
+                    .document
+                    .bricks
+                    .iter()
+                    .any(|b| matches!(b, Brick::Terminal(_)));
                 let has_list_view = view
                     .document
                     .bricks
                     .iter()
                     .any(|b| matches!(b, Brick::ListView(_)));
-                let body_scrolls =
-                    !has_list_view || crate::list_widget::panel_has_composite_list(&view);
+                let body_scrolls = !is_terminal
+                    && (!has_list_view || crate::list_widget::panel_has_composite_list(&view));
                 let panel_scroll = self.panel_scroll_handle(panel_id);
-                if panel_interactive && !has_list_view {
+                if panel_interactive && !has_list_view && !is_terminal {
                     self.sync_agent_autoscroll(panel_id, &view, &panel_scroll, placement.width);
                 }
                 let list_scrolls = (panel_interactive && has_list_view)
                     .then(|| self.list_scroll_handles_for_view(panel_id, &view));
+                let terminal_ctx = self.terminal_render_ctx_for(
+                    panel_id,
+                    &view,
+                    is_zoomed,
+                    11.0,
+                    is_focused || is_preview,
+                    cx,
+                );
 
                 let entity_for_blocks = entity.clone();
                 let doc_elements = render_document(
@@ -506,6 +525,7 @@ impl SuperappShell {
                     list_scrolls.as_ref(),
                     Some(&panel_scroll),
                     Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
+                    terminal_ctx.as_ref(),
                     move |ev, window, cx| {
                         entity_for_blocks.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);
@@ -624,11 +644,9 @@ impl SuperappShell {
                             d
                         })
                         .when(!panel_interactive || !body_scrolls, |d| d.overflow_hidden())
-                        .px(px(20.0))
-                        .py(px(18.0))
+                        .when(!is_terminal, |d| d.px(px(20.0)).py(px(18.0)).gap(px(14.0)))
                         .flex()
                         .flex_col()
-                        .gap(px(14.0))
                         .children(rest_elements)
                         .into_any_element()
                 };
