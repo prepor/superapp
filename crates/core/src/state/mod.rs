@@ -12,6 +12,7 @@
 mod agent_ops;
 mod calendar_ops;
 mod custom_panel_ops;
+mod files_ops;
 mod fuzzy;
 mod history_ops;
 mod launcher;
@@ -109,6 +110,11 @@ pub struct ShellState {
     /// and duplicate/conflicting approval resolutions (`call_id -> allow`) before hydration lands.
     pub(super) pending_agent_sends: HashMap<PanelId, u64>,
     pub(super) pending_approval_calls: HashMap<String, bool>,
+    /// Last watched directory set emitted via `Effect::FilesWatchDirs` to avoid duplicate watches.
+    pub(super) last_watched_file_dirs: Vec<String>,
+    /// Tracks originating panel (`(message_id, attachment_id) -> origin PanelId`) for async
+    /// Mail attachment downloads so late `AttachmentReady` events never hijack unrelated focus.
+    pub(super) pending_attachment_panels: HashMap<(String, String), PanelId>,
     /// True on Galaxy Fold 8 mobile clients where panels render in fixed `4u` slots (Cover 4u / Inner 2×4u).
     pub mobile_compact_slots: bool,
     /// RSS article explicitly marked Unread by the user (`U`) — suppresses immediate auto-read until navigation.
@@ -168,6 +174,8 @@ impl ShellState {
             optimistic_saved_drafts: HashMap::new(),
             pending_agent_sends: HashMap::new(),
             pending_approval_calls: HashMap::new(),
+            last_watched_file_dirs: Vec::new(),
+            pending_attachment_panels: HashMap::new(),
             mobile_compact_slots: false,
             manual_unread_rss_article: None,
             pending_rss_auto_read: None,
@@ -424,6 +432,9 @@ impl ShellState {
                     subscribed: false,
                 });
             }
+            GlobalAlertAction::CancelFilesRun { run_id } => {
+                self.effects.push(Effect::FilesCancelRun { run_id });
+            }
         }
     }
 
@@ -480,6 +491,16 @@ impl ShellState {
     #[inline]
     pub(super) fn safe_active_locus_idx(&self) -> usize {
         self.active_locus.min(self.loci.len().saturating_sub(1))
+    }
+
+    /// Centralized active-Locus setter that pauses any active Files media playback
+    /// whenever the user transitions to a different Locus.
+    pub(super) fn set_active_locus(&mut self, idx: usize) {
+        let clamped = idx.min(self.loci.len().saturating_sub(1));
+        if clamped != self.active_locus {
+            self.pause_all_files_media(None);
+            self.active_locus = clamped;
+        }
     }
 
     pub fn current_locus(&self) -> &Locus {
@@ -575,6 +596,7 @@ impl ShellState {
                 _ => {}
             }
         }
+        self.sync_files_panels();
     }
 
     /// Toggles non-destructive Fullscreen mode on the currently focused panel.
@@ -593,6 +615,7 @@ impl ShellState {
             self.overlay = OverlayMode::None;
             self.inspected_context = None;
             self.fullscreen_panel = Some(pid);
+            self.pause_hidden_files_media();
             return true;
         }
         false
@@ -613,6 +636,7 @@ impl ShellState {
                     self.overlay = OverlayMode::None;
                     self.inspected_context = None;
                     self.fullscreen_panel = Some(pid);
+                    self.pause_hidden_files_media();
                 }
             }
         }
@@ -757,6 +781,7 @@ impl ShellState {
             k if k.starts_with("mail.") => "Mail".into(),
             k if k.starts_with("notes.") => "Notes".into(),
             k if k.starts_with("rss.") => "RSS".into(),
+            k if k.starts_with("files.") => "Files".into(),
             k if k.starts_with("sql.") => "Data".into(),
             k if k.starts_with("agent.") => "Agents".into(),
             k if k.starts_with("system.") => "System".into(),
@@ -1644,7 +1669,7 @@ mod tests {
                 .iter()
                 .any(|item| matches!(
                     item.template.key.kind.as_str(),
-                    "contacts.list" | "contacts.card" | "files.dir" | "files.card" | "notes.index" | "notes.doc" | "tasks.roadmap" | "tasks.milestone"
+                    "contacts.list" | "contacts.card" | "notes.index" | "notes.doc" | "tasks.roadmap" | "tasks.milestone"
                 ))
         );
 

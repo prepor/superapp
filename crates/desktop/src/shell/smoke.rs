@@ -245,6 +245,7 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
         notes_mode: super::deps::NotesRuntimeMode::Disabled,
         sync_mode: super::deps::SyncRuntimeMode::Disabled,
         terminal_mode: super::deps::TerminalRuntimeMode::Demo,
+        files_mode: super::deps::FilesRuntimeMode::Disabled,
         os_hooks: Arc::new(NoopSmokeOsHooks),
         anim_mode: AnimMode::Instant,
         bench_overview: false,

@@ -4,10 +4,12 @@
  */
 package dev.superapp.v2
 
+import android.app.Activity
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,14 +33,21 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -48,6 +57,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal val LocalOpenPanelMenu = compositionLocalOf<((Long) -> Unit)?> { null }
 
@@ -87,10 +99,17 @@ fun PanelCard(
         (listViewCount > 1 || (listViewCount == 1 && panel.bricks.any { it is BrickDto.Custom }))
     val pinnedComposer = panel.bricks.lastOrNull() as? BrickDto.Composer
     val bodyBricks = if (pinnedComposer != null) panel.bricks.dropLast(1) else panel.bricks
+    val hasPdfViewer = interactive && bodyBricks.any {
+        (it as? BrickDto.FileViewer)?.model?.content is FileViewerContentDto.Pdf
+    }
     val convBrick = bodyBricks.firstOrNull { it is BrickDto.Conversation } as? BrickDto.Conversation
     val scrollStore = LocalPanelScrollStore.current
     val scrollState: ScrollState? =
-        if (interactive && (!hasListView || hasCompositeList)) scrollStore.bodyScrollFor(panel.id) else null
+        if (interactive && ((!hasListView && !hasPdfViewer) || hasCompositeList)) {
+            scrollStore.bodyScrollFor(panel.id)
+        } else {
+            null
+        }
 
     if (interactive && scrollState != null && convBrick != null) {
         val scrollKeys = remember(convBrick.conversation, pinnedComposer?.composer) {
@@ -115,12 +134,74 @@ fun PanelCard(
     val focusManager = if (interactive) LocalFocusManager.current else null
     val keyboardController = if (interactive) LocalSoftwareKeyboardController.current else null
     val haptics = if (interactive) LocalHapticFeedback.current else null
+    val acceptsFileDrop = interactive && (
+        panel.kind == "mail.draft" ||
+            (panel.kind == "files.dir" && !panel.arg.startsWith("pick:"))
+        )
+    var isDropTargetActive by remember(panel.id) { mutableStateOf(false) }
+    val dropContext = LocalContext.current
+    val dropScope = rememberCoroutineScope()
+    val dropTargetModifier = if (acceptsFileDrop) {
+        val dndTarget = remember(panel.id, dropContext, store) {
+            object : DragAndDropTarget {
+                override fun onEntered(event: DragAndDropEvent) {
+                    isDropTargetActive = true
+                }
+
+                override fun onExited(event: DragAndDropEvent) {
+                    isDropTargetActive = false
+                }
+
+                override fun onEnded(event: DragAndDropEvent) {
+                    isDropTargetActive = false
+                }
+
+                override fun onDrop(event: DragAndDropEvent): Boolean {
+                    isDropTargetActive = false
+                    val androidEv = event.toAndroidDragEvent()
+                    val clip = androidEv.clipData ?: return false
+                    if (clip.itemCount == 0) return false
+                    val perms = (dropContext as? Activity)?.requestDragAndDropPermissions(androidEv)
+                    dropScope.launch {
+                        val paths = withContext(Dispatchers.IO) {
+                            try {
+                                FilesPlatformBridge.resolveDroppedClipData(
+                                    dropContext.applicationContext,
+                                    clip,
+                                )
+                            } finally {
+                                perms?.release()
+                            }
+                        }
+                        if (paths.isNotEmpty()) {
+                            store.filesDropPaths(panel.id, paths)
+                        }
+                    }
+                    return true
+                }
+            }
+        }
+        Modifier.dragAndDropTarget(
+            shouldStartDragAndDrop = { ev ->
+                val desc = ev.toAndroidDragEvent().clipDescription
+                desc != null && desc.mimeTypeCount > 0
+            },
+            target = dndTarget,
+        )
+    } else {
+        Modifier
+    }
 
     Box(
         modifier = modifier
             .clip(shape)
-            .background(bg)
-            .border(borderWidth, borderColor, shape)
+            .background(if (isDropTargetActive) SuperappColors.CursorBg else bg)
+            .border(
+                if (isDropTargetActive) 2.dp else borderWidth,
+                if (isDropTargetActive) SuperappColors.Ink else borderColor,
+                shape,
+            )
+            .then(dropTargetModifier)
             .then(
                 if (interactive && !isFocused && onActivatePanel != null) {
                     Modifier.clickable {
@@ -260,9 +341,22 @@ fun PanelCard(
                             interactive = interactive,
                             store = store,
                         )
+                        is BrickDto.PathBar -> PathBarBrick(
+                            panelId = panel.id,
+                            model = brick.model,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.FileViewer -> FileViewerBrick(
+                            panelId = panel.id,
+                            model = brick.model,
+                            interactive = interactive,
+                            store = store,
+                            modifier = if (hasPdfViewer) Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth(),
+                        )
                     }
                 }
-                if (!hasListView || hasCompositeList) {
+                if ((!hasListView && !hasPdfViewer) || hasCompositeList) {
                     Spacer(modifier = Modifier.height(8.dp))
                 }
             }

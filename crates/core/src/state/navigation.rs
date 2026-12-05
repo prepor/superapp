@@ -42,6 +42,7 @@ impl ShellState {
         } else if l.main.is_empty() && !l.sidebar.is_empty() {
             l.focus_region = FocusRegion::Sidebar;
         }
+        self.pause_hidden_files_media();
         self.reconcile_visible_panels_hydration();
     }
 
@@ -61,6 +62,9 @@ impl ShellState {
             FocusRegion::Main => FocusRegion::Sidebar,
             FocusRegion::Sidebar => FocusRegion::Main,
         };
+        if !self.is_focus_in_sidebar() {
+            self.ensure_focused_files_dir_preview();
+        }
         self.mark_focused_thread_read_if_mail();
         self.record_current_nav(NavEventKind::FocusedPanel);
     }
@@ -90,6 +94,7 @@ impl ShellState {
         if activated {
             self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
+            self.pause_hidden_files_media();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedHierarchy);
         }
@@ -109,6 +114,7 @@ impl ShellState {
         if activated {
             self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
+            self.pause_hidden_files_media();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedHierarchy);
         }
@@ -120,6 +126,7 @@ impl ShellState {
             self.blur_all_list_filters(None);
             self.current_locus_mut().sidebar_open = true;
             self.current_locus_mut().focus_region = FocusRegion::Sidebar;
+            self.pause_hidden_files_media();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::SwitchedHierarchy);
         }
@@ -176,10 +183,15 @@ impl ShellState {
     }
 
     pub fn focus_panel(&mut self, panel_id: PanelId) {
-        self.focus_panel_internal(panel_id, true);
+        self.focus_panel_internal(panel_id, true, true);
     }
 
-    pub(super) fn focus_panel_internal(&mut self, panel_id: PanelId, record_nav: bool) {
+    pub(super) fn focus_panel_internal(
+        &mut self,
+        panel_id: PanelId,
+        record_nav: bool,
+        auto_preview_files: bool,
+    ) {
         let Some((l_idx, side, _)) = self.locate_panel(panel_id) else {
             return;
         };
@@ -187,7 +199,7 @@ impl ShellState {
             self.fullscreen_panel = None;
         }
         self.blur_all_list_filters(Some(panel_id));
-        self.active_locus = l_idx;
+        self.set_active_locus(l_idx);
         let locus = &mut self.loci[l_idx];
         match side {
             None => {
@@ -202,6 +214,7 @@ impl ShellState {
             }
         }
         self.touch_active_locus_mru();
+        self.pause_hidden_files_media();
         if let Some(crate::apps::PanelState::MailThread { thread_id, .. }) =
             self.panels.get(&panel_id).map(|p| &p.state)
         {
@@ -217,6 +230,9 @@ impl ShellState {
         if record_nav {
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
+        }
+        if auto_preview_files {
+            self.ensure_focused_files_dir_preview();
         }
     }
 
@@ -239,6 +255,7 @@ impl ShellState {
                 self.blur_all_list_filters(None);
                 self.current_locus_mut().focus_region = FocusRegion::Main;
                 self.reconcile_visible_panels_hydration();
+                self.ensure_focused_files_dir_preview();
                 self.mark_focused_thread_read_if_mail();
                 self.record_current_nav(NavEventKind::FocusedPanel);
             }
@@ -248,6 +265,7 @@ impl ShellState {
             self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
             self.reconcile_visible_panels_hydration();
+            self.ensure_focused_files_dir_preview();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::FocusedPanel);
         }
@@ -275,6 +293,7 @@ impl ShellState {
             self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
             self.reconcile_visible_panels_hydration();
+            self.ensure_focused_files_dir_preview();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(if was_preview {
                 NavEventKind::PromotedPreview
@@ -300,6 +319,7 @@ impl ShellState {
             self.fullscreen_panel = None;
             self.blur_all_list_filters(None);
             self.reconcile_visible_panels_hydration();
+            self.ensure_focused_files_dir_preview();
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::PromotedPreview);
             return true;
@@ -349,7 +369,7 @@ impl ShellState {
                 // Option A: explicitly opening a child panel exits Fullscreen back to side-by-side view.
                 self.fullscreen_panel = None;
                 self.blur_all_list_filters(None);
-                self.active_locus = l_idx;
+                self.set_active_locus(l_idx);
                 let promoted = if is_prev && side.is_none() {
                     let locus = &mut self.loci[l_idx];
                     locus.focus_region = FocusRegion::Main;
@@ -359,6 +379,7 @@ impl ShellState {
                 };
                 if promoted {
                     self.touch_active_locus_mru();
+                    self.ensure_focused_files_dir_preview();
                     self.mark_focused_thread_read_if_mail();
                     self.record_current_nav(NavEventKind::PromotedPreview);
                 } else {
@@ -366,7 +387,7 @@ impl ShellState {
                 }
             } else if !is_prev && side.is_none() {
                 // Re-activate preview mode on an already-linked adjacent child and align focus.
-                self.active_locus = l_idx;
+                self.set_active_locus(l_idx);
                 let locus = &mut self.loci[l_idx];
                 locus.focus_region = FocusRegion::Main;
                 locus.main.focused_index = parent_p_idx;
@@ -392,7 +413,7 @@ impl ShellState {
                     .main
                     .open_child(parent_id, child_id, effective_preview);
                 self.loci[l_idx].focus_region = FocusRegion::Main;
-                self.active_locus = l_idx;
+                self.set_active_locus(l_idx);
                 self.touch_active_locus_mru();
                 replaced
             }
@@ -400,7 +421,7 @@ impl ShellState {
                 self.loci[l_idx].sidebar_open = true;
                 self.loci[l_idx].active_sidebar = s_idx;
                 self.loci[l_idx].focus_region = FocusRegion::Sidebar;
-                self.active_locus = l_idx;
+                self.set_active_locus(l_idx);
                 self.touch_active_locus_mru();
                 self.loci[l_idx].sidebar[s_idx].open_child(parent_id, child_id, false)
             }
@@ -460,6 +481,10 @@ impl ShellState {
             self.mark_focused_thread_read_if_mail();
             self.record_current_nav(NavEventKind::OpenedPanel);
         }
+        self.sync_files_panels();
+        if !effective_preview {
+            self.ensure_focused_files_dir_preview();
+        }
     }
 
     pub fn close_panel(&mut self, panel_id: PanelId) {
@@ -495,6 +520,7 @@ impl ShellState {
             }
         }
         self.cleanup_locus_after_detach(locus_id);
+        self.sync_files_panels();
         self.record_current_nav(NavEventKind::ClosedPanel);
     }
 
@@ -505,6 +531,7 @@ impl ShellState {
         if self.fullscreen_panel == Some(id) {
             self.fullscreen_panel = None;
         }
+        let removed_card_path = self.cleanup_files_state_before_remove(id);
         self.flush_closing_panel_draft(id);
         self.flush_closing_panel_note(id);
         if let Some(removed) = self.panels.remove(&id)
@@ -538,6 +565,9 @@ impl ShellState {
         }
         self.store.sql_panel_pages.remove(&id.0);
         self.store.sql_panel_desired.remove(&id.0);
+        if let Some(cpath) = removed_card_path {
+            self.maybe_release_unreferenced_card(&cpath);
+        }
     }
 
     /// Returns `true` if any panel strictly downstream of `parent_id` in its hierarchy is a `Terminal`.
@@ -619,6 +649,7 @@ impl ShellState {
             }
         }
         self.cleanup_locus_after_detach(locus_id);
+        self.sync_files_panels();
         self.record_current_nav(NavEventKind::ClosedPanel);
     }
 

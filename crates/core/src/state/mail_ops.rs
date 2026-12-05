@@ -235,6 +235,23 @@ impl ShellState {
         let Some(att) = msg.attachments.iter().find(|a| a.id == attachment_id) else {
             return;
         };
+        if att.downloaded
+            && let Some(ref lp) = att.local_path
+            && !lp.is_empty()
+        {
+            let meta = crate::files_model::FileCardAttachmentMeta {
+                filename: att.filename.clone(),
+                mime_type: att.mime_type.clone(),
+                size_bytes: att.size_bytes,
+                message_id: Some(msg.id.clone()),
+                draft_id: None,
+            };
+            let local_path = lp.clone();
+            self.open_mail_attachment_card(Some(panel_id), local_path, meta);
+            return;
+        }
+        self.pending_attachment_panels
+            .insert((msg.id.clone(), att.id.clone()), panel_id);
         self.effects.push(Effect::MailDownloadAttachment {
             account_id: thread.account_id.clone(),
             message_id: msg.id.clone(),

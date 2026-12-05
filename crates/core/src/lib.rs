@@ -6,6 +6,7 @@ pub mod apps;
 pub mod calendar_model;
 pub mod custom_panel_model;
 pub mod effects;
+pub mod files_model;
 pub mod headless;
 pub mod hierarchy;
 pub mod history;
@@ -57,6 +58,17 @@ pub use custom_panel_model::{
     transient_custom_panel_kind, transient_custom_panel_slug_from_kind, validate_custom_panel_slug,
 };
 pub use effects::{Clock, Effect, EffectLog, EffectRecord, EffectStatus, FakeClock};
+pub use files_model::{
+    ArchiveEntryRow, FileCardAttachmentMeta, FileCardData, FileEntry, FileFingerprint, FileKind,
+    FileSort, FileViewerContent, FileViewerModel, FilesClipboard, FilesClipboardOp,
+    FilesDirListing, FilesHydration, FilesOpKind, FilesRunOutcome, FilesRunProgress,
+    FilesUndoState, GoToResolution, PathBarMode, PathBarModel, PathCompletionItem,
+    PathCrumb, PdfLinkBox, PdfLinkTarget, PdfPageDim, PickerErrand, PickerTarget, ViewerFitMode,
+    display_basename, display_crumbs, display_join, display_parent, fmt_file_size,
+    format_unix_date_utc, is_display_root, is_markdown_name, media_kind_of_name,
+    normalize_display_path, normalize_opaque_display_path, normalize_user_path_input,
+    sort_file_entries, validate_entry_name,
+};
 pub use headless::{HeadlessSession, run_builtin_headless_suite};
 pub use hierarchy::{Hierarchy, HierarchyId};
 pub use history::{NavEntry, NavEventKind, NavHistory};
@@ -66,7 +78,7 @@ pub use layout::{
 };
 pub use listview::{
     AutocompleteItem, FilterTagDef, ListRow, ListState, ListViewModel, ProjectedRow, TagKind,
-    sanitize_single_line,
+    filter_mentions_tag, sanitize_single_line,
 };
 pub use locus::{FocusRegion, Locus, LocusId};
 pub use mail_model::{

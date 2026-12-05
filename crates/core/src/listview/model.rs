@@ -37,8 +37,15 @@ pub fn sanitize_single_line(s: &str) -> String {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TagKind {
     Bool,
+    /// Toggle switch that affects source generation (e.g., `@hidden` shows dot-files);
+    /// matches all rows at filter evaluation time whether written `@tag` or `@not:tag`.
+    Switch,
     Valued { suggestions: Vec<String> },
-    /// Date comparison tag supporting `=`, `:`, `>`, `>=`, `<`, `<=` with `YYYY-MM-DD`, `YYYY-MM`, `YYYY`, `today`, `yesterday`.
+    /// Numeric comparison tag supporting `=`, `>`, `>=`, `<`, `<=`, `:` and optional byte suffixes
+    /// (`b`, `kb`, `mb`, `gb`).
+    Numeric,
+    /// Calendar date comparison tag supporting `=`, `:`, `>`, `>=`, `<`, `<=` with
+    /// `YYYY-MM-DD`, `DD.MM.YYYY`, `YYYY-MM`, `YYYY`, `today`, or `yesterday`.
     Date,
 }
 
@@ -68,6 +75,22 @@ impl FilterTagDef {
             name: name.into(),
             description: description.into(),
             kind: TagKind::Valued { suggestions },
+        }
+    }
+
+    pub fn switch(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            kind: TagKind::Switch,
+        }
+    }
+
+    pub fn numeric(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            kind: TagKind::Numeric,
         }
     }
 
@@ -103,6 +126,10 @@ pub struct ListRow {
     pub field_tags: HashMap<String, Vec<String>>,
     /// Optional section group header (e.g. `"Mon, Dec 7"` in Calendar Agenda).
     pub section_header: Option<String>,
+    /// Numeric values keyed by tag name (e.g. `"size"` -> file size in bytes).
+    pub numeric_tags: HashMap<String, i64>,
+    /// Calendar dates (`YYYYMMDD`, e.g. `20261204`) keyed by tag name (e.g. `"modified"`).
+    pub date_tags: HashMap<String, i32>,
     /// When `true`, an authoritative server query already evaluated the active filter for this row
     /// (keeps syntax errors & autocomplete intact without dropping matches from clipped preview cells).
     pub server_matched: bool,
@@ -129,6 +156,8 @@ impl ListRow {
             bool_tags: Vec::new(),
             field_tags: HashMap::new(),
             section_header: None,
+            numeric_tags: HashMap::new(),
+            date_tags: HashMap::new(),
             server_matched: false,
             server_ordered: false,
         }
@@ -211,6 +240,18 @@ impl ListRow {
             .entry(tag.into().to_lowercase())
             .or_default()
             .push(value.into());
+        self
+    }
+
+    pub fn with_numeric_tag(mut self, tag: impl Into<String>, value: i64) -> Self {
+        self.numeric_tags.insert(tag.into().to_lowercase(), value);
+        self
+    }
+
+    pub fn with_date_tag(mut self, tag: impl Into<String>, ymd: i32) -> Self {
+        if ymd > 0 {
+            self.date_tags.insert(tag.into().to_lowercase(), ymd);
+        }
         self
     }
 }

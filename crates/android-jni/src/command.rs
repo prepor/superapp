@@ -481,6 +481,78 @@ pub enum CoreCommand {
         panel_id: u64,
         start_min: u16,
     },
+    // --- Files Browser & Universal File Viewer commands ---
+    #[serde(rename_all = "camelCase")]
+    FilesNavigateCrumb {
+        panel_id: u64,
+        path: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesSetPathBarInput {
+        panel_id: u64,
+        input: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesStepPathCompletion {
+        panel_id: u64,
+        delta: isize,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesAcceptPathCompletion {
+        panel_id: u64,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesSubmitPathBar {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesCancelPathBar {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesSetPdfPage {
+        panel_id: u64,
+        page: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesSyncPdfVisiblePage {
+        panel_id: u64,
+        page: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesPauseMediaOffscreen {
+        panel_id: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesSeekMedia {
+        panel_id: u64,
+        position_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesMediaProgress {
+        panel_id: u64,
+        playing: bool,
+        position_ms: u64,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        aspect_w: Option<u32>,
+        #[serde(default)]
+        aspect_h: Option<u32>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesStoragePermissionChanged {
+        granted: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    FilesDropPaths {
+        panel_id: u64,
+        paths: Vec<String>,
+    },
 }
 
 fn default_true() -> bool {

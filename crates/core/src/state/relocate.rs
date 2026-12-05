@@ -49,6 +49,10 @@ impl ShellState {
         };
         if self.loci[l_idx].is_completely_empty() {
             if self.loci.len() > 1 {
+                let removing_active = l_idx == self.active_locus;
+                if removing_active {
+                    self.pause_all_files_media(None);
+                }
                 self.loci.remove(l_idx);
                 if self.active_locus >= self.loci.len() {
                     self.active_locus = self.loci.len() - 1;
@@ -105,7 +109,7 @@ impl ShellState {
             {
                 self.blur_all_list_filters(None);
                 self.loci[src_l_idx].focus_region = FocusRegion::Main;
-                self.active_locus = src_l_idx;
+                self.set_active_locus(src_l_idx);
                 self.touch_active_locus_mru();
                 self.reconcile_visible_panels_hydration();
                 return true;
@@ -125,7 +129,7 @@ impl ShellState {
                         self.loci[src_l_idx].focus_region = FocusRegion::Sidebar;
                     }
                     if focused_in_this_sidebar {
-                        self.active_locus = src_l_idx;
+                        self.set_active_locus(src_l_idx);
                     }
                     self.blur_filters_after_sidebar_relocate(prev_focused);
                     self.touch_active_locus_mru();
@@ -139,7 +143,7 @@ impl ShellState {
                     && self.loci[src_l_idx].sidebar.is_empty() =>
             {
                 self.blur_all_list_filters(None);
-                self.active_locus = src_l_idx;
+                self.set_active_locus(src_l_idx);
                 self.touch_active_locus_mru();
                 self.reconcile_visible_panels_hydration();
                 return true;
@@ -171,7 +175,7 @@ impl ShellState {
                         self.loci[l_idx].focus_region = FocusRegion::Sidebar;
                     }
                     if focused_pos_in_chain.is_some() {
-                        self.active_locus = l_idx;
+                        self.set_active_locus(l_idx);
                     }
                     Some(NavEventKind::MovedToSidebar)
                 } else {
@@ -182,7 +186,7 @@ impl ShellState {
                 if let Some(l_idx) = self.loci.iter().position(|l| l.id == target_locus_id) {
                     self.loci[l_idx].replace_main(new_hierarchy);
                     self.loci[l_idx].focus_region = FocusRegion::Main;
-                    self.active_locus = l_idx;
+                    self.set_active_locus(l_idx);
                     Some(NavEventKind::SwitchedHierarchy)
                 } else {
                     None
@@ -192,7 +196,8 @@ impl ShellState {
                 let lid = self.alloc_locus_id();
                 let locus = Locus::new(lid, new_hierarchy);
                 self.loci.push(locus);
-                self.active_locus = self.loci.len() - 1;
+                let new_idx = self.loci.len() - 1;
+                self.set_active_locus(new_idx);
                 Some(NavEventKind::ExtractedToLocus)
             }
         };
@@ -206,6 +211,9 @@ impl ShellState {
             }
             self.touch_active_locus_mru();
             self.reconcile_visible_panels_hydration();
+            if !matches!(dest, DropDestination::LocusSidebar(_)) {
+                self.ensure_focused_files_dir_preview();
+            }
             self.record_current_nav(kind);
             true
         } else {

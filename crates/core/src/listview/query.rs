@@ -11,11 +11,29 @@ pub(crate) enum DateCompareOp {
     Le,
 }
 
+impl DateCompareOp {
+    fn eval_i64(self, lhs: i64, rhs: i64) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum FilterTerm {
     Text(String),
     BoolTag { name: String, negated: bool },
     FieldTag { name: String, needle: String, negated: bool },
+    NumericTag {
+        name: String,
+        op: DateCompareOp,
+        value: i64,
+        negated: bool,
+    },
     DateTag {
         name: String,
         op: DateCompareOp,
@@ -46,6 +64,27 @@ fn date_literal_bounds(lit: &str) -> Option<(String, String)> {
         return Some((lower.clone(), lower));
     }
     None
+}
+
+fn date_literal_ymd_bounds(lit: &str) -> Option<(i32, i32)> {
+    let lower = lit.trim().to_ascii_lowercase();
+    if lower.len() == 4 && lower.bytes().all(|b| b.is_ascii_digit()) {
+        let y: i32 = lower.parse().ok()?;
+        return Some((y * 10_000 + 101, y * 10_000 + 1231));
+    }
+    if lower.len() == 7
+        && lower.as_bytes()[4] == b'-'
+        && lower[..4].bytes().all(|b| b.is_ascii_digit())
+        && lower[5..7].bytes().all(|b| b.is_ascii_digit())
+    {
+        let y: i32 = lower[..4].parse().ok()?;
+        let m: i32 = lower[5..7].parse().ok()?;
+        if (1..=12).contains(&m) {
+            return Some((y * 10_000 + m * 100 + 1, y * 10_000 + m * 100 + 31));
+        }
+        return None;
+    }
+    parse_date_ymd(&lower).map(|ymd| (ymd, ymd))
 }
 
 fn match_date_value(row_iso_day: &str, op: DateCompareOp, literal: &str) -> bool {
@@ -94,12 +133,39 @@ impl FilterTerm {
                     .unwrap_or(false);
                 if *negated { !matched } else { matched }
             }
+            FilterTerm::NumericTag {
+                name,
+                op,
+                value,
+                negated,
+            } => match row.numeric_tags.get(name) {
+                Some(lhs) => {
+                    let matched = op.eval_i64(*lhs, *value);
+                    if *negated { !matched } else { matched }
+                }
+                None => false,
+            },
             FilterTerm::DateTag {
                 name,
                 op,
                 literal,
                 negated,
             } => {
+                if let Some(&lhs) = row.date_tags.get(name)
+                    && lhs > 0
+                {
+                    let Some((lo, hi)) = date_literal_ymd_bounds(literal) else {
+                        return false;
+                    };
+                    let matched = match op {
+                        DateCompareOp::Eq => lhs >= lo && lhs <= hi,
+                        DateCompareOp::Gt => lhs > hi,
+                        DateCompareOp::Ge => lhs >= lo,
+                        DateCompareOp::Lt => lhs < lo,
+                        DateCompareOp::Le => lhs <= hi,
+                    };
+                    return if *negated { !matched } else { matched };
+                }
                 let matched = row
                     .field_tags
                     .get(name)
@@ -109,6 +175,125 @@ impl FilterTerm {
             }
         }
     }
+}
+
+/// Returns `true` when `input` names `@<tag>` or `@not:<tag>` (case-insensitive),
+/// used for switch tags like `@hidden`.
+pub fn filter_mentions_tag(input: &str, tag_name: &str) -> bool {
+    let (tokens, _) = tokenize_filter(input);
+    for raw in tokens {
+        let Some(rest) = raw.strip_prefix('@') else {
+            continue;
+        };
+        let body = strip_prefix_ascii_ci(rest, "not:").unwrap_or(rest);
+        let name = body
+            .split([':', '=', '>', '<'])
+            .next()
+            .unwrap_or("");
+        if name.eq_ignore_ascii_case(tag_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Splits a tag expression on comparison operators (`>=`, `<=`, `>`, `<`, `=`, `:`).
+fn split_tag_op(expr: &str) -> Option<(&str, DateCompareOp, &str, &str)> {
+    let bytes = expr.as_bytes();
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b':' => return Some((&expr[..i], DateCompareOp::Eq, ":", &expr[i + 1..])),
+            b'=' => return Some((&expr[..i], DateCompareOp::Eq, "=", &expr[i + 1..])),
+            b'>' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    return Some((&expr[..i], DateCompareOp::Ge, ">=", &expr[i + 2..]));
+                }
+                return Some((&expr[..i], DateCompareOp::Gt, ">", &expr[i + 1..]));
+            }
+            b'<' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    return Some((&expr[..i], DateCompareOp::Le, "<=", &expr[i + 2..]));
+                }
+                return Some((&expr[..i], DateCompareOp::Lt, "<", &expr[i + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parses a byte/numeric literal with optional unit suffix (`b`, `k`/`kb`, `m`/`mb`, `g`/`gb`).
+pub(super) fn parse_numeric_value(raw: &str) -> Option<i64> {
+    let s = raw.trim().trim_matches('"').to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let (num_part, mult): (&str, f64) = if let Some(n) = s.strip_suffix("gb") {
+        (n, (1024_u64 * 1024 * 1024) as f64)
+    } else if let Some(n) = s.strip_suffix('g') {
+        (n, (1024_u64 * 1024 * 1024) as f64)
+    } else if let Some(n) = s.strip_suffix("mb") {
+        (n, (1024_u64 * 1024) as f64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, (1024_u64 * 1024) as f64)
+    } else if let Some(n) = s.strip_suffix("kb") {
+        (n, 1024.0)
+    } else if let Some(n) = s.strip_suffix('k') {
+        (n, 1024.0)
+    } else if let Some(n) = s.strip_suffix('b') {
+        (n, 1.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let val: f64 = num_part.trim().parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let scaled = (val * mult).round();
+    if scaled > i64::MAX as f64 {
+        return None;
+    }
+    Some(scaled as i64)
+}
+
+/// Parses a calendar date (`dd.mm.yyyy` or `yyyy-mm-dd`) into `YYYYMMDD` with strict Gregorian
+/// calendar validation (rejects e.g. `31.02.2026`).
+pub(super) fn parse_date_ymd(raw: &str) -> Option<i32> {
+    let s = raw.trim().trim_matches('"');
+    let (y, m, d) = if let Some((dd, rest)) = s.split_once('.') {
+        let (mm, yyyy) = rest.split_once('.')?;
+        if yyyy.len() != 4 {
+            return None;
+        }
+        (yyyy.parse::<i32>().ok()?, mm.parse::<i32>().ok()?, dd.parse::<i32>().ok()?)
+    } else if let Some((yyyy, rest)) = s.split_once('-') {
+        let (mm, dd) = rest.split_once('-')?;
+        if yyyy.len() != 4 {
+            return None;
+        }
+        (yyyy.parse::<i32>().ok()?, mm.parse::<i32>().ok()?, dd.parse::<i32>().ok()?)
+    } else {
+        return None;
+    };
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) {
+        return None;
+    }
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&d) {
+        return None;
+    }
+    Some(y * 10_000 + m * 100 + d)
 }
 
 pub(crate) struct ParsedFilter {
@@ -280,40 +465,31 @@ pub(super) fn plain_text_relevance(row: &ListRow, terms: &[&str]) -> u8 {
     7
 }
 
-fn is_valid_date_literal(v: &str) -> bool {
-    if v.eq_ignore_ascii_case("today") || v.eq_ignore_ascii_case("yesterday") {
-        return true;
+fn normalize_date_literal(v: &str) -> Option<String> {
+    let trimmed = v.trim().trim_matches('"');
+    if trimmed.eq_ignore_ascii_case("today") || trimmed.eq_ignore_ascii_case("yesterday") {
+        return Some(trimmed.to_ascii_lowercase());
     }
-    let b = v.as_bytes();
+    let b = trimmed.as_bytes();
     if b.len() == 4 && b.iter().all(u8::is_ascii_digit) {
-        return true;
+        return Some(trimmed.to_string());
     }
     if b.len() == 7
         && b[4] == b'-'
         && b[..4].iter().all(u8::is_ascii_digit)
         && b[5..7].iter().all(u8::is_ascii_digit)
-        && let Ok(m) = v[5..7].parse::<u8>()
+        && let Ok(m) = trimmed[5..7].parse::<u8>()
+        && (1..=12).contains(&m)
     {
-        return (1..=12).contains(&m);
+        return Some(trimmed.to_string());
     }
-    if b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
-        && let (Ok(m), Ok(d)) = (v[5..7].parse::<u8>(), v[8..10].parse::<u8>())
-    {
-        return (1..=12).contains(&m) && (1..=31).contains(&d);
-    }
-    false
-}
-
-fn split_date_operator(expr: &str) -> Option<(&str, &str, &str)> {
-    for op in [">=", "<=", ">", "<", "=", ":"] {
-        if let Some((name, val)) = expr.split_once(op) {
-            return Some((name, op, val));
-        }
+    if let Some(ymd) = parse_date_ymd(trimmed) {
+        return Some(format!(
+            "{:04}-{:02}-{:02}",
+            ymd / 10_000,
+            (ymd / 100) % 100,
+            ymd % 100
+        ));
     }
     None
 }
@@ -328,52 +504,22 @@ fn parse_tag_expr(
 ) {
     let prefix = if negated { "@not:" } else { "@" };
 
-    if let Some((tag_name, op, val)) = split_date_operator(expr)
-        && let Some(def) = find_tag_def(&tag_name.to_lowercase(), tags)
-        && matches!(def.kind, TagKind::Date)
-    {
-        let needle = val.trim_matches('"').trim();
-        if needle.is_empty() {
-            if !is_last_unfinished {
-                errors.push(format!("Expected date after `{}{}{}`", prefix, tag_name, op));
-            }
-        } else if !is_valid_date_literal(needle) {
-            if !is_last_unfinished {
-                errors.push(format!(
-                    "Invalid date `{}` (use YYYY-MM-DD, YYYY-MM, YYYY, today, or yesterday)",
-                    needle
-                ));
-            }
-        } else {
-            let cmp_op = match op {
-                ">" => DateCompareOp::Gt,
-                ">=" => DateCompareOp::Ge,
-                "<" => DateCompareOp::Lt,
-                "<=" => DateCompareOp::Le,
-                _ => DateCompareOp::Eq,
-            };
-            terms.push(FilterTerm::DateTag {
-                name: def.name.to_lowercase(),
-                op: cmp_op,
-                literal: needle.to_lowercase(),
-                negated,
-            });
-        }
-        return;
-    }
-
-    if let Some((tag_name, val)) = expr.split_once(':') {
+    if let Some((tag_name, op, op_str, val)) = split_tag_op(expr) {
         let name = tag_name.to_lowercase();
         let needle = val.trim_matches('"').to_lowercase();
         match find_tag_def(&name, tags) {
             Some(def) => match def.kind {
-                TagKind::Bool => {
+                TagKind::Bool | TagKind::Switch => {
                     if !is_last_unfinished {
                         errors.push(format!("`@{}` does not take a value", def.name));
                     }
                 }
                 TagKind::Valued { .. } => {
-                    if needle.is_empty() {
+                    if op != DateCompareOp::Eq {
+                        if !is_last_unfinished {
+                            errors.push(format!("`@{}` only supports `:` matching", def.name));
+                        }
+                    } else if needle.is_empty() {
                         if !is_last_unfinished {
                             errors.push(format!("Expected value after `{}{}:`", prefix, tag_name));
                         }
@@ -385,25 +531,47 @@ fn parse_tag_expr(
                         });
                     }
                 }
+                TagKind::Numeric => {
+                    if needle.is_empty() {
+                        if !is_last_unfinished {
+                            errors.push(format!("Expected size/number for `{}{}`", prefix, def.name));
+                        }
+                    } else if let Some(value) = parse_numeric_value(val) {
+                        terms.push(FilterTerm::NumericTag {
+                            name,
+                            op,
+                            value,
+                            negated,
+                        });
+                    } else if !is_last_unfinished {
+                        errors.push(format!(
+                            "Invalid number `{}` for `@{}` (e.g. 500kb, 10mb)",
+                            val.trim_matches('"'),
+                            def.name
+                        ));
+                    }
+                }
                 TagKind::Date => {
                     if needle.is_empty() {
                         if !is_last_unfinished {
-                            errors.push(format!("Expected date after `{}{}:`", prefix, tag_name));
-                        }
-                    } else if !is_valid_date_literal(&needle) {
-                        if !is_last_unfinished {
                             errors.push(format!(
-                                "Invalid date `{}` (use YYYY-MM-DD, YYYY-MM, YYYY, today, or yesterday)",
-                                needle
+                                "Expected date after `{}{}{}`",
+                                prefix, tag_name, op_str
                             ));
                         }
-                    } else {
+                    } else if let Some(literal) = normalize_date_literal(val) {
                         terms.push(FilterTerm::DateTag {
                             name,
-                            op: DateCompareOp::Eq,
-                            literal: needle,
+                            op,
+                            literal,
                             negated,
                         });
+                    } else if !is_last_unfinished {
+                        errors.push(format!(
+                            "Invalid date `{}` for `@{}` (use YYYY-MM-DD, DD.MM.YYYY, YYYY-MM, YYYY, today, or yesterday)",
+                            val.trim_matches('"'),
+                            def.name
+                        ));
                     }
                 }
             },
@@ -418,7 +586,10 @@ fn parse_tag_expr(
         match find_tag_def(&name, tags) {
             Some(def) => match def.kind {
                 TagKind::Bool => terms.push(FilterTerm::BoolTag { name, negated }),
-                TagKind::Valued { .. } | TagKind::Date => {
+                TagKind::Switch => {
+                    // Switch tags control source row inclusion (e.g. `@hidden`), matching all rows.
+                }
+                TagKind::Valued { .. } | TagKind::Numeric | TagKind::Date => {
                     if !is_last_unfinished {
                         errors.push(format!("`{}{}` requires a value", prefix, def.name));
                     }
@@ -497,5 +668,36 @@ mod tests {
         assert!(unclosed_blur.errors.iter().any(|e| e.contains("Unclosed quote")));
         let unclosed_typing = parse_filter("@from:\"Elena", &t, true);
         assert!(unclosed_typing.errors.is_empty());
+    }
+
+    #[test]
+    fn numeric_date_and_switch_tags_parse_and_match() {
+        let tags = vec![
+            FilterTagDef::boolean("dir", "Directories only"),
+            FilterTagDef::switch("hidden", "Include dot-files"),
+            FilterTagDef::numeric("size", "File size"),
+            FilterTagDef::date("modified", "Last modified date"),
+        ];
+        let small = ListRow::new("a", "small.txt")
+            .with_numeric_tag("size", 512)
+            .with_date_tag("modified", 20261115);
+        let big = ListRow::new("b", "big.pdf")
+            .with_numeric_tag("size", 5 * 1024 * 1024)
+            .with_date_tag("modified", 20261204);
+        let dir = ListRow::new("d", "docs/").with_bool_tag("dir", true);
+
+        let p = parse_filter("@size>1mb @modified>=01.12.2026 @hidden", &tags, false);
+        assert!(p.errors.is_empty(), "errors: {:?}", p.errors);
+        assert!(p.terms.iter().all(|t| t.matches(&big)));
+        assert!(!p.terms.iter().all(|t| t.matches(&small)));
+        assert!(!p.terms.iter().all(|t| t.matches(&dir)));
+        assert!(filter_mentions_tag("@size>1mb @hidden", "hidden"));
+        assert!(filter_mentions_tag("@not:hidden", "hidden"));
+        assert!(!filter_mentions_tag("@size>1mb", "hidden"));
+
+        let iso = parse_filter("@modified=2026-11-15 @size<=1kb", &tags, false);
+        assert!(iso.errors.is_empty(), "errors: {:?}", iso.errors);
+        assert!(iso.terms.iter().all(|t| t.matches(&small)));
+        assert!(!iso.terms.iter().all(|t| t.matches(&big)));
     }
 }

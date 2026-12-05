@@ -13,6 +13,7 @@ mod bench;
 mod calendar_host;
 mod custom_panel_host;
 pub mod deps;
+mod files_host;
 mod footer;
 mod input;
 mod mail_host;
@@ -33,20 +34,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, Context, EntityInputHandler, FocusHandle, Focusable, Menu, Pixels, Point,
-    ScrollHandle, ScrollStrategy, Subscription, Task, UTF16Selection, UniformListScrollHandle,
-    Window, div, point, prelude::*, px,
+    AnyElement, Bounds, Context, EntityInputHandler, FocusHandle, Focusable, Menu, MouseButton,
+    Pixels, Point, ScrollHandle, ScrollStrategy, Subscription, Task, UTF16Selection,
+    UniformListScrollHandle, Window, div, point, prelude::*, px,
 };
 use superapp_core::{
     Brick, FooterSnapshot, HierarchyId, LocusId, OverlayMode, PanelId, PanelView, ShellState,
     Spring,
 };
 
+use crate::macos_media::MacMediaSession;
 use crate::overlays::{
     CachedLauncherRow, build_cached_launcher_rows, render_context_inspector, render_help_overlay,
     render_history_overlay, render_launcher, render_locus_switcher,
 };
 use crate::render_calendar::{CalendarInteractionState, SharedCalendarInteraction};
+use crate::render_files::DesktopViewerCache;
 use crate::selectable::{SharedSelection, TextSelectionState};
 use crate::text_input::{SharedCursor, TextCursorState};
 use crate::theme::{FONT_SANS, Theme};
@@ -60,6 +63,27 @@ pub(super) const FOOTER_HEIGHT: f32 = 42.0;
 /// Hold delay before revealing the `Ctrl+Tab` selector HUD (matches macOS `Cmd+Tab`:
 /// a quick single `Ctrl+Tab` + release switches instantly with ZERO HUD flash!).
 pub(super) const SWITCHER_HUD_DELAY_MS: u64 = 180;
+
+/// Active drag-to-seek gesture state on a media viewer scrub rail.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ActiveMediaScrub {
+    pub(super) panel_id: PanelId,
+    pub(super) track_left_x: f32,
+    pub(super) track_width: f32,
+    pub(super) duration_ms: u64,
+    pub(super) last_seek_ms: u64,
+    pub(super) last_dispatched_at: Instant,
+}
+
+/// Active click-and-drag pan gesture state on a zoomed image viewer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ActiveImagePan {
+    pub(super) panel_id: PanelId,
+    pub(super) start_x: f32,
+    pub(super) start_y: f32,
+    pub(super) origin_offset_x: f32,
+    pub(super) origin_offset_y: f32,
+}
 
 /// Per-panel scroll anchor state for `Brick::Conversation` (Agents chat) bottom autoscroll.
 #[derive(Clone, Debug)]
@@ -82,6 +106,7 @@ pub struct SuperappShell {
     pub(super) editor_cursor: SharedCursor,
     pub(super) filter_cursor: SharedCursor,
     pub(super) form_cursor: SharedCursor,
+    pub(super) path_bar_cursor: SharedCursor,
     pub(super) launcher_cursor: SharedCursor,
     pub(super) terminal_find_cursor: SharedCursor,
     pub(super) calendar_interaction: SharedCalendarInteraction,
@@ -94,6 +119,23 @@ pub struct SuperappShell {
     pub(super) secret_vault: Option<Arc<superapp_storage::SecretVault>>,
     pub(super) custom_panel_engine: Option<Arc<superapp_custom_panels::CustomPanelEngine>>,
     pub(super) sync_engine: Option<Arc<superapp_sync::SyncEngine>>,
+    pub(super) files_engine: Option<Arc<superapp_files::FilesEngine>>,
+    pub(super) viewer_cache: RefCell<DesktopViewerCache>,
+    pub(super) active_media: Option<MacMediaSession>,
+    pub(super) media_open_gen: u64,
+    pub(super) opus_decode_in_flight: Option<u64>,
+    pub(super) opus_decode_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) pending_opus_play: Option<files_host::PendingOpusPlay>,
+    pub(super) cloud_mat_in_flight: Option<u64>,
+    pub(super) cloud_mat_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) pending_cloud_play: Option<files_host::PendingCloudPlay>,
+    pub(super) image_decode_active: bool,
+    pub(super) pdf_render_active: bool,
+    pub(super) pdf_render_gen: u64,
+    pub(super) pdf_pointer_gen: u64,
+    pub(super) pdf_copy_gen: u64,
+    pub(super) pdf_copy_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) last_pdf_scroll_seq: HashMap<PanelId, u64>,
     pub(super) sync_secret_vault: Arc<superapp_sync::SyncSecretVault>,
     pub(super) terminal_manager: Option<Arc<superapp_terminal::TerminalManager>>,
     pub(super) terminal_panel_map: Arc<std::sync::RwLock<HashMap<u64, String>>>,
@@ -117,6 +159,14 @@ pub struct SuperappShell {
     pub(super) _custom_panel_host_task: Option<Task<()>>,
     pub(super) _sync_host_task: Option<Task<()>>,
     pub(super) _terminal_host_task: Option<Task<()>>,
+    pub(super) _files_host_task: Option<Task<()>>,
+    pub(super) _media_pump_task: Option<Task<()>>,
+    pub(super) _paused_seek_refresh_task: Option<Task<()>>,
+    pub(super) _pinch_host_task: Option<Task<()>>,
+    pub(super) _pinch_commit_task: Option<Task<()>>,
+    pub(super) pinch_commit_gen: u64,
+    pub(super) active_media_scrub: Option<ActiveMediaScrub>,
+    pub(super) active_image_pan: Option<ActiveImagePan>,
     pub(super) _clipboard_clear_task: Option<Task<()>>,
     pub(super) _sql_refresh_task: Option<Task<()>>,
     pub(super) sql_refresh_in_flight: bool,
@@ -137,6 +187,7 @@ pub struct SuperappShell {
     pub(super) last_visible_media: Rc<RefCell<std::collections::HashSet<crate::media_player::MediaKey>>>,
     pub(super) last_custom_panel_mounts: Vec<superapp_core::CustomPanelMountSpec>,
     pub(super) last_filter_focused_panel: Option<PanelId>,
+    pub(super) last_path_bar_key: Option<(PanelId, u8)>,
     pub(super) text_kill_ring: String,
     pub(super) last_viewport_width: f32,
     pub(super) last_viewport_height: f32,
@@ -232,6 +283,7 @@ impl SuperappShell {
             custom_panel_mode,
             sync_mode,
             terminal_mode,
+            files_mode,
             os_hooks,
             anim_mode,
             bench_overview,
@@ -294,6 +346,11 @@ impl SuperappShell {
                     this.cancel_switcher_now();
                     this.notify_ui_only_changed(cx);
                 }
+                if this.active_media_scrub.is_some() {
+                    this.finish_media_scrub(None, cx);
+                }
+                this.active_image_pan = None;
+                this.commit_all_live_pinch_scales(cx);
             }
             // Emit DECSET 1004 focus gained/lost to active terminals immediately on Cmd+Tab.
             this.reconcile_terminal_sessions();
@@ -310,6 +367,7 @@ impl SuperappShell {
                 engine.shutdown();
             }
             this.shutdown_terminals();
+            this.shutdown_files();
             async {}
         });
 
@@ -323,6 +381,7 @@ impl SuperappShell {
             editor_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             filter_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             form_cursor: Rc::new(RefCell::new(TextCursorState::default())),
+            path_bar_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             launcher_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             terminal_find_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             calendar_interaction: Rc::new(RefCell::new(CalendarInteractionState::default())),
@@ -335,6 +394,23 @@ impl SuperappShell {
             secret_vault: None,
             custom_panel_engine: None,
             sync_engine: None,
+            files_engine: None,
+            viewer_cache: RefCell::new(DesktopViewerCache::default()),
+            active_media: None,
+            media_open_gen: 0,
+            opus_decode_in_flight: None,
+            opus_decode_cancel: None,
+            pending_opus_play: None,
+            cloud_mat_in_flight: None,
+            cloud_mat_cancel: None,
+            pending_cloud_play: None,
+            image_decode_active: false,
+            pdf_render_active: false,
+            pdf_render_gen: 0,
+            pdf_pointer_gen: 0,
+            pdf_copy_gen: 0,
+            pdf_copy_cancel: None,
+            last_pdf_scroll_seq: HashMap::new(),
             sync_secret_vault: Arc::new(superapp_sync::SyncSecretVault::new()),
             terminal_manager: None,
             terminal_panel_map: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -358,6 +434,14 @@ impl SuperappShell {
             _custom_panel_host_task: None,
             _sync_host_task: None,
             _terminal_host_task: None,
+            _files_host_task: None,
+            _media_pump_task: None,
+            _paused_seek_refresh_task: None,
+            _pinch_host_task: None,
+            _pinch_commit_task: None,
+            pinch_commit_gen: 0,
+            active_media_scrub: None,
+            active_image_pan: None,
             _clipboard_clear_task: None,
             _sql_refresh_task: None,
             sql_refresh_in_flight: false,
@@ -378,6 +462,7 @@ impl SuperappShell {
             last_visible_media: Rc::new(RefCell::new(std::collections::HashSet::new())),
             last_custom_panel_mounts: Vec::new(),
             last_filter_focused_panel: None,
+            last_path_bar_key: None,
             text_kill_ring: String::new(),
             last_viewport_width: vw,
             last_viewport_height: vh,
@@ -434,6 +519,8 @@ impl SuperappShell {
         shell.sync_macos_menu_bar(cx);
         shell.init_terminal_host(terminal_mode, cx);
         let defer_startup_sweep = shell.start_sync_runtime(sync_mode, cx);
+        shell.start_files_runtime(files_mode, cx);
+        shell.start_pinch_gesture_listener(cx);
         shell.start_mail_runtime(mail_mode, cx);
         shell.start_calendar_runtime(calendar_mode, cx);
         shell.start_agent_runtime(agent_mode, defer_startup_sweep, cx);
@@ -714,6 +801,56 @@ impl SuperappShell {
             *self.launcher_cursor.borrow_mut() = TextCursorState::default();
         }
 
+        // Sync inline Files PathBar text cursor (`GoTo` / `NewDir` / `Rename`).
+        let active_path_bar = if cur_overlay == OverlayMode::None
+            && !cur_overview
+            && let Some(fid) = cur_focused
+        {
+            match self.state.panels.get(&fid).map(|p| &p.state) {
+                Some(superapp_core::PanelState::FilesDir { path_bar, .. })
+                | Some(superapp_core::PanelState::FilesCard { path_bar, .. }) => match path_bar {
+                    superapp_core::PathBarMode::GoTo { input, .. } => {
+                        Some((fid, 1u8, input.as_str(), false))
+                    }
+                    superapp_core::PathBarMode::NewDir { input } => {
+                        Some((fid, 2u8, input.as_str(), false))
+                    }
+                    superapp_core::PathBarMode::Rename {
+                        input,
+                        select_all_once,
+                    } => Some((fid, 3u8, input.as_str(), *select_all_once)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let active_pb_key = active_path_bar.map(|(pid, tag, _, _)| (pid, tag));
+        if active_pb_key != self.last_path_bar_key {
+            self.last_path_bar_key = active_pb_key;
+            if let Some((_, tag, text, select_once)) = active_path_bar {
+                let mut cur = self.path_bar_cursor.borrow_mut();
+                if tag == 3 && select_once {
+                    // Finder-style rename: select stem before final extension (or whole name if dotfile/none).
+                    let stem_end = text
+                        .rfind('.')
+                        .filter(|&dot| dot > 0)
+                        .unwrap_or(text.len());
+                    cur.anchor = 0;
+                    cur.head = stem_end;
+                    cur.goal_col = None;
+                    cur.dragging = false;
+                } else {
+                    cur.move_to_end(text);
+                }
+            } else {
+                *self.path_bar_cursor.borrow_mut() = TextCursorState::default();
+            }
+        } else if let Some((_, _, text, _)) = active_path_bar {
+            self.path_bar_cursor.borrow_mut().clamp(text);
+        }
+
         let cur_ctx = (cur_locus_id, cur_focused, cur_overlay, cur_overview);
         if cur_ctx != self.last_focus_context {
             let keep_new_panel_selection = cur_overlay == OverlayMode::None
@@ -732,7 +869,7 @@ impl SuperappShell {
             self.last_focus_context = cur_ctx;
         }
 
-        // Prune scroll handles belonging to closed panels so handle maps stay bounded.
+        // Prune scroll handles and viewer caches belonging to closed panels.
         self.panel_scrolls
             .borrow_mut()
             .retain(|pid, _| self.state.panels.contains_key(pid));
@@ -742,6 +879,7 @@ impl SuperappShell {
         self.agent_scroll_state
             .borrow_mut()
             .retain(|pid, _| self.state.panels.contains_key(pid));
+        self.prune_files_viewer_cache();
 
         // Track dwell auto-mark-read via core logical clock when the window is active.
         if self.window_active {
@@ -812,7 +950,9 @@ impl SuperappShell {
         self.sync_open_rss_state();
         self.sync_open_custom_panels();
         self.reconcile_terminal_sessions();
+        self.state.sync_files_panels();
         self.flush_effects(cx);
+        self.ensure_visible_pdf_pages_queued(cx);
         let now_ms = self.now_ms(cx);
         self.reconcile_focus_state(now_ms);
         self.drain_pending_media_toggle(cx);
@@ -1244,6 +1384,21 @@ impl SuperappShell {
     }
 
     #[cfg(feature = "test-harness")]
+    pub fn poll_files_runtime_now(&mut self, cx: &mut Context<Self>) {
+        self.poll_files_runtime(cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn cached_pdf_pages_for_doc(&self, doc_id: u64) -> usize {
+        self.viewer_cache
+            .borrow()
+            .pdf_pages
+            .keys()
+            .filter(|(d, _, _)| *d == doc_id)
+            .count()
+    }
+
+    #[cfg(feature = "test-harness")]
     pub fn set_form_field_for_test(&mut self, panel_id: PanelId, field_id: &str, value: String) -> bool {
         self.set_form_field_or_secret(panel_id, field_id, value)
     }
@@ -1283,6 +1438,96 @@ impl SuperappShell {
         panel_id: PanelId,
     ) -> HashMap<String, crate::media_player::MediaViewSnapshot> {
         self.media.snapshots_for_panel(panel_id)
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn dispatch_pinch_for_test(
+        &mut self,
+        x: f32,
+        y: f32,
+        magnification: Option<f32>,
+        phase: u8,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = match magnification {
+            Some(m) => {
+                let p = match phase {
+                    0 => crate::macos::MacPinchPhase::Began,
+                    1 => crate::macos::MacPinchPhase::Changed,
+                    2 => crate::macos::MacPinchPhase::Ended,
+                    _ => crate::macos::MacPinchPhase::Cancelled,
+                };
+                crate::macos::MacPinchKind::Magnify {
+                    magnification: m,
+                    phase: p,
+                }
+            }
+            None => crate::macos::MacPinchKind::SmartToggle,
+        };
+        self.handle_pinch_events(&[crate::macos::MacPinchEvent { x, y, kind }], cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn live_pinch_scale_for_test(&self, panel_id: PanelId) -> Option<f32> {
+        self.viewer_cache
+            .borrow()
+            .live_pinch_scale
+            .get(&panel_id.0)
+            .copied()
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn zoom_viewport_center_for_test(&self, panel_id: PanelId) -> Option<(f32, f32)> {
+        let b = *self
+            .viewer_cache
+            .borrow()
+            .zoom_viewports
+            .borrow()
+            .get(&panel_id.0)?;
+        let cx = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
+        let cy = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+        Some((cx, cy))
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn is_point_over_zoomed_viewer_for_test(&self, x: f32, y: f32) -> bool {
+        self.is_point_over_zoomed_viewer(point(px(x), px(y)))
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn scrub_media_drag_for_test(
+        &mut self,
+        panel_id: PanelId,
+        track_left_x: f32,
+        track_width: f32,
+        duration_ms: u64,
+        start_x: f32,
+        drag_x: f32,
+        release_x: f32,
+        cx: &mut Context<Self>,
+    ) -> (u64, u64) {
+        let start_ratio = ((start_x - track_left_x) / track_width.max(1.0)).clamp(0.0, 1.0);
+        let start_ms = (duration_ms as f64 * start_ratio as f64).round() as u64;
+        self.start_media_scrub(
+            panel_id,
+            track_left_x,
+            track_width,
+            duration_ms,
+            start_ms,
+            cx,
+        );
+        self.update_media_scrub(drag_x, cx);
+        let mid_pos = match self.state.panels.get(&panel_id).map(|p| &p.state) {
+            Some(superapp_core::PanelState::FilesCard { position_ms, .. }) => *position_ms,
+            _ => 0,
+        };
+        self.finish_media_scrub(Some(release_x), cx);
+        let end_pos = match self.state.panels.get(&panel_id).map(|p| &p.state) {
+            Some(superapp_core::PanelState::FilesCard { position_ms, .. }) => *position_ms,
+            _ => 0,
+        };
+        (mid_pos, end_pos)
     }
 
     #[cfg(feature = "test-harness")]
@@ -1382,6 +1627,17 @@ impl Render for SuperappShell {
             probe.begin_frame();
         }
         let render_start = Instant::now();
+        // Release every evicted/replaced/closed GPU RenderImage from GPUI's Metal sprite atlas,
+        // and clear previous frame's zoom viewport bounds so only currently painted panels hit-test!
+        {
+            let mut cache = self.viewer_cache.borrow_mut();
+            cache.zoom_viewports.borrow_mut().clear();
+            let to_drop = cache.drain_drop_images();
+            drop(cache);
+            for img in to_drop {
+                let _ = window.drop_image(img);
+            }
+        }
         if self.state_dirty {
             self.view_cache.borrow_mut().clear();
             *self.footer_cache.borrow_mut() = None;
@@ -1455,6 +1711,9 @@ impl Render for SuperappShell {
         if vh > 200.0 && (vh - self.last_viewport_height).abs() > 1.0 {
             self.last_viewport_height = vh;
         }
+        // Reconcile offscreen media visibility, PDF scroll <-> page, and visible PDF/image queues
+        // using the fresh viewport width and stepped camera spring.
+        self.reconcile_pdf_scroll_and_queue(cx);
 
         let theme = Theme::monochrome();
         cx.default_global::<crate::media_player::MediaVisibilityGlobal>()
@@ -1580,6 +1839,8 @@ impl Render for SuperappShell {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             // ZERO top bar — full continuous spatial workspace straight from y=0!
             .child(self.render_workspace(&theme, cx))
             // Unified Shared Footer

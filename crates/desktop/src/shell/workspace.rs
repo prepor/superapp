@@ -221,6 +221,8 @@ impl SuperappShell {
             &self.filter_cursor,
             &self.form_cursor,
             &self.calendar_interaction,
+            &self.path_bar_cursor,
+            &self.viewer_cache.borrow(),
             list_scrolls.as_ref(),
             Some(&panel_scroll),
             Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
@@ -347,6 +349,15 @@ impl SuperappShell {
                 .into_any_element()
         };
 
+        let accepts_external_drop = matches!(
+            self.state.panels.get(&panel_id).map(|p| &p.state),
+            Some(superapp_core::PanelState::MailDraft { sent: false, .. })
+                | Some(superapp_core::PanelState::FilesDir {
+                    pick_asker_id: None,
+                    ..
+                })
+        );
+        let drop_hl = theme.drop_highlight_bg;
         Some(
             div()
                 .id("unified-workspace")
@@ -369,6 +380,15 @@ impl SuperappShell {
                         .flex()
                         .flex_col()
                         .overflow_hidden()
+                        .when(accepts_external_drop, |d| {
+                            d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.bg(drop_hl))
+                                .on_drop(cx.listener(
+                                    move |this, paths: &gpui::ExternalPaths, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        this.handle_os_external_drop(panel_id, paths.paths(), cx);
+                                    },
+                                ))
+                        })
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -527,6 +547,8 @@ impl SuperappShell {
                     &self.filter_cursor,
                     &self.form_cursor,
                     &self.calendar_interaction,
+                    &self.path_bar_cursor,
+                    &self.viewer_cache.borrow(),
                     list_scrolls.as_ref(),
                     Some(&panel_scroll),
                     Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
@@ -736,6 +758,16 @@ impl SuperappShell {
                     }
                     Some(hit.into_any_element())
                 } else {
+                    let accepts_external_drop = panel_interactive
+                        && matches!(
+                            self.state.panels.get(&panel_id).map(|p| &p.state),
+                            Some(superapp_core::PanelState::MailDraft { sent: false, .. })
+                                | Some(superapp_core::PanelState::FilesDir {
+                                    pick_asker_id: None,
+                                    ..
+                                })
+                        );
+                    let ext_drop_hl = theme.drop_highlight_bg;
                     Some(
                         card_1x1
                             .id(SharedString::from(format!("sp-{}-{}", locus_id.0, panel_id.0)))
@@ -743,6 +775,17 @@ impl SuperappShell {
                             .top(px(12.0))
                             .bottom(px(12.0))
                             .left(px(left_px))
+                            .when(accepts_external_drop, |d| {
+                                d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                                    s.bg(ext_drop_hl)
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, paths: &gpui::ExternalPaths, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        this.handle_os_external_drop(panel_id, paths.paths(), cx);
+                                    },
+                                ))
+                            })
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {

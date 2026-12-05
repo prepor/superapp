@@ -385,63 +385,115 @@ pub fn open_file_in_os(path: &std::path::Path) {
 }
 
 /// Opens a downloaded mail attachment safely on macOS:
-/// executable/script/installer/shortcut types (or extensionless binaries) are revealed in Finder (`open -R`)
-/// instead of being executed automatically.
+/// uses a strict passive-document/media allowlist and stamps `com.apple.quarantine` before
+/// opening; everything else (scripts, apps, archives, HTML/SVG, `.tool`, `.scptd`, `.mobileconfig`,
+/// `.webloc`, `.dmg`, `.pkg`, `.zip`, `.jar`, extensionless binaries) is revealed in Finder (`open -R`).
 pub fn open_attachment_safely(path: &std::path::Path) {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let risky = ext.is_empty()
-        || matches!(
-            ext.as_str(),
-            "app"
-                | "terminal"
-                | "command"
-                | "sh"
-                | "zsh"
-                | "bash"
-                | "csh"
-                | "scpt"
-                | "applescript"
-                | "jar"
-                | "dmg"
-                | "pkg"
-                | "mpkg"
-                | "exe"
-                | "msi"
-                | "bat"
-                | "cmd"
-                | "ps1"
-                | "vbs"
-                | "js"
-                | "jse"
-                | "hta"
-                | "inetloc"
-                | "webloc"
-                | "fileloc"
-                | "action"
-                | "workflow"
-                | "prefpane"
-                | "dylib"
-                | "so"
-                | "bin"
-        );
+    let safe_direct_open = matches!(
+        ext.as_str(),
+        "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "heic"
+            | "heif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "txt"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "rtf"
+            | "epub"
+            | "ics"
+            | "vcf"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "webm"
+            | "mp3"
+            | "m4a"
+            | "aac"
+            | "wav"
+            | "flac"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "pages"
+            | "numbers"
+            | "key"
+    );
     #[cfg(target_os = "macos")]
     {
-        if risky {
+        // Ensure Gatekeeper quarantine xattr is always present on attachment cache files.
+        ensure_macos_quarantine_xattr(path);
+        if safe_direct_open {
+            let _ = std::process::Command::new("/usr/bin/open").arg(path).spawn();
+        } else {
             let _ = std::process::Command::new("/usr/bin/open")
                 .arg("-R")
                 .arg(path)
                 .spawn();
-        } else {
-            let _ = std::process::Command::new("/usr/bin/open").arg(path).spawn();
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (path, risky);
+        let _ = (path, safe_direct_open);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_quarantine_xattr(path: &std::path::Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let attr = c"com.apple.quarantine";
+    let existing = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            attr.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if existing <= 0 {
+        let val = b"0081;00000000;Superapp;";
+        unsafe {
+            let _ = libc::setxattr(
+                c_path.as_ptr(),
+                attr.as_ptr(),
+                val.as_ptr().cast(),
+                val.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            );
+        }
     }
 }
 
@@ -582,3 +634,146 @@ pub fn copy_sensitive_local_only(text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn clear_clipboard_if_sha256_matches(_expected_sha256: &[u8]) {}
+
+/// Phase of a native macOS trackpad pinch-to-zoom (`magnifyWithEvent:`) gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacPinchPhase {
+    Began,
+    Changed,
+    Ended,
+    Cancelled,
+}
+
+/// Kind of native macOS magnification gesture received on `GPUIView`.
+#[derive(Clone, Copy, Debug)]
+pub enum MacPinchKind {
+    /// Continuous two-finger pinch (`NSEvent.magnification`, positive = zoom in).
+    Magnify { magnification: f32, phase: MacPinchPhase },
+    /// Two-finger double-tap (`smartMagnifyWithEvent:`) toggling Fit <-> 200%.
+    SmartToggle,
+}
+
+/// Native macOS pinch gesture event in GPUI top-left window pixel coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct MacPinchEvent {
+    pub x: f32,
+    pub y: f32,
+    pub kind: MacPinchKind,
+}
+
+#[cfg(target_os = "macos")]
+static PINCH_TX: std::sync::Mutex<Option<smol::channel::Sender<MacPinchEvent>>> =
+    std::sync::Mutex::new(None);
+
+/// Installs `magnifyWithEvent:` and `smartMagnifyWithEvent:` onto `GPUIView` (once) and returns a
+/// bounded async receiver delivering native trackpad pinch gestures at 120 FPS with zero polling.
+#[cfg(target_os = "macos")]
+pub fn install_pinch_gesture_handler() -> smol::channel::Receiver<MacPinchEvent> {
+    use std::os::raw::c_char;
+    use std::sync::Once;
+
+    use cocoa::base::{BOOL, id, nil};
+    use cocoa::foundation::{NSPoint, NSRect, NSUInteger};
+    use objc::runtime::{Class, Imp, Object, Sel};
+    use objc::{msg_send, sel, sel_impl};
+
+    unsafe extern "C" {
+        fn class_addMethod(
+            cls: *mut Class,
+            name: Sel,
+            imp: Imp,
+            types: *const c_char,
+        ) -> BOOL;
+    }
+
+    let (tx, rx) = smol::channel::bounded(256);
+    if let Ok(mut guard) = PINCH_TX.lock() {
+        *guard = Some(tx);
+    }
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| unsafe {
+        unsafe fn push_event(this: &Object, event: id, kind: MacPinchKind) {
+            if event == nil {
+                return;
+            }
+            let win: id = unsafe { msg_send![this, window] };
+            if win == nil {
+                return;
+            }
+            let is_key: BOOL = unsafe { msg_send![win, isKeyWindow] };
+            if is_key != cocoa::base::YES {
+                return;
+            }
+            let loc: NSPoint = unsafe { msg_send![event, locationInWindow] };
+            let bounds: NSRect = unsafe { msg_send![this, bounds] };
+            let x = loc.x as f32;
+            let y = (bounds.size.height - loc.y) as f32;
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            if let Ok(guard) = PINCH_TX.lock()
+                && let Some(ref tx) = *guard
+            {
+                let _ = tx.try_send(MacPinchEvent { x, y, kind });
+            }
+        }
+
+        extern "C" fn handle_magnify(this: &Object, _cmd: Sel, event: id) {
+            unsafe {
+                if event == nil {
+                    return;
+                }
+                let mag: f64 = msg_send![event, magnification];
+                if !mag.is_finite() {
+                    return;
+                }
+                let raw_phase: NSUInteger = msg_send![event, phase];
+                let phase = if (raw_phase & (1 << 0)) != 0 {
+                    MacPinchPhase::Began
+                } else if (raw_phase & (1 << 3)) != 0 {
+                    MacPinchPhase::Ended
+                } else if (raw_phase & (1 << 4)) != 0 {
+                    MacPinchPhase::Cancelled
+                } else {
+                    MacPinchPhase::Changed
+                };
+                push_event(
+                    this,
+                    event,
+                    MacPinchKind::Magnify {
+                        magnification: mag as f32,
+                        phase,
+                    },
+                );
+            }
+        }
+
+        extern "C" fn handle_smart_magnify(this: &Object, _cmd: Sel, event: id) {
+            unsafe {
+                push_event(this, event, MacPinchKind::SmartToggle);
+            }
+        }
+
+        if let Some(cls) = Class::get("GPUIView") {
+            let cls_mut = cls as *const Class as *mut Class;
+            let types = c"v@:@".as_ptr();
+            let mag_imp: Imp = std::mem::transmute::<extern "C" fn(&Object, Sel, id), Imp>(
+                handle_magnify,
+            );
+            let smart_imp: Imp = std::mem::transmute::<extern "C" fn(&Object, Sel, id), Imp>(
+                handle_smart_magnify,
+            );
+            let _ = class_addMethod(cls_mut, sel!(magnifyWithEvent:), mag_imp, types);
+            let _ = class_addMethod(cls_mut, sel!(smartMagnifyWithEvent:), smart_imp, types);
+        }
+    });
+
+    rx
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_pinch_gesture_handler() -> smol::channel::Receiver<MacPinchEvent> {
+    let (_tx, rx) = smol::channel::bounded(1);
+    rx
+}

@@ -264,7 +264,7 @@ impl ShellState {
             }
         }
         self.blur_all_list_filters(None);
-        self.focus_panel(panel_id);
+        self.focus_panel_internal(panel_id, true, cmd_toggle || shift_range);
         self.clear_notes_list_delete_confirms(panel_id);
         let in_sidebar = self.is_focus_in_sidebar();
         let target = {
@@ -507,6 +507,27 @@ impl ShellState {
             self.toggle_composer_picker(panel_id, None);
             return;
         }
+        if action_id == "files.pick_choose" {
+            self.files_pick_choose(panel_id);
+            return;
+        }
+        if action_id == "files.media_toggle" {
+            self.files_toggle_media_play(panel_id);
+            return;
+        }
+        if action_id == "draft.attach"
+            && matches!(
+                self.panels.get(&panel_id).map(|p| &p.state),
+                Some(PanelState::MailDraft { sent: false, .. })
+            )
+        {
+            self.open_files_picker(panel_id);
+            return;
+        }
+        if action_id == "draft.attach_clipboard" {
+            self.files_attach_clipboard_to_draft(panel_id);
+            return;
+        }
         // Preserve the panel's original pre-fullscreen width while maximized so exiting
         // Fullscreen always restores its exact saved width.
         if (action_id == "width.narrow" || action_id == "width.widen")
@@ -608,6 +629,26 @@ impl ShellState {
         } else {
             return;
         };
+
+        // When a preview-child shortcut (e.g. `⇧R` Rename or `⇧D` ConfirmDelete on Android)
+        // opens an inline PathBar prompt on a non-focused child, promote/focus it immediately so
+        // typing and Enter target that child rather than the parent directory list.
+        if !was_focused
+            && matches!(
+                self.panels.get(&panel_id).map(|p| &p.state),
+                Some(PanelState::FilesCard {
+                    path_bar: crate::files_model::PathBarMode::Rename { .. }
+                        | crate::files_model::PathBarMode::ConfirmDelete { .. },
+                    ..
+                }) | Some(PanelState::FilesDir {
+                    path_bar: crate::files_model::PathBarMode::Rename { .. }
+                        | crate::files_model::PathBarMode::ConfirmDelete { .. },
+                    ..
+                })
+            )
+        {
+            self.focus_panel(panel_id);
+        }
 
         let mut discarded_draft_ids: Vec<String> = Vec::new();
         let mut trashed_note_ids: Vec<String> = Vec::new();
@@ -951,6 +992,7 @@ impl ShellState {
                 self.nav_forward();
             }
         }
+        self.sync_files_panels();
     }
 
     pub fn run_focused_shortcut(&mut self, key: &str, shift: bool) -> bool {
@@ -1127,12 +1169,28 @@ impl ShellState {
 
     pub fn dispatch_local_undo(&mut self) {
         if let Some(fid) = self.focused_panel_id() {
-            if matches!(
-                self.panels.get(&fid).map(|p| &p.state),
-                Some(PanelState::NotesEditor { .. })
-            ) {
-                self.commit_note_undo_or_redo(fid, false);
-                return;
+            match self.panels.get(&fid).map(|p| &p.state) {
+                Some(PanelState::NotesEditor { .. }) => {
+                    self.commit_note_undo_or_redo(fid, false);
+                    return;
+                }
+                Some(
+                    PanelState::FilesDir {
+                        pick_asker_id: None,
+                        ..
+                    } | PanelState::FilesCard {
+                        pick_asker_id: None,
+                        attachment: None,
+                        ..
+                    },
+                ) => {
+                    if self.store.files.undo.can_undo {
+                        self.effects
+                            .push(Effect::FilesUndo { origin_panel_id: fid.0 });
+                    }
+                    return;
+                }
+                _ => {}
             }
             if let Some(p) = self.panels.get_mut(&fid) {
                 p.local_undo();
@@ -1142,12 +1200,28 @@ impl ShellState {
 
     pub fn dispatch_local_redo(&mut self) {
         if let Some(fid) = self.focused_panel_id() {
-            if matches!(
-                self.panels.get(&fid).map(|p| &p.state),
-                Some(PanelState::NotesEditor { .. })
-            ) {
-                self.commit_note_undo_or_redo(fid, true);
-                return;
+            match self.panels.get(&fid).map(|p| &p.state) {
+                Some(PanelState::NotesEditor { .. }) => {
+                    self.commit_note_undo_or_redo(fid, true);
+                    return;
+                }
+                Some(
+                    PanelState::FilesDir {
+                        pick_asker_id: None,
+                        ..
+                    } | PanelState::FilesCard {
+                        pick_asker_id: None,
+                        attachment: None,
+                        ..
+                    },
+                ) => {
+                    if self.store.files.undo.can_redo {
+                        self.effects
+                            .push(Effect::FilesRedo { origin_panel_id: fid.0 });
+                    }
+                    return;
+                }
+                _ => {}
             }
             if let Some(p) = self.panels.get_mut(&fid) {
                 p.local_redo();

@@ -63,9 +63,10 @@ impl ShellState {
         self.blur_all_list_filters(None);
         if index < self.loci.len() && index != self.active_locus {
             self.fullscreen_panel = None;
-            self.active_locus = index;
+            self.set_active_locus(index);
             self.touch_active_locus_mru();
             self.mark_focused_thread_read_if_mail();
+            self.sync_files_panels();
             self.record_current_nav(NavEventKind::SwitchedLocus);
         } else {
             self.touch_active_locus_mru();

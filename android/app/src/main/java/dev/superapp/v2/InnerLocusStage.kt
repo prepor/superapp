@@ -159,12 +159,25 @@ internal fun InnerLocusStage(
                     val latestScrollCallback by rememberUpdatedState(onInnerScrollColsChanged)
 
                     // Report live horizontal scroll offset (in column strides) without triggering
-                    // recompositions so Overview touch hit-testing stays 100% aligned with scrolled tiles.
-                    LaunchedEffect(locus.id, mainScrollState, stridePx) {
-                        snapshotFlow {
-                            if (stridePx > 1f) mainScrollState.value.toFloat() / stridePx else 0f
-                        }.collect { cols ->
+                    // recompositions so Overview touch hit-testing stays 100% aligned with scrolled tiles,
+                    // AND pause/release any playing media panel scrolled completely outside the viewport!
+                    LaunchedEffect(locus.id, mainScrollState, stridePx, mainViewportOpenPx, panelIds) {
+                        snapshotFlow { mainScrollState.value }.collect { scrollPx ->
+                            val cols = if (stridePx > 1f) scrollPx.toFloat() / stridePx else 0f
                             latestScrollCallback?.invoke(locus.id, cols)
+                            val playingPid = store.filesMediaCoordinator.activePlayingPanelId()
+                            if (playingPid != null) {
+                                val idx = panelIds.indexOf(playingPid)
+                                if (idx >= 0) {
+                                    val left = padPx + idx * stridePx
+                                    val right = left + slotWPx
+                                    val visLeft = scrollPx.toFloat()
+                                    val visRight = visLeft + mainViewportOpenPx
+                                    if (right < visLeft - 2f || left > visRight + 2f) {
+                                        store.filesPauseMediaOffscreen(playingPid)
+                                    }
+                                }
+                            }
                         }
                     }
 

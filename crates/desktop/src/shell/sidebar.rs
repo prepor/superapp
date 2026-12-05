@@ -82,6 +82,8 @@ impl SuperappShell {
                     &self.filter_cursor,
                     &self.form_cursor,
                     &self.calendar_interaction,
+                    &self.path_bar_cursor,
+                    &self.viewer_cache.borrow(),
                     list_scrolls.as_ref(),
                     Some(&panel_scroll),
                     Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
@@ -223,6 +225,16 @@ impl SuperappShell {
                 .into_any_element()
         };
 
+        let accepts_external_drop = interactive
+            && matches!(
+                self.state.panels.get(&pid).map(|p| &p.state),
+                Some(superapp_core::PanelState::MailDraft { sent: false, .. })
+                    | Some(superapp_core::PanelState::FilesDir {
+                        pick_asker_id: None,
+                        ..
+                    })
+            );
+        let ext_drop_hl = theme.drop_highlight_bg;
         div()
             .id(SharedString::from(format!(
                 "sb-card-{}-{}",
@@ -248,6 +260,15 @@ impl SuperappShell {
             })
             .when(is_focused || !is_zoomed, |d| {
                 d.shadow(theme.panel_shadow(is_focused))
+            })
+            .when(accepts_external_drop, |d| {
+                d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.bg(ext_drop_hl))
+                    .on_drop(cx.listener(
+                        move |this, paths: &gpui::ExternalPaths, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.handle_os_external_drop(pid, paths.paths(), cx);
+                        },
+                    ))
             })
             .flex()
             .flex_col()

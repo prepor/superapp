@@ -634,8 +634,9 @@ impl ListState {
             available_tags: tags
                 .iter()
                 .map(|t| match t.kind {
-                    TagKind::Bool => format!("@{}", t.name),
+                    TagKind::Bool | TagKind::Switch => format!("@{}", t.name),
                     TagKind::Valued { .. } | TagKind::Date => format!("@{}:", t.name),
+                    TagKind::Numeric => format!("@{}>", t.name),
                 })
                 .collect(),
         }

@@ -442,6 +442,7 @@ pub fn default_registry() -> &'static AppRegistry {
             &NOTES_APP,
             &CALENDAR_APP,
             &RSS_APP,
+            &FILES_APP,
             &AGENTS_APP,
             &SQL_APP,
             &CUSTOM_PANELS_APP,
@@ -3023,7 +3024,130 @@ pub static RSS_APP: AppDescriptor = AppDescriptor {
     actions: RSS_ACTIONS,
 };
 
+// =============================================================================
+// 11. Files Browser & Local Disk App Descriptor (`files.*`)
+// =============================================================================
 
+const FILES_PANELS: &[PanelKindSpec] = &[
+    PanelKindSpec {
+        kind: "files.dir",
+        default_arg: "~",
+        title: "Files",
+        kind_label: "Files",
+        subtitle: "Local filesystem browser with @dir @hidden @kind: @size> @modified>=",
+        default_width_units: 5,
+        launcher_visible: true,
+    },
+    PanelKindSpec {
+        kind: "files.card",
+        default_arg: "",
+        title: "File",
+        kind_label: "File",
+        subtitle: "Universal file viewer (Text, Markdown, Images, PDF, Video, Audio, Archives)",
+        default_width_units: 6,
+        launcher_visible: false,
+    },
+];
+
+const FILES_ACTIONS: &[AppActionSpec] = &[
+    AppActionSpec {
+        name: "files.list",
+        app_id: "files",
+        summary: "List entries in a local directory (~/… or /…; capped at 500).",
+        description: "Lists a directory on the current device (directories first, then case-folded names). Paths use `~` for home or `/` for absolute paths. Returns at most 500 entries; pass `include_hidden: true` to include dot-files.",
+        input_schema_json: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Directory path, e.g. `~` or `~/Downloads`"},"include_hidden":{"type":"boolean","description":"Include dot-files (default false)"}},"required":["dir"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "files.read",
+        app_id: "files",
+        summary: "Read a local file (64 KiB paginated text, native image/PDF blocks, or archive listing).",
+        description: "Reads a local file on the current device. Text/code files return 64 KiB UTF-8 chunks (`offset` / `next_offset` / `truncated`). PNG/JPEG/WebP/GIF images (<=20 MiB) and PDFs (<=15 MiB) attach natively as vision/document blocks; PDFs 15-64 MiB extract paginated text; ZIP/TAR archives list entries.",
+        input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, e.g. `~/Downloads/report.pdf`"},"offset":{"type":"integer","minimum":0,"description":"Byte offset for paginated text reads (omit for start)"}},"required":["path"],"additionalProperties":false}"#,
+        gate: ActionGate::AutoRun,
+        lane: ActionLane::BackgroundWorker,
+        writes: false,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "files.mkdir",
+        app_id: "files",
+        summary: "Create one new directory (single-level, refuses existing/roots).",
+        description: "Creates one new directory at `path` (does not create missing intermediate parents). Refuses roots and existing paths.",
+        input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"New directory path, e.g. `~/Documents/Archive`"}},"required":["path"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "files.rename",
+        app_id: "files",
+        summary: "Rename a file or directory in place (single segment, no overwrite).",
+        description: "Renames `path` within its existing parent directory to `name` (single segment, no `/`, `.`, or `..`). Never overwrites another entry; supports case-only APFS renames.",
+        input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Existing file or directory path"},"name":{"type":"string","description":"New single-segment name"}},"required":["path","name"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "files.move",
+        app_id: "files",
+        summary: "Move a file or directory into another directory (never overwrites).",
+        description: "Moves `path` into `dest_dir` keeping its basename. Refuses roots, moving a directory into itself, and destination collisions.",
+        input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Source file or directory path"},"dest_dir":{"type":"string","description":"Destination directory path"}},"required":["path","dest_dir"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "files.copy",
+        app_id: "files",
+        summary: "Copy a file or directory into a directory (auto-suffixes in same dir, never overwrites).",
+        description: "Copies `path` into `dest_dir`. Copying into its own directory allocates a free `name copy.ext` suffix; copying elsewhere refuses existing destinations. Copies symlinks as links and refuses special files.",
+        input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Source file or directory path"},"dest_dir":{"type":"string","description":"Destination directory path"}},"required":["path","dest_dir"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "files.trash",
+        app_id: "files",
+        summary: "Move a file or directory to OS Trash on macOS (or permanently delete on Android after approval).",
+        description: "Moves `path` to macOS Trash (recoverable). On Android where OS Trash does not exist, permanently deletes `path` ONLY after explicit user approval. Never accepts roots (`~` or `/`).",
+        input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File or directory path to trash/delete"}},"required":["path"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+    AppActionSpec {
+        name: "files.write",
+        app_id: "files",
+        summary: "Write or create a UTF-8 text file (<= 1 MiB, atomic staged replace).",
+        description: "Writes UTF-8 `text` (up to 1 MiB) to `path` using atomic temp-file staging and rename. Pass `create_only: true` to refuse overwriting an existing file.",
+        input_schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Target file path, e.g. `~/notes.md`"},"text":{"type":"string","description":"Full UTF-8 file contents (max 1 MiB)"},"create_only":{"type":"boolean","description":"Fail if target file already exists (default false)"}},"required":["path","text"],"additionalProperties":false}"#,
+        gate: ActionGate::AskApproval,
+        lane: ActionLane::BackgroundWorker,
+        writes: true,
+        always_loaded: false,
+    },
+];
+
+pub static FILES_APP: AppDescriptor = AppDescriptor {
+    id: "files",
+    display_name: "Files",
+    agent_overview: "Device-local filesystem browser & universal file viewer (`files.dir`, `files.card`). Has no SQLite tables (the disk is the source of truth); use `files.list` / `files.read` to inspect files and `files.*` write actions (approval-gated) to modify them safely.",
+    panel_kinds: FILES_PANELS,
+    tables: &[],
+    actions: FILES_ACTIONS,
+};
 #[cfg(test)]
 mod tests {
     use super::*;

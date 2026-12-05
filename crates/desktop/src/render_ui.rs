@@ -21,6 +21,7 @@ use crate::render_calendar::{
     SharedCalendarInteraction, render_month_grid, render_time_grid, render_time_tracks,
 };
 use crate::render_custom::render_custom_node;
+use crate::render_files::{DesktopViewerCache, render_file_viewer, render_path_bar};
 use crate::render_rich::{render_attachments_strip, render_form, render_rich_doc};
 use crate::render_terminal::{SharedTerminalViewState, render_terminal_brick};
 use crate::selectable::{SelectableText, SharedSelection};
@@ -214,6 +215,64 @@ pub enum BlockEvent {
         media_id: String,
         default_muted: bool,
     },
+    FilesNavigateCrumb {
+        panel_id: PanelId,
+        path: String,
+    },
+    FilesFocusPathBar {
+        panel_id: PanelId,
+    },
+    FilesAcceptPathCompletion {
+        panel_id: PanelId,
+        index: usize,
+    },
+    FilesSubmitPathBar {
+        panel_id: PanelId,
+    },
+    FilesCancelPathBar {
+        panel_id: PanelId,
+    },
+    FilesPdfSelectPage {
+        panel_id: PanelId,
+        page_index: usize,
+    },
+    FilesPdfPointerDown {
+        panel_id: PanelId,
+        doc_id: u64,
+        page_index: usize,
+        nx: f32,
+        ny: f32,
+        shift: bool,
+        click_count: usize,
+    },
+    FilesPdfPointerUp {
+        panel_id: PanelId,
+        doc_id: u64,
+        page_index: usize,
+        nx: f32,
+        ny: f32,
+    },
+    FilesSeekMedia {
+        panel_id: PanelId,
+        position_ms: u64,
+    },
+    FilesMediaScrubStart {
+        panel_id: PanelId,
+        track_left_x: f32,
+        track_width: f32,
+        duration_ms: u64,
+        position_ms: u64,
+    },
+    FilesViewerToggleZoom {
+        panel_id: PanelId,
+        x: f32,
+        y: f32,
+    },
+    FilesImagePanStart {
+        panel_id: PanelId,
+        start_x: f32,
+        start_y: f32,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,6 +293,8 @@ pub fn render_document<F>(
     filter_cursor: &SharedCursor,
     form_cursor: &SharedCursor,
     calendar_interaction: &SharedCalendarInteraction,
+    path_cursor: &SharedCursor,
+    viewer_cache: &DesktopViewerCache,
     list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
     panel_scroll: Option<&ScrollHandle>,
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
@@ -268,6 +329,8 @@ where
                 filter_cursor,
                 form_cursor,
                 calendar_interaction,
+                path_cursor,
+                viewer_cache,
                 list_scrolls,
                 panel_scroll,
                 caret_scroll,
@@ -313,6 +376,8 @@ fn render_brick<F>(
     filter_cursor: &SharedCursor,
     form_cursor: &SharedCursor,
     calendar_interaction: &SharedCalendarInteraction,
+    path_cursor: &SharedCursor,
+    viewer_cache: &DesktopViewerCache,
     list_scrolls: Option<&std::collections::HashMap<String, UniformListScrollHandle>>,
     panel_scroll: Option<&ScrollHandle>,
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
@@ -1469,6 +1534,25 @@ where
             theme,
             calendar_interaction,
             on_event,
+        ),
+        Brick::PathBar(model) => render_path_bar(
+            panel_id,
+            model,
+            interactive,
+            is_focused,
+            theme,
+            path_cursor,
+            Rc::new(on_event),
+        ),
+        Brick::FileViewer(model) => render_file_viewer(
+            panel_id,
+            model,
+            panel_width_px,
+            interactive,
+            theme,
+            selection,
+            viewer_cache,
+            Rc::new(on_event),
         ),
     }
 }

@@ -39,6 +39,8 @@ object CoreBridge {
     external fun nativeDispatch(commandJson: String): String?
     external fun nativePrepareMediaProxyUrl(rawUrl: String): String?
     external fun nativeRevokeMediaProxyUrl(proxyUrl: String)
+    external fun nativeRenderPdfPage(docId: Long, pageIndex: Int, targetWidthPx: Int): ByteArray?
+    external fun nativeCopyPdfPageText(docId: Long, pageIndex: Int): String?
 }
 
 // =============================================================================
@@ -264,6 +266,20 @@ sealed interface BrickDto {
     data class TimeTracks(
         val model: TimeTracksModelDto,
     ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("pathBar")
+    data class PathBar(
+        val model: PathBarModelDto,
+    ) : BrickDto
+
+    @Immutable
+    @Serializable
+    @SerialName("fileViewer")
+    data class FileViewer(
+        val model: FileViewerModelDto,
+    ) : BrickDto
 }
 
 @Immutable
@@ -274,6 +290,180 @@ data class SourceStyleSpanDto(
     val bold: Boolean,
     val italic: Boolean,
     val dim: Boolean,
+)
+
+@Immutable
+@Serializable
+data class PathCrumbDto(
+    val label: String,
+    val path: String,
+)
+
+@Immutable
+@Serializable
+data class PathCompletionItemDto(
+    val label: String,
+    val detail: String = "",
+    val value: String,
+    val isDir: Boolean = false,
+)
+
+@Immutable
+@Serializable
+sealed interface PathBarModeDto {
+    @Immutable
+    @Serializable
+    @SerialName("breadcrumbs")
+    data object Breadcrumbs : PathBarModeDto
+
+    @Immutable
+    @Serializable
+    @SerialName("goTo")
+    data class GoTo(
+        val input: String = "",
+        val completions: List<PathCompletionItemDto> = emptyList(),
+        val selected: Int = 0,
+    ) : PathBarModeDto
+
+    @Immutable
+    @Serializable
+    @SerialName("newDir")
+    data class NewDir(
+        val input: String = "",
+    ) : PathBarModeDto
+
+    @Immutable
+    @Serializable
+    @SerialName("rename")
+    data class Rename(
+        val input: String = "",
+        val selectAllOnce: Boolean = false,
+    ) : PathBarModeDto
+
+    @Immutable
+    @Serializable
+    @SerialName("confirmDelete")
+    data class ConfirmDelete(
+        val paths: List<String> = emptyList(),
+        val summary: String = "",
+    ) : PathBarModeDto
+}
+
+@Immutable
+@Serializable
+data class PathBarModelDto(
+    val panelId: Long,
+    val crumbs: List<PathCrumbDto> = emptyList(),
+    val sortLabel: String? = null,
+    val hiddenShown: Boolean = false,
+    val mode: PathBarModeDto = PathBarModeDto.Breadcrumbs,
+    val statusMessage: String? = null,
+    val statusIsError: Boolean = false,
+    val permissionRequired: Boolean = false,
+)
+
+@Immutable
+@Serializable
+data class PdfPageDimDto(
+    val widthPt: Int,
+    val heightPt: Int,
+)
+
+@Immutable
+@Serializable
+data class ArchiveEntryRowDto(
+    val path: String,
+    val isDir: Boolean = false,
+    val sizeBytes: Long = 0L,
+)
+
+@Immutable
+@Serializable
+sealed interface FileViewerContentDto {
+    @Immutable
+    @Serializable
+    @SerialName("loading")
+    data class Loading(val label: String = "Loading…") : FileViewerContentDto
+
+    @Immutable
+    @Serializable
+    @SerialName("error")
+    data class Error(val message: String) : FileViewerContentDto
+
+    @Immutable
+    @Serializable
+    @SerialName("empty")
+    data class Empty(val message: String) : FileViewerContentDto
+
+    @Immutable
+    @Serializable
+    @SerialName("text")
+    data class Text(
+        val content: String = "",
+        val monospace: Boolean = false,
+        val truncatedAt: Long? = null,
+        val totalBytes: Long = 0L,
+    ) : FileViewerContentDto
+
+    @Immutable
+    @Serializable
+    @SerialName("image")
+    data class Image(
+        val localPath: String,
+        val pixelWidth: Int = 0,
+        val pixelHeight: Int = 0,
+        val fitMode: String = "fitPage",
+        val zoomPercent: Int = 100,
+    ) : FileViewerContentDto
+
+    @Immutable
+    @Serializable
+    @SerialName("pdf")
+    data class Pdf(
+        val docId: Long = 0L,
+        val localPath: String = "",
+        val pageCount: Int = 0,
+        val pages: List<PdfPageDimDto> = emptyList(),
+        val fitMode: String = "fitWidth",
+        val zoomPercent: Int = 100,
+        val currentPage: Int = 0,
+        val scrollRequestSeq: Long = 0L,
+        val copyProgress: String? = null,
+    ) : FileViewerContentDto
+
+    @Immutable
+    @Serializable
+    @SerialName("media")
+    data class Media(
+        val mediaId: Long = 0L,
+        val localPath: String = "",
+        val isVideo: Boolean = false,
+        val aspectW: Int? = null,
+        val aspectH: Int? = null,
+        val playing: Boolean = false,
+        val positionMs: Long = 0L,
+        val durationMs: Long? = null,
+        val error: String? = null,
+    ) : FileViewerContentDto
+
+    @Immutable
+    @Serializable
+    @SerialName("archive")
+    data class Archive(
+        val formatLabel: String = "Archive",
+        val totalEntries: Int = 0,
+        val truncated: Boolean = false,
+        val entries: List<ArchiveEntryRowDto> = emptyList(),
+    ) : FileViewerContentDto
+}
+
+@Immutable
+@Serializable
+data class FileViewerModelDto(
+    val panelId: Long,
+    val sourcePath: String = "",
+    val isAttachment: Boolean = false,
+    val content: FileViewerContentDto,
 )
 
 @Immutable
@@ -1675,7 +1865,109 @@ internal sealed interface CoreCommand {
         val panelId: Long,
         val startMin: Int,
     ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesNavigateCrumb")
+    data class FilesNavigateCrumb(
+        val panelId: Long,
+        val path: String,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesSetPathBarInput")
+    data class FilesSetPathBarInput(
+        val panelId: Long,
+        val input: String,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesStepPathCompletion")
+    data class FilesStepPathCompletion(
+        val panelId: Long,
+        val delta: Int,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesAcceptPathCompletion")
+    data class FilesAcceptPathCompletion(
+        val panelId: Long,
+        val index: Int? = null,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesSubmitPathBar")
+    data class FilesSubmitPathBar(
+        val panelId: Long,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesCancelPathBar")
+    data class FilesCancelPathBar(
+        val panelId: Long,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesSetPdfPage")
+    data class FilesSetPdfPage(
+        val panelId: Long,
+        val page: Int,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesSyncPdfVisiblePage")
+    data class FilesSyncPdfVisiblePage(
+        val panelId: Long,
+        val page: Int,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesPauseMediaOffscreen")
+    data class FilesPauseMediaOffscreen(
+        val panelId: Long,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesSeekMedia")
+    data class FilesSeekMedia(
+        val panelId: Long,
+        val positionMs: Long,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesMediaProgress")
+    data class FilesMediaProgress(
+        val panelId: Long,
+        val playing: Boolean,
+        val positionMs: Long,
+        val durationMs: Long? = null,
+        val aspectW: Int? = null,
+        val aspectH: Int? = null,
+        val error: String? = null,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesStoragePermissionChanged")
+    data class FilesStoragePermissionChanged(
+        val granted: Boolean,
+    ) : CoreCommand
+
+    @Serializable
+    @SerialName("filesDropPaths")
+    data class FilesDropPaths(
+        val panelId: Long,
+        val paths: List<String>,
+    ) : CoreCommand
 }
+
+@Serializable
+private data class FilesMediaControlPayload(
+    val panelId: Long = 0L,
+    val mediaId: Long = 0L,
+    val localPath: String = "",
+    val playing: Boolean = false,
+    val seekMs: Long? = null,
+    val release: Boolean = false,
+)
 
 // =============================================================================
 // Reactive Store wrapping Rust CoreBridge + Android Mail / OS Effects
@@ -1686,6 +1978,9 @@ class CoreStore(
     private val onPickAttachmentRequest: (panelId: Long, draftId: String) -> Unit = { _, _ -> },
     private val onLaunchOAuthUrl: (url: String) -> Unit = { url ->
         MailPlatformBridge.openOAuthUrl(appContext, url)
+    },
+    private val onRequestStoragePermission: () -> Unit = {
+        FilesPlatformBridge.launchAllFilesAccessSettings(appContext)
     },
 ) {
     private val credsBridge = AndroidCredentialBridge(appContext)
@@ -1703,6 +1998,18 @@ class CoreStore(
 
     fun releaseMedia() {
         mediaCoordinator.releaseAll()
+    }
+
+    val filesMediaCoordinator: AndroidMediaCoordinator = AndroidMediaCoordinator { upd ->
+        filesMediaProgress(
+            panelId = upd.panelId,
+            playing = upd.playing,
+            positionMs = upd.positionMs,
+            durationMs = upd.durationMs,
+            aspectW = upd.aspectW,
+            aspectH = upd.aspectH,
+            error = upd.error,
+        )
     }
 
     private val _windowActive = mutableStateOf(true)
@@ -1735,6 +2042,9 @@ class CoreStore(
 
     suspend fun initMailEngineAsync() {
         val raw = withContext(Dispatchers.IO) {
+            // Ask Android StorageManager/vold to provision our app-sandboxed external files dir
+            // once at startup so Rust FilesEngine has a verified secondary durable backup base.
+            runCatching { appContext.getExternalFilesDir(null) }
             val dataDir = java.io.File(appContext.filesDir, "mail").apply { mkdirs() }.absolutePath
             val cacheDir = java.io.File(appContext.cacheDir, "mail").apply { mkdirs() }.absolutePath
             runCatching {
@@ -1836,6 +2146,37 @@ class CoreStore(
                         val pid = eff.label.toLongOrNull() ?: 0L
                         if (pid != 0L) {
                             mediaCoordinator.toggleForPanel(pid, _snapshot.value)
+                        }
+                    }
+                    "filesOpenOs" -> if (eff.text != null) {
+                        FilesPlatformBridge.openLocalFile(
+                            context = appContext,
+                            localPath = eff.text,
+                            mimeType = eff.label,
+                            isAttachment = eff.extra == "attachment",
+                        )
+                    }
+                    "filesRequestStoragePermission" -> {
+                        onRequestStoragePermission()
+                    }
+                    "filesClosePdfDoc" -> {
+                        eff.label.toLongOrNull()?.let { docId ->
+                            FilesPlatformBridge.evictPdfDoc(docId)
+                        }
+                    }
+                    "filesMediaControl" -> if (eff.extra != null) {
+                        val ctrl = runCatching {
+                            SnapshotCodec.lenientJson.decodeFromString<FilesMediaControlPayload>(eff.extra)
+                        }.getOrNull()
+                        if (ctrl != null) {
+                            filesMediaCoordinator.applyControl(
+                                panelId = ctrl.panelId,
+                                mediaId = ctrl.mediaId,
+                                localPath = ctrl.localPath,
+                                playing = ctrl.playing,
+                                seekMs = ctrl.seekMs,
+                                release = ctrl.release,
+                            )
                         }
                     }
                 }
@@ -2117,6 +2458,67 @@ class CoreStore(
 
     fun calendarTracksSelectSlot(panelId: Long, startMin: Int) =
         dispatch(CoreCommand.CalendarTracksSelectSlot(panelId, startMin))
+
+    fun copyTextToClipboard(label: String, text: String) {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    fun filesNavigateCrumb(panelId: Long, path: String) =
+        dispatch(CoreCommand.FilesNavigateCrumb(panelId, path))
+
+    fun filesSetPathBarInput(panelId: Long, input: String) =
+        dispatch(CoreCommand.FilesSetPathBarInput(panelId, input))
+
+    fun filesStepPathCompletion(panelId: Long, delta: Int) =
+        dispatch(CoreCommand.FilesStepPathCompletion(panelId, delta))
+
+    fun filesAcceptPathCompletion(panelId: Long, index: Int? = null) =
+        dispatch(CoreCommand.FilesAcceptPathCompletion(panelId, index))
+
+    fun filesSubmitPathBar(panelId: Long) =
+        dispatch(CoreCommand.FilesSubmitPathBar(panelId))
+
+    fun filesCancelPathBar(panelId: Long) =
+        dispatch(CoreCommand.FilesCancelPathBar(panelId))
+
+    fun filesSetPdfPage(panelId: Long, page: Int) =
+        dispatch(CoreCommand.FilesSetPdfPage(panelId, page))
+
+    fun filesSyncPdfVisiblePage(panelId: Long, page: Int) =
+        dispatch(CoreCommand.FilesSyncPdfVisiblePage(panelId, page))
+
+    fun filesPauseMediaOffscreen(panelId: Long) =
+        dispatch(CoreCommand.FilesPauseMediaOffscreen(panelId))
+
+    fun filesSeekMedia(panelId: Long, positionMs: Long) =
+        dispatch(CoreCommand.FilesSeekMedia(panelId, positionMs))
+
+    fun filesMediaProgress(
+        panelId: Long,
+        playing: Boolean,
+        positionMs: Long,
+        durationMs: Long? = null,
+        aspectW: Int? = null,
+        aspectH: Int? = null,
+        error: String? = null,
+    ) = dispatch(
+        CoreCommand.FilesMediaProgress(
+            panelId = panelId,
+            playing = playing,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            aspectW = aspectW,
+            aspectH = aspectH,
+            error = error,
+        ),
+    )
+
+    fun filesStoragePermissionChanged(granted: Boolean) =
+        dispatch(CoreCommand.FilesStoragePermissionChanged(granted))
+
+    fun filesDropPaths(panelId: Long, paths: List<String>) =
+        dispatch(CoreCommand.FilesDropPaths(panelId, paths))
 
     private companion object {
         const val TAG = "SuperappCoreStore"

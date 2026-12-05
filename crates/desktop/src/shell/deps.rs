@@ -13,6 +13,7 @@ use superapp_agents::AgentEngine;
 use superapp_calendar::CalendarEngine;
 use superapp_core::ShellState;
 use superapp_custom_panels::CustomPanelEngine;
+use superapp_files::FilesEngine;
 use superapp_mail::MailEngine;
 use superapp_notes::{NotesEngine, NotesEvent};
 use superapp_rss::RssEngine;
@@ -127,6 +128,19 @@ pub enum TerminalRuntimeMode {
     /// Deterministic in-process demo shells (`EngineMode::Demo`; never spawns user's shell).
     Demo,
     /// No terminal engine attached.
+    Disabled,
+}
+
+/// How `SuperappShell` acquires its `FilesEngine` runtime.
+pub enum FilesRuntimeMode {
+    /// Start the real user `FilesEngine` against the real OS filesystem (`RealDisk`) & watcher.
+    Production,
+    /// Use a caller-constructed `FilesEngine` (e.g. deterministic `MemDisk` or temp dir).
+    Injected {
+        engine: Arc<FilesEngine>,
+        wake_rx: Option<smol::channel::Receiver<()>>,
+    },
+    /// Do not start or attach any `FilesEngine` (static demo fallback / bench / scroll tests).
     Disabled,
 }
 
@@ -264,6 +278,7 @@ pub struct ShellDeps {
     pub custom_panel_mode: CustomPanelRuntimeMode,
     pub sync_mode: SyncRuntimeMode,
     pub terminal_mode: TerminalRuntimeMode,
+    pub files_mode: FilesRuntimeMode,
     pub os_hooks: Arc<dyn OsHooks>,
     pub anim_mode: AnimMode,
     pub bench_overview: bool,
@@ -323,6 +338,11 @@ impl ShellDeps {
             } else {
                 TerminalRuntimeMode::Production
             },
+            files_mode: if bench_overview || bench_sidebar {
+                FilesRuntimeMode::Disabled
+            } else {
+                FilesRuntimeMode::Production
+            },
             os_hooks: Arc::new(ProductionOsHooks),
             anim_mode: AnimMode::Smooth,
             bench_overview,
@@ -343,6 +363,7 @@ impl ShellDeps {
             custom_panel_mode: CustomPanelRuntimeMode::Disabled,
             sync_mode: SyncRuntimeMode::Disabled,
             terminal_mode: TerminalRuntimeMode::Demo,
+            files_mode: FilesRuntimeMode::Disabled,
             os_hooks: RecordingOsHooks::new(),
             anim_mode: AnimMode::Instant,
             bench_overview: false,
@@ -390,6 +411,12 @@ impl ShellDeps {
     #[cfg(feature = "test-harness")]
     pub fn with_terminal_mode(mut self, terminal_mode: TerminalRuntimeMode) -> Self {
         self.terminal_mode = terminal_mode;
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_files_mode(mut self, files_mode: FilesRuntimeMode) -> Self {
+        self.files_mode = files_mode;
         self
     }
 }

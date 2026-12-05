@@ -19,6 +19,7 @@ test-harness = ["superapp-mail/test-harness", "superapp-calendar/test-harness", 
 futures = "0.3"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 image = { version = "0.25", default-features = false }
+libc = "0.2"
 serde_json = "1"
 smallvec = "1"
 smol = "2"
@@ -30,6 +31,7 @@ superapp-mail = { path = "../mail" }
 superapp-notes = { path = "../notes" }
 superapp-calendar = { path = "../calendar" }
 superapp-rss = { path = "../rss" }
+superapp-files = { path = "../files" }
 superapp-agents = { path = "../agents" }
 superapp-custom-panels = { path = "../custom-panels" }
 superapp-sync = { path = "../sync" }

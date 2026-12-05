@@ -172,6 +172,12 @@ pub enum BrickDto {
     TimeTracks {
         model: TimeTracksModelDto,
     },
+    PathBar {
+        model: PathBarModelDto,
+    },
+    FileViewer {
+        model: FileViewerModelDto,
+    },
 }
 
 #[derive(Serialize)]
@@ -182,6 +188,142 @@ pub struct SourceStyleSpanDto {
     pub bold: bool,
     pub italic: bool,
     pub dim: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathCrumbDto {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathCompletionItemDto {
+    pub label: String,
+    pub detail: String,
+    pub value: String,
+    pub is_dir: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PathBarModeDto {
+    Breadcrumbs,
+    #[serde(rename_all = "camelCase")]
+    GoTo {
+        input: String,
+        completions: Vec<PathCompletionItemDto>,
+        selected: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    NewDir {
+        input: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Rename {
+        input: String,
+        select_all_once: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConfirmDelete {
+        paths: Vec<String>,
+        summary: String,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathBarModelDto {
+    pub panel_id: u64,
+    pub crumbs: Vec<PathCrumbDto>,
+    pub sort_label: Option<String>,
+    pub hidden_shown: bool,
+    pub mode: PathBarModeDto,
+    pub status_message: Option<String>,
+    pub status_is_error: bool,
+    pub permission_required: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfPageDimDto {
+    pub width_pt: u32,
+    pub height_pt: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveEntryRowDto {
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum FileViewerContentDto {
+    #[serde(rename_all = "camelCase")]
+    Loading { label: String },
+    #[serde(rename_all = "camelCase")]
+    Error { message: String },
+    #[serde(rename_all = "camelCase")]
+    Empty { message: String },
+    #[serde(rename_all = "camelCase")]
+    Text {
+        content: String,
+        monospace: bool,
+        truncated_at: Option<u64>,
+        total_bytes: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Image {
+        local_path: String,
+        pixel_width: u32,
+        pixel_height: u32,
+        fit_mode: String,
+        zoom_percent: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    Pdf {
+        doc_id: u64,
+        local_path: String,
+        page_count: usize,
+        pages: Vec<PdfPageDimDto>,
+        fit_mode: String,
+        zoom_percent: u16,
+        current_page: usize,
+        scroll_request_seq: u64,
+        copy_progress: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Media {
+        media_id: u64,
+        local_path: String,
+        is_video: bool,
+        aspect_w: Option<u32>,
+        aspect_h: Option<u32>,
+        playing: bool,
+        position_ms: u64,
+        duration_ms: Option<u64>,
+        error: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Archive {
+        format_label: String,
+        total_entries: usize,
+        truncated: bool,
+        entries: Vec<ArchiveEntryRowDto>,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileViewerModelDto {
+    pub panel_id: u64,
+    pub source_path: String,
+    pub is_attachment: bool,
+    pub content: FileViewerContentDto,
 }
 
 #[derive(Serialize)]

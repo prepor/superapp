@@ -139,9 +139,13 @@ class MainActivity : ComponentActivity() {
             onLaunchOAuthUrl = { url ->
                 MailPlatformBridge.openOAuthUrl(this, url)
             },
+            onRequestStoragePermission = {
+                FilesPlatformBridge.launchAllFilesAccessSettings(this)
+            },
         )
         lifecycleScope.launch {
             store.initMailEngineAsync()
+            store.filesStoragePermissionChanged(FilesPlatformBridge.hasAllFilesAccess())
             handleIncomingIntent(intent)
         }
 
@@ -168,11 +172,15 @@ class MainActivity : ComponentActivity() {
         }
         syncWindowActive()
         if (::store.isInitialized) {
+            store.filesStoragePermissionChanged(FilesPlatformBridge.hasAllFilesAccess())
             store.pollMailIfNeeded()
         }
     }
 
     override fun onDestroy() {
+        if (::store.isInitialized) {
+            store.filesMediaCoordinator.releaseAll()
+        }
         if (isFinishing) {
             if (::store.isInitialized) {
                 store.releaseMedia()
@@ -188,6 +196,9 @@ class MainActivity : ComponentActivity() {
             store.setMediaForeground(false)
         }
         syncWindowActive()
+        if (::store.isInitialized) {
+            store.filesMediaCoordinator.pauseIfPlaying()
+        }
         super.onPause()
     }
 
@@ -309,11 +320,17 @@ private fun SuperappFoldShell(
         )
     }
 
-    // Auto-dismiss local ephemeral sheets whenever an overlay/Overview opens or Locus changes.
+    // Auto-dismiss local ephemeral sheets whenever an overlay/Overview opens or Locus changes,
+    // and pause/release any playing Files media when entering Overview (preserving playback position).
     LaunchedEffect(snapshot.overlay, snapshot.overviewOpen) {
         if (snapshot.overlay != "None" || snapshot.overviewOpen) {
             showMruSwitcher = false
             menuPanelId = null
+        }
+        if (snapshot.overviewOpen) {
+            store.filesMediaCoordinator.activePlayingPanelId()?.let { pid ->
+                store.filesPauseMediaOffscreen(pid)
+            }
         }
     }
     LaunchedEffect(snapshot.activeLocus) {

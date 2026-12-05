@@ -393,6 +393,8 @@ impl ShellState {
         if let Some(nid) = note_to_load {
             self.request_note_load_if_needed(&nid);
         }
+        self.sync_files_panels();
+        self.ensure_focused_files_dir_preview();
         self.record_current_nav(NavEventKind::OpenedPanel);
     }
 
@@ -424,6 +426,7 @@ impl ShellState {
         if let Some(nid) = note_to_load {
             self.request_note_load_if_needed(&nid);
         }
+        self.sync_files_panels();
         if focus_sidebar {
             self.record_current_nav(NavEventKind::OpenedPanel);
         }
@@ -448,7 +451,8 @@ impl ShellState {
         let l_id = self.alloc_locus_id();
         let locus = Locus::new(l_id, Hierarchy::new(h_id, pid));
         self.loci.push(locus);
-        self.active_locus = self.loci.len() - 1;
+        let new_idx = self.loci.len() - 1;
+        self.set_active_locus(new_idx);
         self.touch_active_locus_mru();
         self.overlay = OverlayMode::None;
         self.launcher_query.clear();
@@ -456,6 +460,8 @@ impl ShellState {
         if let Some(nid) = note_to_load {
             self.request_note_load_if_needed(&nid);
         }
+        self.sync_files_panels();
+        self.ensure_focused_files_dir_preview();
         self.record_current_nav(NavEventKind::ExtractedToLocus);
         pid
     }

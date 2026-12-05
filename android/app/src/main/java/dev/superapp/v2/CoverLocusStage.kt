@@ -140,6 +140,14 @@ internal fun CoverLocusStage(
                                     keyboardController?.hide()
                                     store.focusMainIndex(settled)
                                 }
+                                // Pause & release any playing media panel swiped offscreen in Cover mode!
+                                val playingPid = store.filesMediaCoordinator.activePlayingPanelId()
+                                if (playingPid != null) {
+                                    val playingIdx = panelIds.indexOf(playingPid)
+                                    if (playingIdx >= 0 && playingIdx != settled) {
+                                        store.filesPauseMediaOffscreen(playingPid)
+                                    }
+                                }
                             }
                     }
 

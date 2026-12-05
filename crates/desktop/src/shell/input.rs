@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, KeyDownEvent, ModifiersChangedEvent, MouseMoveEvent, ScrollDelta, ScrollStrategy,
-    ScrollWheelEvent, TouchPhase, Window, point, px,
+    Context, KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ScrollDelta, ScrollStrategy, ScrollWheelEvent, TouchPhase, Window, point, px,
 };
 use superapp_core::OverlayMode;
 use superapp_terminal::{VtKey, VtMods};
@@ -79,6 +79,7 @@ impl SuperappShell {
             || self.state.overview_open
             || self.state.is_fullscreen()
             || self.state.locus_switcher.is_some()
+            || self.is_point_over_zoomed_viewer(event.position)
         {
             return;
         }
@@ -154,6 +155,7 @@ impl SuperappShell {
             || self.state.overview_open
             || self.state.is_fullscreen()
             || self.state.locus_switcher.is_some()
+            || self.is_point_over_zoomed_viewer(event.position)
         {
             return;
         }
@@ -348,9 +350,91 @@ impl SuperappShell {
         }
 
         // Global workspace navigation (`⌘←/→` between panels, `⌘↑/↓` sidebar hierarchies) ALWAYS
-        // takes precedence even inside active text inputs (Notes editor, Filter, Form, Composer).
+        // takes precedence even inside active text inputs (Notes editor, PathBar, Filter, Form, Composer).
         if cmd && !ctrl && !alt && !shift && matches!(key, "left" | "right" | "up" | "down") {
             return None;
+        }
+
+        // 1.8 Active Files PathBar inline prompt (`GoTo`, `NewDir`, `Rename`, `ConfirmDelete`).
+        if let Some(fid) = self.state.focused_panel_id() {
+            let pb_info = match self.state.panels.get(&fid).map(|p| &p.state) {
+                Some(superapp_core::PanelState::FilesDir { path_bar, .. })
+                | Some(superapp_core::PanelState::FilesCard { path_bar, .. }) => match path_bar {
+                    superapp_core::PathBarMode::GoTo { input, .. } => Some((1u8, input.clone())),
+                    superapp_core::PathBarMode::NewDir { input } => Some((2u8, input.clone())),
+                    superapp_core::PathBarMode::Rename { input, .. } => Some((3u8, input.clone())),
+                    superapp_core::PathBarMode::ConfirmDelete { .. } => Some((4u8, String::new())),
+                    superapp_core::PathBarMode::Breadcrumbs => None,
+                },
+                _ => None,
+            };
+            if let Some((mode_tag, mut text)) = pb_info {
+                if key == "escape" && !cmd && !ctrl && !alt {
+                    self.state.files_cancel_path_bar(fid);
+                    return Some(KeyOutcome::Handled);
+                }
+                if key == "enter" && !cmd && !ctrl && !alt && !shift {
+                    self.state.files_submit_path_bar(fid);
+                    self.animate_camera_to_focus();
+                    return Some(KeyOutcome::Handled);
+                }
+                if mode_tag == 4 {
+                    // ConfirmDelete only accepts Enter (confirm) or Escape (cancel) above.
+                    return Some(KeyOutcome::HandledUiOnly);
+                }
+                if mode_tag == 1 {
+                    if key == "tab" && !cmd && !ctrl && !alt {
+                        if self.state.files_accept_path_completion(fid, None)
+                            && let Some(superapp_core::PanelState::FilesDir {
+                                path_bar: superapp_core::PathBarMode::GoTo { input, .. },
+                                ..
+                            }) = self.state.panels.get(&fid).map(|p| &p.state)
+                        {
+                            self.path_bar_cursor.borrow_mut().move_to_end(input);
+                        }
+                        return Some(KeyOutcome::Handled);
+                    }
+                    if (!cmd && !ctrl && !alt && key == "down")
+                        || (ctrl && !cmd && !alt && key == "n")
+                    {
+                        self.state.files_step_path_completion(fid, 1);
+                        return Some(KeyOutcome::Handled);
+                    }
+                    if (!cmd && !ctrl && !alt && key == "up")
+                        || (ctrl && !cmd && !alt && key == "p")
+                    {
+                        self.state.files_step_path_completion(fid, -1);
+                        return Some(KeyOutcome::Handled);
+                    }
+                }
+                let outcome = {
+                    let mut cur = self.path_bar_cursor.borrow_mut();
+                    apply_macos_text_key(
+                        &mut text,
+                        &mut cur,
+                        &mut self.text_kill_ring,
+                        text_key_input(ks, false, clipboard_owned.as_deref()),
+                    )
+                };
+                if !outcome.handled {
+                    if !cmd {
+                        return Some(KeyOutcome::HandledUiOnly);
+                    }
+                    return None;
+                }
+                if outcome.text_changed {
+                    self.state.files_set_path_bar_input(fid, text);
+                }
+                if let Some(copied) = outcome.copy_to_clipboard {
+                    self.state.emit_copy_text(copied);
+                    return Some(KeyOutcome::Handled);
+                }
+                return if outcome.text_changed {
+                    Some(KeyOutcome::Handled)
+                } else {
+                    Some(KeyOutcome::HandledUiOnly)
+                };
+            }
         }
 
         // 2. ListView filter input (single-line)
@@ -1142,17 +1226,36 @@ impl SuperappShell {
                     }
                     return KeyOutcome::HandledUiOnly;
                 }
-                "." if !shift && !alt && !ctrl => {
+                "g" if !shift && !alt && !ctrl => {
                     if !modal_open
                         && !self.state.overview_open
                         && let Some(fid) = self.state.focused_panel_id()
                         && matches!(
                             self.state.panels.get(&fid).map(|p| &p.state),
-                            Some(superapp_core::PanelState::AgentConversation { .. })
+                            Some(superapp_core::PanelState::FilesDir { .. })
                         )
                     {
-                        self.state.run_panel_action(fid, "agent.stop");
+                        self.state.run_panel_action(fid, "files.goto");
                         return KeyOutcome::Handled;
+                    }
+                    return KeyOutcome::HandledUiOnly;
+                }
+                "." if !shift && !alt && !ctrl => {
+                    if !modal_open
+                        && !self.state.overview_open
+                        && let Some(fid) = self.state.focused_panel_id()
+                    {
+                        match self.state.panels.get(&fid).map(|p| &p.state) {
+                            Some(superapp_core::PanelState::AgentConversation { .. }) => {
+                                self.state.run_panel_action(fid, "agent.stop");
+                                return KeyOutcome::Handled;
+                            }
+                            Some(superapp_core::PanelState::FilesDir { .. }) => {
+                                self.state.run_panel_action(fid, "files.toggle_hidden");
+                                return KeyOutcome::Handled;
+                            }
+                            _ => {}
+                        }
                     }
                     return KeyOutcome::HandledUiOnly;
                 }
@@ -1217,7 +1320,7 @@ impl SuperappShell {
                             }
                         }
                     }
-                    return if self.copy_selected_text(cx) {
+                    return if self.copy_selected_text(cx) || self.copy_focused_pdf_selection() {
                         KeyOutcome::Handled
                     } else {
                         KeyOutcome::HandledUiOnly
@@ -1471,9 +1574,13 @@ impl SuperappShell {
                         && !self.state.is_focused_filter_active()
                         && self.editing_panel != self.state.focused_panel_id()
                         && self.active_form_field.is_none()
-                        && self.state.toggle_mark_all_in_focused_list()
                     {
-                        return KeyOutcome::Handled;
+                        if self.select_all_focused_pdf() {
+                            return KeyOutcome::HandledUiOnly;
+                        }
+                        if self.state.toggle_mark_all_in_focused_list() {
+                            return KeyOutcome::Handled;
+                        }
                     }
                     return KeyOutcome::HandledUiOnly;
                 }
@@ -1772,6 +1879,11 @@ impl SuperappShell {
                 self.trigger_overview_toggle(false);
                 return KeyOutcome::HandledUiOnly;
             }
+            if let Some(fid) = self.state.focused_panel_id()
+                && self.state.files_cancel_path_bar(fid)
+            {
+                return KeyOutcome::Handled;
+            }
             if self.state.blur_focused_list_filter() {
                 return KeyOutcome::Handled;
             }
@@ -1812,6 +1924,9 @@ impl SuperappShell {
                 return KeyOutcome::Handled;
             }
             self.selection.borrow_mut().clear();
+            if let Some(fid) = self.state.focused_panel_id() {
+                self.viewer_cache.borrow_mut().pdf_selections.remove(&fid.0);
+            }
             return KeyOutcome::HandledUiOnly;
         }
 
@@ -2092,28 +2207,46 @@ impl SuperappShell {
             match key {
                 "down" => {
                     if !self.state.list_autocomplete_step(1) {
-                        self.state.blur_focused_list_filter();
-                        self.state.move_focused_selection(0, false);
-                        self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                        self.state.move_focused_selection(1, shift);
+                        self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
                         self.animate_camera_to_focus();
                     }
                     return KeyOutcome::Handled;
                 }
                 "n" if ctrl && !alt => {
                     if !self.state.list_autocomplete_step(1) {
-                        self.state.blur_focused_list_filter();
-                        self.state.move_focused_selection(0, false);
-                        self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                        self.state.move_focused_selection(1, shift);
+                        self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
                         self.animate_camera_to_focus();
                     }
                     return KeyOutcome::Handled;
                 }
                 "up" => {
-                    self.state.list_autocomplete_step(-1);
+                    if !self.state.list_autocomplete_step(-1) {
+                        self.state.move_focused_selection(-1, shift);
+                        self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                        self.animate_camera_to_focus();
+                    }
                     return KeyOutcome::Handled;
                 }
                 "p" if ctrl && !alt => {
-                    self.state.list_autocomplete_step(-1);
+                    if !self.state.list_autocomplete_step(-1) {
+                        self.state.move_focused_selection(-1, shift);
+                        self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                        self.animate_camera_to_focus();
+                    }
+                    return KeyOutcome::Handled;
+                }
+                "pagedown" => {
+                    self.state.move_focused_selection(10, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
+                    self.animate_camera_to_focus();
+                    return KeyOutcome::Handled;
+                }
+                "pageup" => {
+                    self.state.move_focused_selection(-10, shift);
+                    self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                    self.animate_camera_to_focus();
                     return KeyOutcome::Handled;
                 }
                 "tab" => {
@@ -2142,6 +2275,8 @@ impl SuperappShell {
                         }
                     } else {
                         self.state.blur_focused_list_filter();
+                        self.state.trigger_primary_open();
+                        self.animate_camera_to_focus();
                     }
                     return KeyOutcome::Handled;
                 }
@@ -2333,6 +2468,10 @@ impl SuperappShell {
                 if is_list {
                     self.state.trigger_space_action();
                     KeyOutcome::Handled
+                } else if let Some(fid) = self.state.focused_panel_id()
+                    && self.state.files_toggle_media_play(fid)
+                {
+                    KeyOutcome::Handled
                 } else {
                     self.scroll_focused_panel_by(if shift { -page_px } else { page_px });
                     KeyOutcome::HandledUiOnly
@@ -2386,7 +2525,7 @@ impl SuperappShell {
             _ => {
                 if !ks.modifiers.control {
                     let sym = ks.key_char.as_deref().unwrap_or(key);
-                    if sym == "!" && self.state.run_focused_shortcut(sym, false) {
+                    if matches!(sym, "!" | ".") && self.state.run_focused_shortcut(sym, false) {
                         if is_list {
                             self.scroll_focused_list_to_cursor(ScrollStrategy::Center);
                         }
@@ -2730,6 +2869,27 @@ impl SuperappShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_media_scrub.is_some() {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.update_media_scrub(f32::from(event.position.x), cx);
+            } else {
+                self.finish_media_scrub(Some(f32::from(event.position.x)), cx);
+            }
+        }
+        if let Some(pan) = self.active_image_pan {
+            if event.pressed_button == Some(MouseButton::Left) {
+                let dx = f32::from(event.position.x) - pan.start_x;
+                let dy = f32::from(event.position.y) - pan.start_y;
+                let handle = self.viewer_cache.borrow().image_scroll_handle(pan.panel_id.0);
+                handle.set_offset(point(
+                    px(pan.origin_offset_x + dx),
+                    px(pan.origin_offset_y + dy),
+                ));
+                cx.notify();
+            } else {
+                self.active_image_pan = None;
+            }
+        }
         let moved = match self.last_pointer_pos {
             Some(prev) => {
                 let dx: f32 = (event.position.x - prev.x).into();
@@ -2745,5 +2905,17 @@ impl SuperappShell {
                 cx.notify();
             }
         }
+    }
+
+    pub(super) fn on_root_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_media_scrub.is_some() {
+            self.finish_media_scrub(Some(f32::from(event.position.x)), cx);
+        }
+        self.active_image_pan = None;
     }
 }

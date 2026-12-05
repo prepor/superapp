@@ -181,8 +181,61 @@ impl SuperappShell {
                         self.animate_camera_to_focus();
                         changed = true;
                     }
-                    MailEvent::AttachmentReady { local_path, .. } => {
-                        self.os_hooks.open_attachment_safely(&local_path);
+                    MailEvent::AttachmentReady {
+                        message_id,
+                        attachment_id,
+                        mime_type,
+                        local_path,
+                    } => {
+                        let fallback_name = local_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("attachment")
+                            .to_string();
+                        let fallback_size =
+                            std::fs::metadata(&local_path).map(|m| m.len()).unwrap_or(0);
+                        let mut filename = fallback_name;
+                        let mut size_bytes = fallback_size;
+                        let mut resolved_mime = mime_type;
+                        'find_att: for thread in &self.state.store.mail.threads {
+                            for msg in &thread.messages {
+                                if msg.id == message_id
+                                    && let Some(att) =
+                                        msg.attachments.iter().find(|a| a.id == attachment_id)
+                                {
+                                    if !att.filename.is_empty() {
+                                        filename = att.filename.clone();
+                                    }
+                                    if att.size_bytes > 0 {
+                                        size_bytes = att.size_bytes;
+                                    }
+                                    if !att.mime_type.is_empty() {
+                                        resolved_mime = att.mime_type.clone();
+                                    }
+                                    break 'find_att;
+                                }
+                            }
+                        }
+                        let meta = superapp_core::FileCardAttachmentMeta {
+                            filename,
+                            mime_type: resolved_mime,
+                            size_bytes,
+                            message_id: Some(message_id.clone()),
+                            draft_id: None,
+                        };
+                        if self
+                            .state
+                            .open_downloaded_attachment_if_origin_live(
+                                &message_id,
+                                &attachment_id,
+                                local_path.to_string_lossy().into_owned(),
+                                meta,
+                            )
+                            .is_some()
+                        {
+                            self.animate_camera_to_focus();
+                        }
+                        changed = true;
                     }
                     MailEvent::DraftCreated { draft } => {
                         self.state.open_prepared_draft(*draft);

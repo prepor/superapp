@@ -1,0 +1,25 @@
+[package]
+name = "superapp-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = "1"
+hayro = "0.7.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+imagesize = "0.13"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+superapp-core = { path = "../core", features = ["serde"] }
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2.7"
+ogg = "0.9"
+opus = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
