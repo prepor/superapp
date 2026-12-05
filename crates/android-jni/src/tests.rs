@@ -1944,6 +1944,34 @@ fn android_panel_menu_commands_toggle_fullscreen_copy_context_and_ask_agent() {
         pills.iter().any(|p| p["kind"] == "system.effects"),
         "new Agent chat must attach sidebar panel pill: {pills:?}"
     );
+
+    // 5. CopyText emits CopyToClipboard into pendingEffects and EffectLog without changing focus.
+    let before_focus = rt.state.focused_panel_id();
+    let copy_text_cmd = serde_json::json!({
+        "type": "copyText",
+        "text": "SELECT count(*) FROM threads;"
+    })
+    .to_string();
+    let copy_text_snap: serde_json::Value = serde_json::from_str(
+        &crate::dispatch_on_runtime(&mut rt, &copy_text_cmd, None).expect("dispatch copyText"),
+    )
+    .unwrap();
+    let copy_pending = copy_text_snap["pendingEffects"].as_array().unwrap();
+    assert!(
+        copy_pending.iter().any(|e| {
+            e["kind"] == "copyToClipboard" && e["text"] == "SELECT count(*) FROM threads;"
+        }),
+        "copyText must emit CopyToClipboard in pendingEffects: {copy_pending:?}"
+    );
+    assert!(
+        rt.state.effects.records().iter().any(|r| matches!(
+            &r.effect,
+            superapp_core::Effect::CopyToClipboard { text, .. }
+                if text == "SELECT count(*) FROM threads;"
+        )),
+        "copyText must record CopyToClipboard in EffectLog"
+    );
+    assert_eq!(rt.state.focused_panel_id(), before_focus);
 }
 
 #[test]

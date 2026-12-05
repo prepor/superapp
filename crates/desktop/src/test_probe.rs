@@ -48,6 +48,15 @@ pub struct ProbedSelectableLink {
     pub pointer_cursor: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProbedCodeCopyButton {
+    pub panel_id: PanelId,
+    pub block_id: String,
+    pub copied: bool,
+    pub bounds: Bounds<Pixels>,
+    pub clip_bounds: Bounds<Pixels>,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct FrameProbeSnapshot {
     /// Effective visible viewport (`bounds.intersect(&window.content_mask().bounds)`) per list panel.
@@ -66,6 +75,8 @@ pub struct FrameProbeSnapshot {
     pub header_bounds: HashMap<PanelId, Bounds<Pixels>>,
     /// Live post-layout bounds of each `DocBlock::Columns` cell (verifies zero 1-char vertical squishing).
     pub rich_column_bounds: Vec<(PanelId, String, Bounds<Pixels>)>,
+    /// Live post-layout bounds and copied state of each `DocBlock::CodeBlock` Copy button.
+    pub code_copy_buttons: Vec<ProbedCodeCopyButton>,
 }
 
 #[derive(Clone, Default)]
@@ -91,6 +102,7 @@ impl DesktopTestProbe {
             g.footer_alert_bounds.clear();
             g.header_bounds.clear();
             g.rich_column_bounds.clear();
+            g.code_copy_buttons.clear();
         }
         ACTIVE_FRAME_PROBE.with(|slot| {
             *slot.borrow_mut() = Some(self.clone());
@@ -198,6 +210,25 @@ impl DesktopTestProbe {
                 bounds,
                 clip_bounds,
                 pointer_cursor,
+            });
+        }
+    }
+
+    pub fn record_code_copy_button(
+        &self,
+        panel_id: PanelId,
+        block_id: String,
+        copied: bool,
+        bounds: Bounds<Pixels>,
+        clip_bounds: Bounds<Pixels>,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.code_copy_buttons.push(ProbedCodeCopyButton {
+                panel_id,
+                block_id,
+                copied,
+                bounds,
+                clip_bounds,
             });
         }
     }

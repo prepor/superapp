@@ -340,4 +340,54 @@ class RichDocumentLayoutTest {
         assertEquals("Ablageort buchen", sanitizeImageAlt("Ablageort<br>buchen"))
         assertEquals("Paket umleiten", sanitizeImageAlt("Paket<BR />  umleiten"))
     }
+
+    @Test
+    fun codeCopyButtonPaletteHitsWcagOnLightAndDarkSurfaces() {
+        for (surface in listOf(0xFFFFFFL, 0xF5F5F5L, 0x808080L, 0x181818L, 0x000000L)) {
+            for (copied in listOf(false, true)) {
+                val p = codeCopyButtonPalette(surface, copied)
+                val ratio = wcagContrast(p.bgHex, p.inkHex)
+                assertTrue(
+                    "surface=#${surface.toString(16)} copied=$copied must hit WCAG>=4.5 (got $ratio)",
+                    ratio >= 4.5,
+                )
+            }
+            val idle = codeCopyButtonPalette(surface, copied = false)
+            val done = codeCopyButtonPalette(surface, copied = true)
+            assertTrue(
+                "copied state must visually invert button background on surface=#${surface.toString(16)}",
+                idle.bgHex != done.bgHex && idle.inkHex != done.inkHex,
+            )
+        }
+    }
+
+    @Test
+    fun copiedCodeBlockTrackerSingleSlotStreamingResetAndTimerGen() {
+        val tracker = CopiedCodeBlockTracker()
+        assertEquals(null, tracker.current)
+
+        val g1 = tracker.markCopied("p1-t1-b0", "SELECT 1;")
+        assertTrue(tracker.current?.matches("p1-t1-b0", "SELECT 1;") == true)
+        assertFalse(tracker.current?.matches("p1-t1-b1", "SELECT 1;") == true)
+        // Streaming additional tokens into the same block resets copied match immediately.
+        assertFalse(tracker.current?.matches("p1-t1-b0", "SELECT 1;\nSELECT 2;") == true)
+
+        // Copying block B immediately reverts block A (single active badge parity with desktop).
+        val g2 = tracker.markCopied("p1-t1-b1", "git status -sb")
+        assertTrue(g2 > g1)
+        assertFalse(tracker.current?.matches("p1-t1-b0", "SELECT 1;") == true)
+        assertTrue(tracker.current?.matches("p1-t1-b1", "git status -sb") == true)
+
+        // Stale timer callback from block A must not clear block B.
+        assertFalse(tracker.clearIfGenMatches(g1))
+        assertTrue(tracker.current?.matches("p1-t1-b1", "git status -sb") == true)
+
+        // Matching timer callback clears cleanly.
+        assertTrue(tracker.clearIfGenMatches(g2))
+        assertEquals(null, tracker.current)
+
+        // Wire command serializes to the exact JNI CopyText contract.
+        val wire = SnapshotCodec.encodeCommand(CoreCommand.CopyText("echo ok"))
+        assertEquals("""{"type":"copyText","text":"echo ok"}""", wire)
+    }
 }

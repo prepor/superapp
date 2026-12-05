@@ -89,6 +89,7 @@ impl SuperappShell {
                     Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
                     terminal_ctx.as_ref(),
                     (!media_snapshots.is_empty()).then_some(&media_snapshots),
+                    self.copied_code_block.as_ref(),
                     move |ev, window, cx| {
                         entity.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);

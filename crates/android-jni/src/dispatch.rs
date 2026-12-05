@@ -432,6 +432,9 @@ pub fn apply_command_at(state: &mut ShellState, cmd: CoreCommand, now_ms: u64) {
         CoreCommand::CopyPanelContext { panel_id } => {
             state.copy_panel_context_effect(PanelId(panel_id));
         }
+        CoreCommand::CopyText { text } => {
+            state.emit_copy_text(text);
+        }
         CoreCommand::NavBack => {
             state.overlay = OverlayMode::None;
             state.nav_back();

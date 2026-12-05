@@ -13,6 +13,8 @@ package dev.superapp.v2
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.Immutable
@@ -1653,6 +1655,10 @@ internal sealed interface CoreCommand {
     data class CopyPanelContext(val panelId: Long) : CoreCommand
 
     @Serializable
+    @SerialName("copyText")
+    data class CopyText(val text: String) : CoreCommand
+
+    @Serializable
     @SerialName("navBack")
     data object NavBack : CoreCommand
 
@@ -2021,6 +2027,35 @@ private data class FilesMediaControlPayload(
 // Reactive Store wrapping Rust CoreBridge + Android Mail / OS Effects
 // =============================================================================
 
+@Immutable
+internal data class CopiedCodeBlockState(
+    val blockId: String,
+    val text: String,
+    val gen: Long,
+) {
+    fun matches(blockId: String, text: String): Boolean =
+        this.blockId == blockId && this.text == text
+}
+
+internal class CopiedCodeBlockTracker {
+    var current: CopiedCodeBlockState? = null
+        private set
+    private var gen: Long = 0L
+
+    fun markCopied(blockId: String, text: String): Long {
+        gen += 1L
+        current = CopiedCodeBlockState(blockId = blockId, text = text, gen = gen)
+        return gen
+    }
+
+    fun clearIfGenMatches(expectedGen: Long): Boolean {
+        val cur = current ?: return false
+        if (cur.gen != expectedGen) return false
+        current = null
+        return true
+    }
+}
+
 class CoreStore(
     private val appContext: Context,
     private val onPickAttachmentRequest: (panelId: Long, draftId: String) -> Unit = { _, _ -> },
@@ -2065,6 +2100,12 @@ class CoreStore(
 
     private val _snapshot = mutableStateOf(AppSnapshot())
     val snapshot: State<AppSnapshot> = _snapshot
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val copiedCodeTracker = CopiedCodeBlockTracker()
+    private val _copiedCodeBlock = mutableStateOf<CopiedCodeBlockState?>(null)
+    internal val copiedCodeBlock: State<CopiedCodeBlockState?> = _copiedCodeBlock
+    private var clearCopiedCodeRunnable: Runnable? = null
 
     init {
         val raw = runCatching { CoreBridge.nativeInit() }
@@ -2510,6 +2551,20 @@ class CoreStore(
     fun copyTextToClipboard(label: String, text: String) {
         val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    fun copyCodeBlock(blockId: String, text: String) {
+        dispatch(CoreCommand.CopyText(text))
+        val gen = copiedCodeTracker.markCopied(blockId, text)
+        _copiedCodeBlock.value = copiedCodeTracker.current
+        clearCopiedCodeRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (copiedCodeTracker.clearIfGenMatches(gen)) {
+                _copiedCodeBlock.value = null
+            }
+        }
+        clearCopiedCodeRunnable = r
+        mainHandler.postDelayed(r, 1500L)
     }
 
     fun filesNavigateCrumb(panelId: Long, path: String) =

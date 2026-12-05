@@ -50,6 +50,7 @@ use crate::overlays::{
 };
 use crate::render_calendar::{CalendarInteractionState, SharedCalendarInteraction};
 use crate::render_files::DesktopViewerCache;
+use crate::render_rich::CopiedCodeBlock;
 use crate::selectable::{SharedSelection, TextSelectionState};
 use crate::text_input::{SharedCursor, TextCursorState};
 use crate::theme::{FONT_SANS, Theme};
@@ -177,6 +178,10 @@ pub struct SuperappShell {
     pub(super) inspect_preview_gen: u64,
     pub(super) _terminal_copy_task: Option<Task<()>>,
     pub(super) terminal_copy_gen: u64,
+    pub(super) copied_code_block: Option<CopiedCodeBlock>,
+    pub(super) copied_code_gen: u64,
+    pub(super) _copied_code_task: Option<Task<()>>,
+    pub(super) pressed_copy_button: bool,
     pub(super) last_open_agent_chats: Vec<String>,
     pub(super) last_open_notes: Vec<String>,
     pub(super) saved_editor_cursors: HashMap<PanelId, TextCursorState>,
@@ -350,6 +355,13 @@ impl SuperappShell {
                     this.finish_media_scrub(None, cx);
                 }
                 this.active_image_pan = None;
+                if this.pressed_copy_button {
+                    this.pressed_copy_button = false;
+                    if this.deferred_camera_pan {
+                        this.animate_camera_to_focus();
+                        this.notify_ui_only_changed(cx);
+                    }
+                }
                 this.commit_all_live_pinch_scales(cx);
             }
             // Emit DECSET 1004 focus gained/lost to active terminals immediately on Cmd+Tab.
@@ -452,6 +464,10 @@ impl SuperappShell {
             inspect_preview_gen: 0,
             _terminal_copy_task: None,
             terminal_copy_gen: 0,
+            copied_code_block: None,
+            copied_code_gen: 0,
+            _copied_code_task: None,
+            pressed_copy_button: false,
             last_open_agent_chats: Vec::new(),
             last_open_notes: Vec::new(),
             saved_editor_cursors: HashMap::new(),
@@ -1042,7 +1058,10 @@ impl SuperappShell {
         }
     }
 
-    fn is_holding_camera_for_link_press(&self) -> bool {
+    fn is_holding_camera_for_pointer_press(&self) -> bool {
+        if self.pressed_copy_button {
+            return true;
+        }
         let sel = self.selection.borrow();
         sel.dragging && (sel.pressed_link.is_some() || self.deferred_camera_pan)
     }
@@ -1052,7 +1071,7 @@ impl SuperappShell {
             self.deferred_camera_pan = false;
             return;
         }
-        if self.is_holding_camera_for_link_press() {
+        if self.is_holding_camera_for_pointer_press() {
             self.deferred_camera_pan = true;
             return;
         }
@@ -1653,7 +1672,7 @@ impl Render for SuperappShell {
             1.0 / 120.0
         };
 
-        let hold_camera = self.is_holding_camera_for_link_press();
+        let hold_camera = self.is_holding_camera_for_pointer_press();
         if !hold_camera && self.deferred_camera_pan {
             self.animate_camera_to_focus();
         }

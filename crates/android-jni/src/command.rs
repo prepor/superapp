@@ -236,6 +236,10 @@ pub enum CoreCommand {
     CopyPanelContext {
         panel_id: u64,
     },
+    #[serde(rename_all = "camelCase")]
+    CopyText {
+        text: String,
+    },
     NavBack,
     NavForward,
     #[serde(rename_all = "camelCase")]

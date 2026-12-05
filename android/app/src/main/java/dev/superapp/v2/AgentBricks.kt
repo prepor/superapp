@@ -268,6 +268,7 @@ internal fun ConversationBrick(
                             isCompactWidth = isCompactWidth,
                             interactive = interactive,
                             store = store,
+                            idPrefix = "t-${turn.id}",
                         )
                     } else if (turn.text.isNotBlank()) {
                         SelectionContainer {
@@ -315,6 +316,7 @@ internal fun ConversationBrick(
                         isCompactWidth = isCompactWidth,
                         interactive = interactive,
                         store = store,
+                        idPrefix = "stream",
                     )
                 } else if (tail.text.isNotEmpty()) {
                     SelectionContainer {
