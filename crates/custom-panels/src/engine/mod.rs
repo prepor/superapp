@@ -58,6 +58,36 @@ pub struct VmTurnOutput {
     pub warnings: Vec<String>,
 }
 
+type BeforeSqlFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// Optional host hook invoked synchronously before every `superapp.sql(...)` query so
+/// debounced local writers (e.g. `NotesEngine`) flush to SQLite WAL before Custom Panels read.
+#[derive(Clone, Default)]
+pub struct BeforeSqlHook(Arc<Mutex<Option<BeforeSqlFn>>>);
+
+impl std::fmt::Debug for BeforeSqlHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BeforeSqlHook(..)")
+    }
+}
+
+impl BeforeSqlHook {
+    pub fn set(&self, hook: BeforeSqlFn) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = Some(hook);
+        }
+    }
+
+    pub fn run(&self) -> Result<(), String> {
+        let cb = self.0.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f()
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Per-instance host configuration injected into the JS VM.
 #[derive(Clone, Debug)]
 pub struct VmHostConfig {
@@ -77,4 +107,6 @@ pub struct VmHostConfig {
     /// Shared out-of-band cancellation flag checked by QuickJS's interrupt handler so engine
     /// shutdown interrupts an in-flight JS turn immediately instead of waiting for `TURN_BUDGET_MS`.
     pub shutdown_flag: Arc<AtomicBool>,
+    /// Shared pre-SQL flush hook (e.g. `NotesEngine::flush_blocking`).
+    pub before_sql_hook: BeforeSqlHook,
 }

@@ -16,6 +16,7 @@ use crate::agent_model::{
 };
 use crate::custom_panel_model::CustomUiNode;
 use crate::listview::ListViewModel;
+use crate::notes_model::{EditorPresentation, EditorSyntax, SourceStyleSpan};
 use crate::registry::ActionGate;
 
 /// Semantic priority tone. True monochrome is used everywhere by default;
@@ -525,6 +526,20 @@ pub enum Brick {
         status: String,
         can_undo: bool,
         can_redo: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        presentation: EditorPresentation,
+        #[cfg_attr(feature = "serde", serde(default))]
+        syntax: EditorSyntax,
+        #[cfg_attr(feature = "serde", serde(default))]
+        style_spans: Vec<SourceStyleSpan>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        read_only: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        error: Option<String>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        restored_selection: Option<(usize, usize)>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        restored_selection_epoch: u64,
     },
     /// 7. Native structured rich document (Reader / Original mail, Markdown, RSS).
     RichDocument(RichDoc),

@@ -10,6 +10,7 @@
 
 use crate::agent_model::AgentSendPill;
 use crate::mail_model::{MailDraftRecord, MailFolder};
+use crate::notes_model::NotesScope;
 use crate::sync_model::SyncSecretHandle;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +263,49 @@ pub enum Effect {
     },
     SyncImportRebaseBuffer,
     SyncDiscardRebaseBuffer,
+    // --- Live Notes Effects (executed by `superapp-notes` + host shells) ---
+    NotesCreate {
+        note_id: String,
+        body: String,
+    },
+    NotesLoad {
+        note_id: String,
+    },
+    NotesSaveBody {
+        note_id: String,
+        body: String,
+        seq: u64,
+        base_revision: Option<String>,
+    },
+    NotesFlush {
+        note_id: Option<String>,
+        on_close: bool,
+    },
+    NotesUpdateConflict {
+        note_id: String,
+        body: String,
+        seq: u64,
+    },
+    NotesDiscardConflict {
+        note_id: String,
+    },
+    NotesTrash {
+        note_ids: Vec<String>,
+    },
+    NotesRestore {
+        note_ids: Vec<String>,
+    },
+    NotesPermanentDelete {
+        note_ids: Vec<String>,
+    },
+    NotesEmptyTrash {
+        note_ids: Vec<String>,
+    },
+    NotesSearch {
+        scope: NotesScope,
+        query: String,
+        request_id: u64,
+    },
 }
 
 impl Effect {
@@ -326,6 +370,17 @@ impl Effect {
             Effect::SyncShareLocalChat { .. } => "system.sync.share_chat",
             Effect::SyncImportRebaseBuffer => "system.sync.import_rebase_buffer",
             Effect::SyncDiscardRebaseBuffer => "system.sync.discard_rebase_buffer",
+            Effect::NotesCreate { .. } => "notes.create",
+            Effect::NotesLoad { .. } => "notes.load",
+            Effect::NotesSaveBody { .. } => "notes.save",
+            Effect::NotesFlush { .. } => "notes.flush",
+            Effect::NotesUpdateConflict { .. } => "notes.update_conflict",
+            Effect::NotesDiscardConflict { .. } => "notes.discard_conflict",
+            Effect::NotesTrash { .. } => "notes.trash",
+            Effect::NotesRestore { .. } => "notes.restore",
+            Effect::NotesPermanentDelete { .. } => "notes.permanent_delete",
+            Effect::NotesEmptyTrash { .. } => "notes.empty_trash",
+            Effect::NotesSearch { .. } => "notes.search",
         }
     }
 
@@ -390,6 +445,17 @@ impl Effect {
             | Effect::CustomPanelDelete { .. }
             | Effect::CustomPanelAudit { .. }
             | Effect::CustomPanelCoreActionResult { .. } => "custom_panel",
+            Effect::NotesCreate { .. }
+            | Effect::NotesLoad { .. }
+            | Effect::NotesSaveBody { .. }
+            | Effect::NotesFlush { .. }
+            | Effect::NotesUpdateConflict { .. }
+            | Effect::NotesDiscardConflict { .. }
+            | Effect::NotesTrash { .. }
+            | Effect::NotesRestore { .. }
+            | Effect::NotesPermanentDelete { .. }
+            | Effect::NotesEmptyTrash { .. }
+            | Effect::NotesSearch { .. } => "notes",
         }
     }
 
@@ -534,6 +600,28 @@ impl Effect {
             }
             Effect::SyncImportRebaseBuffer => "Import pre-rebase local edits".into(),
             Effect::SyncDiscardRebaseBuffer => "Discard pre-rebase local edits".into(),
+            Effect::NotesCreate { .. } => "Create note".into(),
+            Effect::NotesLoad { note_id } => format!("Load note {}", short_id(note_id)),
+            Effect::NotesSaveBody { note_id, .. } => format!("Autosave note {}", short_id(note_id)),
+            Effect::NotesFlush { note_id, .. } => match note_id {
+                Some(id) => format!("Flush note {}", short_id(id)),
+                None => "Flush all pending note edits".into(),
+            },
+            Effect::NotesUpdateConflict { note_id, .. } => {
+                format!("Update conflicted draft {}", short_id(note_id))
+            }
+            Effect::NotesDiscardConflict { note_id } => {
+                format!("Discard conflicted draft {}", short_id(note_id))
+            }
+            Effect::NotesTrash { note_ids } => format!("Move {} note(s) to Trash", note_ids.len()),
+            Effect::NotesRestore { note_ids } => format!("Restore {} note(s)", note_ids.len()),
+            Effect::NotesPermanentDelete { note_ids } => {
+                format!("Delete {} note(s) forever", note_ids.len())
+            }
+            Effect::NotesEmptyTrash { note_ids } => {
+                format!("Empty Notes Trash ({})", note_ids.len())
+            }
+            Effect::NotesSearch { query, .. } => format!("Search notes · {}", query),
         }
     }
 
@@ -674,6 +762,21 @@ impl Effect {
             Effect::SyncShareLocalChat { chat_id } => format!("chat={}", short_id(chat_id)),
             Effect::SyncImportRebaseBuffer => "Re-apply buffered local edits with fresh clocks".into(),
             Effect::SyncDiscardRebaseBuffer => "Drop buffered pre-rebase local edits".into(),
+            Effect::NotesCreate { body, .. } => crate::notes_model::derive_note_title(body),
+            Effect::NotesLoad { note_id } => format!("note={}", short_id(note_id)),
+            Effect::NotesSaveBody { body, seq, .. } => format!("seq={seq} · {} bytes", body.len()),
+            Effect::NotesFlush { .. } => "Persist queued debounced writes".into(),
+            Effect::NotesUpdateConflict { body, .. } => {
+                format!("Retain conflicted edits ({} bytes)", body.len())
+            }
+            Effect::NotesDiscardConflict { .. } => "Discard local conflicted buffer".into(),
+            Effect::NotesTrash { note_ids }
+            | Effect::NotesRestore { note_ids }
+            | Effect::NotesPermanentDelete { note_ids } => format!("{} note(s)", note_ids.len()),
+            Effect::NotesEmptyTrash { note_ids } => {
+                format!("Permanently scrub {} trashed note(s)", note_ids.len())
+            }
+            Effect::NotesSearch { scope, .. } => format!("scope={}", scope.arg()),
         }
     }
 
@@ -987,6 +1090,55 @@ impl Effect {
             }
             Effect::SyncImportRebaseBuffer => "kind: system.sync.import_rebase_buffer".into(),
             Effect::SyncDiscardRebaseBuffer => "kind: system.sync.discard_rebase_buffer".into(),
+            Effect::NotesCreate { note_id, body } => format!(
+                "kind: notes.create\nnote_id: {note_id}\nbytes: {}\ntitle: {}",
+                body.len(),
+                crate::notes_model::derive_note_title(body)
+            ),
+            Effect::NotesLoad { note_id } => format!("kind: notes.load\nnote_id: {note_id}"),
+            Effect::NotesSaveBody {
+                note_id,
+                body,
+                seq,
+                ..
+            } => format!(
+                "kind: notes.save\nnote_id: {note_id}\nseq: {seq}\nbytes: {}",
+                body.len()
+            ),
+            Effect::NotesFlush { note_id, on_close } => {
+                format!("kind: notes.flush\nnote_id: {note_id:?}\non_close: {on_close}")
+            }
+            Effect::NotesUpdateConflict { note_id, body, seq } => {
+                format!(
+                    "kind: notes.update_conflict\nnote_id: {note_id}\nseq: {seq}\nbytes: {}",
+                    body.len()
+                )
+            }
+            Effect::NotesDiscardConflict { note_id } => {
+                format!("kind: notes.discard_conflict\nnote_id: {note_id}")
+            }
+            Effect::NotesTrash { note_ids } => {
+                format!("kind: notes.trash\nnotes:\n- {}", note_ids.join("\n- "))
+            }
+            Effect::NotesRestore { note_ids } => {
+                format!("kind: notes.restore\nnotes:\n- {}", note_ids.join("\n- "))
+            }
+            Effect::NotesPermanentDelete { note_ids } => format!(
+                "kind: notes.permanent_delete\nnotes:\n- {}",
+                note_ids.join("\n- ")
+            ),
+            Effect::NotesEmptyTrash { note_ids } => format!(
+                "kind: notes.empty_trash\nnotes:\n- {}",
+                note_ids.join("\n- ")
+            ),
+            Effect::NotesSearch {
+                scope,
+                query,
+                request_id,
+            } => format!(
+                "kind: notes.search\nscope: {}\nrequest_id: {request_id}\nquery: {query}",
+                scope.arg()
+            ),
         }
     }
 }
@@ -1157,6 +1309,26 @@ impl EffectLog {
         let ids = std::mem::take(&mut self.pending_ids);
         let effs = std::mem::take(&mut self.pending);
         ids.into_iter().zip(effs).collect()
+    }
+
+    /// Drains only pending effects matching `pred`, preserving exact `EffectRecord` IDs and FIFO
+    /// order for all non-matching effects remaining in the queue.
+    pub fn drain_matching_with_ids(
+        &mut self,
+        mut pred: impl FnMut(&Effect) -> bool,
+    ) -> Vec<(u64, Effect)> {
+        let ids = std::mem::take(&mut self.pending_ids);
+        let effs = std::mem::take(&mut self.pending);
+        let mut matched = Vec::new();
+        for (id, eff) in ids.into_iter().zip(effs) {
+            if pred(&eff) {
+                matched.push((id, eff));
+            } else {
+                self.pending_ids.push(id);
+                self.pending.push(eff);
+            }
+        }
+        matched
     }
 
     /// Bounded history of raw effects emitted during this session (for assertions & inspection).

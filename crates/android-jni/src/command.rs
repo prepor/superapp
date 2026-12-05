@@ -212,6 +212,14 @@ pub enum CoreCommand {
     EditPanelText {
         panel_id: u64,
         text: String,
+        #[serde(default)]
+        selection_start: Option<usize>,
+        #[serde(default)]
+        selection_end: Option<usize>,
+        #[serde(default)]
+        before_selection_start: Option<usize>,
+        #[serde(default)]
+        before_selection_end: Option<usize>,
     },
     LocalUndo,
     LocalRedo,

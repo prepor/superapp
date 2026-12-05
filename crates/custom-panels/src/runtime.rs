@@ -23,7 +23,7 @@ use superapp_storage::ensure_unified_db;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::db::CustomPanelsDb;
-use crate::engine::{AsyncHostOp, QuickJsPanelVm, VmHostConfig, VmTurnOutput};
+use crate::engine::{AsyncHostOp, BeforeSqlHook, QuickJsPanelVm, VmHostConfig, VmTurnOutput};
 use crate::host::{ExecRequest, FetchRequest, run_exec, run_fetch};
 
 #[derive(Clone, Debug)]
@@ -274,6 +274,8 @@ struct SharedEngine {
     /// Out-of-band shutdown flag checked at the top of every worker iteration AND inside
     /// QuickJS's bytecode interrupt handler so `shutdown()` / `Cmd+Q` never stalls behind queues.
     shutdown: Arc<AtomicBool>,
+    /// Shared hook invoked synchronously right before every `superapp.sql(...)` query.
+    before_sql_hook: BeforeSqlHook,
 }
 
 impl SharedEngine {
@@ -325,6 +327,7 @@ impl CustomPanelEngine {
             idle: IdleTracker::new(),
             http,
             shutdown: Arc::new(AtomicBool::new(false)),
+            before_sql_hook: BeforeSqlHook::default(),
         });
 
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<WorkerMsg>();
@@ -357,6 +360,12 @@ impl CustomPanelEngine {
 
     pub fn allow_exec(&self) -> bool {
         self.shared.allow_exec
+    }
+
+    /// Registers a hook invoked right before every `superapp.sql(...)` query (e.g. flushing
+    /// debounced `NotesEngine` edits to SQLite WAL so Custom Panels always read fresh notes).
+    pub fn set_before_sql_hook(&self, hook: Arc<dyn Fn() -> Result<(), String> + Send + Sync>) {
+        self.shared.before_sql_hook.set(hook);
     }
 
     pub fn drain_events(&self) -> Vec<CustomPanelEvent> {
@@ -1032,6 +1041,7 @@ fn mount_or_reload_instance(
         allow_exec: shared.allow_exec,
         checking: false,
         shutdown_flag: Arc::clone(&shared.shutdown),
+        before_sql_hook: shared.before_sql_hook.clone(),
     };
 
     let (new_vm, init_turn) = match QuickJsPanelVm::mount(cfg, &code_js, generation) {

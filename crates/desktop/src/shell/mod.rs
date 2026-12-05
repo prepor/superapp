@@ -16,6 +16,7 @@ mod footer;
 mod input;
 mod mail_host;
 mod metrics;
+mod notes_host;
 mod sidebar;
 pub mod smoke;
 mod sync_host;
@@ -78,6 +79,7 @@ pub struct SuperappShell {
     pub(super) form_cursor: SharedCursor,
     pub(super) launcher_cursor: SharedCursor,
     pub(super) mail_engine: Option<Arc<superapp_mail::MailEngine>>,
+    pub(super) notes_engine: Option<Arc<superapp_notes::NotesEngine>>,
     pub(super) agent_engine: Option<Arc<superapp_agents::AgentEngine>>,
     #[cfg(target_os = "macos")]
     pub(super) secret_vault: Option<Arc<superapp_storage::SecretVault>>,
@@ -92,6 +94,7 @@ pub struct SuperappShell {
     pub(super) scheduled_timer_deadline_ms: Option<u64>,
     pub(super) _core_timer_task: Option<Task<()>>,
     pub(super) _mail_host_task: Option<Task<()>>,
+    pub(super) _notes_host_task: Option<Task<()>>,
     pub(super) _agent_host_task: Option<Task<()>>,
     pub(super) _custom_panel_host_task: Option<Task<()>>,
     pub(super) _sync_host_task: Option<Task<()>>,
@@ -104,6 +107,10 @@ pub struct SuperappShell {
     pub(super) _inspect_preview_task: Option<Task<()>>,
     pub(super) inspect_preview_gen: u64,
     pub(super) last_open_agent_chats: Vec<String>,
+    pub(super) last_open_notes: Vec<String>,
+    pub(super) saved_editor_cursors: HashMap<PanelId, TextCursorState>,
+    pub(super) caret_scroll_epoch: u64,
+    pub(super) caret_scrolled_epoch: Rc<Cell<u64>>,
     pub(super) last_custom_panel_mounts: Vec<superapp_core::CustomPanelMountSpec>,
     pub(super) last_filter_focused_panel: Option<PanelId>,
     pub(super) text_kill_ring: String,
@@ -156,6 +163,14 @@ pub struct SuperappShell {
     pub(super) sidebar_hscroll_locked: bool,
     pub(super) sidebar_hscroll_in_momentum: bool,
     pub(super) sidebar_hscroll_last_at: Instant,
+    /// Two-stage cancelable quit escalation (`Cmd+Q` / `Effect::QuitApp`):
+    /// - 1st failure: prompts pressing `Cmd+Q` again within 5 s to attempt local recovery journal + quit.
+    /// - 2nd failure (both DB and recovery file failed, e.g. full/read-only disk): does NOT quit;
+    ///   prompts pressing `Cmd+Q` again within 8 s to explicitly discard unsaved edits and quit.
+    pub(super) quit_retry_stage: Option<(notes_host::QuitRetryStage, Instant)>,
+    /// Set once `flush_notes_on_quit` has already cleanly flushed or written the local recovery
+    /// journal so `on_app_quit` skips a redundant second shutdown wait.
+    pub(super) notes_quit_completed: bool,
     pub(super) _window_activation_sub: Subscription,
     pub(super) _app_quit_sub: Subscription,
 }
@@ -185,6 +200,7 @@ impl SuperappShell {
         let ShellDeps {
             initial_state: mut state,
             mail_mode,
+            notes_mode,
             agent_mode,
             custom_panel_mode,
             sync_mode,
@@ -239,6 +255,9 @@ impl SuperappShell {
                 }
             } else {
                 this.state.pause_auto_read_dwell();
+                if let Some(ref notes) = this.notes_engine {
+                    notes.flush_all();
+                }
                 this.reschedule_core_timers(cx);
                 if this.state.locus_switcher.is_some() {
                     this.cancel_switcher_now();
@@ -248,6 +267,10 @@ impl SuperappShell {
         });
 
         let app_quit_sub = cx.on_app_quit(|this, _cx| {
+            // `on_app_quit` runs inside macOS `applicationWillTerminate:` and cannot cancel quit;
+            // use `force_flush_notes_on_quit` so any SQLite outage falls back to the atomic
+            // `.notes_recovery.json` journal and zero drafts are lost on Dock/OS quit!
+            this.force_flush_notes_on_quit();
             if let Some(ref engine) = this.custom_panel_engine {
                 engine.shutdown();
             }
@@ -266,6 +289,7 @@ impl SuperappShell {
             form_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             launcher_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             mail_engine: None,
+            notes_engine: None,
             agent_engine: None,
             #[cfg(target_os = "macos")]
             secret_vault: None,
@@ -280,6 +304,7 @@ impl SuperappShell {
             scheduled_timer_deadline_ms: None,
             _core_timer_task: None,
             _mail_host_task: None,
+            _notes_host_task: None,
             _agent_host_task: None,
             _custom_panel_host_task: None,
             _sync_host_task: None,
@@ -292,6 +317,10 @@ impl SuperappShell {
             _inspect_preview_task: None,
             inspect_preview_gen: 0,
             last_open_agent_chats: Vec::new(),
+            last_open_notes: Vec::new(),
+            saved_editor_cursors: HashMap::new(),
+            caret_scroll_epoch: 0,
+            caret_scrolled_epoch: Rc::new(Cell::new(0)),
             last_custom_panel_mounts: Vec::new(),
             last_filter_focused_panel: None,
             text_kill_ring: String::new(),
@@ -341,6 +370,8 @@ impl SuperappShell {
             sidebar_hscroll_locked: false,
             sidebar_hscroll_in_momentum: false,
             sidebar_hscroll_last_at: clock_base,
+            quit_retry_stage: None,
+            notes_quit_completed: false,
             _window_activation_sub: window_activation_sub,
             _app_quit_sub: app_quit_sub,
         };
@@ -348,6 +379,7 @@ impl SuperappShell {
         let defer_startup_sweep = shell.start_sync_runtime(sync_mode, cx);
         shell.start_mail_runtime(mail_mode, cx);
         shell.start_agent_runtime(agent_mode, defer_startup_sweep, cx);
+        shell.start_notes_runtime(notes_mode, cx);
         shell.start_custom_panel_runtime(custom_panel_mode, cx);
         shell
     }
@@ -481,6 +513,8 @@ impl SuperappShell {
         let cur_overlay = self.state.overlay;
         let cur_overview = self.state.overview_open;
         let prev_focused = self.last_focus_context.1;
+        let prev_overlay = self.last_focus_context.2;
+        let prev_overview = self.last_focus_context.3;
 
         if cur_overlay == OverlayMode::None
             && !cur_overview
@@ -500,6 +534,38 @@ impl SuperappShell {
                 .move_to_end(draft_input.current());
         }
 
+        // Auto-activate and restore caret when focusing (or returning from an overlay/overview to)
+        // an editable NotesEditor panel — matching v1's zero-click editor focus restoration.
+        let focus_arrived = cur_focused != prev_focused
+            || prev_overlay != OverlayMode::None
+            || prev_overview;
+        if cur_overlay == OverlayMode::None
+            && !cur_overview
+            && focus_arrived
+            && let Some(fid) = cur_focused
+            && let Some(panel) = self.state.panels.get(&fid)
+            && matches!(panel.state, superapp_core::PanelState::NotesEditor { .. })
+            && panel.is_editable()
+        {
+            if let Some(prev_ed) = self.editing_panel
+                && prev_ed != fid
+            {
+                self.saved_editor_cursors
+                    .insert(prev_ed, self.editor_cursor.borrow().clone());
+            }
+            self.active_form_field = None;
+            self.editing_panel = Some(fid);
+            if let Some(text) = panel.editor_text() {
+                let mut cur = self.editor_cursor.borrow_mut();
+                if let Some(saved) = self.saved_editor_cursors.get(&fid).cloned() {
+                    *cur = saved;
+                    cur.clamp(text);
+                } else {
+                    cur.move_to_end(text);
+                }
+            }
+        }
+
         if let Some(ed_id) = self.editing_panel {
             let still_valid = cur_overlay == OverlayMode::None
                 && !cur_overview
@@ -510,6 +576,8 @@ impl SuperappShell {
                     .get(&ed_id)
                     .is_some_and(|p| p.is_editable());
             if !still_valid {
+                self.saved_editor_cursors
+                    .insert(ed_id, self.editor_cursor.borrow().clone());
                 self.editing_panel = None;
                 *self.editor_cursor.borrow_mut() = TextCursorState::default();
             } else if let Some(text) = self.state.panels.get(&ed_id).and_then(|p| p.editor_text())
@@ -517,6 +585,8 @@ impl SuperappShell {
                 self.editor_cursor.borrow_mut().clamp(text);
             }
         }
+        self.saved_editor_cursors
+            .retain(|pid, _| self.state.panels.contains_key(pid));
 
         if let Some((ref fpid, _)) = self.active_form_field {
             let still_valid = cur_overlay == OverlayMode::None
@@ -654,6 +724,7 @@ impl SuperappShell {
     pub(super) fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
         let prev_focused = self.last_focus_context.1;
         self.sync_open_agent_chats();
+        self.sync_open_notes();
         self.sync_open_custom_panels();
         self.flush_effects(cx);
         let now_ms = self.now_ms(cx);

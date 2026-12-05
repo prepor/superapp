@@ -165,6 +165,9 @@ run_fast_gate() {
   run_step "Layer 1: superapp-mail unit tests (HTML/SSRF/DB/MIME)" \
     run_cargo_test_nonempty "superapp-mail --lib" -p superapp-mail --lib
 
+  run_step "Layer 1/2: superapp-notes SQLite, FTS5, SyncTx & NotesEngine suite" \
+    run_cargo_test_nonempty "superapp-notes" -p superapp-notes
+
   run_step "Layer 1/2: superapp-custom-panels QuickJS-NG runtime, DB, check & hot-reload suite" \
     run_cargo_test_nonempty "superapp-custom-panels" -p superapp-custom-panels
 
@@ -190,12 +193,12 @@ run_fast_gate() {
     run_cargo_test_nonempty "superapp-desktop --test suite" -p superapp-desktop --test suite --features test-harness
 
   run_step "Static gate: cargo clippy (production non-test-harness default)" \
-    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-mail -p superapp-custom-panels -p superapp-agents -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
+    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-mail -p superapp-notes -p superapp-custom-panels -p superapp-agents -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
 
   run_step "Static gate: cargo clippy (all targets + test-harness + mail-test-support)" \
     bash -c '
       set -euo pipefail
-      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-agents -p mail-test-support --all-targets --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-notes -p superapp-agents -p mail-test-support --all-targets --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-custom-panels --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-mail --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-desktop --all-targets --features test-harness --offline --locked -- -D warnings

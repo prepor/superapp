@@ -50,12 +50,14 @@ impl ShellState {
 
     pub fn list_filter_type(&mut self, text: &str) {
         if let Some(pid) = self.focused_panel_id() {
+            self.clear_notes_list_delete_confirms(pid);
             if let Some(p) = self.panels.get_mut(&pid)
                 && let Some(ls) = p.list_state_mut()
             {
                 ls.push_filter_str(text);
             }
             self.request_sql_live_filter_if_needed(pid);
+            self.request_notes_search_if_needed(pid);
         }
     }
 
@@ -67,11 +69,13 @@ impl ShellState {
                 ls.pop_filter_char();
             }
             self.request_sql_live_filter_if_needed(pid);
+            self.request_notes_search_if_needed(pid);
         }
     }
 
     pub fn set_list_filter_text(&mut self, panel_id: PanelId, text: String) {
         self.focus_panel(panel_id);
+        self.clear_notes_list_delete_confirms(panel_id);
         if let Some(p) = self.panels.get_mut(&panel_id)
             && let Some(ls) = p.list_state_mut()
         {
@@ -79,6 +83,7 @@ impl ShellState {
             ls.filter_focused = true;
         }
         self.request_sql_live_filter_if_needed(panel_id);
+        self.request_notes_search_if_needed(panel_id);
     }
 
     pub fn list_filter_clear(&mut self, panel_id: PanelId) {
@@ -89,6 +94,7 @@ impl ShellState {
             ls.blur_filter();
         }
         self.request_sql_live_filter_if_needed(panel_id);
+        self.request_notes_search_if_needed(panel_id);
     }
 
     pub fn list_filter_insert_tag(&mut self, panel_id: PanelId, tag: &str) {
@@ -106,6 +112,7 @@ impl ShellState {
             }
         }
         self.request_sql_live_filter_if_needed(panel_id);
+        self.request_notes_search_if_needed(panel_id);
     }
 
     pub fn list_autocomplete_step(&mut self, delta: isize) -> bool {
@@ -138,6 +145,7 @@ impl ShellState {
             .is_some_and(|ls| ls.accept_autocomplete(index, &tags));
         if accepted {
             self.request_sql_live_filter_if_needed(panel_id);
+            self.request_notes_search_if_needed(panel_id);
         }
         accepted
     }
@@ -146,6 +154,7 @@ impl ShellState {
         let Some(pid) = self.focused_panel_id() else {
             return;
         };
+        self.clear_notes_list_delete_confirms(pid);
         let in_sidebar = self.is_focus_in_sidebar();
         let target = {
             let store = &self.store;
@@ -236,6 +245,7 @@ impl ShellState {
         }
         self.blur_all_list_filters(None);
         self.focus_panel(panel_id);
+        self.clear_notes_list_delete_confirms(panel_id);
         let in_sidebar = self.is_focus_in_sidebar();
         let target = {
             let store = &self.store;
@@ -304,6 +314,7 @@ impl ShellState {
     pub fn toggle_listview_mark_key(&mut self, panel_id: PanelId, row_key: &str) {
         self.blur_all_list_filters(None);
         self.focus_panel(panel_id);
+        self.clear_notes_list_delete_confirms(panel_id);
         let rows = self
             .panels
             .get(&panel_id)
@@ -322,6 +333,7 @@ impl ShellState {
         let Some(pid) = self.focused_panel_id() else {
             return;
         };
+        self.clear_notes_list_delete_confirms(pid);
         if let Some((rows, tags)) = self
             .panels
             .get(&pid)
@@ -337,6 +349,7 @@ impl ShellState {
         let Some(pid) = self.focused_panel_id() else {
             return false;
         };
+        self.clear_notes_list_delete_confirms(pid);
         if let Some((rows, tags)) = self
             .panels
             .get(&pid)
@@ -457,6 +470,28 @@ impl ShellState {
             return;
         }
 
+        // Notes creation, conflict resolution, & panel-local Undo/Redo (must run through ShellState).
+        if action_id == "notes.new" {
+            let _ = self.create_and_open_note_from(Some(panel_id));
+            return;
+        }
+        if matches!(
+            action_id,
+            "notes.conflict_keep_mine" | "notes.conflict_take_remote"
+        ) {
+            self.resolve_note_conflict(panel_id, action_id == "notes.conflict_keep_mine");
+            return;
+        }
+        if matches!(action_id, "draft.undo" | "draft.redo")
+            && matches!(
+                self.panels.get(&panel_id).map(|p| &p.state),
+                Some(PanelState::NotesEditor { .. })
+            )
+        {
+            self.commit_note_undo_or_redo(panel_id, action_id == "draft.redo");
+            return;
+        }
+
         // Snapshot parent list rows BEFORE mutating store so child-side archive/delete actions
         // (e.g. `thread.archive`) can advance the parent list & preview in `last_move_dir`.
         let parent_id = self.parent_panel_of(panel_id);
@@ -514,13 +549,36 @@ impl ShellState {
         };
 
         let mut discarded_draft_ids: Vec<String> = Vec::new();
+        let mut trashed_note_ids: Vec<String> = Vec::new();
+        let mut perm_deleted_note_ids: Vec<String> = Vec::new();
+        let mut emptied_notes_trash = false;
         for eff in outcome.emitted {
             if matches!(
                 eff,
-                Effect::SqlLoadTablePage { .. } | Effect::SqlLoadRowDetail { .. }
+                Effect::SqlLoadTablePage { .. }
+                    | Effect::SqlLoadRowDetail { .. }
+                    | Effect::NotesFlush { .. }
+                    | Effect::NotesLoad { .. }
+                    | Effect::NotesSaveBody { .. }
+                    | Effect::NotesSearch { .. }
             ) {
                 self.effects.push_ephemeral(eff);
                 continue;
+            }
+            let is_notes_structural = matches!(
+                eff,
+                Effect::NotesTrash { .. }
+                    | Effect::NotesRestore { .. }
+                    | Effect::NotesPermanentDelete { .. }
+                    | Effect::NotesEmptyTrash { .. }
+            );
+            if let Effect::NotesTrash { ref note_ids } = eff {
+                trashed_note_ids.extend(note_ids.iter().cloned());
+            } else if let Effect::NotesPermanentDelete { ref note_ids } = eff {
+                perm_deleted_note_ids.extend(note_ids.iter().cloned());
+            } else if let Effect::NotesEmptyTrash { ref note_ids } = eff {
+                perm_deleted_note_ids.extend(note_ids.iter().cloned());
+                emptied_notes_trash = true;
             }
             let opt_unread = match &eff {
                 Effect::MailSetFlags {
@@ -557,6 +615,9 @@ impl ShellState {
                 _ => None,
             };
             let eid = self.effects.push(eff);
+            if is_notes_structural && self.store.notes_live_mode {
+                self.store.notes_in_flight_mutations.insert(eid);
+            }
             if let Some((tids, u)) = opt_unread {
                 for tid in tids {
                     self.optimistic_unread.insert(tid, (u, eid));
@@ -611,6 +672,37 @@ impl ShellState {
                     *sent = true;
                 }
                 self.close_panel(stale_pid);
+            }
+        }
+
+        if !trashed_note_ids.is_empty() {
+            self.push_notes_trash_undo_alert(trashed_note_ids.clone());
+            // Keep `panel_id` (or its direct preview child if advancing) intact until the
+            // ActionEffect step below finishes, while closing any other open editors of these notes.
+            let skip = if matches!(
+                self.panels.get(&panel_id).map(|p| &p.state),
+                Some(PanelState::NotesEditor { .. })
+            ) {
+                Some(panel_id)
+            } else {
+                self.child_panel_of(panel_id).map(|(cid, _)| cid)
+            };
+            self.close_open_note_editors(&trashed_note_ids, skip);
+        }
+        if !perm_deleted_note_ids.is_empty() || emptied_notes_trash {
+            self.global_alerts.retain(|a| {
+                !matches!(a.action, super::GlobalAlertAction::RestoreTrashedNotes { .. })
+            });
+            let skip = if matches!(
+                self.panels.get(&panel_id).map(|p| &p.state),
+                Some(PanelState::NotesEditor { .. })
+            ) {
+                Some(panel_id)
+            } else {
+                self.child_panel_of(panel_id).map(|(cid, _)| cid)
+            };
+            if !perm_deleted_note_ids.is_empty() {
+                self.close_open_note_editors(&perm_deleted_note_ids, skip);
             }
         }
 
@@ -852,26 +944,49 @@ impl ShellState {
     // -------------------------------------------------------------------------
 
     pub fn dispatch_local_undo(&mut self) {
-        if let Some(fid) = self.focused_panel_id()
-            && let Some(p) = self.panels.get_mut(&fid)
-        {
-            p.local_undo();
+        if let Some(fid) = self.focused_panel_id() {
+            if matches!(
+                self.panels.get(&fid).map(|p| &p.state),
+                Some(PanelState::NotesEditor { .. })
+            ) {
+                self.commit_note_undo_or_redo(fid, false);
+                return;
+            }
+            if let Some(p) = self.panels.get_mut(&fid) {
+                p.local_undo();
+            }
         }
     }
 
     pub fn dispatch_local_redo(&mut self) {
-        if let Some(fid) = self.focused_panel_id()
-            && let Some(p) = self.panels.get_mut(&fid)
-        {
-            p.local_redo();
+        if let Some(fid) = self.focused_panel_id() {
+            if matches!(
+                self.panels.get(&fid).map(|p| &p.state),
+                Some(PanelState::NotesEditor { .. })
+            ) {
+                self.commit_note_undo_or_redo(fid, true);
+                return;
+            }
+            if let Some(p) = self.panels.get_mut(&fid) {
+                p.local_redo();
+            }
         }
     }
 
     pub fn edit_focused_text(&mut self, next: String) {
-        if let Some(fid) = self.focused_panel_id()
-            && let Some(p) = self.panels.get_mut(&fid)
-        {
-            p.set_editor_text(next);
+        if let Some(fid) = self.focused_panel_id() {
+            if matches!(
+                self.panels.get(&fid).map(|p| &p.state),
+                Some(PanelState::NotesEditor { .. })
+            ) {
+                let end = next.len();
+                let now_ms = self.logical_now_ms;
+                self.edit_note_text_with_cursor(fid, next, end, end, now_ms, false);
+                return;
+            }
+            if let Some(p) = self.panels.get_mut(&fid) {
+                p.set_editor_text(next);
+            }
         }
     }
 
@@ -882,6 +997,53 @@ impl ShellState {
         }
         if self.focused_panel_id() != Some(panel_id) {
             self.focus_panel(panel_id);
+        }
+        if matches!(
+            self.panels.get(&panel_id).map(|p| &p.state),
+            Some(PanelState::NotesEditor { .. })
+        ) {
+            let end = next.len();
+            let now_ms = self.logical_now_ms;
+            return self.edit_note_text_with_cursor(panel_id, next, end, end, now_ms, false);
+        }
+        self.panels
+            .get_mut(&panel_id)
+            .is_some_and(|p| p.set_editor_text(next))
+    }
+
+    /// Atomically focuses `panel_id` (if present) and commits editor text with optional
+    /// before/after UTF-8 cursor offsets (used by Android JNI for caret-aware undo!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_panel_text_with_cursor(
+        &mut self,
+        panel_id: PanelId,
+        next: String,
+        before_anchor: Option<usize>,
+        before_head: Option<usize>,
+        anchor: usize,
+        head: usize,
+        now_ms: u64,
+    ) -> bool {
+        if self.locate_panel(panel_id).is_none() {
+            return false;
+        }
+        if self.focused_panel_id() != Some(panel_id) {
+            self.focus_panel(panel_id);
+        }
+        if matches!(
+            self.panels.get(&panel_id).map(|p| &p.state),
+            Some(PanelState::NotesEditor { .. })
+        ) {
+            return self.edit_note_text_with_cursor_range(
+                panel_id,
+                next,
+                before_anchor,
+                before_head,
+                anchor,
+                head,
+                now_ms,
+                false,
+            );
         }
         self.panels
             .get_mut(&panel_id)
@@ -895,6 +1057,7 @@ impl ShellState {
     }
 
     pub fn copy_panel_context_effect(&mut self, panel_id: PanelId) {
+        self.flush_panel_note_only(panel_id);
         if let Some(ctx) = self.build_panel_context(panel_id) {
             let md = ctx.to_markdown();
             self.effects.push(Effect::CopyToClipboard {

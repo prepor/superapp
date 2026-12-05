@@ -4217,6 +4217,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c3a14896dfa883796f1cb410461aef38810ea05f2b2c33c5aded3649095fdad"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5463,6 +5474,7 @@ dependencies = [
  "superapp-core",
  "superapp-custom-panels",
  "superapp-mail",
+ "superapp-notes",
  "superapp-storage",
  "superapp-sync",
  "tempfile",
@@ -5482,6 +5494,7 @@ dependencies = [
  "superapp-core",
  "superapp-custom-panels",
  "superapp-mail",
+ "superapp-notes",
  "superapp-storage",
  "superapp-sync",
  "tempfile",
@@ -5492,8 +5505,11 @@ dependencies = [
 name = "superapp-core"
 version = "0.1.0"
 dependencies = [
+ "pulldown-cmark",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "uuid",
 ]
 
 [[package]]
@@ -5531,6 +5547,7 @@ dependencies = [
  "superapp-custom-panels",
  "superapp-desktop",
  "superapp-mail",
+ "superapp-notes",
  "superapp-storage",
  "superapp-sync",
  "tempfile",
@@ -5562,6 +5579,22 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "superapp-notes"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "superapp-core",
+ "superapp-storage",
+ "superapp-sync",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

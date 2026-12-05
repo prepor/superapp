@@ -13,6 +13,7 @@ pub mod listview;
 pub mod locus;
 pub mod mail_model;
 pub mod markdown;
+pub mod notes_model;
 pub mod panel;
 pub mod registry;
 pub mod spring;
@@ -61,6 +62,17 @@ pub use mail_model::{
     QuotedKind, QuotedRichContent,
 };
 pub use markdown::{parse_inline_markdown, parse_markdown_to_rich_doc};
+pub use notes_model::{
+    DOCUMENT_UNDO_COALESCE_MS, DOCUMENT_UNDO_MAX_BYTES, DOCUMENT_UNDO_MAX_STEPS,
+    DocumentUndoStack, EditorPresentation, EditorSyntax, MAX_NOTE_BYTES, MAX_NOTE_EXCERPT_CHARS,
+    MAX_NOTE_JSON_ESCAPED_BYTES, MAX_NOTE_TITLE_CHARS, NOTE_READ_PAGE_BYTES, NOTE_SIZE_WARN_BYTES,
+    NOTES_TRASH_UNDO_ALERT_MS, NoteRecord, NoteSaveStatus, NoteSummary, NoteViewMode,
+    NotesHydration, NotesScope, SYNC_SPAN_PARSE_MAX_BYTES, SourceStyle, SourceStyleSpan,
+    UndoSnapshot, clamp_char_boundary, clamp_style_spans, compute_note_revision,
+    derive_note_excerpt, derive_note_title, format_note_time_label, json_escaped_body_len,
+    markdown_source_spans, normalize_note_body, utf8_offset_to_utf16, utf8_spans_to_utf16,
+    utf16_offset_to_utf8, validate_note_body,
+};
 pub use panel::{
     ChildRef, LocalUndoStack, PANEL_CONTEXT_HEADER_PREFIX, PanelAction, PanelContext, PanelId,
     PanelKey, PanelRef, PanelView, PanelWidth, SqlQuery, format_panel_context_header,

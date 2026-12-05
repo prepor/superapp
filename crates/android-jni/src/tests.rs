@@ -368,6 +368,10 @@ fn atomic_editor_and_relocation_commands_work_end_to_end() {
         CoreCommand::EditPanelText {
             panel_id: draft_pid,
             text: "Updated via atomic IME edit".into(),
+            selection_start: None,
+            selection_end: None,
+            before_selection_start: None,
+            before_selection_end: None,
         },
     );
     assert_eq!(
@@ -1197,6 +1201,17 @@ fn golden_snapshots_match_or_update() {
     }
     goldens.insert("custom_panel", build_snapshot(&rt6.state, 8, None));
 
+    // 9. Notes: `notes.list` + borderless Markdown Document `notes.editor` with UTF-16 styleSpans
+    let mut rt7 = BridgeRuntime::fresh(9);
+    rt7.state
+        .launch_into_new_locus(superapp_core::PanelKey::new("notes.list", "active"));
+    let note_ed_pid = rt7.state.create_and_open_note_from(rt7.state.focused_panel_id());
+    rt7.state.edit_panel_text(
+        note_ed_pid,
+        "# 🚀 Launch\n\nShip **bold**, *italic*, and `code` cleanly.".into(),
+    );
+    goldens.insert("notes_editor", build_snapshot(&rt7.state, 9, None));
+
     // Compile-time exhaustive variant coverage check across all 46 polymorphic DTO variants
     // (11 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto + 18 CustomNodeKindDto).
     let mut seen_bricks = std::collections::BTreeSet::<&'static str>::new();
@@ -1731,4 +1746,199 @@ fn android_panel_menu_commands_toggle_fullscreen_copy_context_and_ask_agent() {
         pills.iter().any(|p| p["kind"] == "system.effects"),
         "new Agent chat must attach sidebar panel pill: {pills:?}"
     );
+}
+
+#[test]
+fn android_notes_engine_autosave_utf16_spans_on_pause_flush_and_trash_undo() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = superapp_storage::ensure_unified_db(dir.path()).expect("ensure_unified_db");
+    let wake_seq = Arc::new(AtomicU64::new(0));
+    let notes_events = Arc::new(Mutex::new(Vec::new()));
+    let q = Arc::clone(&notes_events);
+    let w = Arc::clone(&wake_seq);
+    let engine = superapp_notes::NotesEngine::start(db_path.clone(), move |ev| {
+        q.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+        w.fetch_add(1, Ordering::Release);
+    })
+    .expect("start NotesEngine");
+
+    let mut rt = BridgeRuntime::with_notes_engine(1, engine.clone(), notes_events, wake_seq);
+
+    // Wait for initial hydration.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rt.state.store.notes_live_mode {
+        rt.drain_mail_into_state();
+        assert!(Instant::now() < deadline, "timed out waiting for notes hydration");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Launch Notes list + create new note via `RunPanelAction("notes.new")`.
+    let launch_cmd = serde_json::json!({
+        "type": "launchTemplate",
+        "kind": "notes.list",
+        "arg": "active",
+        "destination": "NewLocus"
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt, &launch_cmd, None).expect("launch notes.list");
+    let list_pid = rt.state.focused_panel_id().unwrap().0;
+
+    let new_cmd = serde_json::json!({
+        "type": "runPanelAction",
+        "panelId": list_pid,
+        "actionId": "notes.new"
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt, &new_cmd, None).expect("notes.new");
+    let ed_pid = rt.state.focused_panel_id().unwrap().0;
+
+    // Immediately binds to a real UUIDv7 (no pending-id rebind window); typing & pausing right away
+    // MUST persist to SQLite without waiting for `NotesEvent::Created` first!
+    let note_id = match rt
+        .state
+        .panels
+        .get(&superapp_core::PanelId(ed_pid))
+        .map(|p| &p.state)
+    {
+        Some(superapp_core::PanelState::NotesEditor {
+            note_id,
+            loaded: true,
+            ..
+        }) => {
+            assert!(!note_id.starts_with("pending-note-") && !note_id.starts_with("note-local-"));
+            note_id.clone()
+        }
+        other => panic!("expected loaded NotesEditor, got {other:?}"),
+    };
+
+    // Type emoji + CommonMark source with explicit UTF-16 selection offsets and verify spans.
+    let body = "# 🚀 Fold 8\n\n**Bold** *italic* `code`";
+    let utf16_len = body.encode_utf16().count();
+    let edit_cmd = serde_json::json!({
+        "type": "editPanelText",
+        "panelId": ed_pid,
+        "text": body,
+        "beforeSelectionStart": 0,
+        "beforeSelectionEnd": 0,
+        "selectionStart": utf16_len,
+        "selectionEnd": utf16_len
+    })
+    .to_string();
+    let snap_json = crate::dispatch_on_runtime(&mut rt, &edit_cmd, None).expect("editPanelText");
+    let snap: serde_json::Value = serde_json::from_str(&snap_json).unwrap();
+    let ed_brick = snap["panels"][ed_pid.to_string()]["bricks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "editor")
+        .expect("editor brick");
+    assert_eq!(ed_brick["presentation"], "document");
+    assert_eq!(ed_brick["syntax"], "markdown");
+    assert_eq!(ed_brick["readOnly"], false);
+    // `🚀` is 4 UTF-8 bytes / 2 UTF-16 code units; verify span end matches UTF-16 length!
+    let spans = ed_brick["styleSpans"].as_array().unwrap();
+    assert!(!spans.is_empty());
+    for sp in spans {
+        let end = sp["end"].as_u64().unwrap() as usize;
+        assert!(end <= utf16_len, "UTF-16 span end {end} > {utf16_len}");
+    }
+
+    // Undo restores exact UTF-16 caret position & advances `restoredSelectionEpoch`, then Redo restores text!
+    let undo_edit_cmd = serde_json::json!({
+        "type": "localUndoPanel",
+        "panelId": ed_pid
+    })
+    .to_string();
+    let undo_snap_json =
+        crate::dispatch_on_runtime(&mut rt, &undo_edit_cmd, None).expect("localUndoPanel");
+    let undo_snap: serde_json::Value = serde_json::from_str(&undo_snap_json).unwrap();
+    let undo_brick = undo_snap["panels"][ed_pid.to_string()]["bricks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "editor")
+        .expect("editor brick after undo");
+    assert_eq!(undo_brick["content"], "");
+    assert_eq!(undo_brick["restoredSelectionStart"], 0);
+    assert_eq!(undo_brick["restoredSelectionEnd"], 0);
+    assert!(undo_brick["restoredSelectionEpoch"].as_u64().unwrap() >= 1);
+
+    let redo_edit_cmd = serde_json::json!({
+        "type": "localRedoPanel",
+        "panelId": ed_pid
+    })
+    .to_string();
+    let redo_snap_json =
+        crate::dispatch_on_runtime(&mut rt, &redo_edit_cmd, None).expect("localRedoPanel");
+    let redo_snap: serde_json::Value = serde_json::from_str(&redo_snap_json).unwrap();
+    let redo_brick = redo_snap["panels"][ed_pid.to_string()]["bricks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "editor")
+        .expect("editor brick after redo");
+    assert_eq!(redo_brick["content"], body);
+    assert_eq!(redo_brick["restoredSelectionStart"], utf16_len);
+    assert_eq!(redo_brick["restoredSelectionEnd"], utf16_len);
+
+    // Simulating Android `onPause()` (`setWindowActive(false)`) flushes synchronously to SQLite!
+    let pause_cmd = r#"{"type":"setWindowActive","active":false}"#;
+    crate::dispatch_on_runtime(&mut rt, pause_cmd, None).expect("onPause flush");
+    {
+        let db = superapp_notes::NotesDb::open(&db_path).expect("open NotesDb");
+        let saved = db.get_live_note(&note_id).unwrap().expect("note persisted on pause");
+        assert_eq!(saved.body, body);
+        assert_eq!(saved.title, "🚀 Fold 8");
+    }
+
+    // Trash note via `notes.editor_trash` -> raises Bottom Bar Undo alert -> Restore via alert!
+    let trash_cmd = serde_json::json!({
+        "type": "runPanelAction",
+        "panelId": ed_pid,
+        "actionId": "notes.editor_trash"
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt, &trash_cmd, None).expect("trash note");
+    let undo_id = rt
+        .state
+        .global_alerts
+        .iter()
+        .find_map(|a| match &a.action {
+            superapp_core::GlobalAlertAction::RestoreTrashedNotes { note_ids }
+                if note_ids.contains(&note_id) =>
+            {
+                Some(a.id)
+            }
+            _ => None,
+        })
+        .expect("trash undo alert");
+
+    let undo_cmd = serde_json::json!({
+        "type": "triggerGlobalAlert",
+        "alertId": undo_id
+    })
+    .to_string();
+    crate::dispatch_on_runtime(&mut rt, &undo_cmd, None).expect("undo trash");
+    engine.flush_blocking(Duration::from_secs(3)).expect("flush before restore wait");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let db = superapp_notes::NotesDb::open(&db_path).unwrap();
+        if db
+            .get_live_note(&note_id)
+            .unwrap()
+            .is_some_and(|n| n.trashed_ms.is_none())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for restore");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    engine.shutdown_blocking(Duration::from_secs(3)).expect("shutdown cleanly");
 }

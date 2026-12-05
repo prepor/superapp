@@ -2610,6 +2610,13 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 status: if *sent { state_label.into() } else { String::new() },
                 can_undo: body.can_undo() && !*sent,
                 can_redo: body.can_redo() && !*sent,
+                presentation: crate::notes_model::EditorPresentation::Card,
+                syntax: crate::notes_model::EditorSyntax::Plain,
+                style_spans: Vec::new(),
+                read_only: *sent,
+                error: None,
+                restored_selection: None,
+                restored_selection_epoch: 0,
             });
 
             if draft.include_quoted && draft.quoted.kind != QuotedKind::None {

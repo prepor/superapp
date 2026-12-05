@@ -11,6 +11,10 @@ use crate::command::{CoreCommand, LaunchDestination, OverlayTarget, RelocateDest
 static NEXT_ANDROID_ATT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
+    apply_command_at(state, cmd, 0);
+}
+
+pub fn apply_command_at(state: &mut ShellState, cmd: CoreCommand, now_ms: u64) {
     match cmd {
         CoreCommand::TapListRow {
             panel_id,
@@ -371,8 +375,36 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
         CoreCommand::EditFocusedText { text } => {
             state.edit_focused_text(text);
         }
-        CoreCommand::EditPanelText { panel_id, text } => {
-            state.edit_panel_text(PanelId(panel_id), text);
+        CoreCommand::EditPanelText {
+            panel_id,
+            text,
+            selection_start,
+            selection_end,
+            before_selection_start,
+            before_selection_end,
+        } => {
+            let pid = PanelId(panel_id);
+            let (before_a, before_h) = {
+                let prev = state
+                    .panels
+                    .get(&pid)
+                    .and_then(|p| p.editor_text())
+                    .unwrap_or("");
+                (
+                    before_selection_start
+                        .map(|u| superapp_core::utf16_offset_to_utf8(prev, u)),
+                    before_selection_end.map(|u| superapp_core::utf16_offset_to_utf8(prev, u)),
+                )
+            };
+            let after_a = selection_start
+                .map(|u| superapp_core::utf16_offset_to_utf8(&text, u))
+                .unwrap_or(text.len());
+            let after_h = selection_end
+                .map(|u| superapp_core::utf16_offset_to_utf8(&text, u))
+                .unwrap_or(after_a);
+            state.edit_panel_text_with_cursor(
+                pid, text, before_a, before_h, after_a, after_h, now_ms,
+            );
         }
         CoreCommand::LocalUndo => {
             state.dispatch_local_undo();

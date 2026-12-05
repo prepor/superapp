@@ -44,6 +44,12 @@ impl SuperappShell {
             }
         };
 
+        if let Some(ref notes_eng) = self.notes_engine {
+            let n = Arc::clone(notes_eng);
+            engine.set_before_sql_hook(Arc::new(move || {
+                n.flush_blocking(std::time::Duration::from_secs(2))
+            }));
+        }
         self.custom_panel_engine = Some(engine);
         self.sync_open_custom_panels();
         self.poll_custom_panel_runtime(cx);
@@ -128,7 +134,46 @@ impl SuperappShell {
                     action_name,
                     input_json,
                 } => {
-                    if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
+                    if action_name.starts_with("notes.") {
+                        if action_name == "notes.permanent_delete" {
+                            engine.dispatch_effect(
+                                None,
+                                superapp_core::Effect::CustomPanelCoreActionResult {
+                                    request_id,
+                                    ok: false,
+                                    output_json: r#"{"error":"notes.permanent_delete requires user approval and cannot be called directly by a custom panel"}"#.into(),
+                                },
+                            );
+                        } else if let Some(notes_eng) = self.notes_engine.clone() {
+                            let cp_eng = engine.clone();
+                            let act = action_name.clone();
+                            let raw_input = input_json.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let outcome = notes_eng
+                                        .execute_agent_tool_json(act, &raw_input, None)
+                                        .await;
+                                    cp_eng.dispatch_effect(
+                                        None,
+                                        superapp_core::Effect::CustomPanelCoreActionResult {
+                                            request_id,
+                                            ok: outcome.ok,
+                                            output_json: outcome.output_json,
+                                        },
+                                    );
+                                })
+                                .detach();
+                        } else {
+                            engine.dispatch_effect(
+                                None,
+                                superapp_core::Effect::CustomPanelCoreActionResult {
+                                    request_id,
+                                    ok: false,
+                                    output_json: r#"{"error":"Notes engine is not running"}"#.into(),
+                                },
+                            );
+                        }
+                    } else if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
                         request_id,
                         PanelId(panel_id),
                         &action_name,

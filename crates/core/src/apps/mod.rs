@@ -8,6 +8,7 @@ pub(crate) mod agents;
 mod catalog;
 pub(crate) mod custom_panels;
 pub(crate) mod mail;
+pub(crate) mod notes;
 mod sql;
 mod store;
 mod system;
@@ -30,6 +31,9 @@ use crate::effects::{Effect, EffectLog};
 use crate::history::NavHistory;
 use crate::listview::{FilterTagDef, ListRow, ListState};
 use crate::mail_model::{MailDraftRecord, MailFolder, MailProviderKind};
+use crate::notes_model::{
+    DocumentUndoStack, NoteSaveStatus, NoteViewMode, NotesScope, SourceStyleSpan,
+};
 use crate::panel::{LocalUndoStack, PanelAction, PanelId, PanelKey, PanelView, PanelWidth};
 use crate::sync_model::SyncSecretHandle;
 use crate::ui::{AttachmentChip, Brick, NavTarget, UiDocument};
@@ -140,6 +144,32 @@ pub enum PanelState {
         submitted: bool,
         confirm_rotate: bool,
         confirm_disconnect: bool,
+    },
+    NotesList {
+        scope: NotesScope,
+        list: ListState,
+        confirm_perm_delete_keys: Vec<String>,
+        confirm_empty_trash_keys: Vec<String>,
+    },
+    NotesEditor {
+        note_id: String,
+        loaded: bool,
+        base_revision: Option<String>,
+        mode: NoteViewMode,
+        undo: DocumentUndoStack,
+        dirty: bool,
+        save_seq: u64,
+        acked_seq: u64,
+        save_status: NoteSaveStatus,
+        trashed: bool,
+        permanently_deleted: bool,
+        not_found_transient: bool,
+        conflict_remote: Option<(String, String)>,
+        confirm_perm_delete_rev: Option<String>,
+        cached_spans_text: String,
+        cached_spans: Vec<SourceStyleSpan>,
+        last_restored_cursor: Option<(usize, usize)>,
+        restored_cursor_epoch: u64,
     },
 }
 
@@ -265,6 +295,7 @@ impl PanelInstance {
             | "mail.draft"
             | "mail.accounts"
             | "mail.account_setup" => mail::from_key(&key, store),
+            "notes.list" | "notes.editor" => notes::from_key(&key, store),
             "sql.tables" | "sql.query" | "sql.row" => sql::from_key(&key, store),
             "agent.sessions" | "agent.session" | "agent.settings" => agents::from_key(&key, store),
             "system.effects" | "system.effect_detail" | "system.history" | "system.sync" => {
@@ -303,6 +334,9 @@ impl PanelInstance {
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
             | PanelState::MailAccountSetup { .. } => mail::panel_title(&self.state, store),
+            PanelState::NotesList { .. } | PanelState::NotesEditor { .. } => {
+                notes::panel_title(&self.state, store)
+            }
             PanelState::SqlTables { .. } => "tables".into(),
             PanelState::SqlQueryView { table_name, .. } => {
                 if store.sql_tables.iter().any(|t| t.name == *table_name) {
@@ -344,6 +378,7 @@ impl PanelInstance {
         match &self.state {
             PanelState::MailInbox { list, .. }
             | PanelState::MailAccounts { list }
+            | PanelState::NotesList { list, .. }
             | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
@@ -367,6 +402,7 @@ impl PanelInstance {
         match &mut self.state {
             PanelState::MailInbox { list, .. }
             | PanelState::MailAccounts { list }
+            | PanelState::NotesList { list, .. }
             | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
@@ -445,6 +481,9 @@ impl PanelInstance {
                 Some(mail::inbox_list_source(*folder, &list.filter_text, store))
             }
             PanelState::MailAccounts { .. } => Some(mail::accounts_list_source(store)),
+            PanelState::NotesList { scope, list, .. } => {
+                Some(notes::list_source(self.id.0, *scope, &list.filter_text, store))
+            }
             PanelState::SqlTables {
                 show_internal,
                 sort,
@@ -484,14 +523,32 @@ impl PanelInstance {
     pub fn is_editable(&self) -> bool {
         matches!(
             self.state,
-            PanelState::MailDraft { sent: false, .. } | PanelState::AgentConversation { .. }
+            PanelState::MailDraft { sent: false, .. }
+                | PanelState::AgentConversation { .. }
+                | PanelState::NotesEditor {
+                    loaded: true,
+                    mode: NoteViewMode::Source,
+                    trashed: false,
+                    permanently_deleted: false,
+                    not_found_transient: false,
+                    ..
+                }
         )
     }
 
     pub fn supports_local_undo(&self) -> bool {
         matches!(
             self.state,
-            PanelState::MailDraft { sent: false, .. } | PanelState::AgentConversation { .. }
+            PanelState::MailDraft { sent: false, .. }
+                | PanelState::AgentConversation { .. }
+                | PanelState::NotesEditor {
+                    loaded: true,
+                    mode: NoteViewMode::Source,
+                    trashed: false,
+                    permanently_deleted: false,
+                    not_found_transient: false,
+                    ..
+                }
         )
     }
 
@@ -499,6 +556,7 @@ impl PanelInstance {
         match &self.state {
             PanelState::MailDraft { body, .. } => Some(body.current().as_str()),
             PanelState::AgentConversation { draft_input, .. } => Some(draft_input.current().as_str()),
+            PanelState::NotesEditor { undo, .. } => Some(undo.current_text()),
             _ => None,
         }
     }
@@ -521,6 +579,8 @@ impl PanelInstance {
                 draft_input.commit(next);
                 true
             }
+            // NotesEditor edits must go through `ShellState::edit_note_text_with_cursor` so
+            // monotonic save sequences, peer-panel sync, and `Effect::NotesSaveBody` never bypass.
             _ => false,
         }
     }
@@ -943,6 +1003,9 @@ impl PanelInstance {
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
             | PanelState::MailAccountSetup { .. } => mail::execute_action(self, action_id, store),
+            PanelState::NotesList { .. } | PanelState::NotesEditor { .. } => {
+                notes::execute_action(self, action_id, store)
+            }
             PanelState::AgentSessions { .. }
             | PanelState::AgentConversation { .. }
             | PanelState::AgentSettings { .. } => agents::execute_action(self, action_id, store),
@@ -987,6 +1050,9 @@ impl PanelInstance {
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
             | PanelState::MailAccountSetup { .. } => mail::render_view(self, store),
+            PanelState::NotesList { .. } | PanelState::NotesEditor { .. } => {
+                notes::render_view(self, store)
+            }
             PanelState::SqlTables { .. }
             | PanelState::SqlQueryView { .. }
             | PanelState::SqlRowInspector { .. } => {

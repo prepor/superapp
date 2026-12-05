@@ -127,7 +127,7 @@ fn desktop_agents_ask_about_panel_paste_pill_picker_inspector_and_live_sse_core_
     vcx.simulate_frame();
 
     // 2. Step right to preview Mail Thread and press `⇧⌘A` ("Ask About This Panel")
-    vcx.simulate_keystrokes("right");
+    vcx.simulate_keystrokes("cmd-right");
     vcx.simulate_frame();
     vcx.simulate_keystrokes("cmd-shift-a");
     vcx.simulate_frame();

@@ -63,6 +63,7 @@ class SuperappContractTest {
             "overview_open",
             "agent_chat",
             "custom_panel",
+            "notes_editor",
         )
         assertEquals(expectedKeys, suite.keys)
 
@@ -158,6 +159,23 @@ class SuperappContractTest {
             .flatMap { it.bricks }
             .filterIsInstance<BrickDto.Conversation>()
         assertTrue("expected Conversation brick in agent_chat golden", convBricks.isNotEmpty())
+
+        // Verify notes_editor borderless Markdown Document + UTF-16 styleSpans decode cleanly
+        val notesSnap = suite.getValue("notes_editor")
+        val noteEditors = notesSnap.panels.values
+            .flatMap { it.bricks }
+            .filterIsInstance<BrickDto.Editor>()
+        assertTrue("expected Editor brick in notes_editor golden", noteEditors.isNotEmpty())
+        val docEditor = noteEditors.first { it.presentation == "document" }
+        assertEquals("markdown", docEditor.syntax)
+        assertTrue("expected non-empty Markdown styleSpans", docEditor.styleSpans.isNotEmpty())
+        assertTrue(docEditor.styleSpans.all { it.start in 0..docEditor.content.length && it.end in it.start..docEditor.content.length })
+        val styled = buildMarkdownSourceAnnotatedString(docEditor.content, docEditor.styleSpans)
+        assertEquals(docEditor.content, styled.text)
+        assertTrue("expected styled SpanStyles in AnnotatedString", styled.spanStyles.isNotEmpty())
+        // Stale/out-of-range spans during fast IME typing must clamp cleanly without throwing
+        val clamped = buildMarkdownSourceAnnotatedString("Hi", docEditor.styleSpans)
+        assertEquals("Hi", clamped.text)
         val asstRich = convBricks.flatMap { it.conversation.turns }.firstOrNull { !it.isUser }?.richBody
         assertNotNull("assistant Markdown turn must decode richBody", asstRich)
         assertTrue(asstRich!!.blocks.any { it is DocBlockDto.Heading })
@@ -393,5 +411,44 @@ class SuperappContractTest {
         assertTrue(!isGmailOAuthLaunchEffect("openUrl", "Open URL"))
         assertTrue(!isGmailOAuthLaunchEffect("oauthFinished", "Gmail OAuth"))
         assertTrue(!isGmailOAuthLaunchEffect("openFile", "Gmail OAuth"))
+    }
+
+    @Test
+    fun markdownSourceVisualTransformationExpandsTabsAndProjectsSpansSafely() {
+        val raw = "\tab\tc\n12\t**hi**"
+        val boldStart = raw.indexOf("**hi**")
+        val spans = listOf(
+            SourceStyleSpanDto(start = boldStart, end = boldStart + 6, bold = true, italic = false, dim = false),
+        )
+        val transformed = buildMarkdownSourceTransformedText(raw, spans)
+        assertEquals("    ab  c\n12  **hi**", transformed.text.text)
+        // Bidirectional OffsetMapping matches 4-column tab stops and never goes out of bounds
+        assertEquals(0, transformed.offsetMapping.originalToTransformed(0))
+        assertEquals(4, transformed.offsetMapping.originalToTransformed(1))
+        assertEquals(6, transformed.offsetMapping.originalToTransformed(3))
+        assertEquals(8, transformed.offsetMapping.originalToTransformed(4))
+        assertEquals(0, transformed.offsetMapping.transformedToOriginal(0))
+        assertEquals(1, transformed.offsetMapping.transformedToOriginal(4))
+        assertEquals(4, transformed.offsetMapping.transformedToOriginal(8))
+        assertEquals(raw.length, transformed.offsetMapping.transformedToOriginal(transformed.text.length))
+        // Style span shifted cleanly past the tab expansion on line 2
+        assertEquals(1, transformed.text.spanStyles.size)
+        val projectedBoldStart = transformed.text.text.indexOf("**hi**")
+        assertEquals(projectedBoldStart, transformed.text.spanStyles[0].start)
+        assertEquals(projectedBoldStart + 6, transformed.text.spanStyles[0].end)
+
+        // EditPanelText serializes optional UTF-16 caret offsets cleanly
+        val editJson = SnapshotCodec.encodeCommand(
+            CoreCommand.EditPanelText(
+                panelId = 7L,
+                text = "hello",
+                selectionStart = 5,
+                selectionEnd = 5,
+                beforeSelectionStart = 0,
+                beforeSelectionEnd = 0,
+            ),
+        )
+        assertTrue(editJson.contains("\"selectionStart\":5"))
+        assertTrue(editJson.contains("\"beforeSelectionStart\":0"))
     }
 }

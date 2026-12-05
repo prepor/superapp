@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use superapp_core::{
     AgentStreamTail, Align, AttachmentChip, AutocompleteItem, Brick, ComposerView,
-    ContextPillRef, ConversationTurnView, ConversationView, DocBlock, DocMode, Effect,
-    ExistingMatch, FeedEntry, FormField, FrozenContextPill, GlobalAlert, InlineSpan, InlineStat,
-    InspectedContext, LauncherItem, ListViewModel, MetaEntry, NavEntry, NavTarget, OverlayMode,
-    PanelAction, PanelContext, PanelId, PanelPickerOption, PanelView, ProjectedRow, RichDoc,
-    SelectOption, ShellState, SidebarHierarchyTab, SidebarViewInfo, SqlQuery, TextKind,
-    TextRunBlock, Tone, ToolCallCardView,
+    ContextPillRef, ConversationTurnView, ConversationView, DocBlock, DocMode, EditorPresentation,
+    EditorSyntax, Effect, ExistingMatch, FeedEntry, FormField, FrozenContextPill, GlobalAlert,
+    InlineSpan, InlineStat, InspectedContext, LauncherItem, ListViewModel, MetaEntry, NavEntry,
+    NavTarget, OverlayMode, PanelAction, PanelContext, PanelId, PanelPickerOption, PanelView,
+    ProjectedRow, RichDoc, SelectOption, ShellState, SidebarHierarchyTab, SidebarViewInfo,
+    SqlQuery, TextKind, TextRunBlock, Tone, ToolCallCardView, utf8_spans_to_utf16,
 };
 
 use crate::dto::{
@@ -23,7 +23,7 @@ use crate::dto::{
     GlobalAlertDto, InlineSpanDto, InlineStatDto, LauncherItemDto, ListViewModelDto, LocusDto,
     MetaEntryDto, NavEntryDto, NavTargetDto, PanelActionDto, PanelContextDto, PanelPickerOptionDto,
     PanelViewDto, ProjectedRowDto, RichDocDto, SelectOptionDto, SidebarTabDto, SidebarViewInfoDto,
-    SqlQueryDto, TextBlockDto, ToolCallCardViewDto, ToolCallFieldDto,
+    SourceStyleSpanDto, SqlQueryDto, TextBlockDto, ToolCallCardViewDto, ToolCallFieldDto,
 };
 
 fn tone_str(t: Tone) -> String {
@@ -450,14 +450,54 @@ fn convert_brick(b: Brick) -> BrickDto {
             status,
             can_undo,
             can_redo,
-        } => BrickDto::Editor {
-            label,
-            content,
-            placeholder,
-            status,
-            can_undo,
-            can_redo,
-        },
+            presentation,
+            syntax,
+            style_spans,
+            read_only,
+            error,
+            restored_selection,
+            restored_selection_epoch,
+        } => {
+            let utf16_spans = utf8_spans_to_utf16(&content, &style_spans)
+                .into_iter()
+                .map(|s| SourceStyleSpanDto {
+                    start: s.start,
+                    end: s.end,
+                    bold: s.style.bold,
+                    italic: s.style.italic,
+                    dim: s.style.dim,
+                })
+                .collect();
+            let (restored_selection_start, restored_selection_end) = match restored_selection {
+                Some((a, h)) => (
+                    Some(superapp_core::utf8_offset_to_utf16(&content, a)),
+                    Some(superapp_core::utf8_offset_to_utf16(&content, h)),
+                ),
+                None => (None, None),
+            };
+            BrickDto::Editor {
+                label,
+                content,
+                placeholder,
+                status,
+                can_undo,
+                can_redo,
+                presentation: match presentation {
+                    EditorPresentation::Card => "card".into(),
+                    EditorPresentation::Document => "document".into(),
+                },
+                syntax: match syntax {
+                    EditorSyntax::Plain => "plain".into(),
+                    EditorSyntax::MarkdownSource => "markdown".into(),
+                },
+                style_spans: utf16_spans,
+                read_only,
+                error,
+                restored_selection_start,
+                restored_selection_end,
+                restored_selection_epoch,
+            }
+        }
         Brick::RichDocument(doc) => BrickDto::RichDocument {
             doc: convert_rich_doc(doc),
         },

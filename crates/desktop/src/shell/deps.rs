@@ -13,6 +13,7 @@ use superapp_agents::AgentEngine;
 use superapp_core::ShellState;
 use superapp_custom_panels::CustomPanelEngine;
 use superapp_mail::MailEngine;
+use superapp_notes::{NotesEngine, NotesEvent};
 use superapp_sync::{SyncEngine, SyncEvent};
 
 use crate::macos;
@@ -61,6 +62,19 @@ pub enum CustomPanelRuntimeMode {
         wake_rx: Option<smol::channel::Receiver<()>>,
     },
     /// Do not start or attach any `CustomPanelEngine` (pure UI / bench / scroll tests).
+    Disabled,
+}
+
+/// How `SuperappShell` acquires its `NotesEngine` runtime.
+pub enum NotesRuntimeMode {
+    /// Start the real user `NotesEngine` against unified `superapp.db`.
+    Production,
+    /// Use a caller-constructed `NotesEngine` (e.g. temp dir + deterministic tests).
+    Injected {
+        engine: Arc<NotesEngine>,
+        event_rx: smol::channel::Receiver<NotesEvent>,
+    },
+    /// Do not start or attach any `NotesEngine` (pure UI / scroll / mail-only tests).
     Disabled,
 }
 
@@ -204,6 +218,7 @@ impl OsHooks for RecordingOsHooks {
 pub struct ShellDeps {
     pub initial_state: ShellState,
     pub mail_mode: MailRuntimeMode,
+    pub notes_mode: NotesRuntimeMode,
     pub agent_mode: AgentRuntimeMode,
     pub custom_panel_mode: CustomPanelRuntimeMode,
     pub sync_mode: SyncRuntimeMode,
@@ -222,6 +237,11 @@ impl ShellDeps {
                 MailRuntimeMode::Disabled
             } else {
                 MailRuntimeMode::Production
+            },
+            notes_mode: if bench_overview || bench_sidebar {
+                NotesRuntimeMode::Disabled
+            } else {
+                NotesRuntimeMode::Production
             },
             agent_mode: if bench_overview || bench_sidebar {
                 AgentRuntimeMode::Disabled
@@ -251,6 +271,7 @@ impl ShellDeps {
         Self {
             initial_state,
             mail_mode,
+            notes_mode: NotesRuntimeMode::Disabled,
             agent_mode: AgentRuntimeMode::Disabled,
             custom_panel_mode: CustomPanelRuntimeMode::Disabled,
             sync_mode: SyncRuntimeMode::Disabled,
@@ -260,6 +281,12 @@ impl ShellDeps {
             bench_sidebar: false,
             perf_log: false,
         }
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_notes_mode(mut self, notes_mode: NotesRuntimeMode) -> Self {
+        self.notes_mode = notes_mode;
+        self
     }
 
     #[cfg(feature = "test-harness")]

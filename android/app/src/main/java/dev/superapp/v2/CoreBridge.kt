@@ -188,6 +188,14 @@ sealed interface BrickDto {
         val status: String,
         val canUndo: Boolean,
         val canRedo: Boolean,
+        val presentation: String = "card",
+        val syntax: String = "plain",
+        val styleSpans: List<SourceStyleSpanDto> = emptyList(),
+        val readOnly: Boolean = false,
+        val error: String? = null,
+        val restoredSelectionStart: Int? = null,
+        val restoredSelectionEnd: Int? = null,
+        val restoredSelectionEpoch: Long = 0L,
     ) : BrickDto
 
     @Immutable
@@ -225,6 +233,16 @@ sealed interface BrickDto {
         val node: CustomUiNodeDto,
     ) : BrickDto
 }
+
+@Immutable
+@Serializable
+data class SourceStyleSpanDto(
+    val start: Int,
+    val end: Int,
+    val bold: Boolean,
+    val italic: Boolean,
+    val dim: Boolean,
+)
 
 @Immutable
 @Serializable
@@ -1150,7 +1168,14 @@ internal sealed interface CoreCommand {
 
     @Serializable
     @SerialName("editPanelText")
-    data class EditPanelText(val panelId: Long, val text: String) : CoreCommand
+    data class EditPanelText(
+        val panelId: Long,
+        val text: String,
+        val selectionStart: Int? = null,
+        val selectionEnd: Int? = null,
+        val beforeSelectionStart: Int? = null,
+        val beforeSelectionEnd: Int? = null,
+    ) : CoreCommand
 
     @Serializable
     @SerialName("localUndoPanel")
@@ -1627,8 +1652,24 @@ class CoreStore(
     fun moveExistingToSidebar(panelId: Long) = dispatch(CoreCommand.MoveExistingToSidebar(panelId))
     fun extractExistingToNewLocus(panelId: Long) = dispatch(CoreCommand.ExtractExistingToNewLocus(panelId))
 
-    fun editPanelText(panelId: Long, text: String) {
-        dispatch(CoreCommand.EditPanelText(panelId, text))
+    fun editPanelText(
+        panelId: Long,
+        text: String,
+        selectionStart: Int? = null,
+        selectionEnd: Int? = null,
+        beforeSelectionStart: Int? = null,
+        beforeSelectionEnd: Int? = null,
+    ) {
+        dispatch(
+            CoreCommand.EditPanelText(
+                panelId = panelId,
+                text = text,
+                selectionStart = selectionStart,
+                selectionEnd = selectionEnd,
+                beforeSelectionStart = beforeSelectionStart,
+                beforeSelectionEnd = beforeSelectionEnd,
+            ),
+        )
     }
     fun localUndoPanel(panelId: Long) = dispatch(CoreCommand.LocalUndoPanel(panelId))
     fun localRedoPanel(panelId: Long) = dispatch(CoreCommand.LocalRedoPanel(panelId))

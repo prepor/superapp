@@ -31,6 +31,15 @@ fn text_key_input<'a>(
     multiline: bool,
     clipboard_text: Option<&'a str>,
 ) -> TextKeyInput<'a> {
+    text_key_input_with_tab(ks, multiline, false, clipboard_text)
+}
+
+fn text_key_input_with_tab<'a>(
+    ks: &'a gpui::Keystroke,
+    multiline: bool,
+    tab_inserts_literal: bool,
+    clipboard_text: Option<&'a str>,
+) -> TextKeyInput<'a> {
     TextKeyInput {
         key: ks.key.as_str(),
         key_char: ks.key_char.as_deref(),
@@ -39,6 +48,7 @@ fn text_key_input<'a>(
         alt: ks.modifiers.alt,
         shift: ks.modifiers.shift,
         multiline,
+        tab_inserts_literal,
         clipboard_text,
     }
 }
@@ -336,6 +346,12 @@ impl SuperappShell {
             return None;
         }
 
+        // Global workspace navigation (`⌘←/→` between panels, `⌘↑/↓` sidebar hierarchies) ALWAYS
+        // takes precedence even inside active text inputs (Notes editor, Filter, Form, Composer).
+        if cmd && !ctrl && !alt && !shift && matches!(key, "left" | "right" | "up" | "down") {
+            return None;
+        }
+
         // 2. ListView filter input (single-line)
         if self.state.is_focused_filter_active()
             && let Some(fid) = self.state.focused_panel_id()
@@ -551,10 +567,14 @@ impl SuperappShell {
             }
         }
 
-        // 3. Editable panel surface (MailDraft / AgentConversation — multiline)
+        // 3. Editable panel surface (MailDraft / AgentConversation / NotesEditor — multiline)
         let is_agent_chat = matches!(
             self.state.panels.get(&fid).map(|p| &p.state),
             Some(superapp_core::PanelState::AgentConversation { .. })
+        );
+        let is_notes_editor = matches!(
+            self.state.panels.get(&fid).map(|p| &p.state),
+            Some(superapp_core::PanelState::NotesEditor { .. })
         );
         let is_editable = self
             .state
@@ -604,25 +624,64 @@ impl SuperappShell {
         if !already_editing {
             self.selection.borrow_mut().clear();
             self.editing_panel = Some(fid);
-            self.editor_cursor.borrow_mut().move_to_end(&text);
+            let mut cur = self.editor_cursor.borrow_mut();
+            if is_notes_editor
+                && let Some(saved) = self.saved_editor_cursors.get(&fid).cloned()
+            {
+                *cur = saved;
+                cur.clamp(&text);
+            } else {
+                cur.move_to_end(&text);
+            }
         }
 
+        let force_undo_break = (cmd && matches!(key, "v" | "x" | "backspace" | "delete"))
+            || (alt && matches!(key, "backspace" | "delete"))
+            || (ctrl && matches!(key, "k" | "u" | "w" | "y"))
+            || key == "enter";
+
+        let (before_anchor, before_head) = {
+            let cur = self.editor_cursor.borrow();
+            (cur.anchor, cur.head)
+        };
         let outcome = {
             let mut cur = self.editor_cursor.borrow_mut();
             apply_macos_text_key(
                 &mut text,
                 &mut cur,
                 &mut self.text_kill_ring,
-                text_key_input(ks, true, clipboard_owned.as_deref()),
+                text_key_input_with_tab(ks, true, is_notes_editor, clipboard_owned.as_deref()),
             )
         };
         if !outcome.handled {
             return None;
         }
+        {
+            let cur = self.editor_cursor.borrow().clone();
+            self.saved_editor_cursors.insert(fid, cur);
+            self.caret_scroll_epoch = self.caret_scroll_epoch.wrapping_add(1);
+        }
         if outcome.text_changed {
-            self.state.edit_focused_text(text);
             let now_ms = self.now_ms(cx);
-            self.state.note_draft_edited(now_ms);
+            if is_notes_editor {
+                let (anchor, head) = {
+                    let cur = self.editor_cursor.borrow();
+                    (cur.anchor, cur.head)
+                };
+                self.state.edit_note_text_with_cursor_range(
+                    fid,
+                    text,
+                    Some(before_anchor),
+                    Some(before_head),
+                    anchor,
+                    head,
+                    now_ms,
+                    force_undo_break,
+                );
+            } else {
+                self.state.edit_focused_text(text);
+                self.state.note_draft_edited(now_ms);
+            }
         }
         if let Some(copied) = outcome.copy_to_clipboard {
             self.state.emit_copy_text(copied);
@@ -645,6 +704,10 @@ impl SuperappShell {
                     | "thread.discard_draft"
                     | "agent.refuse_pending"
                     | "agent_settings.clear_key"
+                    | "notes.trash"
+                    | "notes.perm_delete"
+                    | "notes.editor_trash"
+                    | "notes.editor_perm_delete"
             ) || (include_disconnect && id == "accounts.disconnect")
         };
         if let Some(fid) = self.state.focused_panel_id()
@@ -697,6 +760,9 @@ impl SuperappShell {
 
         // Always allow Cmd+Q, even while Ctrl+Tab switcher or an overlay is open.
         if cmd && key == "q" {
+            if !self.flush_notes_on_quit() {
+                return KeyOutcome::Handled;
+            }
             if let Some(ref engine) = self.custom_panel_engine {
                 engine.shutdown();
             }
@@ -895,6 +961,9 @@ impl SuperappShell {
                     return KeyOutcome::Handled;
                 }
                 "i" => {
+                    if let Some(ref engine) = self.notes_engine {
+                        engine.flush_all();
+                    }
                     if shift {
                         self.state.overview_open = false;
                         self.overview_spring.set_target(0.0);
@@ -945,6 +1014,21 @@ impl SuperappShell {
                         return KeyOutcome::Handled;
                     }
                     return KeyOutcome::HandledUiOnly;
+                }
+                "c" if shift && !alt && !ctrl => {
+                    if !modal_open
+                        && !self.state.overview_open
+                        && let Some(fid) = self.state.focused_panel_id()
+                        && self.state.panel_view(fid).is_some_and(|v| {
+                            v.actions
+                                .iter()
+                                .any(|a| a.id == "notes.copy_markdown" && a.enabled)
+                        })
+                    {
+                        self.state.run_panel_action(fid, "notes.copy_markdown");
+                        return KeyOutcome::Handled;
+                    }
+                    return KeyOutcome::Ignored;
                 }
                 "c" => {
                     return if self.copy_selected_text(cx) {
@@ -1057,14 +1141,18 @@ impl SuperappShell {
                             return KeyOutcome::HandledUiOnly;
                         }
                         OverlayMode::None => {
-                            if self.focused_panel_is_list() {
-                                self.state.move_focused_selection(isize::MIN / 2, shift);
-                                self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
-                                self.animate_camera_to_focus();
-                                return KeyOutcome::Handled;
+                            if let Some(ed) = self.editing_panel {
+                                self.saved_editor_cursors
+                                    .insert(ed, self.editor_cursor.borrow().clone());
                             }
-                            self.scroll_focused_panel_edge(false);
-                            return KeyOutcome::HandledUiOnly;
+                            let prev_focused = self.state.focused_panel_id();
+                            self.state.cycle_sidebar_hierarchy(-1);
+                            if self.state.focused_panel_id() != prev_focused {
+                                self.editing_panel = None;
+                                self.active_form_field = None;
+                            }
+                            self.animate_camera_to_focus();
+                            return KeyOutcome::Handled;
                         }
                     }
                 }
@@ -1098,14 +1186,18 @@ impl SuperappShell {
                             return KeyOutcome::HandledUiOnly;
                         }
                         OverlayMode::None => {
-                            if self.focused_panel_is_list() {
-                                self.state.move_focused_selection(isize::MAX / 2, shift);
-                                self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
-                                self.animate_camera_to_focus();
-                                return KeyOutcome::Handled;
+                            if let Some(ed) = self.editing_panel {
+                                self.saved_editor_cursors
+                                    .insert(ed, self.editor_cursor.borrow().clone());
                             }
-                            self.scroll_focused_panel_edge(true);
-                            return KeyOutcome::HandledUiOnly;
+                            let prev_focused = self.state.focused_panel_id();
+                            self.state.cycle_sidebar_hierarchy(1);
+                            if self.state.focused_panel_id() != prev_focused {
+                                self.editing_panel = None;
+                                self.active_form_field = None;
+                            }
+                            self.animate_camera_to_focus();
+                            return KeyOutcome::Handled;
                         }
                     }
                 }
@@ -1113,7 +1205,16 @@ impl SuperappShell {
                     if modal_open || self.state.overview_open {
                         return KeyOutcome::HandledUiOnly;
                     }
+                    if let Some(ed) = self.editing_panel {
+                        self.saved_editor_cursors
+                            .insert(ed, self.editor_cursor.borrow().clone());
+                    }
+                    let prev_focused = self.state.focused_panel_id();
                     self.state.cycle_sidebar_hierarchy(-1);
+                    if self.state.focused_panel_id() != prev_focused {
+                        self.editing_panel = None;
+                        self.active_form_field = None;
+                    }
                     self.animate_camera_to_focus();
                     return KeyOutcome::Handled;
                 }
@@ -1121,7 +1222,16 @@ impl SuperappShell {
                     if modal_open || self.state.overview_open {
                         return KeyOutcome::HandledUiOnly;
                     }
+                    if let Some(ed) = self.editing_panel {
+                        self.saved_editor_cursors
+                            .insert(ed, self.editor_cursor.borrow().clone());
+                    }
+                    let prev_focused = self.state.focused_panel_id();
                     self.state.cycle_sidebar_hierarchy(1);
+                    if self.state.focused_panel_id() != prev_focused {
+                        self.editing_panel = None;
+                        self.active_form_field = None;
+                    }
                     self.animate_camera_to_focus();
                     return KeyOutcome::Handled;
                 }
@@ -1179,15 +1289,26 @@ impl SuperappShell {
                     } else {
                         self.state.dispatch_local_undo();
                     }
-                    if let Some(fid) = self.state.focused_panel_id()
-                        && self.editing_panel == Some(fid)
-                        && let Some(text) = self
+                    if let Some(fid) = self.state.focused_panel_id() {
+                        let restored = self.state.take_note_restored_cursor(fid);
+                        if let Some(text) = self
                             .state
                             .panels
                             .get(&fid)
                             .and_then(|p| p.editor_text())
-                    {
-                        self.editor_cursor.borrow_mut().collapse_to_clamped(text);
+                        {
+                            if let Some((anchor, head)) = restored {
+                                let mut cur = self.editor_cursor.borrow_mut();
+                                cur.anchor = anchor;
+                                cur.head = head;
+                                cur.goal_col = None;
+                                cur.clamp(text);
+                                self.saved_editor_cursors.insert(fid, cur.clone());
+                                self.caret_scroll_epoch = self.caret_scroll_epoch.wrapping_add(1);
+                            } else if self.editing_panel == Some(fid) {
+                                self.editor_cursor.borrow_mut().collapse_to_clamped(text);
+                            }
+                        }
                     }
                     return KeyOutcome::Handled;
                 }
@@ -1223,6 +1344,16 @@ impl SuperappShell {
                     }
                     return KeyOutcome::Handled;
                 }
+                "e" if !alt && !ctrl => {
+                    if !modal_open
+                        && !self.state.overview_open
+                        && let Some(fid) = self.state.focused_panel_id()
+                        && self.toggle_note_mode_for_panel(fid)
+                    {
+                        return KeyOutcome::Handled;
+                    }
+                    return KeyOutcome::Ignored;
+                }
                 "s" => {
                     if modal_open || self.state.overview_open {
                         return KeyOutcome::HandledUiOnly;
@@ -1234,6 +1365,13 @@ impl SuperappShell {
                             .is_some_and(|v| v.actions.iter().any(|a| a.id == "draft.save" && a.enabled))
                         {
                             self.state.run_panel_action(fid, "draft.save");
+                        } else if let Some(superapp_core::PanelState::NotesEditor {
+                            note_id, ..
+                        }) = self.state.panels.get(&fid).map(|p| &p.state)
+                        {
+                            if let Some(ref engine) = self.notes_engine {
+                                engine.flush_note(note_id.clone(), false);
+                            }
                         } else {
                             self.state.run_panel_action(fid, "note.save");
                         }
@@ -1254,21 +1392,37 @@ impl SuperappShell {
                     }
                     return KeyOutcome::Handled;
                 }
-                "left" => {
+                "left" if !ctrl && !alt && !shift => {
                     if modal_open || self.state.overview_open {
                         return KeyOutcome::HandledUiOnly;
                     }
-                    self.editing_panel = None;
+                    if let Some(ed) = self.editing_panel {
+                        self.saved_editor_cursors
+                            .insert(ed, self.editor_cursor.borrow().clone());
+                    }
+                    let prev_focused = self.state.focused_panel_id();
                     self.state.focus_left();
+                    if self.state.focused_panel_id() != prev_focused {
+                        self.editing_panel = None;
+                        self.active_form_field = None;
+                    }
                     self.animate_camera_to_focus();
                     return KeyOutcome::Handled;
                 }
-                "right" => {
+                "right" if !ctrl && !alt && !shift => {
                     if modal_open || self.state.overview_open {
                         return KeyOutcome::HandledUiOnly;
                     }
-                    self.editing_panel = None;
+                    if let Some(ed) = self.editing_panel {
+                        self.saved_editor_cursors
+                            .insert(ed, self.editor_cursor.borrow().clone());
+                    }
+                    let prev_focused = self.state.focused_panel_id();
                     self.state.focus_right();
+                    if self.state.focused_panel_id() != prev_focused {
+                        self.editing_panel = None;
+                        self.active_form_field = None;
+                    }
                     self.animate_camera_to_focus();
                     return KeyOutcome::Handled;
                 }
@@ -1365,9 +1519,28 @@ impl SuperappShell {
                 self.active_form_field = None;
                 return KeyOutcome::HandledUiOnly;
             }
-            if self.editing_panel.is_some()
-                && self.editing_panel == self.state.focused_panel_id()
+            if let Some(ed_id) = self.editing_panel
+                && Some(ed_id) == self.state.focused_panel_id()
             {
+                if let Some(text) = self.state.panels.get(&ed_id).and_then(|p| p.editor_text()) {
+                    let mut cur = self.editor_cursor.borrow_mut();
+                    if cur.has_selection(text) {
+                        cur.anchor = cur.head;
+                        cur.goal_col = None;
+                        self.saved_editor_cursors.insert(ed_id, cur.clone());
+                        return KeyOutcome::HandledUiOnly;
+                    }
+                }
+                // SPEC §5.2.3 Esc order: clear selection -> exit Fullscreen -> leave typing mode.
+                if self.state.exit_fullscreen() {
+                    self.restore_camera_after_fullscreen_exit();
+                    return KeyOutcome::Handled;
+                }
+                if let Some(text) = self.state.panels.get(&ed_id).and_then(|p| p.editor_text()) {
+                    let mut cur = self.editor_cursor.borrow_mut();
+                    cur.clamp(text);
+                    self.saved_editor_cursors.insert(ed_id, cur.clone());
+                }
                 self.editing_panel = None;
                 return KeyOutcome::HandledUiOnly;
             }
@@ -1848,12 +2021,12 @@ impl SuperappShell {
                     KeyOutcome::HandledUiOnly
                 }
             }
-            "left" | "h" if !shift => {
+            "h" if !shift => {
                 self.state.focus_left();
                 self.animate_camera_to_focus();
                 KeyOutcome::Handled
             }
-            "right" | "l" if !shift => {
+            "l" if !shift => {
                 self.state.focus_right();
                 self.animate_camera_to_focus();
                 KeyOutcome::Handled
@@ -1886,7 +2059,14 @@ impl SuperappShell {
                     self.selection.borrow_mut().clear();
                     self.editing_panel = Some(fid);
                     if let Some(text) = self.state.panels.get(&fid).and_then(|p| p.editor_text()) {
-                        self.editor_cursor.borrow_mut().move_to_end(text);
+                        let mut cur = self.editor_cursor.borrow_mut();
+                        if let Some(saved) = self.saved_editor_cursors.get(&fid).cloned() {
+                            *cur = saved;
+                            cur.clamp(text);
+                        } else {
+                            cur.move_to_end(text);
+                        }
+                        self.caret_scroll_epoch = self.caret_scroll_epoch.wrapping_add(1);
                     }
                     KeyOutcome::HandledUiOnly
                 } else {
@@ -1915,7 +2095,25 @@ impl SuperappShell {
                         self.animate_camera_to_focus();
                         return KeyOutcome::Handled;
                     }
+                    let focused_before = self.state.focused_panel_id();
+                    let was_notes_non_editable = focused_before
+                        .and_then(|fid| self.state.panels.get(&fid))
+                        .is_some_and(|p| {
+                            matches!(p.state, superapp_core::PanelState::NotesEditor { .. })
+                                && !p.is_editable()
+                        });
                     if self.state.run_focused_shortcut(key, shift) {
+                        if let Some(fid) = focused_before
+                            && was_notes_non_editable
+                            && self.state.focused_panel_id() == Some(fid)
+                            && self
+                                .state
+                                .panels
+                                .get(&fid)
+                                .is_some_and(|p| p.is_editable())
+                        {
+                            self.restore_note_editor_focus(fid);
+                        }
                         if is_list {
                             self.scroll_focused_list_to_cursor(ScrollStrategy::Center);
                         }

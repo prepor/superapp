@@ -8,5 +8,8 @@ default = []
 serde = ["dep:serde"]
 
 [dependencies]
+pulldown-cmark = { version = "0.13.3", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v7"] }

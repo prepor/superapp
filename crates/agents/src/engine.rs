@@ -161,6 +161,7 @@ struct SharedState {
     events: Arc<Mutex<Vec<AgentEvent>>>,
     on_wake: Arc<dyn Fn() + Send + Sync>,
     on_db_mutated: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    notes_engine: Mutex<Option<Arc<superapp_notes::NotesEngine>>>,
     defer_startup_sweep: AtomicBool,
     fts_drain_running: AtomicBool,
     open_chats: Mutex<HashSet<String>>,
@@ -604,6 +605,7 @@ impl AgentEngine {
             events: Arc::clone(&events),
             on_wake: Arc::new(on_wake),
             on_db_mutated: Mutex::new(None),
+            notes_engine: Mutex::new(None),
             defer_startup_sweep: AtomicBool::new(config.defer_startup_sweep),
             fts_drain_running: AtomicBool::new(false),
             open_chats: Mutex::new(HashSet::new()),
@@ -651,6 +653,16 @@ impl AgentEngine {
             .on_db_mutated
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    /// Registers the shared `NotesEngine` so `notes.*` agent tools flush pending editor typing,
+    /// refresh open editors live, and `sql.query` fences behind local Notes autosaves.
+    pub fn set_notes_engine(&self, notes: Arc<superapp_notes::NotesEngine>) {
+        *self
+            .shared
+            .notes_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(notes);
     }
 
     /// Returns `true` iff `call_id` is still actively awaited by an uncancelled, non-deleted `run_id`
@@ -2185,8 +2197,44 @@ async fn run_call_with_gate(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(effective_call.id.clone(), tx);
+        // Flush pending local Notes autosaves before capturing the approval fingerprint for
+        // `notes.permanent_delete` so freshly-typed text matches the TOCTOU revision; if the
+        // flush fails or times out, leave fingerprint=None so execution fails closed!
+        let mut notes_flush_err: Option<String> = None;
+        if effective_call.action_name == "notes.permanent_delete" {
+            let notes_eng = shared
+                .notes_engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(eng) = notes_eng {
+                let target_id = serde_json::from_str::<Value>(&effective_call.input_json)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(Value::as_str).map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty());
+                let flush_res = if let Some(note_id) = target_id {
+                    tokio::time::timeout(Duration::from_secs(2), eng.flush_note_async(note_id))
+                        .await
+                } else {
+                    tokio::time::timeout(Duration::from_secs(2), eng.flush_async()).await
+                };
+                match flush_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        notes_flush_err = Some(e);
+                    }
+                    Err(_) => {
+                        notes_flush_err = Some("timed out flushing pending local note edits".into());
+                    }
+                }
+            }
+        }
         if let Ok(db) = AgentDb::open(&shared.db_path) {
-            let meta = db.build_approval_meta(&effective_call.action_name, &effective_call.input_json);
+            let mut meta = db.build_approval_meta(&effective_call.action_name, &effective_call.input_json);
+            if let Some(err) = notes_flush_err {
+                meta.draft_fingerprint = None;
+                meta.fields.push(("Warning".into(), format!("Pending edits did not flush ({err})")));
+            }
             effective_call.approval_meta_json = serde_json::to_string(&meta).ok();
             let _ = db.set_call_approval_meta(chat_id, &effective_call.id, &meta);
             let _ = db.update_call(
@@ -2344,6 +2392,28 @@ async fn execute_single_call(
     match spec.lane {
         ActionLane::BackgroundWorker => match call.action_name.as_str() {
             "sql.query" => {
+                // Fence behind pending local Notes autosaves so `sql.query` always sees what the
+                // user just typed in an open `notes.editor`; fail closed if pending writes fail.
+                let notes_eng = shared
+                    .notes_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(eng) = notes_eng {
+                    match tokio::time::timeout(Duration::from_secs(3), eng.flush_async()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            let err = format!("Cannot run sql.query: pending local Notes edits failed to flush ({e})");
+                            record_call_outcome(shared, chat_id, &call.id, false, &err, None, &[]);
+                            return;
+                        }
+                        Err(_) => {
+                            let err = "Cannot run sql.query: timed out waiting for pending Notes edits to flush";
+                            record_call_outcome(shared, chat_id, &call.id, false, err, None, &[]);
+                            return;
+                        }
+                    }
+                }
                 let sql = input
                     .get("sql")
                     .and_then(Value::as_str)
@@ -2441,6 +2511,87 @@ async fn execute_single_call(
                         record_call_outcome(shared, chat_id, &call.id, false, &e, None, &[]);
                     }
                 }
+            }
+            name if name.starts_with("notes.") => {
+                let action_name = name.to_string();
+                let input_owned = input.clone();
+                let expected_delete_revision = if action_name == "notes.permanent_delete" {
+                    let meta_json = call.approval_meta_json.clone().or_else(|| {
+                        AgentDb::open(&shared.db_path)
+                            .ok()
+                            .and_then(|db| db.get_call(&call.id).ok().flatten())
+                            .and_then(|c| c.approval_meta_json)
+                    });
+                    let fp = meta_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<ApprovalMeta>(s).ok())
+                        .and_then(|m| m.draft_fingerprint)
+                        .filter(|s| !s.trim().is_empty());
+                    if fp.is_none() {
+                        let out = json!({
+                            "error": "Refused: missing or unverified approval revision fingerprint for notes.permanent_delete"
+                        })
+                        .to_string();
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            false,
+                            &out,
+                            Some("notes.permanent_delete refused (missing fingerprint)"),
+                            &[],
+                        );
+                        return;
+                    }
+                    fp
+                } else {
+                    None
+                };
+                let notes_eng = shared
+                    .notes_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let outcome = if let Some(eng) = notes_eng {
+                    eng.execute_agent_tool(action_name, input_owned, expected_delete_revision)
+                        .await
+                } else {
+                    let db_path = shared.db_path.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        superapp_notes::execute_notes_tool_on_db(
+                            &db_path,
+                            &action_name,
+                            &input_owned,
+                            expected_delete_revision.as_deref(),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(res) => {
+                            if res.ok && res.mutated_note_id.is_some() {
+                                shared.kick_sync();
+                            }
+                            res
+                        }
+                        Err(e) => superapp_notes::NotesToolOutcome {
+                            ok: false,
+                            output_json: json!({ "error": format!("Notes worker error: {e}") })
+                                .to_string(),
+                            summary_label: "Notes action failed".into(),
+                            mutated_note_id: None,
+                            permanently_deleted: false,
+                        },
+                    }
+                };
+                record_call_outcome(
+                    shared,
+                    chat_id,
+                    &call.id,
+                    outcome.ok,
+                    &outcome.output_json,
+                    Some(&outcome.summary_label),
+                    &[],
+                );
             }
             name if name.starts_with("custom_panels.") => {
                 let db_path = shared.db_path.clone();
@@ -2879,6 +3030,12 @@ fn format_initial_call_label(canonical_name: &str, input: &Value) -> String {
         "mail.send_draft" => "Send email draft".into(),
         "mail.permanent_delete" => "Permanently delete mail".into(),
         "mail.read_attachment" => "Read mail attachment".into(),
+        "notes.create" => "Create note".into(),
+        "notes.read" => "Read note".into(),
+        "notes.update" => "Update note".into(),
+        "notes.trash" => "Move note to Trash".into(),
+        "notes.restore" => "Restore note from Trash".into(),
+        "notes.permanent_delete" => "Permanently delete note".into(),
         "custom_panels.guide" => "Read custom panels guide".into(),
         "custom_panels.list" => "List custom panels".into(),
         "custom_panels.get" => {
