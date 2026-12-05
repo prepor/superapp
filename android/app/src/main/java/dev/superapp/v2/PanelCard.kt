@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -26,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -41,9 +43,13 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+internal val LocalOpenPanelMenu = compositionLocalOf<((Long) -> Unit)?> { null }
 
 /**
  * Renders any Superapp v2 panel inside its clean monochrome card using the 6 composable bricks:
@@ -258,14 +264,23 @@ fun PanelCard(
             }
         }
 
-        // Whisper-quiet 1-tap panel close button isolated in its own recomposition scope so
-        // scrolling the panel body at 120Hz never recomposes PanelCard or its bricks.
+        // Whisper-quiet 1-tap panel corner controls (`⋯` menu + `×` close) isolated in their
+        // own recomposition scope so scrolling at 120Hz never recomposes PanelCard or its bricks.
         if (interactive) {
-            PanelCloseButton(
+            val openPanelMenu = LocalOpenPanelMenu.current
+            PanelCornerControls(
                 scrollState = scrollState,
                 listStates = listStates.values.toList(),
                 cardBg = bg,
-                onClick = {
+                onOpenMenu = openPanelMenu?.let { open ->
+                    {
+                        focusManager?.clearFocus()
+                        keyboardController?.hide()
+                        haptics?.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        open(panel.id)
+                    }
+                },
+                onClose = {
                     focusManager?.clearFocus()
                     keyboardController?.hide()
                     haptics?.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -280,11 +295,12 @@ fun PanelCard(
 }
 
 @Composable
-private fun PanelCloseButton(
+private fun PanelCornerControls(
     scrollState: ScrollState?,
     listStates: List<LazyListState>,
     cardBg: Color,
-    onClick: () -> Unit,
+    onOpenMenu: (() -> Unit)?,
+    onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scrolled by remember(scrollState, listStates) {
@@ -295,26 +311,64 @@ private fun PanelCloseButton(
                 }
         }
     }
+    val pillShape = RoundedCornerShape(22.dp)
 
-    Box(
+    Row(
         modifier = modifier
-            .size(SuperappDimens.TouchMin)
-            .clip(CircleShape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
+            .clip(pillShape)
+            .background(if (scrolled) cardBg.copy(alpha = 0.94f) else Color.Transparent)
+            .then(
+                if (scrolled) {
+                    Modifier.border(1.dp, SuperappColors.BorderSubtle, pillShape)
+                } else {
+                    Modifier
+                },
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        if (onOpenMenu != null) {
+            Box(
+                modifier = Modifier
+                    .size(width = 40.dp, height = SuperappDimens.TouchMin)
+                    .clip(CircleShape)
+                    .semantics { contentDescription = "Panel actions" }
+                    .clickable(onClick = onOpenMenu),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    repeat(3) {
+                        Box(
+                            modifier = Modifier
+                                .size(2.75.dp)
+                                .clip(CircleShape)
+                                .background(SuperappColors.InkSecondary),
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(14.dp)
+                    .background(
+                        if (scrolled) {
+                            SuperappColors.Border
+                        } else {
+                            SuperappColors.BorderSubtle.copy(alpha = 0.75f)
+                        },
+                    ),
+            )
+        }
         Box(
             modifier = Modifier
-                .size(32.dp)
+                .size(width = 40.dp, height = SuperappDimens.TouchMin)
                 .clip(CircleShape)
-                .background(if (scrolled) cardBg.copy(alpha = 0.92f) else Color.Transparent)
-                .then(
-                    if (scrolled) {
-                        Modifier.border(1.dp, SuperappColors.BorderSubtle, CircleShape)
-                    } else {
-                        Modifier
-                    }
-                ),
+                .semantics { contentDescription = "Close panel" }
+                .clickable(onClick = onClose),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -327,12 +381,27 @@ private fun PanelCloseButton(
     }
 }
 
+private data class HeaderTitleStyle(
+    val fontSizeSp: Float,
+    val lineHeightSp: Float,
+    val fontWeight: FontWeight,
+    val letterSpacingSp: Float,
+)
+
 // =============================================================================
 // 1. Header Brick (Windows Phone light display typography + stats; no category eyebrow)
 // =============================================================================
 
 @Composable
 internal fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
+    val titleLen = header.title.length
+    val style = when {
+        titleLen <= 28 -> HeaderTitleStyle(30f, 34f, FontWeight.Light, -0.6f)
+        titleLen <= 56 -> HeaderTitleStyle(24f, 29f, FontWeight.Light, -0.4f)
+        else -> HeaderTitleStyle(20f, 25f, FontWeight.Normal, -0.2f)
+    }
+    val hasPanelMenu = LocalOpenPanelMenu.current != null
+    val cornerEndPad = if (!interactive) 0.dp else if (hasPanelMenu) 86.dp else 44.dp
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -340,11 +409,11 @@ internal fun HeaderBrick(header: BrickDto.Header, interactive: Boolean) {
         Text(
             text = header.title,
             color = SuperappColors.Ink,
-            fontSize = 30.sp,
-            lineHeight = 34.sp,
-            fontWeight = FontWeight.Light,
-            letterSpacing = (-0.6).sp,
-            modifier = if (interactive) Modifier.padding(end = 36.dp) else Modifier,
+            fontSize = style.fontSizeSp.sp,
+            lineHeight = style.lineHeightSp.sp,
+            fontWeight = style.fontWeight,
+            letterSpacing = style.letterSpacingSp.sp,
+            modifier = if (cornerEndPad > 0.dp) Modifier.padding(end = cornerEndPad) else Modifier,
         )
         if (header.stats.isNotEmpty()) {
             Row(

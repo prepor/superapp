@@ -23,9 +23,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -40,6 +42,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +52,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 
 enum class BackAction {
+    DismissPanelMenu,
     DismissMruSwitcher,
     DismissOverlay,
     ExitOverview,
@@ -77,7 +81,9 @@ fun resolveBackAction(
     mainHasPanels: Boolean,
     mainFocusedIndex: Int,
     canNavBack: Boolean,
+    showPanelMenu: Boolean = false,
 ): BackAction = when {
+    showPanelMenu -> BackAction.DismissPanelMenu
     showMruSwitcher -> BackAction.DismissMruSwitcher
     overlay != "None" -> BackAction.DismissOverlay
     overviewOpen -> BackAction.ExitOverview
@@ -268,12 +274,23 @@ private fun SuperappFoldShell(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var showMruSwitcher by remember { mutableStateOf(false) }
+    var menuPanelId by remember { mutableStateOf<Long?>(null) }
+    val menuPanel = menuPanelId?.let { snapshot.panel(it) }
+    val retainedMenuPanel = remember { object { var panel: PanelViewDto? = null } }
+    SideEffect {
+        if (menuPanel != null) {
+            retainedMenuPanel.panel = menuPanel
+        }
+    }
 
     LaunchedEffect(snapshot.panels.keys, snapshot.loci) {
         scrollStore.prune(
             livePanelIds = snapshot.panels.keys.mapNotNull { it.toLongOrNull() }.toSet(),
             liveLocusIds = snapshot.loci.map { it.id }.toSet(),
         )
+        if (menuPanelId != null && snapshot.panel(menuPanelId) == null) {
+            menuPanelId = null
+        }
     }
     LaunchedEffect(snapshot.focusedPanelId, snapshot.overlay, snapshot.overviewOpen) {
         scrollStore.syncFocusedPanel(
@@ -283,14 +300,16 @@ private fun SuperappFoldShell(
         )
     }
 
-    // Auto-dismiss local MRU Quick-Switcher whenever an overlay/Overview opens or Locus changes.
+    // Auto-dismiss local ephemeral sheets whenever an overlay/Overview opens or Locus changes.
     LaunchedEffect(snapshot.overlay, snapshot.overviewOpen) {
         if (snapshot.overlay != "None" || snapshot.overviewOpen) {
             showMruSwitcher = false
+            menuPanelId = null
         }
     }
     LaunchedEffect(snapshot.activeLocus) {
         showMruSwitcher = false
+        menuPanelId = null
     }
     LaunchedEffect(fold.isCover) {
         store.setViewportPosture(if (fold.isCover) "fold_cover" else "fold_inner")
@@ -325,10 +344,12 @@ private fun SuperappFoldShell(
         mainHasPanels = activeLocus?.mainPanelIds?.isNotEmpty() == true,
         mainFocusedIndex = activeLocus?.mainFocusedIndex ?: 0,
         canNavBack = snapshot.canNavBack,
+        showPanelMenu = menuPanel != null,
     )
 
     BackHandler(enabled = backAction != BackAction.PassToSystem) {
         when (backAction) {
+            BackAction.DismissPanelMenu -> menuPanelId = null
             BackAction.DismissMruSwitcher -> showMruSwitcher = false
             BackAction.DismissOverlay -> {
                 focusManager.clearFocus()
@@ -371,7 +392,13 @@ private fun SuperappFoldShell(
         label = "continuousOverviewZoom",
     )
 
-    CompositionLocalProvider(LocalPanelScrollStore provides scrollStore) {
+    CompositionLocalProvider(
+        LocalPanelScrollStore provides scrollStore,
+        LocalOpenPanelMenu provides { pid ->
+            showMruSwitcher = false
+            menuPanelId = pid
+        },
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -429,8 +456,37 @@ private fun SuperappFoldShell(
                 snapshot = snapshot,
                 fold = fold,
                 store = store,
-                onOpenMruSwitcher = { showMruSwitcher = true },
+                localModalOpen = showMruSwitcher || menuPanel != null,
+                onDismissLocalModals = {
+                    showMruSwitcher = false
+                    menuPanelId = null
+                },
+                onOpenMruSwitcher = {
+                    menuPanelId = null
+                    showMruSwitcher = true
+                },
             )
+        }
+
+        // Per-panel Action Sheet (`⋯` in any panel corner: Ask Agent with panel, Copy Context,
+        // Move Main ↔ Sidebar, Extract, Fullscreen, Mark All, Local Undo/Redo). Mounted in the
+        // root Box so its scrim covers BottomActionBar too (zero cross-panel taps behind the sheet).
+        androidx.compose.animation.AnimatedVisibility(
+            visible = menuPanel != null,
+            enter = fadeIn(tween(110)),
+            exit = if (snapshot.overlay != "None") ExitTransition.None else fadeOut(tween(110)),
+        ) {
+            val sheetPanel = menuPanel ?: retainedMenuPanel.panel
+            if (sheetPanel != null) {
+                PanelMenuSheet(
+                    panel = sheetPanel,
+                    snapshot = snapshot,
+                    fold = fold,
+                    store = store,
+                    interactive = menuPanel != null,
+                    onDismiss = { menuPanelId = null },
+                )
+            }
         }
     }
     }

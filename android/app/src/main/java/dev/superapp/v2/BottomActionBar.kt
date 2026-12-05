@@ -10,6 +10,7 @@
  */
 package dev.superapp.v2
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,12 +40,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,6 +67,8 @@ fun BottomActionBar(
     fold: FoldGeometry,
     store: CoreStore,
     onOpenMruSwitcher: () -> Unit,
+    localModalOpen: Boolean = false,
+    onDismissLocalModals: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -69,7 +80,8 @@ fun BottomActionBar(
     val focusedId = snapshot.focusedPanelId
     val previewId = snapshot.previewPanelId
     val isFullscreen = snapshot.fullscreenPanelId != null
-    val modalOpen = snapshot.overlay != "None"
+    val overlayOpen = snapshot.overlay != "None"
+    val modalOpen = overlayOpen || localModalOpen
 
     // Omit desktop-only and undo/redo actions on touch mobile:
     // - `list.open` ("Open" / "Query" / "Inspect") is redundant with tapping any list row.
@@ -288,7 +300,7 @@ fun BottomActionBar(
                     ) {
                         Row(
                             modifier = Modifier
-                                .clickable {
+                                .clickable(enabled = !modalOpen) {
                                     dismissSoftInput()
                                     store.triggerGlobalAlert(alert.id)
                                 }
@@ -342,59 +354,38 @@ fun BottomActionBar(
                     }
                 }
 
-                // 1.5. Fullscreen Indicator / Toggle Pill (inverted Ink pill while active;
-                // compact ⤢ toggle on Fold Inner when not in Fullscreen or Overview)
-                if (isFullscreen) {
-                    val fsShape = RoundedCornerShape(8.dp)
-                    Row(
-                        modifier = Modifier
-                            .height(36.dp)
-                            .clip(fsShape)
-                            .background(SuperappColors.Ink)
-                            .border(1.dp, SuperappColors.Ink, fsShape)
-                            .clickable {
-                                dismissSoftInput()
-                                store.exitFullscreen()
-                            }
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Text(
-                            text = if (fold.isInner) "FULLSCREEN" else "FULL",
-                            fontFamily = SuperappColors.Mono,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SuperappColors.InkInverse,
-                            maxLines = 1,
-                        )
-                        Text(
-                            text = "×",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = SuperappColors.InkInverse.copy(alpha = 0.8f),
-                            maxLines = 1,
-                        )
-                    }
-                } else if (fold.isInner && !snapshot.overviewOpen) {
+                // 1.5. Fullscreen Toggle (crisp geometric monochrome vector, constant 36×36dp —
+                // zero bar shift between inactive outward arrows and inverted active inward arrows)
+                if (isFullscreen || (fold.isInner && !snapshot.overviewOpen && focusedId != null)) {
                     val fsShape = RoundedCornerShape(8.dp)
                     Box(
                         modifier = Modifier
                             .size(36.dp)
                             .clip(fsShape)
-                            .background(SuperappColors.InsetBg)
-                            .border(1.dp, SuperappColors.Border, fsShape)
-                            .clickable {
+                            .background(if (isFullscreen) SuperappColors.Ink else SuperappColors.InsetBg)
+                            .border(
+                                1.dp,
+                                if (isFullscreen) SuperappColors.Ink else SuperappColors.Border,
+                                fsShape,
+                            )
+                            .semantics {
+                                contentDescription = if (isFullscreen) "Exit fullscreen" else "Fullscreen"
+                            }
+                            .clickable(enabled = !modalOpen) {
                                 dismissSoftInput()
-                                store.toggleFullscreen()
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (isFullscreen) {
+                                    store.exitFullscreen()
+                                } else {
+                                    store.toggleFullscreen()
+                                }
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = "⤢",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = SuperappColors.Ink,
+                        FullscreenToggleGlyph(
+                            isFullscreen = isFullscreen,
+                            color = if (isFullscreen) SuperappColors.InkInverse else SuperappColors.Ink,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -417,7 +408,7 @@ fun BottomActionBar(
                             )
                             .then(
                                 if (canToggleSidebar) {
-                                    Modifier.clickable {
+                                    Modifier.clickable(enabled = !modalOpen) {
                                         dismissSoftInput()
                                         if (sbOpen) {
                                             store.setSidebarOpen(open = false, focus = false)
@@ -471,6 +462,7 @@ fun BottomActionBar(
                         .combinedClickable(
                             onClick = {
                                 dismissSoftInput()
+                                onDismissLocalModals()
                                 store.toggleOverview()
                             },
                             onLongClick = {
@@ -497,19 +489,21 @@ fun BottomActionBar(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(plusShape)
-                        .background(if (modalOpen) SuperappColors.Ink else SuperappColors.InsetBg)
+                        .background(if (overlayOpen) SuperappColors.Ink else SuperappColors.InsetBg)
                         .border(
                             1.dp,
-                            if (modalOpen) SuperappColors.Ink else SuperappColors.Border,
+                            if (overlayOpen) SuperappColors.Ink else SuperappColors.Border,
                             plusShape,
                         )
                         .combinedClickable(
                             onClick = {
                                 dismissSoftInput()
+                                onDismissLocalModals()
                                 store.setOverlay(if (snapshot.overlay == "Launcher") "None" else "Launcher")
                             },
                             onLongClick = {
                                 dismissSoftInput()
+                                onDismissLocalModals()
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 store.setOverlay(if (snapshot.overlay == "Help") "None" else "Help")
                             },
@@ -520,10 +514,92 @@ fun BottomActionBar(
                         text = "+",
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Medium,
-                        color = if (modalOpen) SuperappColors.InkInverse else SuperappColors.Ink,
+                        color = if (overlayOpen) SuperappColors.InkInverse else SuperappColors.Ink,
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Pixel-crisp geometric monochrome expand/collapse diagonal arrows drawn on Compose Canvas
+ * (zero Unicode math-font fallback, matching the stroke weight of `+`, `×`, and `1/N`).
+ */
+@Composable
+private fun FullscreenToggleGlyph(
+    isFullscreen: Boolean,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(
+            width = 1.65.dp.toPx(),
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round,
+        )
+        if (!isFullscreen) {
+            // Outward top-right corner arrow + shaft
+            val trHead = Path().apply {
+                moveTo(w * 0.56f, h * 0.14f)
+                lineTo(w * 0.86f, h * 0.14f)
+                lineTo(w * 0.86f, h * 0.44f)
+            }
+            drawPath(path = trHead, color = color, style = stroke)
+            drawLine(
+                color = color,
+                start = Offset(w * 0.84f, h * 0.16f),
+                end = Offset(w * 0.58f, h * 0.42f),
+                strokeWidth = stroke.width,
+                cap = StrokeCap.Round,
+            )
+
+            // Outward bottom-left corner arrow + shaft
+            val blHead = Path().apply {
+                moveTo(w * 0.44f, h * 0.86f)
+                lineTo(w * 0.14f, h * 0.86f)
+                lineTo(w * 0.14f, h * 0.56f)
+            }
+            drawPath(path = blHead, color = color, style = stroke)
+            drawLine(
+                color = color,
+                start = Offset(w * 0.16f, h * 0.84f),
+                end = Offset(w * 0.42f, h * 0.58f),
+                strokeWidth = stroke.width,
+                cap = StrokeCap.Round,
+            )
+        } else {
+            // Inward top-right collapse arrow + shaft
+            val trHead = Path().apply {
+                moveTo(w * 0.56f, h * 0.18f)
+                lineTo(w * 0.56f, h * 0.44f)
+                lineTo(w * 0.82f, h * 0.44f)
+            }
+            drawPath(path = trHead, color = color, style = stroke)
+            drawLine(
+                color = color,
+                start = Offset(w * 0.86f, h * 0.14f),
+                end = Offset(w * 0.58f, h * 0.42f),
+                strokeWidth = stroke.width,
+                cap = StrokeCap.Round,
+            )
+
+            // Inward bottom-left collapse arrow + shaft
+            val blHead = Path().apply {
+                moveTo(w * 0.44f, h * 0.82f)
+                lineTo(w * 0.44f, h * 0.56f)
+                lineTo(w * 0.18f, h * 0.56f)
+            }
+            drawPath(path = blHead, color = color, style = stroke)
+            drawLine(
+                color = color,
+                start = Offset(w * 0.14f, h * 0.86f),
+                end = Offset(w * 0.42f, h * 0.58f),
+                strokeWidth = stroke.width,
+                cap = StrokeCap.Round,
+            )
         }
     }
 }

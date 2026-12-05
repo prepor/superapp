@@ -1032,6 +1032,9 @@ fn wrap_card_if_painted(
 
     let mut inner = std::mem::take(blocks);
     cleanup_rules(&mut inner);
+    if inner.is_empty() {
+        return;
+    }
     blocks.push(DocBlock::Card {
         bg,
         fg,

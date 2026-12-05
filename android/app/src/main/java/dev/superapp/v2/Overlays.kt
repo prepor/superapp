@@ -13,6 +13,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -314,6 +316,7 @@ private fun LauncherSheet(
                                     } else {
                                         "Locus ${existing.locusIndex + 1}"
                                     }
+                                    val isBlankAgent = item.kind == "agent.session" && item.arg == "new"
                                     MonochromePillButton(
                                         label = "Switch ($loc)",
                                         strong = true,
@@ -322,14 +325,44 @@ private fun LauncherSheet(
                                             store.switchExistingPanel(existing.panelId)
                                         },
                                     )
-                                    MonochromePillButton(
-                                        label = "Move → Sidebar",
-                                        strong = false,
-                                        onClick = {
-                                            hideIme()
-                                            store.moveExistingToSidebar(existing.panelId)
-                                        },
-                                    )
+                                    if (!isBlankAgent) {
+                                        MonochromePillButton(
+                                            label = "Ask Agent",
+                                            strong = false,
+                                            onClick = {
+                                                hideIme()
+                                                store.startAgentChatWithPanel(existing.panelId)
+                                            },
+                                        )
+                                    }
+                                    if (existing.inSidebar) {
+                                        val curLocusId = snapshot.currentLocus()?.id
+                                        if (curLocusId != null) {
+                                            val moveLabel = if (existing.locusIndex == snapshot.activeLocus) {
+                                                "Move → Main"
+                                            } else {
+                                                "Move → This Main"
+                                            }
+                                            MonochromePillButton(
+                                                label = moveLabel,
+                                                strong = false,
+                                                onClick = {
+                                                    hideIme()
+                                                    store.setOverlay("None")
+                                                    store.relocatePanel(existing.panelId, "LocusMain", curLocusId)
+                                                },
+                                            )
+                                        }
+                                    } else {
+                                        MonochromePillButton(
+                                            label = "Move → Sidebar",
+                                            strong = false,
+                                            onClick = {
+                                                hideIme()
+                                                store.moveExistingToSidebar(existing.panelId)
+                                            },
+                                        )
+                                    }
                                     MonochromePillButton(
                                         label = "Extract Locus",
                                         strong = false,
@@ -476,6 +509,16 @@ private fun SystemHelpSheet(
                             store.startAgentChatWithFocusedPanel()
                         },
                     )
+                    if (focusedPanel != null) {
+                        MonochromePillButton(
+                            label = "Copy Context",
+                            strong = false,
+                            onClick = {
+                                store.setOverlay("None")
+                                store.copyFocusedContext()
+                            },
+                        )
+                    }
                     MonochromePillButton(
                         label = "Context",
                         strong = false,
@@ -485,20 +528,33 @@ private fun SystemHelpSheet(
 
                 // Structural Panel Moves
                 if (focusedPanel != null) {
+                    val focusInSidebar = snapshot.currentLocus()?.focusInSidebar == true
+                    val isFullscreen = snapshot.fullscreenPanelId != null
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        MonochromePillButton(
-                            label = "Move → Sidebar",
-                            strong = false,
-                            onClick = {
-                                store.setOverlay("None")
-                                store.moveFocusedToSidebar()
-                            },
-                        )
+                        if (focusInSidebar) {
+                            MonochromePillButton(
+                                label = "Move → Main",
+                                strong = false,
+                                onClick = {
+                                    store.setOverlay("None")
+                                    store.moveSidebarToMain()
+                                },
+                            )
+                        } else {
+                            MonochromePillButton(
+                                label = "Move → Sidebar",
+                                strong = false,
+                                onClick = {
+                                    store.setOverlay("None")
+                                    store.moveFocusedToSidebar()
+                                },
+                            )
+                        }
                         MonochromePillButton(
                             label = "Extract → New Locus",
                             strong = false,
@@ -507,11 +563,27 @@ private fun SystemHelpSheet(
                                 store.extractFocusedToNewLocus()
                             },
                         )
+                        if (fold.isInner || isFullscreen) {
+                            MonochromePillButton(
+                                label = if (isFullscreen) "Exit Fullscreen" else "Fullscreen",
+                                strong = false,
+                                onClick = {
+                                    store.setOverlay("None")
+                                    if (isFullscreen) store.exitFullscreen() else store.toggleFullscreen()
+                                },
+                            )
+                        }
                     }
                 }
 
                 // System Panels
                 SectionTitle("SYSTEM PANELS")
+                SystemPanelRow(
+                    title = "Device Sync",
+                    subtitle = "End-to-end encrypted relay sync & paired devices",
+                    onSidebar = { store.launchTemplate("system.sync", "overview", "Sidebar") },
+                    onNewLocus = { store.launchTemplate("system.sync", "overview", "NewLocus") },
+                )
                 SystemPanelRow(
                     title = "Effects Log",
                     subtitle = if (snapshot.effectsFailed > 0) {
@@ -536,10 +608,22 @@ private fun SystemHelpSheet(
                     onNewLocus = { store.launchTemplate("agent.sessions", "all", "NewLocus") },
                 )
                 SystemPanelRow(
+                    title = "Agent Settings",
+                    subtitle = "Anthropic API key & default Claude model",
+                    onSidebar = { store.launchTemplate("agent.settings", "anthropic", "Sidebar") },
+                    onNewLocus = { store.launchTemplate("agent.settings", "anthropic", "NewLocus") },
+                )
+                SystemPanelRow(
                     title = "Custom Panels",
                     subtitle = "Agent-authored live QuickJS panels (macOS & Fold 8)",
                     onSidebar = { store.launchTemplate("custom.panels", "all", "Sidebar") },
                     onNewLocus = { store.launchTemplate("custom.panels", "all", "NewLocus") },
+                )
+                SystemPanelRow(
+                    title = "Navigation History",
+                    subtitle = "${snapshot.historyCount} chronological visits across Loci",
+                    onSidebar = { store.launchTemplate("system.history", "all", "Sidebar") },
+                    onNewLocus = { store.launchTemplate("system.history", "all", "NewLocus") },
                 )
 
                 // Demo error trigger (to inspect global actionable alerts)
@@ -567,7 +651,8 @@ private fun SystemHelpSheet(
                     "Quick Locus" to "Swipe up on 1/3 for instant recent Locus; swipe right dock for siblings",
                     "MRU Preview" to "Long-press 1/3 for live-preview Locus switcher (Ctrl+Tab twin)",
                     "Sidebar" to "Tap right-edge ‹ pill or bottom sidebar chip; tap or scroll vertically along right dots rail",
-                    "Close Panel" to "Tap quiet × in any panel's top-right corner, or × / drag to bottom Close in Overview",
+                    "Panel Menu (⋯)" to "Tap ⋯ in any panel's top-right corner to Ask Agent with that panel, Copy Context, Move Main ↔ Sidebar, Fullscreen, or Mark All; tap × to close",
+                    "Ask Agent" to "Tap ⋯ → Ask Agent on any panel, or + → Ask Agent on an open panel, or + Context inside any chat",
                     "Overview" to "Tap 1/3 for live zoom grid; hold & drag any panel to Main, sb, + New Locus, or × Close",
                 )
                 Column(
@@ -938,6 +1023,242 @@ private fun HistorySheet(
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 5. Per-Panel Action Sheet (`⋯` top-right corner on ANY visible panel)
+// =============================================================================
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PanelMenuSheet(
+    panel: PanelViewDto,
+    snapshot: AppSnapshot,
+    fold: FoldGeometry,
+    store: CoreStore,
+    interactive: Boolean = true,
+    onDismiss: () -> Unit,
+) {
+    fun runOnce(action: () -> Unit) {
+        if (!interactive) return
+        onDismiss()
+        action()
+    }
+
+    val activeLocus = snapshot.currentLocus()
+    val inMain = activeLocus?.mainPanelIds?.contains(panel.id) == true
+    val inSidebar = !inMain && activeLocus?.sidebarInfo?.let { sb ->
+        sb.activePanel == panel.id ||
+            sb.leftParentId == panel.id ||
+            sb.rightChildId == panel.id ||
+            sb.tabs.any { it.activePanelId == panel.id }
+    } == true
+    val isPanelFullscreen = snapshot.fullscreenPanelId == panel.id
+    val isFocused = snapshot.focusedPanelId == panel.id
+    val isPreview = snapshot.previewPanelId == panel.id
+    val isBlankAgent = panel.kind == "agent.session" && panel.arg == "new"
+
+    val locationLabel = when {
+        isPanelFullscreen -> "Fullscreen"
+        inSidebar -> "Sidebar"
+        isPreview -> "Preview"
+        isFocused -> "Focused"
+        else -> "Main"
+    }
+
+    val listView = if (panel.customPanelGeneration == 0L) {
+        (panel.bricks.firstOrNull { it is BrickDto.ListView } as? BrickDto.ListView)?.model
+    } else {
+        null
+    }
+    val editorBrick = if (panel.supportsLocalUndo) {
+        panel.bricks.firstOrNull { it is BrickDto.Editor } as? BrickDto.Editor
+    } else {
+        null
+    }
+
+    SheetBackdrop(fold = fold, onDismiss = { if (interactive) onDismiss() }) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${panel.kindLabel.uppercase()} · ${locationLabel.uppercase()}",
+                        fontFamily = SuperappColors.Mono,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.9.sp,
+                        color = SuperappColors.InkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = panel.title,
+                        fontSize = 18.sp,
+                        lineHeight = 23.sp,
+                        fontWeight = FontWeight.Light,
+                        color = SuperappColors.Ink,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                MonochromePillButton(
+                    label = "Done",
+                    strong = false,
+                    onClick = { if (interactive) onDismiss() },
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SectionTitle("AGENT & CONTEXT")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!isBlankAgent) {
+                        MonochromePillButton(
+                            label = "Ask Agent with Panel",
+                            strong = true,
+                            onClick = { runOnce { store.startAgentChatWithPanel(panel.id) } },
+                        )
+                    }
+                    MonochromePillButton(
+                        label = "Copy Context",
+                        strong = false,
+                        onClick = { runOnce { store.copyPanelContext(panel.id) } },
+                    )
+                    MonochromePillButton(
+                        label = "Inspect Context",
+                        strong = false,
+                        onClick = { runOnce { store.inspectLivePill(panel.kind, panel.arg) } },
+                    )
+                }
+
+                SectionTitle("PLACEMENT")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!isFocused) {
+                        MonochromePillButton(
+                            label = "Focus Panel",
+                            strong = false,
+                            onClick = { runOnce { store.focusPanel(panel.id) } },
+                        )
+                    }
+                    if (activeLocus != null) {
+                        if (inSidebar) {
+                            MonochromePillButton(
+                                label = "Move → Main",
+                                strong = false,
+                                onClick = { runOnce { store.relocatePanel(panel.id, "LocusMain", activeLocus.id) } },
+                            )
+                        } else if (inMain) {
+                            MonochromePillButton(
+                                label = "Move → Sidebar",
+                                strong = false,
+                                onClick = { runOnce { store.relocatePanel(panel.id, "LocusSidebar", activeLocus.id) } },
+                            )
+                        }
+                    }
+                    MonochromePillButton(
+                        label = "Extract → New Locus",
+                        strong = false,
+                        onClick = { runOnce { store.relocatePanel(panel.id, "NewLocus", null) } },
+                    )
+                    if (fold.isInner || isPanelFullscreen) {
+                        MonochromePillButton(
+                            label = if (isPanelFullscreen) "Exit Fullscreen" else "Fullscreen",
+                            strong = false,
+                            onClick = { runOnce { store.togglePanelFullscreen(panel.id) } },
+                        )
+                    }
+                }
+
+                if (listView != null && (listView.rows.isNotEmpty() || listView.markedCount > 0)) {
+                    val visibleRows = listView.rows
+                    val allVisibleMarked = visibleRows.isNotEmpty() && visibleRows.all { it.isMarked }
+                    SectionTitle("SELECTION")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (visibleRows.isNotEmpty()) {
+                            MonochromePillButton(
+                                label = if (allVisibleMarked) {
+                                    "Unmark All (${visibleRows.size})"
+                                } else {
+                                    "Mark All (${visibleRows.size})"
+                                },
+                                strong = false,
+                                onClick = { runOnce { store.runPanelAction(panel.id, "list.mark_all") } },
+                            )
+                        }
+                        if (listView.markedCount > 0) {
+                            MonochromePillButton(
+                                label = "Clear Marks (${listView.markedCount})",
+                                strong = false,
+                                onClick = { runOnce { store.clearListMarks(panel.id) } },
+                            )
+                        }
+                    }
+                }
+
+                if (editorBrick != null && (editorBrick.canUndo || editorBrick.canRedo)) {
+                    SectionTitle("EDITING")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MonochromePillButton(
+                            label = "Undo",
+                            strong = false,
+                            enabled = editorBrick.canUndo,
+                            onClick = { runOnce { store.localUndoPanel(panel.id) } },
+                        )
+                        MonochromePillButton(
+                            label = "Redo",
+                            strong = false,
+                            enabled = editorBrick.canRedo,
+                            onClick = { runOnce { store.localRedoPanel(panel.id) } },
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(SuperappColors.BorderSubtle),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    MonochromePillButton(
+                        label = "Close Panel",
+                        strong = false,
+                        alert = true,
+                        onClick = { runOnce { store.closePanel(panel.id) } },
+                    )
+                }
             }
         }
     }

@@ -1633,3 +1633,102 @@ fn android_sync_secret_vault_never_leaks_plaintext_in_snapshot_json() {
         assert!(!format!("{:?}", rec.effect).contains("TOP_SECRET_ANDROID_KEY"));
     }
 }
+
+#[test]
+fn android_panel_menu_commands_toggle_fullscreen_copy_context_and_ask_agent() {
+    let mut rt = BridgeRuntime::fresh(1);
+    let main_pid = rt.state.current_locus().main.panels[0];
+    // Open Effects Log in Sidebar, capture its exact PanelId, then refocus Main so sidebar_pid is unfocused.
+    rt.state.open_effects_panel(None, true);
+    let sidebar_pid = rt.state.focused_panel_id().expect("sidebar effects panel");
+    assert_eq!(rt.state.panels[&sidebar_pid].key.kind, "system.effects");
+    rt.state.focus_panel(main_pid);
+    assert_eq!(rt.state.focused_panel_id(), Some(main_pid));
+
+    // 1. CopyPanelContext copies the specified non-focused panel's Markdown context.
+    let copy_cmd = serde_json::json!({
+        "type": "copyPanelContext",
+        "panelId": sidebar_pid.0
+    })
+    .to_string();
+    let copy_snap: serde_json::Value = serde_json::from_str(
+        &crate::dispatch_on_runtime(&mut rt, &copy_cmd, None).expect("dispatch copyPanelContext"),
+    )
+    .unwrap();
+    let pending = copy_snap["pendingEffects"].as_array().unwrap();
+    assert!(
+        pending.iter().any(|e| {
+            e["kind"] == "copyToClipboard"
+                && e["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("superapp-panel: system.effects"))
+        }),
+        "copyPanelContext must emit CopyToClipboard for sidebar panel: {pending:?}"
+    );
+    // Focus must remain unchanged after copying another panel's context.
+    assert_eq!(rt.state.focused_panel_id(), Some(main_pid));
+
+    // 2. TogglePanelFullscreen enters fullscreen for sidebar_pid and toggles back off.
+    let fs_cmd = serde_json::json!({
+        "type": "togglePanelFullscreen",
+        "panelId": sidebar_pid.0
+    })
+    .to_string();
+    let fs_on: serde_json::Value = serde_json::from_str(
+        &crate::dispatch_on_runtime(&mut rt, &fs_cmd, None).expect("dispatch fullscreen on"),
+    )
+    .unwrap();
+    assert_eq!(fs_on["fullscreenPanelId"].as_u64(), Some(sidebar_pid.0));
+
+    let fs_off: serde_json::Value = serde_json::from_str(
+        &crate::dispatch_on_runtime(&mut rt, &fs_cmd, None).expect("dispatch fullscreen off"),
+    )
+    .unwrap();
+    assert!(fs_off["fullscreenPanelId"].is_null());
+
+    // 3. Stale panelId is safely ignored by StartAgentChatWithPanel.
+    let stale_cmd = serde_json::json!({
+        "type": "startAgentChatWithPanel",
+        "panelId": 999_999u64
+    })
+    .to_string();
+    let _ = crate::dispatch_on_runtime(&mut rt, &stale_cmd, None).expect("dispatch stale");
+    assert!(
+        !rt.state
+            .panels
+            .values()
+            .any(|p| p.key.kind == "agent.session" && p.key.arg == "new"),
+        "stale panelId must not spawn a new Agent chat"
+    );
+
+    // 4. StartAgentChatWithPanel from Launcher/Overview dismisses both and attaches exact panel pill.
+    rt.state.overlay = superapp_core::OverlayMode::Launcher;
+    rt.state.launcher_query = "effects".into();
+    rt.state.overview_open = true;
+    let ask_cmd = serde_json::json!({
+        "type": "startAgentChatWithPanel",
+        "panelId": sidebar_pid.0
+    })
+    .to_string();
+    let ask_snap: serde_json::Value = serde_json::from_str(
+        &crate::dispatch_on_runtime(&mut rt, &ask_cmd, None).expect("dispatch startAgentChatWithPanel"),
+    )
+    .unwrap();
+    assert_eq!(ask_snap["overlay"], "None");
+    assert_eq!(ask_snap["launcherQuery"], "");
+    assert_eq!(ask_snap["overviewOpen"], false);
+    let focused_id = ask_snap["focusedPanelId"].as_u64().unwrap().to_string();
+    let chat_panel = &ask_snap["panels"][&focused_id];
+    assert_eq!(chat_panel["kind"], "agent.session");
+    let composer = chat_panel["bricks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "composer")
+        .expect("composer brick");
+    let pills = composer["composer"]["pills"].as_array().unwrap();
+    assert!(
+        pills.iter().any(|p| p["kind"] == "system.effects"),
+        "new Agent chat must attach sidebar panel pill: {pills:?}"
+    );
+}

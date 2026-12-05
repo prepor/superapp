@@ -285,6 +285,14 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
         CoreCommand::ToggleFullscreen => {
             state.toggle_fullscreen();
         }
+        CoreCommand::TogglePanelFullscreen { panel_id } => {
+            let pid = PanelId(panel_id);
+            if state.active_fullscreen_panel() == Some(pid) {
+                state.exit_fullscreen();
+            } else {
+                state.set_fullscreen(Some(pid));
+            }
+        }
         CoreCommand::ExitFullscreen => {
             state.exit_fullscreen();
         }
@@ -389,6 +397,9 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
         CoreCommand::CopyFocusedContext => {
             state.copy_focused_context_effect();
         }
+        CoreCommand::CopyPanelContext { panel_id } => {
+            state.copy_panel_context_effect(PanelId(panel_id));
+        }
         CoreCommand::NavBack => {
             state.overlay = OverlayMode::None;
             state.nav_back();
@@ -487,11 +498,20 @@ pub fn apply_command(state: &mut ShellState, cmd: CoreCommand) {
             // Handled directly by `BridgeRuntime` where `MailEngine` and monotonic clock live.
         }
         CoreCommand::StartAgentChatWithFocusedPanel => {
+            state.overlay = OverlayMode::None;
+            state.launcher_query.clear();
+            state.overview_open = false;
             state.start_agent_chat_with_focused_panel();
         }
         CoreCommand::StartAgentChatWithPanel { panel_id } => {
-            state.focus_panel(PanelId(panel_id));
-            state.start_agent_chat_with_focused_panel();
+            let pid = PanelId(panel_id);
+            if state.locate_panel(pid).is_some() && state.panels.contains_key(&pid) {
+                state.overlay = OverlayMode::None;
+                state.launcher_query.clear();
+                state.overview_open = false;
+                state.focus_panel(pid);
+                state.start_agent_chat_with_focused_panel();
+            }
         }
         CoreCommand::PastePanelContext {
             panel_id,
