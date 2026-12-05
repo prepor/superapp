@@ -11,7 +11,8 @@ use gpui::{
     StrikethroughStyle, UnderlineStyle, canvas, div, img, prelude::*, px, relative, rgb,
 };
 use superapp_core::{
-    Align, AttachmentChip, DocBlock, FormField, InlineSpan, MediaKind, PanelId, RichDoc,
+    Align, AttachmentChip, BarChartColumn, BarSegment, DocBlock, FormField, InlineSpan, MediaKind,
+    PanelId, RichDoc,
 };
 
 use crate::media_player::{
@@ -93,16 +94,23 @@ fn spans_plain_text(spans: &[InlineSpan]) -> String {
                     out.push_str(alt);
                 }
             }
+            InlineSpan::Swatch { .. } => {}
+            InlineSpan::Badge { text, .. } => out.push_str(text),
             InlineSpan::LineBreak => out.push('\n'),
         }
     }
     out
 }
 
-fn spans_has_inline_image(spans: &[InlineSpan]) -> bool {
-    spans
-        .iter()
-        .any(|s| matches!(s, InlineSpan::InlineImage { .. }))
+fn spans_has_rich_inline(spans: &[InlineSpan]) -> bool {
+    spans.iter().any(|s| {
+        matches!(
+            s,
+            InlineSpan::InlineImage { .. }
+                | InlineSpan::Swatch { .. }
+                | InlineSpan::Badge { .. }
+        )
+    })
 }
 
 fn align_items<E: Styled>(el: E, align: Align) -> E {
@@ -220,10 +228,14 @@ fn ensure_contrast_hex(surface_bg: u32, candidate: Option<u32>) -> u32 {
 }
 
 fn compact_right_width_px(blocks: &[DocBlock], panel_width_px: f32) -> f32 {
+    let mut has_badge = false;
     let max_line_chars: usize = blocks
         .iter()
         .map(|b| match b {
             DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
+                if spans.iter().any(|s| matches!(s, InlineSpan::Badge { .. })) {
+                    has_badge = true;
+                }
                 spans_plain_text(spans)
                     .lines()
                     .map(|l| l.chars().count())
@@ -234,9 +246,83 @@ fn compact_right_width_px(blocks: &[DocBlock], panel_width_px: f32) -> f32 {
         })
         .max()
         .unwrap_or(0);
-    let est = (max_line_chars as f32) * 8.6 + 18.0;
+    let badge_pad = if has_badge { 18.0 } else { 0.0 };
+    let est = (max_line_chars as f32) * 8.6 + 18.0 + badge_pad;
     let upper = (panel_width_px * 0.46).max(110.0);
     est.clamp(60.0, upper)
+}
+
+/// Computes content-proportional column fractions (summing to `1.0`) for desktop tables,
+/// giving standalone swatch columns a crisp compact ~28px slot without starving text headers.
+fn compute_desktop_table_col_fracs(
+    headers: &[Vec<InlineSpan>],
+    rows: &[Vec<Vec<InlineSpan>>],
+    avail_w: f32,
+) -> (usize, Vec<f32>, Vec<bool>) {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if col_count == 0 {
+        return (0, Vec::new(), Vec::new());
+    }
+    let mut is_swatch = vec![false; col_count];
+    let mut char_ests = vec![4usize; col_count];
+    for ci in 0..col_count {
+        let hdr = headers.get(ci).map(Vec::as_slice).unwrap_or(&[]);
+        let hdr_empty = hdr.is_empty();
+        let all_swatch_rows = !rows.is_empty()
+            && rows.iter().all(|r| {
+                r.get(ci).is_some_and(|cell| {
+                    cell.len() == 1 && matches!(&cell[0], InlineSpan::Swatch { .. })
+                })
+            });
+        if hdr_empty && all_swatch_rows {
+            is_swatch[ci] = true;
+            continue;
+        }
+        let mut observe = |cell: &[InlineSpan]| {
+            let txt = spans_plain_text(cell);
+            let longest = txt
+                .trim()
+                .lines()
+                .map(|l| l.chars().count())
+                .max()
+                .unwrap_or(0);
+            char_ests[ci] = char_ests[ci].max(longest.clamp(4, 34));
+        };
+        observe(hdr);
+        for row in rows {
+            if let Some(cell) = row.get(ci) {
+                observe(cell);
+            }
+        }
+    }
+    let safe_w = avail_w.max(180.0);
+    let swatch_frac = (28.0 / safe_w).clamp(0.04, 0.10);
+    let swatch_count = is_swatch.iter().filter(|&&s| s).count();
+    let total_swatch = swatch_frac * (swatch_count as f32);
+    let rem = (1.0 - total_swatch).max(0.2);
+
+    let weights: Vec<f32> = (0..col_count)
+        .map(|ci| {
+            if is_swatch[ci] {
+                0.0
+            } else {
+                (char_ests[ci] as f32).powf(0.75) + 1.5
+            }
+        })
+        .collect();
+    let weight_sum: f32 = weights.iter().sum::<f32>().max(1.0);
+    let fracs = (0..col_count)
+        .map(|ci| {
+            if is_swatch[ci] {
+                swatch_frac
+            } else {
+                rem * (weights[ci] / weight_sum)
+            }
+        })
+        .collect();
+    (col_count, fracs, is_swatch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,24 +374,111 @@ where
                 ))
                 .into_any_element()
         }
-        DocBlock::Paragraph { align, spans } => {
-            align_items(div().w_full().min_w_0().flex().flex_col(), *align)
-                .child(render_inline_spans(
-                    panel_id,
-                    bid,
-                    spans,
-                    13.5,
-                    FontWeight::NORMAL,
-                    surface_bg,
-                    default_ink,
-                    *align,
-                    interactive,
-                    allow_hover,
-                    theme,
-                    selection,
-                    on_event,
-                ))
-                .into_any_element()
+        DocBlock::Paragraph {
+            align,
+            truncate,
+            spans,
+        } => {
+            if *truncate {
+                let single_line = spans_plain_text(spans).replace(['\r', '\n'], " ");
+                let mut any_bold = false;
+                let mut any_italic = false;
+                let mut first_color: Option<u32> = None;
+                let mut shared_link: Option<Option<&str>> = None;
+                for s in spans {
+                    if let InlineSpan::Text {
+                        text,
+                        bold,
+                        italic,
+                        color,
+                        link,
+                        ..
+                    } = s
+                    {
+                        if *bold {
+                            any_bold = true;
+                        }
+                        if *italic {
+                            any_italic = true;
+                        }
+                        if first_color.is_none() && color.is_some() {
+                            first_color = *color;
+                        }
+                        if !text.trim().is_empty() {
+                            match shared_link {
+                                None => shared_link = Some(link.as_deref()),
+                                Some(prev) if prev != link.as_deref() => shared_link = Some(None),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let whole_link = shared_link.flatten().map(str::to_string);
+                let safe_color = first_color.map(|c| ensure_contrast_hex(surface_bg, Some(c)));
+                let ink = rgb_opt(safe_color, default_ink);
+                let mut el = div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .truncate()
+                    .text_size(px(13.5))
+                    .line_height(relative(1.42))
+                    .font_weight(if any_bold {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(ink);
+                if any_italic {
+                    el = el.italic();
+                }
+                el = match align {
+                    Align::Center => el.text_center(),
+                    Align::Right => el.text_right(),
+                    Align::Left => el,
+                };
+                if let Some(href) = whole_link {
+                    el = el.underline();
+                    if interactive {
+                        let on_ev = on_event.clone();
+                        return el
+                            .id(SharedString::from(format!("{bid}-tlnk")))
+                            .cursor_pointer()
+                            .when(allow_hover, |d| d.hover(|s| s.opacity(0.72)))
+                            .on_click(move |_, window, cx| {
+                                on_ev(
+                                    BlockEvent::OpenExternalUrl {
+                                        panel_id,
+                                        url: href.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .child(single_line)
+                            .into_any_element();
+                    }
+                }
+                el.child(single_line).into_any_element()
+            } else {
+                align_items(div().w_full().min_w_0().flex().flex_col(), *align)
+                    .child(render_inline_spans(
+                        panel_id,
+                        bid,
+                        spans,
+                        13.5,
+                        FontWeight::NORMAL,
+                        surface_bg,
+                        default_ink,
+                        *align,
+                        interactive,
+                        allow_hover,
+                        theme,
+                        selection,
+                        on_event,
+                    ))
+                    .into_any_element()
+            }
         }
         DocBlock::Quote {
             toggle_id,
@@ -506,7 +679,16 @@ where
             theme,
             on_event,
         ),
-        DocBlock::Table { headers, rows } => {
+        DocBlock::Table {
+            headers,
+            rows,
+            col_aligns,
+        } => {
+            let (col_count, col_fracs, is_swatch_col) =
+                compute_desktop_table_col_fracs(headers, rows, panel_width_px);
+            if col_count == 0 {
+                return div().into_any_element();
+            }
             let mut tbl = div()
                 .flex_none()
                 .w_full()
@@ -528,11 +710,14 @@ where
                         .border_color(theme.border_subtle)
                         .flex()
                         .flex_row()
-                        .children(headers.iter().enumerate().map(|(ci, cell)| {
+                        .children((0..col_count).map(|ci| {
+                            let cell = headers.get(ci).map(Vec::as_slice).unwrap_or(&[]);
+                            let calign = col_aligns.get(ci).copied().unwrap_or(Align::Left);
+                            let hpad = if is_swatch_col[ci] { 4.0 } else { 8.0 };
                             div()
-                                .flex_1()
+                                .w(relative(col_fracs[ci]))
                                 .min_w_0()
-                                .px(px(8.0))
+                                .px(px(hpad))
                                 .py(px(6.0))
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -545,7 +730,7 @@ where
                                     FontWeight::SEMIBOLD,
                                     0xF5F5F5,
                                     theme.ink,
-                                    Align::Left,
+                                    calign,
                                     interactive,
                                     allow_hover,
                                     theme,
@@ -565,11 +750,15 @@ where
                         .when(ri > 0, |d| d.border_t_1().border_color(theme.border_subtle))
                         .flex()
                         .flex_row()
-                        .children(row.iter().enumerate().map(|(ci, cell)| {
+                        .items_center()
+                        .children((0..col_count).map(|ci| {
+                            let cell = row.get(ci).map(Vec::as_slice).unwrap_or(&[]);
+                            let calign = col_aligns.get(ci).copied().unwrap_or(Align::Left);
+                            let hpad = if is_swatch_col[ci] { 4.0 } else { 8.0 };
                             div()
-                                .flex_1()
+                                .w(relative(col_fracs[ci]))
                                 .min_w_0()
-                                .px(px(8.0))
+                                .px(px(hpad))
                                 .py(px(6.0))
                                 .text_size(px(12.5))
                                 .text_color(default_ink)
@@ -581,7 +770,7 @@ where
                                     FontWeight::NORMAL,
                                     surface_bg,
                                     default_ink,
-                                    Align::Left,
+                                    calign,
                                     interactive,
                                     allow_hover,
                                     theme,
@@ -745,7 +934,124 @@ where
             media_snapshots.and_then(|m| m.get(media_id)),
             on_event,
         ),
+        DocBlock::BarChart {
+            bars,
+            max_height_px,
+        } => render_bar_chart_block(bars, *max_height_px, surface_bg, theme),
+        DocBlock::SegmentedBar {
+            segments,
+            height_px,
+        } => render_segmented_bar_block(segments, *height_px),
     }
+}
+
+fn render_bar_chart_block(
+    bars: &[BarChartColumn],
+    max_height_px: u16,
+    surface_bg: u32,
+    theme: &Theme,
+) -> AnyElement {
+    if bars.is_empty() {
+        return div().into_any_element();
+    }
+    let chart_h = (max_height_px as f32).clamp(48.0, 112.0);
+    let max_bar_val = bars
+        .iter()
+        .map(|b| b.segments.iter().map(|s| s.value as f32).sum::<f32>())
+        .fold(0.0f32, f32::max);
+    let scale_max = (max_height_px as f32).max(max_bar_val).max(1.0);
+    let bar_gap = if bars.len() > 14 {
+        2.0
+    } else if bars.len() > 8 {
+        4.0
+    } else {
+        7.0
+    };
+    let label_ink = rgb(ensure_contrast_hex(surface_bg, Some(0x525252)));
+
+    let bars_row = div()
+        .w_full()
+        .h(px(chart_h))
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(px(bar_gap))
+        .children(bars.iter().map(|col| {
+            let active: Vec<&BarSegment> = col.segments.iter().filter(|s| s.value > 0).collect();
+            let mut bar_col = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .justify_end();
+            for (si, seg) in active.iter().enumerate() {
+                let seg_h = ((seg.value as f32 / scale_max) * chart_h)
+                    .max(2.0)
+                    .min(chart_h);
+                let mut piece = div().w_full().h(px(seg_h)).bg(rgb(seg.color));
+                if si == 0 {
+                    piece = piece.rounded_t(px(1.5));
+                }
+                bar_col = bar_col.child(piece);
+            }
+            bar_col
+        }));
+
+    let mut wrap = div()
+        .w_full()
+        .min_w_0()
+        .pt(px(4.0))
+        .flex()
+        .flex_col()
+        .child(bars_row)
+        .child(div().w_full().h(px(1.0)).bg(theme.border_subtle));
+
+    if bars.iter().any(|b| !b.label.is_empty()) {
+        wrap = wrap.child(
+            div()
+                .w_full()
+                .pt(px(4.0))
+                .flex()
+                .flex_row()
+                .gap(px(bar_gap))
+                .children(bars.iter().map(|col| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_center()
+                        .text_size(px(10.0))
+                        .text_color(label_ink)
+                        .truncate()
+                        .child(col.label.clone())
+                })),
+        );
+    }
+    wrap.into_any_element()
+}
+
+fn render_segmented_bar_block(segments: &[BarSegment], height_px: u8) -> AnyElement {
+    let active: Vec<&BarSegment> = segments.iter().filter(|s| s.value > 0).collect();
+    if active.is_empty() {
+        return div().into_any_element();
+    }
+    let total: f32 = active.iter().map(|s| s.value as f32).sum::<f32>().max(1.0);
+    let h = (height_px as f32).clamp(6.0, 20.0);
+    div()
+        .w_full()
+        .min_w_0()
+        .h(px(h))
+        .rounded(px(3.0))
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .children(active.into_iter().map(|seg| {
+            div()
+                .h_full()
+                .w(relative(seg.value as f32 / total))
+                .bg(rgb(seg.color))
+        }))
+        .into_any_element()
 }
 
 #[inline(never)]
@@ -1114,7 +1420,7 @@ fn render_columns_block<F>(
 where
     F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 {
-    let col_kinds: Vec<ColKind> = cols.iter().map(|c| classify_column(c)).collect();
+    let col_kinds = classify_columns(cols, panel_width_px);
     let is_step_bar = cols.len() >= 2 && col_kinds.iter().all(|k| *k == ColKind::StepBadge);
     let all_icons_or_thumbs = cols.len() >= 2
         && cols.len() <= 6
@@ -1127,11 +1433,20 @@ where
     let is_transaction_row = cols.len() == 3
         && matches!(col_kinds[0], ColKind::Icon(_))
         && matches!(col_kinds[2], ColKind::CompactRight);
+    let is_list_item_row = cols.len() == 3
+        && matches!(col_kinds[0], ColKind::CompactLead(_))
+        && matches!(col_kinds[1], ColKind::Flexible)
+        && matches!(col_kinds[2], ColKind::CompactRight);
+    let is_heading_legend_row = cols.len() == 2
+        && matches!(col_kinds[0], ColKind::CompactLead(w) if w >= 80.0)
+        && matches!(col_kinds[1], ColKind::Flexible);
     let is_kv_row = cols.len() == 2
         && matches!(col_kinds[0], ColKind::Flexible)
         && matches!(col_kinds[1], ColKind::CompactRight);
     let is_media_row = !is_step_bar
         && !all_icons_or_thumbs
+        && !is_list_item_row
+        && !is_heading_legend_row
         && col_kinds
             .iter()
             .any(|k| matches!(k, ColKind::Icon(_) | ColKind::Thumbnail(_) | ColKind::CompactRight));
@@ -1139,6 +1454,10 @@ where
         panel_width_px < 180.0
     } else if is_step_bar {
         panel_width_px < 260.0
+    } else if is_heading_legend_row {
+        panel_width_px < 440.0
+    } else if is_list_item_row {
+        panel_width_px < 240.0
     } else if is_media_row || is_kv_row {
         panel_width_px < 220.0
     } else {
@@ -1165,12 +1484,15 @@ where
         .enumerate()
         .map(|(ci, k)| match k {
             ColKind::Icon(w) | ColKind::Thumbnail(w) => *w + 8.0,
+            ColKind::CompactLead(w) => *w,
             ColKind::CompactRight if has_flexible => compact_widths[ci],
             _ => 0.0,
         })
         .sum();
     let gap = if is_step_bar {
         8.0
+    } else if is_list_item_row {
+        10.0
     } else if all_icons_or_thumbs {
         12.0
     } else {
@@ -1196,6 +1518,10 @@ where
             .py(px(7.0))
             .border_b_1()
             .border_color(theme.border_subtle)
+    } else if is_list_item_row {
+        row.flex_row().items_start().py(px(3.0))
+    } else if is_heading_legend_row {
+        row.flex_row().items_center().py(px(2.0))
     } else if is_kv_row {
         row.flex_row().items_center().py(px(4.0))
     } else if col_kinds.iter().any(|k| matches!(k, ColKind::Thumbnail(_)))
@@ -1218,6 +1544,10 @@ where
                 let cw = (*w).clamp(64.0, 148.0);
                 (div().flex_none().w(px(cw)).flex().flex_col().items_center(), cw)
             }
+            ColKind::CompactLead(w) if !stack => (
+                div().flex_none().w(px(*w)).flex().flex_col().items_start(),
+                *w,
+            ),
             ColKind::CompactRight if !stack && !has_flexible => (
                 div()
                     .flex_1()
@@ -1257,7 +1587,7 @@ where
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(if is_transaction_row {
+                    .gap(px(if is_transaction_row || is_list_item_row {
                         2.0
                     } else if is_media_row {
                         4.0
@@ -1307,9 +1637,66 @@ where
 enum ColKind {
     Icon(f32),
     Thumbnail(f32),
+    CompactLead(f32),
     StepBadge,
     CompactRight,
     Flexible,
+}
+
+fn classify_columns(cols: &[Vec<DocBlock>], panel_width_px: f32) -> Vec<ColKind> {
+    let mut kinds: Vec<ColKind> = cols.iter().map(|c| classify_column(c)).collect();
+    if cols.len() >= 2 && cols.len() <= 3 && kinds[0] == ColKind::Flexible {
+        // Pattern 1: Leading compact metric/count column (e.g. `3.2k | Title+Message+Tag | Ongoing`).
+        if cols[0].len() == 1
+            && let DocBlock::Paragraph {
+                align: Align::Left,
+                spans,
+                ..
+            } = &cols[0][0]
+            && !spans
+                .iter()
+                .any(|s| matches!(s, InlineSpan::LineBreak | InlineSpan::InlineImage { .. }))
+        {
+            let chars = spans_plain_text(spans).trim().chars().count();
+            let has_rich_flex_sibling = cols[1..].iter().zip(kinds[1..].iter()).any(|(c, k)| {
+                *k == ColKind::Flexible
+                    && (c.len() >= 2
+                        || c.iter().any(|b| match b {
+                            DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
+                                spans_plain_text(spans).chars().count() > 16
+                            }
+                            _ => true,
+                        }))
+            });
+            if (1..=8).contains(&chars) && has_rich_flex_sibling {
+                kinds[0] = ColKind::CompactLead(54.0);
+                return kinds;
+            }
+        }
+        // Pattern 2: Compact section heading paired with a right-aligned legend/metadata line.
+        if cols.len() == 2
+            && matches!(kinds[1], ColKind::Flexible | ColKind::CompactRight)
+            && cols[0].len() == 1
+            && cols[1].len() == 1
+            && let DocBlock::Heading { spans: h_spans, .. } = &cols[0][0]
+            && let DocBlock::Paragraph {
+                align: Align::Right,
+                spans: p_spans,
+                ..
+            } = &cols[1][0]
+        {
+            let h_chars = spans_plain_text(h_spans).trim().chars().count();
+            let p_chars = spans_plain_text(p_spans).trim().chars().count();
+            let p_has_swatches = p_spans.iter().any(|s| matches!(s, InlineSpan::Swatch { .. }));
+            if (1..=28).contains(&h_chars) && (p_chars > 20 || p_has_swatches) {
+                let lead_w = ((h_chars as f32) * 8.5 + 18.0)
+                    .clamp(96.0, (panel_width_px * 0.42).max(110.0));
+                kinds[0] = ColKind::CompactLead(lead_w);
+                kinds[1] = ColKind::Flexible;
+            }
+        }
+    }
+    kinds
 }
 
 fn classify_column(blocks: &[DocBlock]) -> ColKind {
@@ -1387,7 +1774,7 @@ where
     // images): render as ONE contiguous `SelectableText::rich` so 100% of email text is selectable
     // by default (click-drag across styled runs, double-click word, triple-click paragraph, Cmd+C)
     // while clean clicks without dragging activate inline links!
-    if !spans_has_inline_image(spans) {
+    if !spans_has_rich_inline(spans) {
         let mut full_text = String::new();
         let mut style_runs = Vec::new();
         let mut link_runs: Vec<(std::ops::Range<usize>, String)> = Vec::new();
@@ -1453,7 +1840,9 @@ where
                         }
                     }
                 }
-                InlineSpan::InlineImage { .. } => {}
+                InlineSpan::InlineImage { .. }
+                | InlineSpan::Swatch { .. }
+                | InlineSpan::Badge { .. } => {}
             }
         }
         let mut el = div()
@@ -1494,14 +1883,14 @@ where
             .into_any_element();
     }
 
-    // Mixed inline-image + text fallback: wrap every text run in `SelectableText` too!
+    // Mixed inline-image / swatch / badge + text fallback: wrap every text run in `SelectableText` too!
     let mut wrap = div()
         .w_full()
         .min_w_0()
         .flex()
         .flex_row()
         .flex_wrap()
-        .items_baseline()
+        .items_center()
         .gap_y(px(2.0));
     wrap = match align {
         Align::Center => wrap.justify_center(),
@@ -1509,10 +1898,81 @@ where
         Align::Left => wrap,
     };
 
-    for (idx, span) in spans.iter().enumerate() {
-        match span {
+    let render_text_chip = |idx: usize,
+                            text: &str,
+                            bold: bool,
+                            italic: bool,
+                            underline: bool,
+                            strike: bool,
+                            code: bool,
+                            color: Option<u32>,
+                            link: &Option<String>|
+     -> AnyElement {
+        let safe_color = color.map(|c| ensure_contrast_hex(surface_bg, Some(c)));
+        let ink = rgb_opt(safe_color, base_color);
+        let mut el = div()
+            .text_size(px(if code { font_size - 1.0 } else { font_size }))
+            .line_height(relative(1.55))
+            .text_color(ink)
+            .font_weight(if bold {
+                FontWeight::SEMIBOLD
+            } else {
+                base_weight
+            });
+        if italic {
+            el = el.italic();
+        }
+        if underline || link.is_some() {
+            el = el.underline();
+        }
+        if strike {
+            el = el.line_through();
+        }
+        if code {
+            el = el
+                .font_family(FONT_MONO)
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .bg(theme.inset_bg);
+        }
+        if let Some(href) = link.clone() {
+            let on_ev = on_event.clone();
+            el.id(SharedString::from(format!("{bid}-lnk{idx}")))
+                .when(interactive, |d| {
+                    d.cursor_pointer()
+                        .when(allow_hover, |d| d.hover(|s| s.opacity(0.68)))
+                        .on_click(move |_, window, cx| {
+                            on_ev(
+                                BlockEvent::OpenExternalUrl {
+                                    panel_id,
+                                    url: href.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                })
+                .child(text.to_string())
+                .into_any_element()
+        } else if interactive {
+            el.child(SelectableText::new(
+                format!("{bid}-txt{idx}"),
+                text.to_string(),
+                selection.clone(),
+                theme.text_selection_bg,
+            ))
+            .into_any_element()
+        } else {
+            el.child(text.to_string()).into_any_element()
+        }
+    };
+
+    let mut idx = 0usize;
+    while idx < spans.len() {
+        match &spans[idx] {
             InlineSpan::LineBreak => {
                 wrap = wrap.child(div().w_full().h(px(2.0)));
+                idx += 1;
             }
             InlineSpan::InlineImage {
                 hash,
@@ -1548,6 +2008,7 @@ where
                         crate::test_probe::record_hidden_image(panel_id, hash.clone());
                         #[cfg(not(feature = "test-harness"))]
                         let _ = hash;
+                        idx += 1;
                         continue;
                     }
                     ImageViewState::Failed => div()
@@ -1592,6 +2053,76 @@ where
                 } else {
                     wrap = wrap.child(el);
                 }
+                idx += 1;
+            }
+            InlineSpan::Swatch { color } => {
+                // Group each color swatch with its immediate label/quantity text runs (`■ New (19)`)
+                // so line wrapping never orphans a swatch square away from its label.
+                let mut item = div()
+                    .flex_none()
+                    .when(idx > 0, |d| d.ml(px(8.0)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded(px(2.5))
+                            .when(spans.len() > 1, |d| d.mr(px(4.0)))
+                            .bg(rgb(*color))
+                            .border_1()
+                            .border_color(gpui::rgba(0x0000001c)),
+                    );
+                idx += 1;
+                let mut paired = 0usize;
+                while idx < spans.len() && paired < 2 {
+                    if let InlineSpan::Text {
+                        text,
+                        bold,
+                        italic,
+                        underline,
+                        strike,
+                        code,
+                        color,
+                        link,
+                    } = &spans[idx]
+                        && text.chars().count() <= 24
+                    {
+                        item = item.child(render_text_chip(
+                            idx, text, *bold, *italic, *underline, *strike, *code, *color, link,
+                        ));
+                        idx += 1;
+                        paired += 1;
+                    } else {
+                        break;
+                    }
+                }
+                wrap = wrap.child(item);
+            }
+            InlineSpan::Badge { text, bg, color } => {
+                let safe_fg = ensure_contrast_hex(*bg, *color);
+                let pill_size = if font_size > 15.0 {
+                    12.0
+                } else {
+                    (font_size - 1.5).clamp(11.0, 12.5)
+                };
+                wrap = wrap.child(
+                    div()
+                        .flex_none()
+                        .when(idx > 0, |d| d.ml(px(4.0)))
+                        .px(px(7.0))
+                        .py(px(1.5))
+                        .rounded(px(7.0))
+                        .bg(rgb(*bg))
+                        .text_size(px(pill_size))
+                        .line_height(relative(1.3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(safe_fg))
+                        .child(text.clone()),
+                );
+                idx += 1;
             }
             InlineSpan::Text {
                 text,
@@ -1603,61 +2134,10 @@ where
                 color,
                 link,
             } => {
-                let safe_color = color.map(|c| ensure_contrast_hex(surface_bg, Some(c)));
-                let ink = rgb_opt(safe_color, base_color);
-                let mut el = div()
-                    .text_size(px(if *code { font_size - 1.0 } else { font_size }))
-                    .line_height(relative(1.55))
-                    .text_color(ink)
-                    .font_weight(if *bold { FontWeight::SEMIBOLD } else { base_weight });
-                if *italic {
-                    el = el.italic();
-                }
-                if *underline || link.is_some() {
-                    el = el.underline();
-                }
-                if *strike {
-                    el = el.line_through();
-                }
-                if *code {
-                    el = el
-                        .font_family(FONT_MONO)
-                        .px(px(4.0))
-                        .rounded(px(4.0))
-                        .bg(theme.inset_bg);
-                }
-                if let Some(href) = link.clone() {
-                    let on_ev = on_event.clone();
-                    wrap = wrap.child(
-                        el.id(SharedString::from(format!("{bid}-lnk{idx}")))
-                            .when(interactive, |d| {
-                                d.cursor_pointer()
-                                    .when(allow_hover, |d| d.hover(|s| s.opacity(0.68)))
-                                    .on_click(move |_, window, cx| {
-                                        on_ev(
-                                            BlockEvent::OpenExternalUrl {
-                                                panel_id,
-                                                url: href.clone(),
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                            })
-                            .child(text.clone()),
-                    );
-                } else if interactive {
-                    wrap = wrap.child(
-                        el.child(SelectableText::new(
-                            format!("{bid}-txt{idx}"),
-                            text.clone(),
-                            selection.clone(),
-                            theme.text_selection_bg,
-                        )),
-                    );
-                } else {
-                    wrap = wrap.child(el.child(text.clone()));
-                }
+                wrap = wrap.child(render_text_chip(
+                    idx, text, *bold, *italic, *underline, *strike, *code, *color, link,
+                ));
+                idx += 1;
             }
         }
     }

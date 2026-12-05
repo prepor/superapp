@@ -666,6 +666,20 @@ pub enum FormFieldDto {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarSegmentDto {
+    pub value: u16,
+    pub color: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BarChartColumnDto {
+    pub label: String,
+    pub segments: Vec<BarSegmentDto>,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum InlineSpanDto {
     #[serde(rename_all = "camelCase")]
@@ -690,6 +704,14 @@ pub enum InlineSpanDto {
         link: Option<String>,
         failed: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    Swatch { color: u32 },
+    #[serde(rename_all = "camelCase")]
+    Badge {
+        text: String,
+        bg: u32,
+        color: Option<u32>,
+    },
     LineBreak,
 }
 
@@ -699,6 +721,7 @@ pub enum DocBlockDto {
     #[serde(rename_all = "camelCase")]
     Paragraph {
         align: String,
+        truncate: bool,
         spans: Vec<InlineSpanDto>,
     },
     #[serde(rename_all = "camelCase")]
@@ -741,6 +764,7 @@ pub enum DocBlockDto {
     Table {
         headers: Vec<Vec<InlineSpanDto>>,
         rows: Vec<Vec<Vec<InlineSpanDto>>>,
+        col_aligns: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
     Card {
@@ -781,6 +805,16 @@ pub enum DocBlockDto {
         muted: bool,
         looping: bool,
         fallback_label: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    BarChart {
+        bars: Vec<BarChartColumnDto>,
+        max_height_px: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    SegmentedBar {
+        segments: Vec<BarSegmentDto>,
+        height_px: u8,
     },
 }
 

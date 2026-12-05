@@ -613,6 +613,7 @@
                             {
                               "type": "paragraph",
                               "align": "left",
+                              "truncate": false,
                               "spans": [
                                 {
                                   "type": "text",
@@ -903,6 +904,7 @@
                             {
                               "type": "paragraph",
                               "align": "left",
+                              "truncate": false,
                               "spans": [
                                 {
                                   "type": "text",
@@ -14308,12 +14310,20 @@
                             }
                           ]
                         ]
+                      ],
+                      "colAligns": [
+                        "left"
                       ]
                     },
                     {
                       "type": "paragraph",
                       "align": "left",
+                      "truncate": false,
                       "spans": [
+                        {
+                          "type": "swatch",
+                          "color": 7689215
+                        },
                         {
                           "type": "text",
                           "text": "First line",
@@ -14324,6 +14334,12 @@
                           "code": false,
                           "color": 1726171,
                           "link": "https://example.com/docs"
+                        },
+                        {
+                          "type": "badge",
+                          "text": "↑ 144%",
+                          "bg": 16380114,
+                          "color": 10768896
                         },
                         {
                           "type": "lineBreak"
@@ -14342,6 +14358,44 @@
                       ]
                     },
                     {
+                      "type": "barChart",
+                      "bars": [
+                        {
+                          "label": "S",
+                          "segments": [
+                            {
+                              "value": 110,
+                              "color": 7689215
+                            }
+                          ]
+                        },
+                        {
+                          "label": "M",
+                          "segments": [
+                            {
+                              "value": 81,
+                              "color": 7689215
+                            }
+                          ]
+                        }
+                      ],
+                      "maxHeightPx": 110
+                    },
+                    {
+                      "type": "segmentedBar",
+                      "segments": [
+                        {
+                          "value": 290,
+                          "color": 15583840
+                        },
+                        {
+                          "value": 710,
+                          "color": 14342622
+                        }
+                      ],
+                      "heightPx": 12
+                    },
+                    {
                       "type": "list",
                       "ordered": false,
                       "items": [
@@ -14349,6 +14403,7 @@
                           {
                             "type": "paragraph",
                             "align": "left",
+                            "truncate": false,
                             "spans": [
                               {
                                 "type": "text",
@@ -14578,6 +14633,7 @@
                     {
                       "type": "paragraph",
                       "align": "left",
+                      "truncate": false,
                       "spans": [
                         {
                           "type": "text",
@@ -14595,6 +14651,7 @@
                     {
                       "type": "paragraph",
                       "align": "left",
+                      "truncate": false,
                       "spans": [
                         {
                           "type": "text",
@@ -17367,12 +17424,20 @@
                             }
                           ]
                         ]
+                      ],
+                      "colAligns": [
+                        "left"
                       ]
                     },
                     {
                       "type": "paragraph",
                       "align": "left",
+                      "truncate": false,
                       "spans": [
+                        {
+                          "type": "swatch",
+                          "color": 7689215
+                        },
                         {
                           "type": "text",
                           "text": "First line",
@@ -17383,6 +17448,12 @@
                           "code": false,
                           "color": 1726171,
                           "link": "https://example.com/docs"
+                        },
+                        {
+                          "type": "badge",
+                          "text": "↑ 144%",
+                          "bg": 16380114,
+                          "color": 10768896
                         },
                         {
                           "type": "lineBreak"
@@ -17401,6 +17472,44 @@
                       ]
                     },
                     {
+                      "type": "barChart",
+                      "bars": [
+                        {
+                          "label": "S",
+                          "segments": [
+                            {
+                              "value": 110,
+                              "color": 7689215
+                            }
+                          ]
+                        },
+                        {
+                          "label": "M",
+                          "segments": [
+                            {
+                              "value": 81,
+                              "color": 7689215
+                            }
+                          ]
+                        }
+                      ],
+                      "maxHeightPx": 110
+                    },
+                    {
+                      "type": "segmentedBar",
+                      "segments": [
+                        {
+                          "value": 290,
+                          "color": 15583840
+                        },
+                        {
+                          "value": 710,
+                          "color": 14342622
+                        }
+                      ],
+                      "heightPx": 12
+                    },
+                    {
                       "type": "list",
                       "ordered": false,
                       "items": [
@@ -17408,6 +17517,7 @@
                           {
                             "type": "paragraph",
                             "align": "left",
+                            "truncate": false,
                             "spans": [
                               {
                                 "type": "text",
@@ -23337,6 +23447,7 @@
                 {
                   "type": "paragraph",
                   "align": "left",
+                  "truncate": false,
                   "spans": [
                     {
                       "type": "text",

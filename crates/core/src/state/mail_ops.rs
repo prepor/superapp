@@ -1504,7 +1504,7 @@ fn collect_missing_image_urls(
             DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
                 collect_missing_span_urls(spans, already_requested, retry_failed, out);
             }
-            DocBlock::Table { headers, rows } => {
+            DocBlock::Table { headers, rows, .. } => {
                 for cell in headers {
                     collect_missing_span_urls(cell, already_requested, retry_failed, out);
                 }
@@ -1579,7 +1579,7 @@ fn doc_has_unresolved_cid(blocks: &[DocBlock], retry_failed: bool) -> bool {
         DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
             spans_have_unresolved_cid(spans, retry_failed)
         }
-        DocBlock::Table { headers, rows } => {
+        DocBlock::Table { headers, rows, .. } => {
             headers
                 .iter()
                 .any(|c| spans_have_unresolved_cid(c, retry_failed))

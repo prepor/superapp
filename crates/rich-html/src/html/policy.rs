@@ -513,9 +513,10 @@ pub fn style_prop<'a>(styles: &'a [(String, String)], prop: &str) -> Option<&'a 
         .map(|(_, v)| v.as_str())
 }
 
-/// True when an element is hidden via attributes, common hidden classes, or inline CSS
-/// (preheaders, MSO hidden blocks, mobile-only duplicates).
-pub fn is_hidden(node: &Node, styles: &[(String, String)]) -> bool {
+/// True when an element is explicitly hidden via `hidden`, hidden classes, `display: none`,
+/// `visibility: hidden`, `opacity: 0`, `mso-hide: all`, or `max-height: 0; overflow: hidden`.
+/// Unlike [`is_hidden`], does NOT treat `font-size: 0` leaves as hidden (used by HTML bar charts).
+pub fn is_explicitly_hidden_box(node: &Node, styles: &[(String, String)]) -> bool {
     if node.has("hidden") {
         return true;
     }
@@ -542,7 +543,6 @@ pub fn is_hidden(node: &Node, styles: &[(String, String)]) -> bool {
     {
         return true;
     }
-    let leaf = node.children.iter().all(Node::is_text);
     let mut max_h_zero = false;
     let mut overflow_hidden = false;
     for (k, v) in styles {
@@ -553,9 +553,6 @@ pub fn is_hidden(node: &Node, styles: &[(String, String)]) -> bool {
             "visibility" if lv.starts_with("hidden") || lv.starts_with("collapse") => return true,
             "mso-hide" if lv == "all" => return true,
             "opacity" if re!(r"^0(\.0+)?$").is_match(lv) => return true,
-            "font-size" if leaf && re!(r"^[0-2](\.\d+)?\s*(px|pt)?$").is_match(lv) => {
-                return true;
-            }
             "max-height" if re!(r"^0(\.0+)?\s*(px|pt|em|rem|%)?$").is_match(lv) => {
                 max_h_zero = true;
             }
@@ -566,6 +563,25 @@ pub fn is_hidden(node: &Node, styles: &[(String, String)]) -> bool {
         }
     }
     max_h_zero && overflow_hidden
+}
+
+/// True when an element is hidden via attributes, common hidden classes, or inline CSS
+/// (preheaders, MSO hidden blocks, mobile-only duplicates).
+pub fn is_hidden(node: &Node, styles: &[(String, String)]) -> bool {
+    if is_explicitly_hidden_box(node, styles) {
+        return true;
+    }
+    let leaf = node.children.iter().all(Node::is_text);
+    for (k, v) in styles {
+        if k == "font-size" && leaf {
+            let lv = v.trim().to_ascii_lowercase();
+            let lv = lv.strip_suffix("!important").unwrap_or(&lv).trim();
+            if re!(r"^[0-2](\.\d+)?\s*(px|pt)?$").is_match(lv) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Resolves displayed image `(width, height)` preserving natural aspect ratio whenever only one
@@ -933,6 +949,123 @@ pub fn is_mjml_or_inline_column(node: &Node, styles: &[(String, String)]) -> boo
         }
         if let Some(pxv) = lw.strip_suffix("px").and_then(|s| s.trim().parse::<f32>().ok()) {
             return (40.0..=460.0).contains(&pxv);
+        }
+    }
+    false
+}
+
+/// Extracts percentage width (`width="29%"` or `style="width: 29%"`) in `0.0..=100.0`.
+pub fn parse_percent_width(node: &Node, styles: &[(String, String)]) -> Option<f32> {
+    let parse_pct = |raw: &str| -> Option<f32> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let trimmed = trimmed.strip_suffix("!important").unwrap_or(&trimmed).trim();
+        let num = trimmed.strip_suffix('%')?.trim().parse::<f32>().ok()?;
+        (num.is_finite() && (0.0..=100.0).contains(&num)).then_some(num)
+    };
+    style_prop(styles, "width")
+        .and_then(parse_pct)
+        .or_else(|| parse_pct(node.attr("width")))
+}
+
+/// Parses a small CSS box dimension (`px` or `em`/`rem`) for inline color swatches (`6..=28px`).
+pub fn parse_small_box_dim_px(styles: &[(String, String)], prop: &str) -> Option<f32> {
+    let raw = style_prop(styles, prop)?;
+    let lv = raw.trim().to_ascii_lowercase();
+    let lv = lv.strip_suffix("!important").unwrap_or(&lv).trim();
+    let px = if let Some(n) = lv.strip_suffix("px").and_then(|s| s.trim().parse::<f32>().ok()) {
+        n
+    } else {
+        let n = lv
+            .strip_suffix("rem")
+            .or_else(|| lv.strip_suffix("em"))
+            .and_then(|s| s.trim().parse::<f32>().ok())?;
+        n * 14.0
+    };
+    (px.is_finite() && (6.0..=28.0).contains(&px)).then_some(px)
+}
+
+/// True when CSS requests single-line ellipsis truncation (`overflow: hidden` + `text-overflow: ellipsis`
+/// or `white-space: nowrap` with a single-line `max-height`).
+pub fn is_single_line_ellipsis(styles: &[(String, String)]) -> bool {
+    let hidden_overflow = style_prop(styles, "overflow")
+        .or_else(|| style_prop(styles, "overflow-x"))
+        .is_some_and(|v| {
+            let lv = v.trim().to_ascii_lowercase();
+            lv.starts_with("hidden") || lv.starts_with("clip")
+        });
+    if !hidden_overflow {
+        return false;
+    }
+    let has_ellipsis = style_prop(styles, "text-overflow")
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("ellipsis"));
+    if has_ellipsis {
+        return true;
+    }
+    let nowrap = style_prop(styles, "white-space")
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("nowrap"));
+    if !nowrap {
+        return false;
+    }
+    style_prop(styles, "max-height").is_some_and(|v| {
+        let lv = v.trim().to_ascii_lowercase();
+        let lv = lv.strip_suffix("!important").unwrap_or(&lv).trim();
+        if let Some(em) = lv
+            .strip_suffix("rem")
+            .or_else(|| lv.strip_suffix("em"))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+        {
+            return (0.8..=2.0).contains(&em);
+        }
+        if let Some(px) = lv.strip_suffix("px").and_then(|s| s.trim().parse::<f32>().ok()) {
+            return (10.0..=28.0).contains(&px);
+        }
+        false
+    })
+}
+
+/// True when CSS declares a horizontal flexbox container (`display: flex` / `inline-flex`, row direction).
+pub fn is_flex_row(styles: &[(String, String)]) -> bool {
+    let is_flex = style_prop(styles, "display").is_some_and(|d| {
+        let ld = d.trim().to_ascii_lowercase();
+        let ld = ld.strip_suffix("!important").unwrap_or(&ld).trim();
+        matches!(ld, "flex" | "inline-flex" | "-webkit-flex")
+    });
+    if !is_flex {
+        return false;
+    }
+    match style_prop(styles, "flex-direction") {
+        None => true,
+        Some(dir) => {
+            let ld = dir.trim().to_ascii_lowercase();
+            let ld = ld.strip_suffix("!important").unwrap_or(&ld).trim();
+            ld == "row"
+        }
+    }
+}
+
+/// Extracts `float: left` or `float: right` from inline CSS.
+pub fn css_float(styles: &[(String, String)]) -> Option<&'static str> {
+    let f = style_prop(styles, "float")?.trim().to_ascii_lowercase();
+    let f = f.strip_suffix("!important").unwrap_or(&f).trim();
+    match f {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        _ => None,
+    }
+}
+
+/// True when CSS sets `margin-left: auto` (e.g. pushing a trailing flex badge to the right edge).
+pub fn has_margin_left_auto(styles: &[(String, String)]) -> bool {
+    if style_prop(styles, "margin-left").is_some_and(|v| {
+        let lv = v.trim().to_ascii_lowercase();
+        lv.strip_suffix("!important").unwrap_or(&lv).trim() == "auto"
+    }) {
+        return true;
+    }
+    if let Some(m) = style_prop(styles, "margin") {
+        let parts: Vec<&str> = m.split_whitespace().collect();
+        if parts.len() == 4 && parts[3].eq_ignore_ascii_case("auto") {
+            return true;
         }
     }
     false

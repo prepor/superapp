@@ -18,7 +18,8 @@ use superapp_core::{
 
 use crate::dto::{
     AgentStreamTailDto, AppSnapshot, ArchiveEntryRowDto, AttachmentChipDto, AutocompleteDto,
-    AvailabilityTrackDto, BrickDto, ComposerViewDto, ContextPillRefDto, ConversationTurnViewDto,
+    AvailabilityTrackDto, BarChartColumnDto, BarSegmentDto, BrickDto, ComposerViewDto,
+    ContextPillRefDto, ConversationTurnViewDto,
     ConversationViewDto, CustomBarItemDto, CustomNodeKindDto, CustomStyleDto, CustomTabItemDto,
     CustomUiNodeDto, DocBlockDto, EffectDto, ExistingMatchDto, FeedEntryDto, FileViewerContentDto,
     FileViewerModelDto, FooterSnapshotDto, FormFieldDto, FrozenContextPillDto, GlobalAlertDto,
@@ -167,14 +168,21 @@ fn convert_inline_span(s: InlineSpan) -> InlineSpanDto {
             link,
             failed,
         },
+        InlineSpan::Swatch { color } => InlineSpanDto::Swatch { color },
+        InlineSpan::Badge { text, bg, color } => InlineSpanDto::Badge { text, bg, color },
         InlineSpan::LineBreak => InlineSpanDto::LineBreak,
     }
 }
 
 fn convert_doc_block(b: DocBlock) -> DocBlockDto {
     match b {
-        DocBlock::Paragraph { align, spans } => DocBlockDto::Paragraph {
+        DocBlock::Paragraph {
+            align,
+            truncate,
+            spans,
+        } => DocBlockDto::Paragraph {
             align: align_str(align),
+            truncate,
             spans: spans.into_iter().map(convert_inline_span).collect(),
         },
         DocBlock::Heading {
@@ -229,7 +237,11 @@ fn convert_doc_block(b: DocBlock) -> DocBlockDto {
             is_avatar,
             failed,
         },
-        DocBlock::Table { headers, rows } => DocBlockDto::Table {
+        DocBlock::Table {
+            headers,
+            rows,
+            col_aligns,
+        } => DocBlockDto::Table {
             headers: headers
                 .into_iter()
                 .map(|c| c.into_iter().map(convert_inline_span).collect())
@@ -242,6 +254,7 @@ fn convert_doc_block(b: DocBlock) -> DocBlockDto {
                         .collect()
                 })
                 .collect(),
+            col_aligns: col_aligns.into_iter().map(align_str).collect(),
         },
         DocBlock::Card {
             bg,
@@ -314,6 +327,39 @@ fn convert_doc_block(b: DocBlock) -> DocBlockDto {
             muted,
             looping,
             fallback_label,
+        },
+        DocBlock::BarChart {
+            bars,
+            max_height_px,
+        } => DocBlockDto::BarChart {
+            bars: bars
+                .into_iter()
+                .map(|col| BarChartColumnDto {
+                    label: col.label,
+                    segments: col
+                        .segments
+                        .into_iter()
+                        .map(|s| BarSegmentDto {
+                            value: s.value,
+                            color: s.color,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            max_height_px,
+        },
+        DocBlock::SegmentedBar {
+            segments,
+            height_px,
+        } => DocBlockDto::SegmentedBar {
+            segments: segments
+                .into_iter()
+                .map(|s| BarSegmentDto {
+                    value: s.value,
+                    color: s.color,
+                })
+                .collect(),
+            height_px,
         },
     }
 }

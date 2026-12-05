@@ -1891,6 +1891,7 @@ fn render_table_schema_view(
             }
             doc_blocks.push(DocBlock::Paragraph {
                 align: Align::Left,
+                truncate: false,
                 spans,
             });
             if idx + 1 < resolved_cols.len() {
@@ -2385,6 +2386,7 @@ fn render_row_inspector_view(
             }
             blocks.push(DocBlock::Paragraph {
                 align: Align::Left,
+                truncate: false,
                 spans: hdr_spans,
             });
             let (pretty, _) = format_rich_field_value(f.name, &f.value, f.is_null);
@@ -2394,6 +2396,7 @@ fn render_row_inspector_view(
                 let display = format_scalar_field_value(f.name, &f.value, f.is_null);
                 blocks.push(DocBlock::Paragraph {
                     align: Align::Left,
+                    truncate: false,
                     spans: vec![InlineSpan::Text {
                         text: display,
                         bold: false,

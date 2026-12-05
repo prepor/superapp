@@ -20,7 +20,7 @@ pub use reader::{
 pub use sanitize::{extract_cid_refs, sanitize_for_browser, sanitize_quoted_html};
 
 /// Bump whenever HTML->RichDoc logic changes so cached SQLite docs rebuild from raw source.
-pub const DOC_VERSION: u32 = 5;
+pub const DOC_VERSION: u32 = 6;
 
 /// True when `raw` appears to contain genuine HTML markup (as opposed to plain text
 /// that JMAP RFC 8621 `htmlBody` mirrored from a `text/plain` part).
@@ -84,7 +84,10 @@ fn append_blocks_plain(blocks: &[superapp_core::ui::DocBlock], out: &mut String)
             DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
                 for s in spans {
                     match s {
-                        InlineSpan::Text { text, .. } => out.push_str(text),
+                        InlineSpan::Text { text, .. } | InlineSpan::Badge { text, .. } => {
+                            out.push_str(text)
+                        }
+                        InlineSpan::Swatch { .. } => {}
                         InlineSpan::LineBreak => out.push('\n'),
                         InlineSpan::InlineImage { alt, .. } if !alt.is_empty() => out.push_str(alt),
                         InlineSpan::InlineImage { .. } => {}
@@ -127,15 +130,17 @@ fn append_blocks_plain(blocks: &[superapp_core::ui::DocBlock], out: &mut String)
                 out.push_str("\n\n");
             }
             DocBlock::Image { .. } => {}
-            DocBlock::Table { headers, rows } => {
+            DocBlock::Table { headers, rows, .. } => {
                 let write_row = |cells: &[Vec<InlineSpan>], dst: &mut String| {
                     for (i, cell) in cells.iter().enumerate() {
                         if i > 0 {
                             dst.push_str(" | ");
                         }
                         for s in cell {
-                            if let InlineSpan::Text { text, .. } = s {
-                                dst.push_str(text);
+                            match s {
+                                InlineSpan::Text { text, .. }
+                                | InlineSpan::Badge { text, .. } => dst.push_str(text),
+                                _ => {}
                             }
                         }
                     }
@@ -161,9 +166,9 @@ fn append_blocks_plain(blocks: &[superapp_core::ui::DocBlock], out: &mut String)
                 out.push_str(href);
                 out.push_str(")\n\n");
             }
-            DocBlock::Media { .. } => {
-                // Intentionally omitted from plain-text snippets & FTS so "Open video ↗ (url)"
-                // boilerplate never pollutes search results or article previews.
+            DocBlock::Media { .. } | DocBlock::BarChart { .. } | DocBlock::SegmentedBar { .. } => {
+                // Intentionally omitted from plain-text snippets & FTS so media boilerplate and
+                // bare chart axis ticks never pollute search results or article previews.
             }
         }
     }
@@ -237,7 +242,7 @@ mod tests {
             <div class="gmail_quote"><div>On Mon, Alice wrote:</div><blockquote>Previous reply</blockquote></div>
         "#;
         let out = parse_email_html(html, DocMode::Reader, &ImageResolver::default());
-        assert!(out.doc.blocks.iter().any(|b| matches!(b, DocBlock::Table { headers, rows } if headers.len() == 3 && rows.len() == 2)));
+        assert!(out.doc.blocks.iter().any(|b| matches!(b, DocBlock::Table { headers, rows, .. } if headers.len() == 3 && rows.len() == 2)));
         assert!(out.doc.blocks.iter().any(|b| matches!(b, DocBlock::Quote { expanded: false, collapsed_label: Some(_), .. })));
     }
 
@@ -662,5 +667,271 @@ mod tests {
         // 5. Mail default (`allow_media: false`) continues to drop <video>/<audio>.
         let mail_out = parse_email_html(html, DocMode::Reader, &ImageResolver::default());
         assert!(!mail_out.doc.blocks.iter().any(|b| matches!(b, DocBlock::Media { .. })));
+    }
+
+    #[test]
+    fn sentry_style_weekly_report_preserves_charts_bars_swatches_flex_rows_truncation_and_footer() {
+        use superapp_core::ui::Align;
+        let mut resolver = ImageResolver::default();
+        let logo_url = "https://s1.sentry-cdn.com/sentry_logo_full.png";
+        resolver
+            .remote_cache
+            .insert(url_hash(logo_url), ("/tmp/sentry.png".into(), 234, 64));
+
+        let html = format!(
+            r##"
+            <table class="main" style="max-width:700px;border-radius:4px;border:1px solid #c7d0d4;background-color:#fff;color:#2f2936">
+              <tr><td>
+                <div class="header" style="border-bottom:1px solid #dee7eb">
+                  <table style="width:100%">
+                    <tr>
+                      <td width="117px" style="text-align:right">
+                        <h1><a href="https://sentry.io"><img src="{logo_url}" width="117px" height="32px" alt="Sentry"></a></h1>
+                      </td>
+                      <td style="text-align:right">
+                        <strong>Weekly Report for Stelaxis</strong><br>
+                        November 28th, 2026 &#8211; December 5th, 2026
+                      </td>
+                    </tr>
+                  </table>
+                </div>
+              </td></tr>
+              <tr><td>
+                <table style="width:100%;border-collapse:collapse;table-layout:fixed;border-style:hidden">
+                  <tbody><tr>
+                    <td style="border:1px solid #C4C4C4">
+                      <h4>Total Issues</h4>
+                      <h1>66 <span style="border-radius:6px;background-color:#F9F0D2;color:#A45200;padding:2px 8px">&#8593;&#160;144%</span></h1>
+                      <a href="https://stelaxis.sentry.io/issues/" style="font-weight:bold;color:#4674ca;display:block">View All Issues</a>
+                      <table class="graph" style="width:100%;table-layout:fixed">
+                        <tr>
+                          <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="110" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                          <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="81" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                          <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="22" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                        </tr>
+                        <tr><td colspan="3" height="1" style="font-size:0;height:1px;background-color:#C0BEC6">&#160;</td></tr>
+                        <tr><td style="text-align:center">S</td><td style="text-align:center">M</td><td style="text-align:center">T</td></tr>
+                      </table>
+                    </td>
+                    <td style="border:1px solid #C4C4C4">
+                      <h4>Total Errors</h4>
+                      <h1>5.7k <span style="border-radius:6px;background-color:#F9F0D2;color:#A45200;padding:2px 8px">&#8593;&#160;15%</span></h1>
+                      <a href="https://stelaxis.sentry.io/errors/" style="font-weight:bold;color:#4674ca;display:block">View All Errors</a>
+                      <table class="graph" style="width:100%;table-layout:fixed">
+                        <tr>
+                          <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="110" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                          <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="88" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                          <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="66" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                        </tr>
+                        <tr><td colspan="3" height="1" style="font-size:0;height:1px;background-color:#C0BEC6">&#160;</td></tr>
+                        <tr><td style="text-align:center">S</td><td style="text-align:center">M</td><td style="text-align:center">T</td></tr>
+                      </table>
+                    </td>
+                  </tr></tbody>
+                </table>
+                <table class="summary" style="width:100%">
+                  <thead><tr>
+                    <th style="width:2em"></th>
+                    <th style="text-align:left">Project name</th>
+                    <th style="text-align:right">Errors</th>
+                    <th style="text-align:right">New<br>Issues</th>
+                  </tr></thead>
+                  <tbody><tr>
+                    <td><span style="background:#7553FF;display:inline-block;height:1em;width:1em">&#160;</span></td>
+                    <td><a href="https://stelaxis.sentry.io/p" style="font-weight:700;color:#4674ca">elixir</a></td>
+                    <td style="text-align:right">5.7k</td>
+                    <td style="text-align:right"><a href="https://stelaxis.sentry.io/n">19</a></td>
+                  </tr></tbody>
+                </table>
+                <table class="issue-breakdown" style="width:100%">
+                  <tr>
+                    <td style="text-align:left"><h4>Issues Breakdown</h4></td>
+                    <td style="text-align:right">
+                      <span class="swatch" style="width:14px;height:14px;display:inline-block;background-color:#EDCA60"></span>New<span> (19)</span>
+                      <span class="swatch" style="width:14px;height:14px;display:inline-block;background-color:#FF978F"></span>Escalating<span> (2)</span>
+                      <span class="swatch" style="width:14px;height:14px;display:inline-block;background-color:#DAD9DE"></span>Ongoing<span> (45)</span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td colspan="2">
+                      <table style="width:100%"><tr>
+                        <td width="29%" style="background-color:#EDCA60">&#160;</td>
+                        <td width="3%" style="background-color:#FF978F">&#160;</td>
+                        <td width="0%" style="background-color:#B7B2FF">&#160;</td>
+                        <td width="68%" style="background-color:#DAD9DE">&#160;</td>
+                      </tr></table>
+                    </td>
+                  </tr>
+                </table>
+                <div id="top-issues">
+                  <h4>Top Issues</h4>
+                  <div style="display:flex;flex-direction:row;align-items:flex-start">
+                    <div style="width:10%">3.2k</div>
+                    <div style="width:65%;min-width:0;overflow:hidden">
+                      <a href="https://stelaxis.sentry.io/issues/1" style="font-weight:700;color:#4674ca;display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden">Phoenix.ActionClauseError</a>
+                      <div style="display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;max-height:1.2em;color:#80708F">no function clause matching in AuthController.callback/2
+                      huge multiline stack dump here</div>
+                      <div style="color:#80708F">elixir</div>
+                    </div>
+                    <span style="background-color:#FEE7E4;color:#D50000;border-radius:8px;margin-left:auto;white-space:nowrap;padding:0 10px">Escalating</span>
+                  </div>
+                </div>
+                <div class="footer" style="border-top:1px solid #E7EBEE">
+                  <a href="https://sentry.io" style="float:right;color:#687276">Home</a>
+                  <a href="https://sentry.io/settings/" style="color:#687276">Notification Settings</a>
+                </div>
+              </td></tr>
+            </table>
+            "##
+        );
+
+        let out = parse_email_html(&html, DocMode::Original, &resolver);
+        let card_blocks = match out.doc.blocks.first() {
+            Some(DocBlock::Card { blocks, .. }) => blocks,
+            other => panic!("expected outer Card, got {other:?}"),
+        };
+
+        // 1. Header: 2-col Columns with unwrapped logo DocBlock::Image (NOT Heading!) and no leading space after <br>
+        let header_cols = match &card_blocks[0] {
+            DocBlock::Columns { cols } if cols.len() == 2 => cols,
+            other => panic!("expected 2-col header Columns, got {other:?}"),
+        };
+        assert!(
+            matches!(
+                header_cols[0].first(),
+                Some(DocBlock::Image { width: Some(117), height: Some(32), align: Align::Left, .. })
+            ),
+            "logo-only h1 must unwrap to Image pinned Left, got: {:?}",
+            header_cols[0]
+        );
+        if let Some(DocBlock::Paragraph { spans, .. }) = header_cols[1].first() {
+            let after_br = spans.iter().skip_while(|s| !matches!(s, InlineSpan::LineBreak)).nth(1);
+            assert!(
+                matches!(after_br, Some(InlineSpan::Text { text, .. }) if text.starts_with("November")),
+                "text after <br> must not start with a stray leading space, got: {spans:?}"
+            );
+        } else {
+            panic!("expected header date paragraph, got: {:?}", header_cols[1]);
+        }
+
+        // 2. Side-by-side KPI graph deck with native BarCharts + Badge pills + bold links (NO stacked S/M/T paragraphs!)
+        let deck = card_blocks.iter().find_map(|b| match b {
+            DocBlock::Columns { cols }
+                if cols.len() == 2
+                    && cols[0].iter().any(|x| matches!(x, DocBlock::BarChart { .. }))
+                    && cols[1].iter().any(|x| matches!(x, DocBlock::BarChart { .. })) =>
+            {
+                Some(cols)
+            }
+            _ => None,
+        });
+        let deck_cols = deck.expect("expected 2-col side-by-side KPI deck with BarCharts");
+        assert!(
+            deck_cols[0].iter().any(|b| matches!(
+                b,
+                DocBlock::Heading { level: 1, spans, .. }
+                    if spans.iter().any(|s| matches!(s, InlineSpan::Badge { bg: 0xF9F0D2, .. }))
+            )),
+            "expected ↑ 144% Badge span inside Total Issues heading: {:?}",
+            deck_cols[0]
+        );
+        assert!(
+            deck_cols[0].iter().any(|b| matches!(
+                b,
+                DocBlock::Paragraph { spans, .. }
+                    if spans.iter().any(|s| matches!(s, InlineSpan::Text { text, bold: true, link: Some(_), .. } if text == "View All Issues"))
+            )),
+            "expected bold View All Issues link: {:?}",
+            deck_cols[0]
+        );
+        assert!(
+            deck_cols[0].iter().any(|b| matches!(
+                b,
+                DocBlock::BarChart { bars, max_height_px: 110 }
+                    if bars.len() == 3 && bars[0].label == "S" && bars[1].segments[0].value == 81
+            )),
+            "expected 3-bar BarChart in Total Issues: {:?}",
+            deck_cols[0]
+        );
+
+        // 3. Summary table keeps Swatch col, right-aligns numeric columns, and preserves bold link
+        let summary_tbl = card_blocks.iter().find_map(|b| match b {
+            DocBlock::Table { headers, rows, col_aligns } => Some((headers, rows, col_aligns)),
+            _ => None,
+        }).expect("expected summary Table");
+        assert_eq!(summary_tbl.0.len(), 4);
+        assert_eq!(summary_tbl.2, &vec![Align::Center, Align::Left, Align::Right, Align::Right]);
+        assert!(matches!(summary_tbl.1[0][0].as_slice(), [InlineSpan::Swatch { color: 0x7553FF }]));
+        assert!(matches!(
+            summary_tbl.1[0][1].first(),
+            Some(InlineSpan::Text { text, bold: true, .. }) if text == "elixir"
+        ));
+
+        // 4. Issues Breakdown legend has 3 color Swatches + native SegmentedBar (skipping 0% segment)
+        assert!(
+            card_blocks.iter().any(|b| matches!(
+                b,
+                DocBlock::Columns { cols }
+                    if cols.len() == 2
+                        && matches!(cols[1].first(), Some(DocBlock::Paragraph { spans, .. }) if spans.iter().filter(|s| matches!(s, InlineSpan::Swatch { .. })).count() == 3)
+            )),
+            "expected Issues Breakdown legend with 3 Swatches: {card_blocks:?}"
+        );
+        assert!(
+            card_blocks.iter().any(|b| matches!(
+                b,
+                DocBlock::SegmentedBar { segments, .. }
+                    if segments.len() == 3 && segments[0].value == 290 && segments[1].value == 30 && segments[2].value == 680
+            )),
+            "expected 3-segment horizontal SegmentedBar: {card_blocks:?}"
+        );
+
+        // 5. Top Issues flex row becomes 3-col Columns: count | truncated title+msg+project | right-aligned Escalating Badge
+        let issue_row = card_blocks.iter().find_map(|b| match b {
+            DocBlock::Columns { cols } if cols.len() == 3 => Some(cols),
+            _ => None,
+        }).expect("expected 3-col flex issue row");
+        assert!(matches!(
+            issue_row[1].first(),
+            Some(DocBlock::Paragraph { truncate: true, spans, .. })
+                if spans.iter().any(|s| matches!(s, InlineSpan::Text { text, bold: true, link: Some(_), .. } if text == "Phoenix.ActionClauseError"))
+        ));
+        assert!(matches!(
+            issue_row[1].get(1),
+            Some(DocBlock::Paragraph { truncate: true, .. })
+        ));
+        assert!(matches!(
+            issue_row[2].first(),
+            Some(DocBlock::Paragraph { align: Align::Right, spans, .. })
+                if matches!(spans.as_slice(), [InlineSpan::Badge { text, bg: 0xFEE7E4, .. }] if text == "Escalating")
+        ));
+
+        // 6. Float-right footer splits visually into [Notification Settings (Left) | Home (Right)]
+        let footer = card_blocks.last().expect("expected footer block");
+        assert!(
+            matches!(
+                footer,
+                DocBlock::Columns { cols }
+                    if cols.len() == 2
+                        && matches!(cols[0].first(), Some(DocBlock::Paragraph { align: Align::Left, spans, .. }) if spans.iter().any(|s| matches!(s, InlineSpan::Text { text, .. } if text == "Notification Settings")))
+                        && matches!(cols[1].first(), Some(DocBlock::Paragraph { align: Align::Right, spans, .. }) if spans.iter().any(|s| matches!(s, InlineSpan::Text { text, .. } if text == "Home")))
+            ),
+            "expected left/right split footer, got: {footer:?}"
+        );
+        // 7. Decorative 1-row uniform-height color ribbon (e.g. Galaxus header stripe) must NOT become a vertical BarChart
+        let ribbon_html = r##"
+            <table width="100%"><tr>
+              <td height="12" style="background-color:#C4A277">&nbsp;</td>
+              <td height="12" style="background-color:#FFC32D">&nbsp;</td>
+              <td height="12" style="background-color:#F67858">&nbsp;</td>
+            </tr></table>
+            <p>Order update</p>
+        "##;
+        let ribbon_out = parse_email_html(ribbon_html, DocMode::Original, &resolver);
+        assert!(
+            !ribbon_out.doc.blocks.iter().any(|b| matches!(b, DocBlock::BarChart { .. })),
+            "uniform 12px decorative brand ribbon must not inflate into vertical BarChart: {:?}",
+            ribbon_out.doc.blocks
+        );
     }
 }

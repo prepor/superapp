@@ -10,7 +10,7 @@ use regex::Regex;
 use superapp_core::ui::{Align, DocBlock, DocMode, InlineSpan, RichDoc};
 
 const MAX_DESC_BYTES: usize = 256 * 1024;
-pub const CALENDAR_DOC_VERSION: i64 = 1;
+pub const CALENDAR_DOC_VERSION: i64 = 2;
 
 fn script_style_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -157,6 +157,7 @@ pub fn parse_event_description(raw: &str) -> (String, Option<RichDoc>) {
         if !spans.is_empty() {
             blocks.push(DocBlock::Paragraph {
                 align: Align::Left,
+                truncate: false,
                 spans,
             });
             plain_lines.push(plain_line.trim().to_string());

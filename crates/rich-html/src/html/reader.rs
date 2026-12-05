@@ -135,7 +135,10 @@ impl BlockBuilder {
             }
             return;
         }
-        if cleaned.starts_with(' ') && self.has_content {
+        if cleaned.starts_with(' ')
+            && self.has_content
+            && !matches!(self.spans.last(), Some(InlineSpan::LineBreak))
+        {
             self.pending_space = true;
         }
         let ends_space = cleaned.ends_with(' ');
@@ -218,6 +221,7 @@ impl BlockBuilder {
         if spans_meaningful(&spans) {
             self.blocks.push(DocBlock::Paragraph {
                 align: Align::Left,
+                truncate: false,
                 spans,
             });
         }
@@ -227,8 +231,8 @@ impl BlockBuilder {
 pub(crate) fn trim_spans(spans: &mut Vec<InlineSpan>) {
     let is_blank = |s: &InlineSpan| match s {
         InlineSpan::LineBreak => true,
-        InlineSpan::Text { text, .. } => text.trim().is_empty(),
-        InlineSpan::InlineImage { .. } => false,
+        InlineSpan::Text { text, .. } | InlineSpan::Badge { text, .. } => text.trim().is_empty(),
+        InlineSpan::InlineImage { .. } | InlineSpan::Swatch { .. } => false,
     };
     while spans.first().is_some_and(is_blank) {
         spans.remove(0);
@@ -240,8 +244,8 @@ pub(crate) fn trim_spans(spans: &mut Vec<InlineSpan>) {
 
 pub(crate) fn spans_meaningful(spans: &[InlineSpan]) -> bool {
     spans.iter().any(|s| match s {
-        InlineSpan::Text { text, .. } => !text.trim().is_empty(),
-        InlineSpan::InlineImage { .. } => true,
+        InlineSpan::Text { text, .. } | InlineSpan::Badge { text, .. } => !text.trim().is_empty(),
+        InlineSpan::InlineImage { .. } | InlineSpan::Swatch { .. } => true,
         InlineSpan::LineBreak => false,
     })
 }
@@ -250,8 +254,9 @@ pub(crate) fn spans_char_len(spans: &[InlineSpan]) -> usize {
     spans
         .iter()
         .map(|s| match s {
-            InlineSpan::Text { text, .. } => text.chars().count(),
+            InlineSpan::Text { text, .. } | InlineSpan::Badge { text, .. } => text.chars().count(),
             InlineSpan::InlineImage { .. } => 8,
+            InlineSpan::Swatch { .. } => 2,
             InlineSpan::LineBreak => 1,
         })
         .sum()
@@ -544,8 +549,8 @@ pub(crate) fn is_semantic_columns_row(row: &Node) -> bool {
         }
     }
 
-    // Case 2: 2-column key-value summary row (`Total` | right-aligned `€13.95`).
-    if cells.len() == 2 && text_lens[0] > 0 && text_lens[0] <= 80 && text_lens[1] > 0 && text_lens[1] <= 56 {
+    // Case 2: 2-column key-value summary / heading+legend row (`Total` | right-aligned `€13.95`).
+    if cells.len() == 2 && text_lens[0] > 0 && text_lens[0] <= 80 && text_lens[1] > 0 && text_lens[1] <= 80 {
         let r_st = declarations(cells[1].attr("style"));
         let right_aligned = align_of_node(cells[1], &r_st) == Some(Align::Right);
         if right_aligned && !has_visible_image(cells[0], 0) && !has_visible_image(cells[1], 0) {
@@ -1263,7 +1268,11 @@ fn build_data_table(table: &Node, ctx: &mut ReaderCtx<'_>, depth: usize) -> Opti
     if headers.is_empty() && rows.is_empty() {
         return None;
     }
-    Some(DocBlock::Table { headers, rows })
+    Some(DocBlock::Table {
+        headers,
+        rows,
+        col_aligns: Vec::new(),
+    })
 }
 
 pub(crate) fn flatten_blocks_to_spans(blocks: Vec<DocBlock>) -> Vec<InlineSpan> {
@@ -1628,6 +1637,7 @@ fn walk_reader(
                         out.flush_paragraph();
                         out.blocks.push(DocBlock::Paragraph {
                             align: Align::Left,
+                            truncate: false,
                             spans: combined,
                         });
                         return;

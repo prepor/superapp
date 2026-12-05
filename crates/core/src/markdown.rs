@@ -29,6 +29,7 @@ fn parse_blocks(lines: &[&str], depth: usize, quote_seq: &mut usize) -> Vec<DocB
         }
         return vec![DocBlock::Paragraph {
             align: Align::Left,
+            truncate: false,
             spans: parse_inline_markdown(&joined),
         }];
     }
@@ -113,7 +114,11 @@ fn parse_blocks(lines: &[&str], depth: usize, quote_seq: &mut usize) -> Vec<DocB
                 );
                 i += 1;
             }
-            blocks.push(DocBlock::Table { headers, rows });
+            blocks.push(DocBlock::Table {
+                headers,
+                rows,
+                col_aligns: Vec::new(),
+            });
             continue;
         }
 
@@ -255,6 +260,7 @@ fn parse_blocks(lines: &[&str], depth: usize, quote_seq: &mut usize) -> Vec<DocB
         if !spans.is_empty() {
             blocks.push(DocBlock::Paragraph {
                 align: Align::Left,
+                truncate: false,
                 spans,
             });
         }

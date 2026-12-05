@@ -875,6 +875,20 @@ sealed interface FormFieldDto {
 
 @Immutable
 @Serializable
+data class BarSegmentDto(
+    val value: Int,
+    val color: Long,
+)
+
+@Immutable
+@Serializable
+data class BarChartColumnDto(
+    val label: String = "",
+    val segments: List<BarSegmentDto> = emptyList(),
+)
+
+@Immutable
+@Serializable
 sealed interface InlineSpanDto {
     @Immutable
     @Serializable
@@ -906,6 +920,22 @@ sealed interface InlineSpanDto {
 
     @Immutable
     @Serializable
+    @SerialName("swatch")
+    data class Swatch(
+        val color: Long,
+    ) : InlineSpanDto
+
+    @Immutable
+    @Serializable
+    @SerialName("badge")
+    data class Badge(
+        val text: String,
+        val bg: Long,
+        val color: Long? = null,
+    ) : InlineSpanDto
+
+    @Immutable
+    @Serializable
     @SerialName("lineBreak")
     data object LineBreak : InlineSpanDto
 }
@@ -918,6 +948,7 @@ sealed interface DocBlockDto {
     @SerialName("paragraph")
     data class Paragraph(
         val align: String = "left",
+        val truncate: Boolean = false,
         val spans: List<InlineSpanDto> = emptyList(),
     ) : DocBlockDto
 
@@ -982,6 +1013,7 @@ sealed interface DocBlockDto {
     data class Table(
         val headers: List<List<InlineSpanDto>> = emptyList(),
         val rows: List<List<List<InlineSpanDto>>> = emptyList(),
+        val colAligns: List<String> = emptyList(),
     ) : DocBlockDto
 
     @Immutable
@@ -1034,6 +1066,22 @@ sealed interface DocBlockDto {
         val muted: Boolean = false,
         val looping: Boolean = false,
         val fallbackLabel: String = "Open media ↗",
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("barChart")
+    data class BarChart(
+        val bars: List<BarChartColumnDto> = emptyList(),
+        val maxHeightPx: Int = 110,
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("segmentedBar")
+    data class SegmentedBar(
+        val segments: List<BarSegmentDto> = emptyList(),
+        val heightPx: Int = 12,
     ) : DocBlockDto
 }
 

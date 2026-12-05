@@ -147,6 +147,16 @@ pub enum InlineSpan {
         #[cfg_attr(feature = "serde", serde(default))]
         failed: bool,
     },
+    /// Compact graphical color swatch chip (e.g. chart legend or project color key).
+    Swatch {
+        color: u32,
+    },
+    /// Inline pill/badge text with painted background (e.g. `↑ 144%`, `Ongoing`, `Escalating`).
+    Badge {
+        text: String,
+        bg: u32,
+        color: Option<u32>,
+    },
     LineBreak,
 }
 
@@ -173,6 +183,24 @@ pub enum MediaKind {
     Audio,
 }
 
+/// Single colored segment in a `DocBlock::BarChart` column or `DocBlock::SegmentedBar`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BarSegment {
+    /// Relative height (vertical `BarChart`) or relative weight/tenths-of-percent (`SegmentedBar`).
+    pub value: u16,
+    /// `0xRRGGBB` fill color.
+    pub color: u32,
+}
+
+/// Single vertical column inside a `DocBlock::BarChart`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BarChartColumn {
+    pub label: String,
+    pub segments: Vec<BarSegment>,
+}
+
 /// Semantic native block inside a `RichDoc` (rendered directly by GPUI Metal & Compose, zero WebView).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -180,6 +208,7 @@ pub enum DocBlock {
     Paragraph {
         #[cfg_attr(feature = "serde", serde(default))]
         align: Align,
+        truncate: bool,
         spans: Vec<InlineSpan>,
     },
     Heading {
@@ -227,6 +256,7 @@ pub enum DocBlock {
     Table {
         headers: Vec<Vec<InlineSpan>>,
         rows: Vec<Vec<Vec<InlineSpan>>>,
+        col_aligns: Vec<Align>,
     },
     /// Styled container box (Omamail `<omamail-box>` equivalent, zero WebView).
     Card {
@@ -298,6 +328,16 @@ pub enum DocBlock {
         #[cfg_attr(feature = "serde", serde(default))]
         fallback_label: String,
     },
+    /// Native vertical bar chart extracted from HTML table bar graphs (single or stacked series).
+    BarChart {
+        bars: Vec<BarChartColumn>,
+        max_height_px: u16,
+    },
+    /// Native horizontal proportional stacked bar (breakdown / progress / quota bar).
+    SegmentedBar {
+        segments: Vec<BarSegment>,
+        height_px: u8,
+    },
 }
 
 /// Complete native rich document rendered by GPUI and Jetpack Compose.
@@ -330,6 +370,7 @@ impl RichDoc {
                 }
                 Some(DocBlock::Paragraph {
                     align: Align::Left,
+                    truncate: false,
                     spans,
                 })
             })
