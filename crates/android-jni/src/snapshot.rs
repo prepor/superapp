@@ -16,14 +16,17 @@ use superapp_core::{
 };
 
 use crate::dto::{
-    AgentStreamTailDto, AppSnapshot, AttachmentChipDto, AutocompleteDto, BrickDto, ComposerViewDto,
-    ContextPillRefDto, ConversationTurnViewDto, ConversationViewDto, CustomBarItemDto,
-    CustomNodeKindDto, CustomStyleDto, CustomTabItemDto, CustomUiNodeDto, DocBlockDto, EffectDto,
-    ExistingMatchDto, FeedEntryDto, FooterSnapshotDto, FormFieldDto, FrozenContextPillDto,
-    GlobalAlertDto, InlineSpanDto, InlineStatDto, LauncherItemDto, ListViewModelDto, LocusDto,
-    MetaEntryDto, NavEntryDto, NavTargetDto, PanelActionDto, PanelContextDto, PanelPickerOptionDto,
-    PanelViewDto, ProjectedRowDto, RichDocDto, SelectOptionDto, SidebarTabDto, SidebarViewInfoDto,
-    SourceStyleSpanDto, SqlQueryDto, TextBlockDto, ToolCallCardViewDto, ToolCallFieldDto,
+    AgentStreamTailDto, AppSnapshot, AttachmentChipDto, AutocompleteDto, AvailabilityTrackDto,
+    BrickDto, ComposerViewDto, ContextPillRefDto, ConversationTurnViewDto, ConversationViewDto,
+    CustomBarItemDto, CustomNodeKindDto, CustomStyleDto, CustomTabItemDto, CustomUiNodeDto,
+    DocBlockDto, EffectDto, ExistingMatchDto, FeedEntryDto, FooterSnapshotDto, FormFieldDto,
+    FrozenContextPillDto, GlobalAlertDto, InlineSpanDto, InlineStatDto, LauncherItemDto,
+    ListViewModelDto, LocusDto, MetaEntryDto, MonthDayCellDto, MonthEventChipDto,
+    MonthGridModelDto, NavEntryDto, NavTargetDto, PanelActionDto, PanelContextDto,
+    PanelPickerOptionDto, PanelViewDto, ProjectedRowDto, RichDocDto, SelectOptionDto,
+    SidebarTabDto, SidebarViewInfoDto, SourceStyleSpanDto, SqlQueryDto, SuggestedTimeSlotDto,
+    TextBlockDto, TimeGridAllDayItemDto, TimeGridBlockDto, TimeGridDayColDto, TimeGridModelDto,
+    TimeTracksModelDto, ToolCallCardViewDto, ToolCallFieldDto, TrackBusyBlockDto,
 };
 
 fn tone_str(t: Tone) -> String {
@@ -68,6 +71,7 @@ fn convert_row(r: ProjectedRow) -> ProjectedRowDto {
         is_cursor: r.is_cursor,
         is_marked: r.is_marked,
         is_retained: r.is_retained,
+        section_header: r.section_header,
     }
 }
 
@@ -338,6 +342,19 @@ fn convert_form_field(f: FormField) -> FormFieldDto {
             items: items.into_iter().map(convert_attachment).collect(),
             can_add,
         },
+        FormField::Toggle {
+            id,
+            label,
+            checked,
+            detail,
+            read_only,
+        } => FormFieldDto::Toggle {
+            id,
+            label,
+            checked,
+            detail,
+            read_only,
+        },
     }
 }
 
@@ -517,6 +534,166 @@ fn convert_brick(b: Brick) -> BrickDto {
             title: term.title,
             status: term.status,
             desktop_supported: term.desktop_supported,
+        },
+        Brick::TimeGrid(m) => BrickDto::TimeGrid {
+            model: TimeGridModelDto {
+                days: m
+                    .days
+                    .into_iter()
+                    .map(|d| TimeGridDayColDto {
+                        date: d.date,
+                        weekday_short: d.weekday_short,
+                        day_num: d.day_num,
+                        is_today: d.is_today,
+                        is_weekend: d.is_weekend,
+                        is_selected: d.is_selected,
+                    })
+                    .collect(),
+                all_day_items: m
+                    .all_day_items
+                    .into_iter()
+                    .map(|i| TimeGridAllDayItemDto {
+                        event_id: i.event_id,
+                        title: i.title,
+                        calendar_label: i.calendar_label,
+                        start_col: i.start_col,
+                        span_cols: i.span_cols,
+                        row_slot: i.row_slot,
+                        is_selected: i.is_selected,
+                        needs_reply: i.needs_reply,
+                        declined: i.declined,
+                        read_only: i.read_only,
+                    })
+                    .collect(),
+                all_day_overflow: m.all_day_overflow,
+                all_day_expanded: m.all_day_expanded,
+                blocks: m
+                    .blocks
+                    .into_iter()
+                    .map(|b| TimeGridBlockDto {
+                        event_id: b.event_id,
+                        title: b.title,
+                        time_label: b.time_label,
+                        calendar_label: b.calendar_label,
+                        video_provider: b.video_provider,
+                        col: b.col,
+                        start_min: b.start_min,
+                        end_min: b.end_min,
+                        lane: b.lane,
+                        lane_count: b.lane_count,
+                        is_selected: b.is_selected,
+                        is_primary_cal: b.is_primary_cal,
+                        is_transparent: b.is_transparent,
+                        needs_reply: b.needs_reply,
+                        declined: b.declined,
+                        read_only: b.read_only,
+                        can_drag: b.can_drag,
+                        is_recurring: b.is_recurring,
+                        is_draft: b.is_draft,
+                    })
+                    .collect(),
+                now_col: m.now_col,
+                now_min: m.now_min,
+                display_zone: m.display_zone,
+                filter_text: m.filter_text,
+                filter_focused: m.filter_focused,
+                filter_errors: m.filter_errors,
+                day_count_label: m.day_count_label,
+                status_line: m.status_line,
+                loading: m.loading,
+            },
+        },
+        Brick::MonthGrid(m) => BrickDto::MonthGrid {
+            model: MonthGridModelDto {
+                year: m.year,
+                month: m.month,
+                month_label: m.month_label,
+                cells: m
+                    .cells
+                    .into_iter()
+                    .map(|c| MonthDayCellDto {
+                        date: c.date,
+                        day_num: c.day_num,
+                        in_month: c.in_month,
+                        is_today: c.is_today,
+                        is_weekend: c.is_weekend,
+                        is_selected: c.is_selected,
+                        events: c
+                            .events
+                            .into_iter()
+                            .map(|e| MonthEventChipDto {
+                                event_id: e.event_id,
+                                title: e.title,
+                                time_prefix: e.time_prefix,
+                                is_selected: e.is_selected,
+                                is_primary_cal: e.is_primary_cal,
+                                needs_reply: e.needs_reply,
+                                declined: e.declined,
+                            })
+                            .collect(),
+                        overflow_count: c.overflow_count,
+                    })
+                    .collect(),
+                filter_text: m.filter_text,
+                filter_focused: m.filter_focused,
+                filter_errors: m.filter_errors,
+                status_line: m.status_line,
+                loading: m.loading,
+            },
+        },
+        Brick::TimeTracks(m) => BrickDto::TimeTracks {
+            model: TimeTracksModelDto {
+                date: m.date,
+                window_start_min: m.window_start_min,
+                window_end_min: m.window_end_min,
+                selected_start_min: m.selected_start_min,
+                duration_mins: m.duration_mins,
+                display_zone: m.display_zone,
+                coverage_summary: m.coverage_summary,
+                overlap_warnings: m.overlap_warnings,
+                stale: m.stale,
+                loading: m.loading,
+                tracks: m
+                    .tracks
+                    .into_iter()
+                    .map(|t| AvailabilityTrackDto {
+                        id: t.id,
+                        label: t.label,
+                        detail: t.detail,
+                        coverage: match t.coverage {
+                            superapp_core::TrackCoverage::Checked => "checked",
+                            superapp_core::TrackCoverage::Unknown => "unknown",
+                            superapp_core::TrackCoverage::Error => "error",
+                        }
+                        .into(),
+                        optional: t.optional,
+                        busy: t
+                            .busy
+                            .into_iter()
+                            .map(|b| TrackBusyBlockDto {
+                                start_min: b.start_min,
+                                end_min: b.end_min,
+                                title: b.title,
+                                time_label: b.time_label,
+                                location: b.location,
+                                calendar_label: b.calendar_label,
+                                is_private: b.is_private,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                suggestions: m
+                    .suggestions
+                    .into_iter()
+                    .map(|s| SuggestedTimeSlotDto {
+                        start_min: s.start_min,
+                        end_min: s.end_min,
+                        label: s.label,
+                        all_checked: s.all_checked,
+                        is_selected: s.is_selected,
+                    })
+                    .collect(),
+            },
         },
     }
 }

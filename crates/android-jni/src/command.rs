@@ -431,6 +431,56 @@ pub enum CoreCommand {
     SetViewportPosture {
         posture: String,
     },
+    // --- Calendar & Shared Accounts commands ---
+    #[serde(rename_all = "camelCase")]
+    ToggleFormField {
+        panel_id: u64,
+        field_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CalendarSelectEvent {
+        panel_id: u64,
+        event_id: String,
+        #[serde(default)]
+        promote: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    CalendarSelectDate {
+        panel_id: u64,
+        date: String,
+        #[serde(default)]
+        open_agenda: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    CalendarStepCursor {
+        panel_id: u64,
+        delta: isize,
+    },
+    #[serde(rename_all = "camelCase")]
+    CalendarGridDragCreate {
+        panel_id: u64,
+        date: String,
+        start_min: u16,
+        end_min: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    CalendarGridDragReschedule {
+        panel_id: u64,
+        event_id: String,
+        new_date: String,
+        new_start_min: u16,
+        new_end_min: u16,
+    },
+    #[serde(rename_all = "camelCase")]
+    CalendarSetFilter {
+        panel_id: u64,
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CalendarTracksSelectSlot {
+        panel_id: u64,
+        start_min: u16,
+    },
 }
 
 fn default_true() -> bool {

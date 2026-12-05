@@ -5,6 +5,7 @@
 //! All side effects are returned as pure `Effect` values for isolated testability.
 
 pub(crate) mod agents;
+pub(crate) mod calendar;
 mod catalog;
 pub(crate) mod custom_panels;
 pub(crate) mod mail;
@@ -28,6 +29,7 @@ pub use store::{
 use std::collections::{HashMap, HashSet};
 
 use crate::agent_model::ContextPillRef;
+use crate::calendar_model::{CalendarDraftRecord, RecurrenceScope};
 use crate::effects::{Effect, EffectLog};
 use crate::history::NavHistory;
 use crate::listview::{FilterTagDef, ListRow, ListState};
@@ -72,12 +74,64 @@ pub enum PanelState {
     MailAccounts {
         list: ListState,
     },
+    AccountDetail {
+        account_id: String,
+        confirm_disconnect: bool,
+    },
     MailAccountSetup {
         provider: MailProviderKind,
         token_or_client_id: String,
         client_secret: String,
         display_name: String,
+        enable_mail: bool,
+        enable_calendar: bool,
+        reconnect_account_id: Option<String>,
         submitted: bool,
+    },
+    CalendarGrid {
+        anchor_date: String,
+        explicit_days: Option<u8>,
+        selected_event_id: Option<String>,
+        filter_text: String,
+        filter_focused: bool,
+        all_day_expanded: bool,
+    },
+    CalendarAgenda {
+        day_scope: Option<String>,
+        list: ListState,
+    },
+    CalendarMonth {
+        year: i32,
+        month: u32,
+        selected_date: String,
+        selected_event_id: Option<String>,
+        filter_text: String,
+        filter_focused: bool,
+    },
+    CalendarEvent {
+        event_id: String,
+        confirm_delete: bool,
+        delete_scope: RecurrenceScope,
+        delete_notify: bool,
+    },
+    CalendarDraft {
+        draft: Box<CalendarDraftRecord>,
+        notes: LocalUndoStack<String>,
+        dirty: bool,
+        validation_error: Option<String>,
+    },
+    CalendarAvailability {
+        draft_id: String,
+        request_id: Option<String>,
+        date: String,
+        window_start_min: u16,
+        window_end_min: u16,
+        duration_mins: u16,
+        zone: String,
+        selected_start_min: u16,
+    },
+    CalendarSources {
+        list: ListState,
     },
     SqlTables {
         list: ListState,
@@ -305,8 +359,18 @@ impl PanelInstance {
             | "mail.thread"
             | "mail.draft"
             | "mail.accounts"
-            | "mail.account_setup" => mail::from_key(&key, store),
+            | "mail.account_setup"
+            | "accounts.list"
+            | "accounts.detail"
+            | "accounts.setup" => mail::from_key(&key, store),
             "notes.list" | "notes.editor" => notes::from_key(&key, store),
+            "calendar.grid"
+            | "calendar.agenda"
+            | "calendar.month"
+            | "calendar.event"
+            | "calendar.draft"
+            | "calendar.availability"
+            | "calendar.sources" => calendar::from_key(&key, store),
             "sql.tables" | "sql.query" | "sql.row" => sql::from_key(&key, store),
             "agent.sessions" | "agent.session" | "agent.settings" => agents::from_key(&key, store),
             "system.effects" | "system.effect_detail" | "system.history" | "system.sync" => {
@@ -345,10 +409,18 @@ impl PanelInstance {
             | PanelState::MailThread { .. }
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
+            | PanelState::AccountDetail { .. }
             | PanelState::MailAccountSetup { .. } => mail::panel_title(&self.state, store),
             PanelState::NotesList { .. } | PanelState::NotesEditor { .. } => {
                 notes::panel_title(&self.state, store)
             }
+            PanelState::CalendarGrid { .. }
+            | PanelState::CalendarAgenda { .. }
+            | PanelState::CalendarMonth { .. }
+            | PanelState::CalendarEvent { .. }
+            | PanelState::CalendarDraft { .. }
+            | PanelState::CalendarAvailability { .. }
+            | PanelState::CalendarSources { .. } => calendar::panel_title(&self.state, store),
             PanelState::SqlTables { .. } => "tables".into(),
             PanelState::SqlQueryView { table_name, .. } => {
                 if store.sql_tables.iter().any(|t| t.name == *table_name) {
@@ -399,6 +471,8 @@ impl PanelInstance {
             PanelState::MailInbox { list, .. }
             | PanelState::MailAccounts { list }
             | PanelState::NotesList { list, .. }
+            | PanelState::CalendarAgenda { list, .. }
+            | PanelState::CalendarSources { list }
             | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
@@ -423,6 +497,8 @@ impl PanelInstance {
             PanelState::MailInbox { list, .. }
             | PanelState::MailAccounts { list }
             | PanelState::NotesList { list, .. }
+            | PanelState::CalendarAgenda { list, .. }
+            | PanelState::CalendarSources { list }
             | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
@@ -481,6 +557,13 @@ impl PanelInstance {
             }
             return blurred;
         }
+        if let PanelState::CalendarGrid { filter_focused, .. }
+        | PanelState::CalendarMonth { filter_focused, .. } = &mut self.state
+            && *filter_focused
+        {
+            *filter_focused = false;
+            return true;
+        }
         if let Some(ls) = self.list_state_mut()
             && ls.filter_focused
         {
@@ -504,6 +587,12 @@ impl PanelInstance {
             PanelState::NotesList { scope, list, .. } => {
                 Some(notes::list_source(self.id.0, *scope, &list.filter_text, store))
             }
+            PanelState::CalendarAgenda { day_scope, list } => Some(calendar::agenda_list_source(
+                day_scope.as_deref(),
+                &list.filter_text,
+                store,
+            )),
+            PanelState::CalendarSources { .. } => Some(calendar::sources_list_source(store)),
             PanelState::SqlTables {
                 show_internal,
                 sort,
@@ -537,44 +626,52 @@ impl PanelInstance {
     }
 
     pub fn is_filter_focused(&self) -> bool {
+        if let PanelState::CalendarGrid { filter_focused, .. }
+        | PanelState::CalendarMonth { filter_focused, .. } = &self.state
+        {
+            return *filter_focused;
+        }
         self.list_state().is_some_and(|l| l.filter_focused)
     }
 
     pub fn is_editable(&self) -> bool {
-        matches!(
-            self.state,
+        match &self.state {
             PanelState::MailDraft { sent: false, .. }
-                | PanelState::AgentConversation { .. }
-                | PanelState::NotesEditor {
-                    loaded: true,
-                    mode: NoteViewMode::Source,
-                    trashed: false,
-                    permanently_deleted: false,
-                    not_found_transient: false,
-                    ..
-                }
-        )
+            | PanelState::AgentConversation { .. }
+            | PanelState::NotesEditor {
+                loaded: true,
+                mode: NoteViewMode::Source,
+                trashed: false,
+                permanently_deleted: false,
+                not_found_transient: false,
+                ..
+            } => true,
+            PanelState::CalendarDraft { draft, .. } => !draft.is_locked(),
+            _ => false,
+        }
     }
 
     pub fn supports_local_undo(&self) -> bool {
-        matches!(
-            self.state,
+        match &self.state {
             PanelState::MailDraft { sent: false, .. }
-                | PanelState::AgentConversation { .. }
-                | PanelState::NotesEditor {
-                    loaded: true,
-                    mode: NoteViewMode::Source,
-                    trashed: false,
-                    permanently_deleted: false,
-                    not_found_transient: false,
-                    ..
-                }
-        )
+            | PanelState::AgentConversation { .. }
+            | PanelState::NotesEditor {
+                loaded: true,
+                mode: NoteViewMode::Source,
+                trashed: false,
+                permanently_deleted: false,
+                not_found_transient: false,
+                ..
+            } => true,
+            PanelState::CalendarDraft { draft, .. } => !draft.is_locked(),
+            _ => false,
+        }
     }
 
     pub fn editor_text(&self) -> Option<&str> {
         match &self.state {
             PanelState::MailDraft { body, .. } => Some(body.current().as_str()),
+            PanelState::CalendarDraft { notes, .. } => Some(notes.current().as_str()),
             PanelState::AgentConversation { draft_input, .. } => Some(draft_input.current().as_str()),
             PanelState::NotesEditor { undo, .. } => Some(undo.current_text()),
             _ => None,
@@ -592,6 +689,17 @@ impl PanelInstance {
             } if !*sent => {
                 body.commit(next);
                 draft.body_plain = body.current().clone();
+                *dirty = true;
+                true
+            }
+            PanelState::CalendarDraft {
+                draft,
+                notes,
+                dirty,
+                ..
+            } if !draft.is_locked() => {
+                notes.commit(next);
+                draft.form.notes = notes.current().clone();
                 *dirty = true;
                 true
             }
@@ -636,6 +744,7 @@ impl PanelInstance {
                 client_secret,
                 display_name,
                 submitted,
+                ..
             } => match field_id {
                 "token" => {
                     *token_or_client_id = value;
@@ -701,7 +810,42 @@ impl PanelInstance {
                 // `set_sync_secret_handle` so plaintext secrets NEVER enter `PanelState`!
                 _ => false,
             },
+            PanelState::CalendarDraft { .. } | PanelState::CalendarAvailability { .. } => {
+                calendar::set_form_field(&mut self.state, field_id, value)
+            }
             _ => false,
+        }
+    }
+
+    pub fn toggle_form_field(&mut self, field_id: &str) -> (bool, Option<&'static str>) {
+        match &mut self.state {
+            PanelState::MailAccountSetup {
+                enable_mail,
+                enable_calendar,
+                submitted,
+                ..
+            } => match field_id {
+                "setup_enable_mail" => {
+                    *enable_mail = !*enable_mail;
+                    *submitted = false;
+                    (true, None)
+                }
+                "setup_enable_calendar" => {
+                    *enable_calendar = !*enable_calendar;
+                    *submitted = false;
+                    (true, None)
+                }
+                _ => (false, None),
+            },
+            PanelState::AccountDetail { .. } => match field_id {
+                "svc_mail" => (true, Some("account_detail.toggle_mail")),
+                "svc_calendar" => (true, Some("account_detail.toggle_calendar")),
+                _ => (false, None),
+            },
+            PanelState::CalendarEvent { .. } | PanelState::CalendarDraft { .. } => {
+                (calendar::toggle_form_field(&mut self.state, field_id), None)
+            }
+            _ => (false, None),
         }
     }
 
@@ -757,6 +901,17 @@ impl PanelInstance {
             *default_model = value.to_string();
             *submitted = false;
             return (true, None);
+        }
+        if matches!(
+            self.state,
+            PanelState::CalendarEvent { .. }
+                | PanelState::CalendarDraft { .. }
+                | PanelState::CalendarAvailability { .. }
+        ) {
+            return (
+                calendar::select_form_option(&mut self.state, field_id, value),
+                None,
+            );
         }
         if field_id != "from" {
             return (false, None);
@@ -885,6 +1040,20 @@ impl PanelInstance {
                     false
                 }
             }
+            PanelState::CalendarDraft {
+                draft,
+                notes,
+                dirty,
+                ..
+            } if !draft.is_locked() => {
+                if notes.undo() {
+                    draft.form.notes = notes.current().clone();
+                    *dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
             PanelState::AgentConversation { draft_input, .. } => draft_input.undo(),
             _ => false,
         }
@@ -901,6 +1070,20 @@ impl PanelInstance {
             } if !*sent => {
                 if body.redo() {
                     draft.body_plain = body.current().clone();
+                    *dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            PanelState::CalendarDraft {
+                draft,
+                notes,
+                dirty,
+                ..
+            } if !draft.is_locked() => {
+                if notes.redo() {
+                    draft.form.notes = notes.current().clone();
                     *dirty = true;
                     true
                 } else {
@@ -1022,9 +1205,19 @@ impl PanelInstance {
             | PanelState::MailThread { .. }
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
+            | PanelState::AccountDetail { .. }
             | PanelState::MailAccountSetup { .. } => mail::execute_action(self, action_id, store),
             PanelState::NotesList { .. } | PanelState::NotesEditor { .. } => {
                 notes::execute_action(self, action_id, store)
+            }
+            PanelState::CalendarGrid { .. }
+            | PanelState::CalendarAgenda { .. }
+            | PanelState::CalendarMonth { .. }
+            | PanelState::CalendarEvent { .. }
+            | PanelState::CalendarDraft { .. }
+            | PanelState::CalendarAvailability { .. }
+            | PanelState::CalendarSources { .. } => {
+                calendar::run_action(self, action_id, store, effective_width_units)
             }
             PanelState::AgentSessions { .. }
             | PanelState::AgentConversation { .. }
@@ -1070,9 +1263,19 @@ impl PanelInstance {
             | PanelState::MailThread { .. }
             | PanelState::MailDraft { .. }
             | PanelState::MailAccounts { .. }
+            | PanelState::AccountDetail { .. }
             | PanelState::MailAccountSetup { .. } => mail::render_view(self, store),
             PanelState::NotesList { .. } | PanelState::NotesEditor { .. } => {
                 notes::render_view(self, store)
+            }
+            PanelState::CalendarGrid { .. }
+            | PanelState::CalendarAgenda { .. }
+            | PanelState::CalendarMonth { .. }
+            | PanelState::CalendarEvent { .. }
+            | PanelState::CalendarDraft { .. }
+            | PanelState::CalendarAvailability { .. }
+            | PanelState::CalendarSources { .. } => {
+                calendar::view(self, store, effective_width_units)
             }
             PanelState::SqlTables { .. }
             | PanelState::SqlQueryView { .. }
@@ -1340,6 +1543,11 @@ mod tests {
                     remote_total: Some(1),
                     backfill_done: true,
                     pending_ops: 0,
+                    google_sub: String::new(),
+                    granted_scopes: String::new(),
+                    mail_enabled: true,
+                    calendar_enabled: false,
+                    calendar_last_error: None,
                 },
             ],
             threads: vec![MailThreadRecord {
@@ -1558,6 +1766,11 @@ mod tests {
                 remote_total: Some(8950),
                 backfill_done: false,
                 pending_ops: 0,
+                google_sub: String::new(),
+                granted_scopes: String::new(),
+                mail_enabled: true,
+                calendar_enabled: false,
+                calendar_last_error: None,
             }],
             threads: vec![
                 make_summary_thread("fm:t:1", "Unread One", MailFolder::Inbox, true, 3000),
@@ -2063,6 +2276,11 @@ mod tests {
                 remote_total: Some(2),
                 backfill_done: true,
                 pending_ops: 0,
+                google_sub: String::new(),
+                granted_scopes: String::new(),
+                mail_enabled: true,
+                calendar_enabled: false,
+                calendar_last_error: None,
             }],
             threads: vec![MailThreadRecord {
                 id: tid.clone(),

@@ -3,6 +3,7 @@
 
 pub mod agent_model;
 pub mod apps;
+pub mod calendar_model;
 pub mod custom_panel_model;
 pub mod effects;
 pub mod headless;
@@ -33,6 +34,16 @@ pub use apps::{
     SqlDesiredQuery, SqlExplorerSnapshot, SqlForeignKeyInfo, SqlIndexInfo, SqlRowDetail,
     SqlRowFieldDetail, SqlRowLocator, SqlScalar, SqlTableData, SqlTableLayout, SqlTablePageData,
     SqlTablesSort, SqlTriggerInfo, SqlValueType, format_bytes, parse_sql_row_panel_arg,
+};
+pub use calendar_model::{
+    AvailabilityTrack, CalendarAccessRole, CalendarAttendee, CalendarAvailabilityRecord,
+    CalendarDraftForm, CalendarDraftLifecycle, CalendarDraftRecord, CalendarEventRecord,
+    CalendarHydration, CalendarSourceRecord, CalendarSyncStatus, CivilDate, MonthDayCell,
+    MonthEventChip, MonthGridModel, RecurrenceScope, RsvpStatus, SuggestedTimeSlot, TimeGridAllDayItem,
+    TimeGridBlock, TimeGridDayCol, TimeGridModel, TimeTracksModel, TrackBusyBlock, TrackCoverage,
+    classify_recurrence_preset, classify_video_provider, compute_availability_suggestions,
+    days_in_month, demo_calendar_hydration, extract_video_call, format_hm, month_long_name,
+    month_short_name, pack_day_column_lanes, parse_hm, recurrence_for_preset,
 };
 pub use custom_panel_model::{
     CustomAlign, CustomBarItem, CustomFontSize, CustomFontWeight, CustomInk, CustomJustify,

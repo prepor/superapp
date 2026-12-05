@@ -1,0 +1,21 @@
+[package]
+name = "calendar-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+superapp-accounts = { path = "../accounts", features = ["test-harness"] }
+superapp-core = { path = "../core", features = ["serde"] }
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util"] }
+url = "2"

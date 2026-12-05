@@ -533,6 +533,8 @@ async fn automatic_4_tool_fallback_and_core_shell_action_and_native_pdf_attachme
                             output_json: json!({"opened": true, "panel_id": 42}).to_string(),
                             summary_label: "Opened mail.thread(t1)".into(),
                             draft_to_persist: None,
+                            calendar_draft_to_persist: None,
+                            calendar_draft_to_discard: None,
                         },
                     );
                 }
@@ -1015,6 +1017,8 @@ async fn double_conflicting_approval_clicks_execute_once_and_never_corrupt_trans
                             output_json: json!({"queued_send": true}).to_string(),
                             summary_label: "Queued send".into(),
                             draft_to_persist: None,
+                            calendar_draft_to_persist: None,
+                            calendar_draft_to_discard: None,
                         },
                     );
                 }

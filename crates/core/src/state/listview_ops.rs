@@ -706,6 +706,9 @@ impl ShellState {
             }
         }
 
+        if action_id == "avail.use_time" {
+            self.sync_calendar_draft_panels_from_store();
+        }
         // Track explicit Mark Unread so dwell/focus auto-read never immediately flips it back to Read.
         if action_id == "thread.toggle_read" {
             if let Some(PanelState::MailThread { thread_id, .. }) =
@@ -863,6 +866,21 @@ impl ShellState {
                 self.run_panel_action(fid, &aid);
                 return true;
             }
+            // 1b. Direct Calendar view shortcut `⇧M` (Month) without cluttering the Bottom Action Bar.
+            if wanted_shift == "⇧M"
+                && let Some(fid) = self.focused_panel_id()
+                && self.panels.get(&fid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        crate::apps::PanelState::CalendarGrid { .. }
+                            | crate::apps::PanelState::CalendarAgenda { .. }
+                            | crate::apps::PanelState::CalendarMonth { .. }
+                    )
+                })
+            {
+                self.run_panel_action(fid, "cal.view_month");
+                return true;
+            }
             // 2. Preview actions are unavailable during multiselection.
             if has_marks {
                 return false;
@@ -893,6 +911,35 @@ impl ShellState {
             let aid = act.id.clone();
             self.run_panel_action(fid, &aid);
             return true;
+        }
+
+        // Direct Calendar view/density shortcuts (`1`..`7`, `w` Week, `a` Agenda) without
+        // cluttering the Bottom Action Bar (non-conflicting with `calendar.event` preview keys).
+        if let Some(fid) = self.focused_panel_id()
+            && self.panels.get(&fid).is_some_and(|p| {
+                matches!(
+                    p.state,
+                    crate::apps::PanelState::CalendarGrid { .. }
+                        | crate::apps::PanelState::CalendarAgenda { .. }
+                        | crate::apps::PanelState::CalendarMonth { .. }
+                )
+            })
+        {
+            let cal_action = match normalized {
+                "1" => Some("cal.days_1"),
+                "2" => Some("cal.days_2"),
+                "3" => Some("cal.days_3"),
+                "4" => Some("cal.days_4"),
+                "5" => Some("cal.days_5"),
+                "6" => Some("cal.days_6"),
+                "7" | "w" => Some("cal.days_7"),
+                "a" => Some("cal.view_agenda"),
+                _ => None,
+            };
+            if let Some(aid) = cal_action {
+                self.run_panel_action(fid, aid);
+                return true;
+            }
         }
 
         // When NOT multiselecting, dispatch non-conflicting unshifted preview shortcuts directly

@@ -10,6 +10,7 @@
 mod actions;
 mod agent_host;
 mod bench;
+mod calendar_host;
 mod custom_panel_host;
 pub mod deps;
 mod footer;
@@ -44,6 +45,7 @@ use crate::overlays::{
     CachedLauncherRow, build_cached_launcher_rows, render_context_inspector, render_help_overlay,
     render_history_overlay, render_launcher, render_locus_switcher,
 };
+use crate::render_calendar::{CalendarInteractionState, SharedCalendarInteraction};
 use crate::selectable::{SharedSelection, TextSelectionState};
 use crate::text_input::{SharedCursor, TextCursorState};
 use crate::theme::{FONT_SANS, Theme};
@@ -81,8 +83,10 @@ pub struct SuperappShell {
     pub(super) form_cursor: SharedCursor,
     pub(super) launcher_cursor: SharedCursor,
     pub(super) terminal_find_cursor: SharedCursor,
+    pub(super) calendar_interaction: SharedCalendarInteraction,
     pub(super) mail_engine: Option<Arc<superapp_mail::MailEngine>>,
     pub(super) notes_engine: Option<Arc<superapp_notes::NotesEngine>>,
+    pub(super) calendar_engine: Option<Arc<superapp_calendar::CalendarEngine>>,
     pub(super) agent_engine: Option<Arc<superapp_agents::AgentEngine>>,
     #[cfg(target_os = "macos")]
     pub(super) secret_vault: Option<Arc<superapp_storage::SecretVault>>,
@@ -103,6 +107,7 @@ pub struct SuperappShell {
     pub(super) _core_timer_task: Option<Task<()>>,
     pub(super) _mail_host_task: Option<Task<()>>,
     pub(super) _notes_host_task: Option<Task<()>>,
+    pub(super) _calendar_host_task: Option<Task<()>>,
     pub(super) _agent_host_task: Option<Task<()>>,
     pub(super) _custom_panel_host_task: Option<Task<()>>,
     pub(super) _sync_host_task: Option<Task<()>>,
@@ -213,6 +218,7 @@ impl SuperappShell {
             initial_state: mut state,
             mail_mode,
             notes_mode,
+            calendar_mode,
             agent_mode,
             custom_panel_mode,
             sync_mode,
@@ -305,8 +311,10 @@ impl SuperappShell {
             form_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             launcher_cursor: Rc::new(RefCell::new(TextCursorState::default())),
             terminal_find_cursor: Rc::new(RefCell::new(TextCursorState::default())),
+            calendar_interaction: Rc::new(RefCell::new(CalendarInteractionState::default())),
             mail_engine: None,
             notes_engine: None,
+            calendar_engine: None,
             agent_engine: None,
             #[cfg(target_os = "macos")]
             secret_vault: None,
@@ -327,6 +335,7 @@ impl SuperappShell {
             _core_timer_task: None,
             _mail_host_task: None,
             _notes_host_task: None,
+            _calendar_host_task: None,
             _agent_host_task: None,
             _custom_panel_host_task: None,
             _sync_host_task: None,
@@ -405,6 +414,7 @@ impl SuperappShell {
         shell.init_terminal_host(terminal_mode, cx);
         let defer_startup_sweep = shell.start_sync_runtime(sync_mode, cx);
         shell.start_mail_runtime(mail_mode, cx);
+        shell.start_calendar_runtime(calendar_mode, cx);
         shell.start_agent_runtime(agent_mode, defer_startup_sweep, cx);
         shell.start_notes_runtime(notes_mode, cx);
         shell.start_custom_panel_runtime(custom_panel_mode, cx);
@@ -748,7 +758,17 @@ impl SuperappShell {
         }
     }
 
+    /// Refreshes `store.calendar.now_ms` from the live calendar wall-clock BEFORE dispatching any
+    /// UI or Agent calendar action so freshness checks (e.g. 5-minute Find-a-Time staleness guard)
+    /// always enforce real elapsed time even after an idle period.
+    pub(super) fn refresh_calendar_clock(&mut self) {
+        if let Some(ref cal) = self.calendar_engine {
+            self.state.update_calendar_wall_clock(cal.now_ms());
+        }
+    }
+
     pub(super) fn notify_state_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_calendar_clock();
         let prev_focused = self.last_focus_context.1;
         self.sync_open_agent_chats();
         self.sync_open_notes();
@@ -776,6 +796,7 @@ impl SuperappShell {
     /// overlay sheets, Help scroll, Ctrl+Tab HUD) that do NOT mutate panel contents,
     /// keeping `view_cache` warm across frame-1 zoom animations.
     pub(super) fn notify_ui_only_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_calendar_clock();
         let now_ms = self.now_ms(cx);
         self.reconcile_focus_state(now_ms);
         self.reconcile_terminal_sessions();

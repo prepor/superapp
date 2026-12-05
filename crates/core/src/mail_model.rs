@@ -160,6 +160,69 @@ pub struct MailAccount {
     pub backfill_done: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub pending_ops: u64,
+    /// Verified immutable Google OpenID subject (`sub`), empty for Fastmail or legacy unmigrated rows.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub google_sub: String,
+    /// Space-separated granted Google OAuth scopes (empty for Fastmail).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub granted_scopes: String,
+    /// Whether Mail service is enabled on this connection (defaults true for legacy rows).
+    #[cfg_attr(feature = "serde", serde(default = "default_true_mail_acct"))]
+    pub mail_enabled: bool,
+    /// Whether Google Calendar service is enabled on this connection.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub calendar_enabled: bool,
+    /// Most recent Calendar sync error on this account, if any.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub calendar_last_error: Option<String>,
+}
+
+#[cfg(feature = "serde")]
+fn default_true_mail_acct() -> bool {
+    true
+}
+
+impl MailAccount {
+    pub fn supports_calendar(&self) -> bool {
+        self.provider == MailProviderKind::Gmail
+    }
+
+    pub fn has_calendar_scopes(&self) -> bool {
+        if self.provider != MailProviderKind::Gmail {
+            return false;
+        }
+        let scopes = self.granted_scopes.as_str();
+        if scopes.split_whitespace().any(|s| s == "https://www.googleapis.com/auth/calendar") {
+            return true;
+        }
+        let has_list = scopes
+            .split_whitespace()
+            .any(|s| s == "https://www.googleapis.com/auth/calendar.calendarlist.readonly");
+        let has_events = scopes
+            .split_whitespace()
+            .any(|s| s == "https://www.googleapis.com/auth/calendar.events");
+        let has_fb = scopes
+            .split_whitespace()
+            .any(|s| s == "https://www.googleapis.com/auth/calendar.events.freebusy");
+        has_list && has_events && has_fb
+    }
+
+    pub fn has_mail_scopes(&self) -> bool {
+        match self.provider {
+            MailProviderKind::Fastmail => true,
+            MailProviderKind::Gmail => {
+                let scopes = self.granted_scopes.as_str();
+                if scopes.is_empty() {
+                    // Legacy pre-shared-accounts Gmail connections already held Mail scopes.
+                    return self.mail_enabled;
+                }
+                scopes.split_whitespace().any(|s| {
+                    s == "https://mail.google.com/"
+                        || s == "https://www.googleapis.com/auth/gmail.modify"
+                })
+            }
+        }
+    }
 }
 
 /// Inline MIME part referenced via `cid:` inside rich HTML emails and preserved on reply/forward.

@@ -342,6 +342,7 @@ struct SharedState {
     anthropic_base_url: String,
     creds: Arc<dyn AgentCredentialStore>,
     mail_creds: Option<Arc<dyn CredentialStore>>,
+    calendar_engine: Mutex<Option<Arc<superapp_calendar::CalendarEngine>>>,
     events: Arc<Mutex<Vec<AgentEvent>>>,
     on_wake: Arc<dyn Fn() + Send + Sync>,
     on_db_mutated: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -787,6 +788,7 @@ impl AgentEngine {
             anthropic_base_url: config.anthropic_base_url,
             creds,
             mail_creds,
+            calendar_engine: Mutex::new(None),
             events: Arc::clone(&events),
             on_wake: Arc::new(on_wake),
             on_db_mutated: Mutex::new(None),
@@ -859,6 +861,16 @@ impl AgentEngine {
             .terminal_reader
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(reader);
+    }
+
+    /// Attaches the host `CalendarEngine` so `BackgroundWorker` `calendar.*` actions execute
+    /// directly against live Google Calendar v3 + unified `superapp.db`.
+    pub fn set_calendar_engine(&self, engine: Arc<superapp_calendar::CalendarEngine>) {
+        *self
+            .shared
+            .calendar_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(engine);
     }
 
     /// Returns `true` iff `call_id` is still actively awaited by an uncancelled, non-deleted `run_id`
@@ -1549,20 +1561,53 @@ async fn handle_effect(shared: &Arc<SharedState>, effect_id: Option<u64>, effect
             output_json,
             summary_label,
             draft_to_persist,
+            calendar_draft_to_persist,
+            calendar_draft_to_discard,
         } => {
             // §5.6 Off-UI-Thread Draft Upsert Law (Desktop + Android):
-            // Persist any Mail draft mutation inside a background blocking task STRICTLY BEFORE
-            // resolving `core_waiters`, preserving `mail.send_draft` fingerprint ordering with
-            // zero UI-thread SQLite stalls or Android ANRs!
-            if let Some(draft) = draft_to_persist {
+            // Persist any Mail or Calendar draft mutation inside a background blocking task STRICTLY
+            // BEFORE resolving `core_waiters`, preserving fingerprint/revision ordering with zero
+            // UI-thread SQLite stalls or Android ANRs!
+            if draft_to_persist.is_some()
+                || calendar_draft_to_persist.is_some()
+                || calendar_draft_to_discard.is_some()
+            {
                 let shared_c = Arc::clone(shared);
                 tokio::spawn(async move {
                     let db_path = shared_c.db_path.clone();
-                    let persist_res = tokio::task::spawn_blocking(move || {
-                        let mdb = superapp_mail::MailDb::open(&db_path)
-                            .map_err(|e| format!("failed to open MailDb: {e}"))?;
-                        mdb.upsert_draft(&draft)
-                            .map_err(|e| format!("failed to persist draft: {e}"))
+                    let cal_eng = shared_c
+                        .calendar_engine
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let persist_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        if let Some(draft) = draft_to_persist {
+                            let mdb = superapp_mail::MailDb::open(&db_path)
+                                .map_err(|e| format!("failed to open MailDb: {e}"))?;
+                            mdb.upsert_draft(&draft)
+                                .map_err(|e| format!("failed to persist draft: {e}"))?;
+                        }
+                        if let Some(cdraft) = calendar_draft_to_persist {
+                            if let Some(ref cal) = cal_eng {
+                                cal.persist_draft_sync(&cdraft)?;
+                            } else {
+                                let cdb = superapp_calendar::CalendarDb::open(&db_path)
+                                    .map_err(|e| format!("failed to open CalendarDb: {e}"))?;
+                                cdb.save_draft(&cdraft)
+                                    .map_err(|e| format!("failed to persist calendar draft: {e}"))?;
+                            }
+                        }
+                        if let Some(discard_id) = calendar_draft_to_discard {
+                            if let Some(ref cal) = cal_eng {
+                                cal.discard_draft_sync(&discard_id)?;
+                            } else {
+                                let cdb = superapp_calendar::CalendarDb::open(&db_path)
+                                    .map_err(|e| format!("failed to open CalendarDb: {e}"))?;
+                                cdb.discard_draft(&discard_id)
+                                    .map_err(|e| format!("failed to discard calendar draft: {e}"))?;
+                            }
+                        }
+                        Ok(())
                     })
                     .await
                     .map_err(|e| format!("draft persist worker panicked: {e}"))
@@ -3389,6 +3434,87 @@ async fn execute_single_call(
                     }
                 }
             }
+            name if name.starts_with("calendar.") => {
+                let cal_opt = shared
+                    .calendar_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some(cal) = cal_opt else {
+                    record_call_outcome(
+                        shared,
+                        chat_id,
+                        &call.id,
+                        false,
+                        "Calendar engine is not running — enable Calendar for a Google account in Accounts.",
+                        None,
+                        &[],
+                    );
+                    return;
+                };
+                let expected_fp = if name == "calendar.commit_draft"
+                    && call.gate == ActionGate::AskApproval
+                {
+                    let meta_json = call.approval_meta_json.clone().or_else(|| {
+                        AgentDb::open(&shared.db_path)
+                            .ok()
+                            .and_then(|db| db.get_call(&call.id).ok().flatten())
+                            .and_then(|c| c.approval_meta_json)
+                    });
+                    let valid_fp = meta_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<ApprovalMeta>(s).ok())
+                        .and_then(|m| m.draft_fingerprint)
+                        .filter(|fp| !fp.is_empty() && fp != "__draft_not_found_at_approval__");
+                    let Some(fp) = valid_fp else {
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            false,
+                            "Approval metadata missing or calendar draft could not be inspected at approval time — request a fresh approval before saving.",
+                            Some("Save blocked (unverified approval)"),
+                            &[],
+                        );
+                        return;
+                    };
+                    Some(fp)
+                } else {
+                    None
+                };
+                let action_name = name.to_string();
+                let input_owned = input.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    execute_calendar_worker_action(
+                        &cal,
+                        &action_name,
+                        &input_owned,
+                        expected_fp.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("Calendar worker panicked: {e}"))
+                .and_then(|r| r);
+
+                match res {
+                    Ok((out_val, summary)) => {
+                        let out_str =
+                            serde_json::to_string(&out_val).unwrap_or_else(|_| "{}".into());
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            true,
+                            &out_str,
+                            Some(&summary),
+                            &[],
+                        );
+                    }
+                    Err(e) => {
+                        record_call_outcome(shared, chat_id, &call.id, false, &e, None, &[]);
+                    }
+                }
+            }
             other => {
                 record_call_outcome(
                     shared,
@@ -3886,6 +4012,222 @@ fn format_initial_call_label(canonical_name: &str, input: &Value) -> String {
             let slug = input.get("slug").and_then(Value::as_str).unwrap_or("");
             format!("Delete custom.{slug}")
         }
+        "calendar.sync" => "Sync calendar".into(),
+        "calendar.ensure_range" => "Expand calendar range".into(),
+        "calendar.create_draft" => "Create calendar draft".into(),
+        "calendar.update_draft" => "Update calendar draft".into(),
+        "calendar.discard_draft" => "Discard calendar draft".into(),
+        "calendar.check_availability" => "Check FreeBusy availability".into(),
+        "calendar.apply_availability_slot" => "Apply availability slot".into(),
+        "calendar.create_event" => "Create calendar event".into(),
+        "calendar.commit_draft" => "Save calendar draft".into(),
+        "calendar.update_event" => "Update calendar event".into(),
+        "calendar.delete_event" => "Delete calendar event".into(),
+        "calendar.respond" => "Send calendar RSVP".into(),
+        "calendar.retry_op" => "Retry calendar write".into(),
         other => other.to_string(),
+    }
+}
+
+fn execute_calendar_worker_action(
+    cal: &superapp_calendar::CalendarEngine,
+    action_name: &str,
+    input: &Value,
+    expected_draft_fingerprint: Option<&str>,
+) -> Result<(Value, String), String> {
+    use superapp_core::calendar_model::{
+        CalendarDraftForm, RecurrenceScope, RsvpStatus, classify_recurrence_preset, parse_hm,
+    };
+    match action_name {
+        "calendar.sync" => {
+            let aid = input
+                .get("account_id")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let v = cal.agent_sync(aid)?;
+            Ok((v, "Synced calendar".into()))
+        }
+        "calendar.ensure_range" => {
+            let s = input
+                .get("start_date")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let e = input.get("end_date").and_then(Value::as_str).unwrap_or("");
+            let v = cal.agent_ensure_range(s, e)?;
+            Ok((v, format!("Ensured range {s}..{e}")))
+        }
+        "calendar.check_availability" => {
+            let account_id = input
+                .get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let draft_id = input
+                .get("draft_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let date = input
+                .get("date")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let win_s = input
+                .get("window_start")
+                .and_then(Value::as_str)
+                .and_then(parse_hm)
+                .unwrap_or(8 * 60);
+            let win_e = input
+                .get("window_end")
+                .and_then(Value::as_str)
+                .and_then(parse_hm)
+                .unwrap_or(19 * 60);
+            let dur = input
+                .get("duration_mins")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(15, 480) as u16;
+            let zone = input
+                .get("zone")
+                .and_then(Value::as_str)
+                .unwrap_or("UTC")
+                .to_string();
+            let guests: Vec<String> = input
+                .get("guests")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let v = cal.agent_check_availability(
+                account_id, draft_id, date.clone(), win_s, win_e, dur, zone, guests,
+            )?;
+            Ok((v, format!("Checked availability ({date})")))
+        }
+        "calendar.create_event" => {
+            let rec = input
+                .get("recurrence")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let form = CalendarDraftForm {
+                title: input
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                source_id: input
+                    .get("source_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                all_day: input
+                    .get("all_day")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                start: input
+                    .get("start")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                end: input
+                    .get("end")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                zone: input
+                    .get("zone")
+                    .and_then(Value::as_str)
+                    .unwrap_or("UTC")
+                    .to_string(),
+                guests: input
+                    .get("guests")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                location: input
+                    .get("location")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                notes: input
+                    .get("notes")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                meet: input.get("meet").and_then(Value::as_bool).unwrap_or(false),
+                recurrence_preset: classify_recurrence_preset(&rec).to_string(),
+                recurrence: rec,
+                scope: RecurrenceScope::This,
+                busy: input.get("busy").and_then(Value::as_bool).unwrap_or(true),
+                visibility: input
+                    .get("visibility")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string(),
+                reminders: input
+                    .get("reminders")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string(),
+                notify: input.get("notify").and_then(Value::as_bool).unwrap_or(true),
+                ..CalendarDraftForm::default()
+            };
+            let title_disp = form.title.clone();
+            let v = cal.agent_create_event(form)?;
+            Ok((v, format!("Created “{title_disp}”")))
+        }
+        "calendar.commit_draft" => {
+            let did = input.get("draft_id").and_then(Value::as_str).unwrap_or("");
+            let rev = input.get("revision").and_then(Value::as_i64).unwrap_or(0);
+            let v = cal.agent_commit_draft_verified(did, rev, expected_draft_fingerprint)?;
+            Ok((v, format!("Committed draft {did}")))
+        }
+        "calendar.update_event" => {
+            let eid = input.get("event_id").and_then(Value::as_str).unwrap_or("");
+            let etag = input.get("etag").and_then(Value::as_str).unwrap_or("");
+            let scope = RecurrenceScope::from_str_lossy(
+                input.get("scope").and_then(Value::as_str).unwrap_or("this"),
+            );
+            let notify = input
+                .get("notify")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let v = cal.agent_update_event(eid, etag, scope, notify, input.clone())?;
+            Ok((v, format!("Updated event {eid}")))
+        }
+        "calendar.delete_event" => {
+            let eid = input.get("event_id").and_then(Value::as_str).unwrap_or("");
+            let etag = input.get("etag").and_then(Value::as_str).unwrap_or("");
+            let scope = RecurrenceScope::from_str_lossy(
+                input.get("scope").and_then(Value::as_str).unwrap_or("this"),
+            );
+            let notify = input
+                .get("notify")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let v = cal.agent_delete_event(eid, etag, scope, notify)?;
+            Ok((v, format!("Deleted event {eid}")))
+        }
+        "calendar.respond" => {
+            let eid = input.get("event_id").and_then(Value::as_str).unwrap_or("");
+            let resp = RsvpStatus::from_str_lossy(
+                input
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .unwrap_or("accepted"),
+            );
+            let v = cal.agent_respond(eid, resp)?;
+            Ok((v, format!("RSVP: {}", resp.as_str())))
+        }
+        "calendar.retry_op" => {
+            let oid = input.get("op_id").and_then(Value::as_str).unwrap_or("");
+            let v = cal.agent_retry_op(oid)?;
+            Ok((v, format!("Retried op {oid}")))
+        }
+        other => Err(format!("Unhandled calendar background action `{other}`")),
     }
 }

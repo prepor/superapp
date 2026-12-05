@@ -10,13 +10,15 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-test-harness = ["superapp-mail/test-harness", "superapp-custom-panels/test-harness"]
+test-harness = ["superapp-mail/test-harness", "superapp-calendar/test-harness", "superapp-custom-panels/test-harness"]
 
 [dependencies]
 superapp-core = { path = "../core", features = ["serde"] }
 superapp-storage = { path = "../storage" }
+superapp-accounts = { path = "../accounts" }
 superapp-mail = { path = "../mail" }
 superapp-notes = { path = "../notes" }
+superapp-calendar = { path = "../calendar" }
 superapp-agents = { path = "../agents" }
 superapp-custom-panels = { path = "../custom-panels" }
 superapp-sync = { path = "../sync" }
@@ -27,7 +29,9 @@ zeroize = "1"
 
 [dev-dependencies]
 mail-test-support = { path = "../mail-test-support" }
+calendar-test-support = { path = "../calendar-test-support" }
 superapp-mail = { path = "../mail", features = ["test-harness"] }
+superapp-calendar = { path = "../calendar", features = ["test-harness"] }
 tempfile = "3"
 
 [[test]]

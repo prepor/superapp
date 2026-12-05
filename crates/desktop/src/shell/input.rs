@@ -379,6 +379,7 @@ impl SuperappShell {
                 self.state.set_list_filter_text(fid, text);
                 self.reset_list_scroll(fid);
                 self.refresh_mail_fts(fid);
+                self.refresh_calendar_fts(fid);
             }
             if let Some(copied) = outcome.copy_to_clipboard {
                 self.state.emit_copy_text(copied);
@@ -393,6 +394,54 @@ impl SuperappShell {
             return Some(KeyOutcome::HandledUiOnly);
         }
 
+        // 2.2 Calendar Grid / Month inline filter input (single-line)
+        if let Some(fid) = self.state.focused_panel_id()
+            && let Some(mut text) = self.state.panels.get(&fid).and_then(|p| match &p.state {
+                superapp_core::PanelState::CalendarGrid {
+                    filter_focused: true,
+                    filter_text,
+                    ..
+                }
+                | superapp_core::PanelState::CalendarMonth {
+                    filter_focused: true,
+                    filter_text,
+                    ..
+                } => Some(filter_text.clone()),
+                _ => None,
+            })
+        {
+            if matches!(key, "escape" | "enter") && !cmd && !ctrl && !alt {
+                if let Some(p) = self.state.panels.get_mut(&fid) {
+                    match &mut p.state {
+                        superapp_core::PanelState::CalendarGrid { filter_focused, .. }
+                        | superapp_core::PanelState::CalendarMonth { filter_focused, .. } => {
+                            *filter_focused = false;
+                        }
+                        _ => {}
+                    }
+                }
+                return Some(KeyOutcome::Handled);
+            }
+            let outcome = {
+                let mut cur = self.filter_cursor.borrow_mut();
+                apply_macos_text_key(
+                    &mut text,
+                    &mut cur,
+                    &mut self.text_kill_ring,
+                    text_key_input(ks, false, clipboard_owned.as_deref()),
+                )
+            };
+            if !outcome.handled {
+                return None;
+            }
+            if outcome.text_changed {
+                self.state.set_calendar_filter_text(fid, text);
+                self.refresh_calendar_fts(fid);
+                return Some(KeyOutcome::Handled);
+            }
+            return Some(KeyOutcome::HandledUiOnly);
+        }
+
         // 2.5 Active Form TextLine input (To / Cc / Subject / Fastmail Token / Gmail Client ID)
         if let Some((fpid, field_id)) = self.active_form_field.clone()
             && Some(fpid) == self.state.focused_panel_id()
@@ -402,6 +451,17 @@ impl SuperappShell {
             if key == "tab" && !cmd && !ctrl && !alt {
                 let order: &[&str] = match self.state.panels.get(&fpid).map(|p| &p.state) {
                     Some(superapp_core::PanelState::MailDraft { .. }) => &["to", "cc", "subject", "__body__"],
+                    Some(superapp_core::PanelState::CalendarDraft { .. }) => &[
+                        "title",
+                        "start",
+                        "end",
+                        "zone",
+                        "guests",
+                        "location",
+                        "reminders",
+                        "recurrence",
+                        "__body__",
+                    ],
                     Some(superapp_core::PanelState::MailAccountSetup {
                         provider: superapp_core::MailProviderKind::Fastmail,
                         ..
@@ -410,6 +470,9 @@ impl SuperappShell {
                         provider: superapp_core::MailProviderKind::Gmail,
                         ..
                     }) => &["client_id", "client_secret"],
+                    Some(superapp_core::PanelState::CalendarAvailability { .. }) => {
+                        &["avail_date", "avail_window", "avail_zone"]
+                    }
                     Some(superapp_core::PanelState::AgentSettings { .. }) => &["api_key"],
                     Some(superapp_core::PanelState::SystemSync { .. }) => {
                         if self.state.store.sync.configured {
@@ -421,26 +484,31 @@ impl SuperappShell {
                     _ => &[],
                 };
                 if let Some(pos) = order.iter().position(|f| *f == field_id.as_str()) {
-                    let next_idx = if shift {
-                        (pos + order.len() - 1) % order.len()
-                    } else {
-                        (pos + 1) % order.len()
-                    };
-                    let next_field = order[next_idx];
-                    if next_field == "__body__" {
-                        self.active_form_field = None;
-                        self.editing_panel = Some(fpid);
-                        if let Some(body) = self
-                            .state
-                            .panels
-                            .get(&fpid)
-                            .and_then(|p| p.editor_text())
-                        {
-                            self.editor_cursor.borrow_mut().move_to_end(body);
+                    // Skip conditionally hidden fields (e.g. RRULE when repeat == None) cleanly.
+                    for step in 1..=order.len() {
+                        let next_idx = if shift {
+                            (pos + order.len() - (step % order.len())) % order.len()
+                        } else {
+                            (pos + step) % order.len()
+                        };
+                        let next_field = order[next_idx];
+                        if next_field == "__body__" {
+                            self.active_form_field = None;
+                            self.editing_panel = Some(fpid);
+                            if let Some(body) = self
+                                .state
+                                .panels
+                                .get(&fpid)
+                                .and_then(|p| p.editor_text())
+                            {
+                                self.editor_cursor.borrow_mut().move_to_end(body);
+                            }
+                            return Some(KeyOutcome::HandledUiOnly);
+                        } else if let Some(val) = self.form_field_value(fpid, next_field) {
+                            self.active_form_field = Some((fpid, next_field.to_string()));
+                            self.form_cursor.borrow_mut().move_to_end(&val);
+                            return Some(KeyOutcome::HandledUiOnly);
                         }
-                    } else if let Some(val) = self.form_field_value(fpid, next_field) {
-                        self.active_form_field = Some((fpid, next_field.to_string()));
-                        self.form_cursor.borrow_mut().move_to_end(&val);
                     }
                     return Some(KeyOutcome::HandledUiOnly);
                 }
@@ -698,24 +766,27 @@ impl SuperappShell {
     }
 
     fn try_run_cmd_backspace_action(&mut self, include_disconnect: bool) -> bool {
-        let matches_action = |id: &str| {
-            matches!(
-                id,
-                "draft.discard"
-                    | "thread.discard_draft"
-                    | "agent.refuse_pending"
-                    | "agent_settings.clear_key"
-                    | "notes.trash"
-                    | "notes.perm_delete"
-                    | "notes.editor_trash"
-                    | "notes.editor_perm_delete"
-            ) || (include_disconnect && id == "accounts.disconnect")
+        let matches_action = |a: &superapp_core::PanelAction| {
+            a.shortcut.as_deref() == Some("⌘⌫")
+                || matches!(
+                    a.id.as_str(),
+                    "draft.discard"
+                        | "thread.discard_draft"
+                        | "cal_draft.discard"
+                        | "agent.refuse_pending"
+                        | "agent_settings.clear_key"
+                        | "notes.trash"
+                        | "notes.perm_delete"
+                        | "notes.editor_trash"
+                        | "notes.editor_perm_delete"
+                )
+                || (include_disconnect && a.id == "accounts.disconnect")
         };
         if let Some(fid) = self.state.focused_panel_id()
             && let Some(aid) = self.state.panel_view(fid).and_then(|v| {
                 v.actions
                     .iter()
-                    .find(|a| a.enabled && matches_action(a.id.as_str()))
+                    .find(|a| a.enabled && matches_action(a))
                     .map(|a| a.id.clone())
             })
         {
@@ -732,7 +803,10 @@ impl SuperappShell {
                     .iter()
                     .find(|a| {
                         a.enabled
-                            && matches!(a.id.as_str(), "draft.discard" | "thread.discard_draft")
+                            && matches!(
+                                a.id.as_str(),
+                                "draft.discard" | "thread.discard_draft" | "cal_draft.discard"
+                            )
                     })
                     .map(|a| a.id.clone())
             })
@@ -752,6 +826,7 @@ impl SuperappShell {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> KeyOutcome {
+        self.refresh_calendar_clock();
         let ks = &event.keystroke;
         let cmd = ks.modifiers.platform;
         let ctrl = ks.modifiers.control;
@@ -1457,6 +1532,14 @@ impl SuperappShell {
                         if self
                             .state
                             .panel_view(fid)
+                            .is_some_and(|v| v.actions.iter().any(|a| a.id == "cal_draft.save" && a.enabled))
+                        {
+                            self.active_form_field = None;
+                            self.editing_panel = None;
+                            self.state.run_panel_action(fid, "cal_draft.save");
+                        } else if self
+                            .state
+                            .panel_view(fid)
                             .is_some_and(|v| v.actions.iter().any(|a| a.id == "draft.save" && a.enabled))
                         {
                             self.state.run_panel_action(fid, "draft.save");
@@ -1528,15 +1611,20 @@ impl SuperappShell {
                                 .iter()
                                 .find(|a| {
                                     a.enabled
-                                        && matches!(
-                                            a.id.as_str(),
-                                            "draft.send"
-                                                | "setup.connect_fastmail"
-                                                | "setup.start_gmail_oauth"
-                                                | "agent.send"
-                                                | "agent_settings.save_verify"
-                                                | "agent.approve_pending"
-                                        )
+                                        && (a.shortcut.as_deref() == Some("⌘⏎")
+                                            || matches!(
+                                                a.id.as_str(),
+                                                "draft.send"
+                                                    | "cal_draft.save"
+                                                    | "avail.use_time"
+                                                    | "event.delete_confirm"
+                                                    | "account_detail.disconnect_confirm"
+                                                    | "setup.connect_fastmail"
+                                                    | "setup.start_gmail_oauth"
+                                                    | "agent.send"
+                                                    | "agent_settings.save_verify"
+                                                    | "agent.approve_pending"
+                                            ))
                                 })
                                 .map(|a| a.id.clone())
                         });
@@ -1547,6 +1635,7 @@ impl SuperappShell {
                             self.active_form_field = None;
                             self.editing_panel = None;
                             self.state.run_panel_action(fid, &aid);
+                            self.animate_camera_to_focus();
                         }
                     }
                     return KeyOutcome::Handled;
@@ -2050,7 +2139,35 @@ impl SuperappShell {
             }
             "/" => {
                 if let Some(fid) = self.state.focused_panel_id() {
-                    self.state.focus_list_filter(fid);
+                    let is_cal_spatial = self.state.panels.get(&fid).is_some_and(|p| {
+                        matches!(
+                            p.state,
+                            superapp_core::PanelState::CalendarGrid { .. }
+                                | superapp_core::PanelState::CalendarMonth { .. }
+                        )
+                    });
+                    if is_cal_spatial {
+                        if let Some(p) = self.state.panels.get_mut(&fid) {
+                            match &mut p.state {
+                                superapp_core::PanelState::CalendarGrid {
+                                    filter_focused,
+                                    filter_text,
+                                    ..
+                                }
+                                | superapp_core::PanelState::CalendarMonth {
+                                    filter_focused,
+                                    filter_text,
+                                    ..
+                                } => {
+                                    *filter_focused = true;
+                                    self.filter_cursor.borrow_mut().move_to_end(filter_text);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        self.state.focus_list_filter(fid);
+                    }
                 }
                 KeyOutcome::Handled
             }
@@ -2058,6 +2175,11 @@ impl SuperappShell {
                 if is_list {
                     self.state.move_focused_selection(1, shift);
                     self.scroll_focused_list_to_cursor(ScrollStrategy::Bottom);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else if let Some(fid) = self.state.focused_panel_id()
+                    && self.state.calendar_step_cursor(fid, 1)
+                {
                     self.animate_camera_to_focus();
                     KeyOutcome::Handled
                 } else {
@@ -2069,6 +2191,11 @@ impl SuperappShell {
                 if is_list {
                     self.state.move_focused_selection(-1, shift);
                     self.scroll_focused_list_to_cursor(ScrollStrategy::Top);
+                    self.animate_camera_to_focus();
+                    KeyOutcome::Handled
+                } else if let Some(fid) = self.state.focused_panel_id()
+                    && self.state.calendar_step_cursor(fid, -1)
+                {
                     self.animate_camera_to_focus();
                     KeyOutcome::Handled
                 } else {
@@ -2217,6 +2344,7 @@ impl SuperappShell {
                         return KeyOutcome::Handled;
                     }
                     let focused_before = self.state.focused_panel_id();
+                    let prev_fid = focused_before;
                     let was_notes_non_editable = focused_before
                         .and_then(|fid| self.state.panels.get(&fid))
                         .is_some_and(|p| {
@@ -2237,6 +2365,17 @@ impl SuperappShell {
                         }
                         if is_list {
                             self.scroll_focused_list_to_cursor(ScrollStrategy::Center);
+                        }
+                        if let Some(new_fid) = self.state.focused_panel_id()
+                            && Some(new_fid) != prev_fid
+                            && matches!(
+                                self.state.panels.get(&new_fid).map(|p| &p.state),
+                                Some(superapp_core::PanelState::CalendarDraft { draft, .. })
+                                    if draft.event_id.is_none() && draft.form.title.is_empty()
+                            )
+                        {
+                            self.active_form_field = Some((new_fid, "title".into()));
+                            self.form_cursor.borrow_mut().move_to_end("");
                         }
                         self.animate_camera_to_focus();
                         return KeyOutcome::Handled;

@@ -241,6 +241,25 @@ fun PanelCard(
                             title = brick.title,
                             status = brick.status,
                         )
+                        is BrickDto.TimeGrid -> TimeGridBrick(
+                            panelId = panel.id,
+                            model = brick.model,
+                            isCoverMode = isCoverMode || inSidebar,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.MonthGrid -> MonthGridBrick(
+                            panelId = panel.id,
+                            model = brick.model,
+                            interactive = interactive,
+                            store = store,
+                        )
+                        is BrickDto.TimeTracks -> TimeTracksBrick(
+                            panelId = panel.id,
+                            model = brick.model,
+                            interactive = interactive,
+                            store = store,
+                        )
                     }
                 }
                 if (!hasListView || hasCompositeList) {

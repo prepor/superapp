@@ -9,6 +9,8 @@
 
 #[path = "suite/agent_e2e_desktop.rs"]
 mod agent_e2e_desktop;
+#[path = "suite/calendar_e2e_desktop.rs"]
+mod calendar_e2e_desktop;
 #[path = "suite/custom_panel_e2e_desktop.rs"]
 mod custom_panel_e2e_desktop;
 #[path = "suite/mail_e2e_desktop.rs"]

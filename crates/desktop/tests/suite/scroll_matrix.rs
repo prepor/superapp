@@ -38,10 +38,12 @@ enum PanelScrollClass {
     ListView,
     ScrollableDocument,
     TerminalSurface,
+    SpatialGrid,
 }
 
-const PANEL_STATE_VARIANT_SLOTS: [usize; 21] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+const PANEL_STATE_VARIANT_SLOTS: [usize; 29] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28,
 ];
 
 fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
@@ -67,6 +69,14 @@ fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
         PanelState::NotesList { .. } => (PanelScrollClass::ListView, 18),
         PanelState::NotesEditor { .. } => (PanelScrollClass::ScrollableDocument, 19),
         PanelState::Terminal { .. } => (PanelScrollClass::TerminalSurface, 20),
+        PanelState::AccountDetail { .. } => (PanelScrollClass::ScrollableDocument, 21),
+        PanelState::CalendarGrid { .. } => (PanelScrollClass::SpatialGrid, 22),
+        PanelState::CalendarAgenda { .. } => (PanelScrollClass::ListView, 23),
+        PanelState::CalendarMonth { .. } => (PanelScrollClass::SpatialGrid, 24),
+        PanelState::CalendarEvent { .. } => (PanelScrollClass::ScrollableDocument, 25),
+        PanelState::CalendarDraft { .. } => (PanelScrollClass::ScrollableDocument, 26),
+        PanelState::CalendarAvailability { .. } => (PanelScrollClass::ScrollableDocument, 27),
+        PanelState::CalendarSources { .. } => (PanelScrollClass::ListView, 28),
     }
 }
 
@@ -104,6 +114,11 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
             remote_total: Some(100),
             backfill_done: true,
             pending_ops: 0,
+            google_sub: String::new(),
+            granted_scopes: String::new(),
+            mail_enabled: true,
+            calendar_enabled: false,
+            calendar_last_error: None,
         });
     }
 
@@ -352,6 +367,121 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
         trashed_notes: Vec::new(),
         loaded_notes,
     };
+
+    // Seed overflowing Calendar fixtures (40 sources, 45 events, rich description & availability tracks)
+    let mut cal = state.store.calendar.clone();
+    cal.sources.clear();
+    cal.events.clear();
+    for i in 0..40 {
+        cal.sources.push(superapp_core::CalendarSourceRecord {
+            id: format!("src-scroll-{i:02}"),
+            account_id: "fm:acc00@example.com".into(),
+            account_email: "acc00@example.com".into(),
+            remote_id: format!("cal-{i:02}"),
+            title: format!("Calendar Source #{i:02}"),
+            time_zone: "UTC".into(),
+            access_role: superapp_core::CalendarAccessRole::Owner,
+            is_primary: i == 0,
+            supports_meet: true,
+            visible: true,
+            last_synced_label: "Just now".into(),
+            last_error: None,
+        });
+    }
+    for i in 0..45 {
+        let day = superapp_core::CivilDate::parse(&cal.today_date)
+            .unwrap()
+            .add_days((i / 3) as i64)
+            .format();
+        let start_min = (9 * 60 + (i % 3) * 90) as u16;
+        let end_min = start_min + 60;
+        let notes = if i == 0 {
+            long_text("Calendar event notes", 40)
+        } else {
+            format!("Calendar scroll item {i:02}")
+        };
+        cal.events.push(superapp_core::CalendarEventRecord {
+            id: format!("ev-scroll-{i:02}"),
+            source_id: "src-scroll-00".into(),
+            account_id: "fm:acc00@example.com".into(),
+            account_email: "acc00@example.com".into(),
+            calendar_title: "Calendar Source #00".into(),
+            remote_id: format!("rev-{i:02}"),
+            ical_uid: format!("uid-{i:02}"),
+            recurring_event_id: None,
+            title: format!("Calendar Event #{i:02}"),
+            start_ms: cal.now_ms + (i as i64) * 3_600_000,
+            end_ms: cal.now_ms + (i as i64) * 3_600_000 + 3_600_000,
+            start_date: day.clone(),
+            end_date: day,
+            start_min,
+            end_min,
+            all_day: false,
+            event_tz: "UTC".into(),
+            event_start_iso: String::new(),
+            event_end_iso: String::new(),
+            time_label: format!(
+                "{} – {}",
+                superapp_core::format_hm(start_min),
+                superapp_core::format_hm(end_min)
+            ),
+            when_label: "Mon 15 Jun · 09:00 – 10:00 (UTC)".into(),
+            location: "Room 4B".into(),
+            description_plain: notes.clone(),
+            description_doc: Some(superapp_core::RichDoc::plain_text(&notes)),
+            organizer_email: "acc00@example.com".into(),
+            organizer_name: "Account 00".into(),
+            attendees: Vec::new(),
+            self_response: superapp_core::RsvpStatus::Accepted,
+            status: "confirmed".into(),
+            event_type: "default".into(),
+            visibility: "default".into(),
+            transparent: false,
+            recurrence_summary: String::new(),
+            recurrence_rules: Vec::new(),
+            reminders_summary: "default".into(),
+            video_url: None,
+            video_provider: None,
+            html_link: None,
+            etag: "\"e1\"".into(),
+            is_primary_calendar: true,
+            can_edit: true,
+            can_rsvp: false,
+            can_delete: true,
+            is_organizer: true,
+            guests_can_modify: false,
+            guests_can_invite: true,
+            guests_can_see_other_guests: true,
+            has_pending_op: false,
+            pending_op_error: None,
+        });
+    }
+    let avail_tracks: Vec<superapp_core::AvailabilityTrack> = (0..12)
+        .map(|i| superapp_core::AvailabilityTrack {
+            id: format!("guest-{i:02}@example.com"),
+            label: format!("Guest #{i:02}"),
+            detail: "Checked".into(),
+            coverage: superapp_core::TrackCoverage::Checked,
+            optional: false,
+            busy: vec![],
+        })
+        .collect();
+    cal.availabilities.push(superapp_core::CalendarAvailabilityRecord {
+        id: "avail-scroll-00".into(),
+        draft_id: "draft-scroll-cal".into(),
+        account_id: "fm:acc00@example.com".into(),
+        date: cal.today_date.clone(),
+        window_start_min: 8 * 60,
+        window_end_min: 19 * 60,
+        duration_mins: 30,
+        zone: "UTC".into(),
+        guests_fingerprint: String::new(),
+        state: "ready".into(),
+        checked_at_ms: cal.now_ms,
+        last_error: None,
+        tracks: avail_tracks,
+    });
+    state.apply_calendar_hydration(cal);
 
     state
 }
@@ -854,6 +984,15 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("notes.editor", "note-scroll-00"), PanelScrollClass::ScrollableDocument, 480.0),
         // Terminal surface (edge-to-edge non-scrolling outer body; VT owns vertical scrollback)
         (PanelKey::new("terminal.session", "new"), PanelScrollClass::TerminalSurface, 480.0),
+        // Shared Accounts + Calendar variants
+        (PanelKey::new("accounts.detail", "fm:acc00@example.com"), PanelScrollClass::ScrollableDocument, 240.0),
+        (PanelKey::new("calendar.grid", "default"), PanelScrollClass::SpatialGrid, 480.0),
+        (PanelKey::new("calendar.agenda", "upcoming"), PanelScrollClass::ListView, 640.0),
+        (PanelKey::new("calendar.month", "current"), PanelScrollClass::SpatialGrid, 380.0),
+        (PanelKey::new("calendar.event", "ev-scroll-00"), PanelScrollClass::ScrollableDocument, 420.0),
+        (PanelKey::new("calendar.draft", "new"), PanelScrollClass::ScrollableDocument, 320.0),
+        (PanelKey::new("calendar.availability", "avail-scroll-00"), PanelScrollClass::ScrollableDocument, 300.0),
+        (PanelKey::new("calendar.sources", "all"), PanelScrollClass::ListView, 640.0),
     ];
 
     let mut seen_slots = HashSet::new();
@@ -998,6 +1137,31 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
                     y0.abs() < 1.0 && max_h <= 1.0,
                     "[{label}] Terminal outer panel must not double-scroll: y0={y0}, max_h={max_h}"
                 );
+            }
+            PanelScrollClass::SpatialGrid => {
+                // Spatial Calendar surfaces use j/k/arrows for event/day stepping and
+                // pagedown/space/ctrl-d/end/home for vertical scrolling!
+                cx.simulate_keystrokes("escape");
+                cx.simulate_frame();
+                let (y0, max_h) = shell.read_with(cx, |s, _| s.panel_scroll_offset(pid));
+                assert!(y0.abs() < 1.0, "[{label}] initial offset should be 0, got {y0}");
+                assert!(
+                    max_h > 40.0,
+                    "[{label}] SpatialGrid must overflow vertically at h={win_h}; got max_h={max_h}"
+                );
+                for key in ["pagedown", "space", "ctrl-d"] {
+                    cx.simulate_keystrokes("home");
+                    cx.simulate_frame();
+                    cx.simulate_keystrokes(key);
+                    cx.simulate_frame();
+                    let (y_after, _) = shell.read_with(cx, |s, _| s.panel_scroll_offset(pid));
+                    assert!(
+                        y_after < -10.0,
+                        "[{label}] shortcut '{key}' must scroll SpatialGrid down; got {y_after}"
+                    );
+                }
+                cx.simulate_keystrokes("home");
+                cx.simulate_frame();
             }
         }
     }

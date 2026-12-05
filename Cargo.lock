@@ -766,6 +766,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "calendar-test-support"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "superapp-accounts",
+ "superapp-core",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -916,6 +935,16 @@ dependencies = [
  "iana-time-zone",
  "num-traits",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "chrono-tz"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
+dependencies = [
+ "chrono",
+ "phf",
 ]
 
 [[package]]
@@ -4038,6 +4067,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "phf"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
+dependencies = [
+ "phf_shared",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
 name = "pico-args"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5567,6 +5614,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "superapp-accounts"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "superapp-accounts",
+ "superapp-core",
+ "superapp-storage",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "superapp-agents"
 version = "0.1.0"
 dependencies = [
@@ -5577,6 +5645,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "superapp-calendar",
  "superapp-core",
  "superapp-custom-panels",
  "superapp-mail",
@@ -5592,11 +5661,14 @@ dependencies = [
 name = "superapp-android-jni"
 version = "0.1.0"
 dependencies = [
+ "calendar-test-support",
  "jni",
  "mail-test-support",
  "serde",
  "serde_json",
+ "superapp-accounts",
  "superapp-agents",
+ "superapp-calendar",
  "superapp-core",
  "superapp-custom-panels",
  "superapp-mail",
@@ -5605,6 +5677,31 @@ dependencies = [
  "superapp-sync",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "superapp-calendar"
+version = "0.1.0"
+dependencies = [
+ "calendar-test-support",
+ "chrono",
+ "chrono-tz",
+ "iana-time-zone",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "superapp-accounts",
+ "superapp-calendar",
+ "superapp-core",
+ "superapp-storage",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -5640,6 +5737,7 @@ dependencies = [
 name = "superapp-desktop"
 version = "0.1.0"
 dependencies = [
+ "calendar-test-support",
  "cocoa 0.26.0",
  "futures",
  "gpui",
@@ -5648,7 +5746,9 @@ dependencies = [
  "objc",
  "serde_json",
  "smol",
+ "superapp-accounts",
  "superapp-agents",
+ "superapp-calendar",
  "superapp-core",
  "superapp-custom-panels",
  "superapp-desktop",
@@ -5678,6 +5778,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "superapp-accounts",
  "superapp-core",
  "superapp-mail",
  "superapp-storage",

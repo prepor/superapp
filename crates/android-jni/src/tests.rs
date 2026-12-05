@@ -604,6 +604,11 @@ fn golden_snapshots_match_or_update() {
         remote_total: Some(1),
         backfill_done: true,
         pending_ops: 0,
+        google_sub: String::new(),
+        granted_scopes: String::new(),
+        mail_enabled: true,
+        calendar_enabled: false,
+        calendar_last_error: None,
     });
     hydration.threads.push(MailThreadRecord {
         id: "t-golden-1".into(),
@@ -1218,8 +1223,96 @@ fn golden_snapshots_match_or_update() {
         .launch_into_new_locus(superapp_core::PanelKey::new("terminal.session", "new"));
     goldens.insert("terminal_desktop_only", build_snapshot(&rt8.state, 10, None));
 
-    // Compile-time exhaustive variant coverage check across all 47 polymorphic DTO variants
-    // (12 BrickDto + 3 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto + 18 CustomNodeKindDto).
+    // 11. Calendar Time-Grid, Month-Grid, Agenda (sectionHeader), Draft (FormField::Toggle),
+    //     and Find a Time (TimeTracks) — exercising all 3 spatial bricks + FormField::Toggle!
+    let mut rt_cal1 = BridgeRuntime::fresh(11);
+    rt_cal1.state.launch_into_main(superapp_core::PanelKey::new("calendar.grid", "default"));
+    goldens.insert("calendar_grid", build_snapshot(&rt_cal1.state, 11, None));
+
+    let mut rt_cal2 = BridgeRuntime::fresh(12);
+    rt_cal2.state.launch_into_main(superapp_core::PanelKey::new("calendar.month", "current"));
+    goldens.insert("calendar_month", build_snapshot(&rt_cal2.state, 12, None));
+
+    let mut rt9 = BridgeRuntime::fresh(13);
+    rt9.state.launch_into_main(superapp_core::PanelKey::new("calendar.agenda", "upcoming"));
+    goldens.insert("calendar_agenda", build_snapshot(&rt9.state, 13, None));
+
+    let mut rt10 = BridgeRuntime::fresh(14);
+    let golden_draft = superapp_core::CalendarDraftRecord {
+        id: "draft-golden-cal".into(),
+        event_id: None,
+        revision: 1,
+        form: superapp_core::CalendarDraftForm {
+            title: "Design Review".into(),
+            source_id: "cal-work".into(),
+            start: "2026-06-16T10:00".into(),
+            end: "2026-06-16T11:00".into(),
+            zone: "Europe/Berlin".into(),
+            guests: "maya@company.com".into(),
+            location: "Room 4B".into(),
+            meet: true,
+            ..superapp_core::CalendarDraftForm::default()
+        },
+        initial_notes: String::new(),
+        initial_form: None,
+        client_event_id: None,
+        base_etag: String::new(),
+        conflict_remote_etag: None,
+        pending_zone_conversion: false,
+        lifecycle: superapp_core::CalendarDraftLifecycle::Draft,
+        last_error: None,
+        last_op_id: None,
+        can_retry_op: false,
+        is_recurring_event: false,
+        meet_status_label: None,
+        updated_at_ms: 1_781_517_600_000,
+    };
+    rt10.state.store.calendar.drafts.push(golden_draft);
+    rt10.state
+        .launch_into_main(superapp_core::PanelKey::new("calendar.draft", "draft:draft-golden-cal"));
+    goldens.insert("calendar_draft", build_snapshot(&rt10.state, 12, None));
+
+    let mut rt11 = BridgeRuntime::fresh(13);
+    rt11.state
+        .store
+        .calendar
+        .availabilities
+        .push(superapp_core::CalendarAvailabilityRecord {
+            id: "avail-golden-1".into(),
+            draft_id: "draft-golden-1".into(),
+            account_id: "acc-demo".into(),
+            date: rt11.state.store.calendar.today_date.clone(),
+            window_start_min: 8 * 60,
+            window_end_min: 19 * 60,
+            duration_mins: 30,
+            zone: "Europe/Berlin".into(),
+            guests_fingerprint: "maya@company.com".into(),
+            state: "ready".into(),
+            checked_at_ms: rt11.state.store.calendar.now_ms,
+            last_error: None,
+            tracks: vec![superapp_core::AvailabilityTrack {
+                id: "you".into(),
+                label: "You".into(),
+                detail: "Checked across 1 calendar".into(),
+                coverage: superapp_core::TrackCoverage::Checked,
+                optional: false,
+                busy: vec![superapp_core::TrackBusyBlock {
+                    start_min: 10 * 60,
+                    end_min: 11 * 60,
+                    title: "Standup".into(),
+                    time_label: "10:00–11:00".into(),
+                    location: "Room A".into(),
+                    calendar_label: "Work".into(),
+                    is_private: false,
+                }],
+            }],
+        });
+    rt11.state
+        .launch_into_main(superapp_core::PanelKey::new("calendar.availability", "avail-golden-1"));
+    goldens.insert("calendar_availability", build_snapshot(&rt11.state, 13, None));
+
+    // Compile-time exhaustive variant coverage check across all 51 polymorphic DTO variants
+    // (15 BrickDto + 4 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto + 18 CustomNodeKindDto).
     let mut seen_bricks = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_forms = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_spans = std::collections::BTreeSet::<&'static str>::new();
@@ -1395,6 +1488,9 @@ fn golden_snapshots_match_or_update() {
                                 FormFieldDto::AttachmentList { .. } => {
                                     seen_forms.insert("AttachmentList");
                                 }
+                                FormFieldDto::Toggle { .. } => {
+                                    seen_forms.insert("Toggle");
+                                }
                             }
                         }
                     }
@@ -1411,12 +1507,21 @@ fn golden_snapshots_match_or_update() {
                     BrickDto::Terminal { .. } => {
                         seen_bricks.insert("Terminal");
                     }
+                    BrickDto::TimeGrid { .. } => {
+                        seen_bricks.insert("TimeGrid");
+                    }
+                    BrickDto::MonthGrid { .. } => {
+                        seen_bricks.insert("MonthGrid");
+                    }
+                    BrickDto::TimeTracks { .. } => {
+                        seen_bricks.insert("TimeTracks");
+                    }
                 }
             }
         }
     }
-    assert_eq!(seen_bricks.len(), 12, "missing BrickDto variants: {seen_bricks:?}");
-    assert_eq!(seen_forms.len(), 3, "missing FormFieldDto variants: {seen_forms:?}");
+    assert_eq!(seen_bricks.len(), 15, "missing BrickDto variants: {seen_bricks:?}");
+    assert_eq!(seen_forms.len(), 4, "missing FormFieldDto variants: {seen_forms:?}");
     assert_eq!(seen_spans.len(), 3, "missing InlineSpanDto variants: {seen_spans:?}");
     assert_eq!(seen_blocks.len(), 11, "missing DocBlockDto variants: {seen_blocks:?}");
     assert_eq!(

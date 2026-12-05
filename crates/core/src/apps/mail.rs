@@ -68,18 +68,40 @@ pub(super) fn from_key(key: &PanelKey, store: &DemoStore) -> (PanelWidth, PanelS
                 expanded_quotes: HashSet::new(),
             },
         ),
-        "mail.accounts" => (
+        "mail.accounts" | "accounts.list" => (
             PanelWidth::new(5),
             PanelState::MailAccounts {
                 list: ListState::new("accounts", "Filter accounts..."),
             },
         ),
-        "mail.account_setup" => {
-            let provider = if key.arg.eq_ignore_ascii_case("gmail") {
-                MailProviderKind::Gmail
-            } else {
-                MailProviderKind::Fastmail
-            };
+        "accounts.detail" => (
+            PanelWidth::new(5),
+            PanelState::AccountDetail {
+                account_id: key.arg.clone(),
+                confirm_disconnect: false,
+            },
+        ),
+        "mail.account_setup" | "accounts.setup" => {
+            let (provider, enable_mail, enable_calendar, reconnect_account_id) =
+                if let Some(aid) = key.arg.strip_prefix("reconnect_mail:") {
+                    let existing = store.mail.accounts.iter().find(|a| a.id == aid);
+                    let cal_on = existing.is_some_and(|a| a.calendar_enabled);
+                    (MailProviderKind::Gmail, true, cal_on, Some(aid.to_string()))
+                } else if let Some(aid) = key.arg.strip_prefix("reconnect:") {
+                    let existing = store.mail.accounts.iter().find(|a| a.id == aid);
+                    let mail_on = existing.is_none_or(|a| a.mail_enabled);
+                    (MailProviderKind::Gmail, mail_on, true, Some(aid.to_string()))
+                } else if key.arg.eq_ignore_ascii_case("google")
+                    || key.arg.eq_ignore_ascii_case("google_both")
+                {
+                    (MailProviderKind::Gmail, true, true, None)
+                } else if key.arg.eq_ignore_ascii_case("gmail") {
+                    (MailProviderKind::Gmail, true, false, None)
+                } else if key.arg.eq_ignore_ascii_case("google_calendar") {
+                    (MailProviderKind::Gmail, false, true, None)
+                } else {
+                    (MailProviderKind::Fastmail, true, false, None)
+                };
             (
                 PanelWidth::new(5),
                 PanelState::MailAccountSetup {
@@ -87,6 +109,9 @@ pub(super) fn from_key(key: &PanelKey, store: &DemoStore) -> (PanelWidth, PanelS
                     token_or_client_id: String::new(),
                     client_secret: String::new(),
                     display_name: provider.label().to_string(),
+                    enable_mail,
+                    enable_calendar,
+                    reconnect_account_id,
                     submitted: false,
                 },
             )
@@ -327,7 +352,14 @@ pub(super) fn panel_title(state: &PanelState, store: &DemoStore) -> String {
                 draft.subject.clone()
             }
         }
-        PanelState::MailAccounts { .. } => "mail accounts".into(),
+        PanelState::MailAccounts { .. } => "accounts".into(),
+        PanelState::AccountDetail { account_id, .. } => store
+            .mail
+            .accounts
+            .iter()
+            .find(|a| a.id == *account_id)
+            .map(|a| a.email.clone())
+            .unwrap_or_else(|| "account".into()),
         PanelState::MailAccountSetup { provider, .. } => {
             format!("connect {}", provider.label().to_ascii_lowercase())
         }
@@ -925,24 +957,38 @@ pub(super) fn accounts_list_source(store: &DemoStore) -> (Vec<ListRow>, Vec<Filt
                     Tone::Neutral,
                 )
             };
+            let service_summary = match (acc.mail_enabled, acc.calendar_enabled) {
+                (true, true) => format!("{} · Mail + Calendar", acc.provider.label()),
+                (true, false) => format!("{} · Mail", acc.provider.label()),
+                (false, true) => format!("{} · Calendar", acc.provider.label()),
+                (false, false) => format!("{} · paused", acc.provider.label()),
+            };
             ListRow::new(&acc.id, &acc.display_name)
                 .subtitle(sub)
-                .meta(acc.provider.label())
+                .meta(service_summary)
                 .badge(badge_label, badge_tone)
+                .target(NavTarget::new("accounts.detail", &acc.id, &acc.display_name))
                 .search_blob(format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     acc.display_name,
                     acc.email,
-                    acc.provider.label()
+                    acc.provider.label(),
+                    if acc.calendar_enabled { "calendar" } else { "" }
                 ))
                 .with_field_tag("provider", acc.provider.as_str())
+                .with_bool_tag("calendar", acc.calendar_enabled)
+                .with_bool_tag("mail", acc.mail_enabled)
         })
         .collect();
-    let tags = vec![FilterTagDef::valued(
-        "provider",
-        "Provider",
-        vec!["fastmail".into(), "gmail".into()],
-    )];
+    let tags = vec![
+        FilterTagDef::valued(
+            "provider",
+            "Provider",
+            vec!["fastmail".into(), "gmail".into()],
+        ),
+        FilterTagDef::boolean("mail", "Accounts with Mail enabled"),
+        FilterTagDef::boolean("calendar", "Accounts with Google Calendar enabled"),
+    ];
     (rows, tags)
 }
 
@@ -1590,23 +1636,126 @@ pub(super) fn execute_action(
                 .unwrap_or_default();
             match action_id {
                 "accounts.add_fastmail" => ActionOutcome::open_child(
-                    NavTarget::new("mail.account_setup", "fastmail", "Connect Fastmail"),
+                    NavTarget::new("accounts.setup", "fastmail", "Connect Fastmail"),
                     false,
                 ),
                 "accounts.add_gmail" => ActionOutcome::open_child(
-                    NavTarget::new("mail.account_setup", "gmail", "Connect Gmail"),
+                    NavTarget::new("accounts.setup", "google", "Connect Google"),
                     false,
                 ),
-                "accounts.sync" => ActionOutcome::none().with_effect(Effect::MailSync {
-                    account_id: None,
-                }),
+                "accounts.sync" => {
+                    let mut out = ActionOutcome::none();
+                    out.emitted.push(Effect::MailSync { account_id: None });
+                    out.emitted.push(Effect::CalendarSync { account_id: None });
+                    out
+                }
                 "accounts.disconnect" => {
                     let Some(acc_id) = targets.first().cloned() else {
                         return ActionOutcome::none();
                     };
-                    store.mail.accounts.retain(|a| a.id != acc_id);
-                    ActionOutcome::none().with_effect(Effect::MailDisconnectAccount {
+                    if !store.mail_live_mode {
+                        store.mail.accounts.retain(|a| a.id != acc_id);
+                    }
+                    ActionOutcome::none().with_effect(Effect::AccountDisconnect {
                         account_id: acc_id,
+                        force_discard_pending: false,
+                    })
+                }
+                _ => ActionOutcome::none(),
+            }
+        }
+        PanelState::AccountDetail {
+            account_id,
+            confirm_disconnect,
+        } => {
+            let Some(acc) = store
+                .mail
+                .accounts
+                .iter()
+                .find(|a| a.id == *account_id)
+                .cloned()
+            else {
+                return ActionOutcome::none();
+            };
+            match action_id {
+                "account_detail.reconnect" if acc.provider == MailProviderKind::Gmail => {
+                    ActionOutcome::open_child(
+                        NavTarget::new(
+                            "accounts.setup",
+                            format!("reconnect:{}", acc.id),
+                            format!("Reconnect {}", acc.email),
+                        ),
+                        false,
+                    )
+                }
+                "account_detail.toggle_mail" => {
+                    let next_mail = !acc.mail_enabled;
+                    if acc.provider == MailProviderKind::Gmail
+                        && next_mail
+                        && !acc.has_mail_scopes()
+                    {
+                        return ActionOutcome::open_child(
+                            NavTarget::new(
+                                "accounts.setup",
+                                format!("reconnect_mail:{}", acc.id),
+                                format!("Enable Mail · {}", acc.email),
+                            ),
+                            false,
+                        );
+                    }
+                    if let Some(m) = store.mail.accounts.iter_mut().find(|a| a.id == acc.id) {
+                        m.mail_enabled = next_mail;
+                    }
+                    ActionOutcome::none().with_effect(Effect::AccountSetServices {
+                        account_id: acc.id,
+                        mail_enabled: next_mail,
+                        calendar_enabled: acc.calendar_enabled,
+                    })
+                }
+                "account_detail.toggle_calendar" if acc.provider == MailProviderKind::Gmail => {
+                    let next_cal = !acc.calendar_enabled;
+                    if next_cal && !acc.has_calendar_scopes() {
+                        return ActionOutcome::open_child(
+                            NavTarget::new(
+                                "accounts.setup",
+                                format!("reconnect:{}", acc.id),
+                                format!("Enable Calendar · {}", acc.email),
+                            ),
+                            false,
+                        );
+                    }
+                    if let Some(m) = store.mail.accounts.iter_mut().find(|a| a.id == acc.id) {
+                        m.calendar_enabled = next_cal;
+                    }
+                    let mut out = ActionOutcome::none().with_effect(Effect::AccountSetServices {
+                        account_id: acc.id.clone(),
+                        mail_enabled: acc.mail_enabled,
+                        calendar_enabled: next_cal,
+                    });
+                    if next_cal {
+                        out.emitted.push(Effect::CalendarSync {
+                            account_id: Some(acc.id),
+                        });
+                    }
+                    out
+                }
+                "account_detail.disconnect_prompt" => {
+                    *confirm_disconnect = !*confirm_disconnect;
+                    ActionOutcome::none()
+                }
+                "account_detail.disconnect_cancel" => {
+                    *confirm_disconnect = false;
+                    ActionOutcome::none()
+                }
+                "account_detail.disconnect_confirm" => {
+                    *confirm_disconnect = false;
+                    let aid = acc.id.clone();
+                    if !store.mail_live_mode {
+                        store.mail.accounts.retain(|a| a.id != aid);
+                    }
+                    ActionOutcome::close_self().with_effect(Effect::AccountDisconnect {
+                        account_id: aid,
+                        force_discard_pending: false,
                     })
                 }
                 _ => ActionOutcome::none(),
@@ -1617,6 +1766,9 @@ pub(super) fn execute_action(
             token_or_client_id,
             client_secret,
             display_name,
+            enable_mail,
+            enable_calendar,
+            reconnect_account_id,
             submitted,
         } => match action_id {
             "setup.connect_fastmail" if *provider == MailProviderKind::Fastmail => {
@@ -1634,13 +1786,28 @@ pub(super) fn execute_action(
                 })
             }
             "setup.start_gmail_oauth" if *provider == MailProviderKind::Gmail => {
+                if !*enable_mail && !*enable_calendar {
+                    return ActionOutcome::none();
+                }
                 *submitted = true;
                 let cid = token_or_client_id.trim();
                 let csec = client_secret.trim();
-                ActionOutcome::none().with_effect(Effect::MailStartGmailOAuth {
-                    client_id: (!cid.is_empty()).then(|| cid.to_string()),
-                    client_secret: (!csec.is_empty()).then(|| csec.to_string()),
-                })
+                let client_id = (!cid.is_empty()).then(|| cid.to_string());
+                let client_secret = (!csec.is_empty()).then(|| csec.to_string());
+                if reconnect_account_id.is_none() && *enable_mail && !*enable_calendar {
+                    ActionOutcome::none().with_effect(Effect::MailStartGmailOAuth {
+                        client_id,
+                        client_secret,
+                    })
+                } else {
+                    ActionOutcome::none().with_effect(Effect::AccountStartGoogleOAuth {
+                        account_id: reconnect_account_id.clone(),
+                        client_id,
+                        client_secret,
+                        enable_mail: *enable_mail,
+                        enable_calendar: *enable_calendar,
+                    })
+                }
             }
             _ => ActionOutcome::none(),
         },
@@ -2769,21 +2936,21 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
             if !has_accounts {
                 bricks.push(Brick::Text(vec![TextRunBlock {
                     kind: TextKind::Callout(Tone::Neutral),
-                    content: "Connect Fastmail (JMAP API token) or Gmail (OAuth 2.0 PKCE). Credentials are stored in OS Keychain / Android Keystore.".into(),
+                    content: "Connect Google (Mail + Calendar via OAuth 2.0 PKCE) or Fastmail (JMAP API token). Credentials stay strictly in OS Keychain / Android Keystore.".into(),
                 }]));
             }
             bricks.push(Brick::ListView(vm));
 
             let mut actions = vec![
+                PanelAction::new("accounts.add_gmail", "Add Google")
+                    .shortcut("g")
+                    .tone(Tone::Strong),
                 PanelAction::new("accounts.add_fastmail", "Add Fastmail")
                     .shortcut("f")
                     .tone(Tone::Strong),
-                PanelAction::new("accounts.add_gmail", "Add Gmail")
-                    .shortcut("g")
-                    .tone(Tone::Strong),
             ];
             if has_accounts {
-                actions.push(PanelAction::new("accounts.sync", "Sync Now").shortcut("r"));
+                actions.push(PanelAction::new("accounts.sync", "Sync All").shortcut("r"));
                 actions.push(
                     PanelAction::new("accounts.disconnect", "Disconnect")
                         .shortcut("⌘⌫")
@@ -2794,17 +2961,217 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
             PanelView {
                 id: panel.id,
                 key: panel.key.clone(),
-                kind_label: "Mail Accounts".into(),
-                eyebrow: "MAIL".into(),
+                kind_label: "Accounts".into(),
+                eyebrow: "ACCOUNTS".into(),
                 title: "accounts".into(),
-                about: format!("{} connected mail account(s)", store.mail.accounts.len()),
+                about: format!("{} connected account(s)", store.mail.accounts.len()),
                 max_width: panel.max_width,
                 document: UiDocument::new(bricks),
                 actions,
                 sql_queries: vec![SqlQuery {
                     name: "list_accounts".into(),
-                    sql: "SELECT id, provider, email, display_name, last_synced_at FROM accounts ORDER BY email;".into(),
+                    sql: "SELECT id, provider, email, display_name, mail_enabled, calendar_enabled, last_synced_at FROM accounts ORDER BY email;".into(),
                     rows_returned: store.mail.accounts.len(),
+                }],
+                supports_local_undo: false,
+                is_editable: false,
+                custom_panel_generation: 0,
+            }
+        }
+        PanelState::AccountDetail {
+            account_id,
+            confirm_disconnect,
+        } => {
+            let Some(acc) = store.mail.accounts.iter().find(|a| a.id == *account_id) else {
+                return empty_panel_view(panel, "Account not found");
+            };
+            let is_google = acc.provider == MailProviderKind::Gmail;
+            let mut meta = vec![
+                MetaEntry {
+                    key: "Email".into(),
+                    value: acc.email.clone(),
+                    link: None,
+                },
+                MetaEntry {
+                    key: "Provider".into(),
+                    value: acc.provider.label().into(),
+                    link: None,
+                },
+            ];
+            if is_google {
+                meta.push(MetaEntry {
+                    key: "Identity".into(),
+                    value: if acc.google_sub.is_empty() {
+                        "Legacy grant (reconnect to bind verified Google sub)".into()
+                    } else {
+                        format!("Verified sub {}", acc.google_sub)
+                    },
+                    link: None,
+                });
+                meta.push(MetaEntry {
+                    key: "Scopes".into(),
+                    value: if acc.granted_scopes.is_empty() {
+                        "Gmail (legacy)".into()
+                    } else {
+                        let mut labels = Vec::new();
+                        if acc.has_mail_scopes() {
+                            labels.push("Gmail");
+                        }
+                        if acc.has_calendar_scopes() {
+                            labels.push("Google Calendar + FreeBusy");
+                        }
+                        if labels.is_empty() {
+                            acc.granted_scopes.clone()
+                        } else {
+                            labels.join(" · ")
+                        }
+                    },
+                    link: None,
+                });
+            }
+            if let Some(ref err) = acc.last_error {
+                meta.push(MetaEntry {
+                    key: "Mail error".into(),
+                    value: err.clone(),
+                    link: None,
+                });
+            }
+            if let Some(ref err) = acc.calendar_last_error {
+                meta.push(MetaEntry {
+                    key: "Calendar error".into(),
+                    value: err.clone(),
+                    link: None,
+                });
+            }
+
+            let mut form_fields = vec![FormField::Toggle {
+                id: "svc_mail".into(),
+                label: "MAIL".into(),
+                checked: acc.mail_enabled,
+                detail: Some(if acc.mail_enabled {
+                    format!("{} msgs synced", format_count(acc.synced_messages))
+                } else {
+                    "Paused (cache preserved)".into()
+                }),
+                read_only: false,
+            }];
+            if is_google {
+                form_fields.push(FormField::Toggle {
+                    id: "svc_calendar".into(),
+                    label: "CALENDAR".into(),
+                    checked: acc.calendar_enabled,
+                    detail: Some(if acc.calendar_enabled {
+                        "Google Calendar v3 active".into()
+                    } else if acc.has_calendar_scopes() {
+                        "Paused (Calendar scope already granted)".into()
+                    } else {
+                        "Enabling opens union-scope Google consent".into()
+                    }),
+                    read_only: false,
+                });
+            } else {
+                form_fields.push(FormField::Toggle {
+                    id: "svc_calendar_ro".into(),
+                    label: "CALENDAR".into(),
+                    checked: false,
+                    detail: Some("Fastmail Calendar requires CalDAV (planned for v2)".into()),
+                    read_only: true,
+                });
+            }
+
+            let mut bricks = vec![
+                Brick::Header {
+                    eyebrow: Some("ACCOUNT".into()),
+                    title: acc.display_name.clone(),
+                    stats: vec![InlineStat {
+                        label: "provider".into(),
+                        value: acc.provider.label().into(),
+                        tone: Tone::Neutral,
+                    }],
+                },
+                Brick::Meta(meta),
+                Brick::Form(form_fields),
+            ];
+            if *confirm_disconnect {
+                bricks.push(Brick::Text(vec![TextRunBlock {
+                    kind: TextKind::Callout(Tone::Alert),
+                    content: "Removing this connection deletes local Mail & Calendar caches and credentials on this device. Remote data is untouched.".into(),
+                }]));
+            }
+
+            let mut actions = Vec::new();
+            if *confirm_disconnect {
+                actions.push(
+                    PanelAction::new("account_detail.disconnect_confirm", "Confirm Disconnect")
+                        .shortcut("⌘⏎")
+                        .tone(Tone::Alert),
+                );
+                actions.push(
+                    PanelAction::new("account_detail.disconnect_cancel", "Cancel").shortcut("Esc"),
+                );
+            } else {
+                if is_google {
+                    actions.push(
+                        PanelAction::new(
+                            "account_detail.toggle_calendar",
+                            if acc.calendar_enabled {
+                                "Disable Calendar"
+                            } else {
+                                "Enable Calendar"
+                            },
+                        )
+                        .shortcut("c")
+                        .preview_shortcut("c")
+                        .tone(Tone::Strong),
+                    );
+                    actions.push(
+                        PanelAction::new("account_detail.reconnect", "Reconnect / Scopes")
+                            .shortcut("r")
+                            .preview_shortcut("r"),
+                    );
+                }
+                actions.push(
+                    PanelAction::new(
+                        "account_detail.toggle_mail",
+                        if acc.mail_enabled {
+                            "Disable Mail"
+                        } else {
+                            "Enable Mail"
+                        },
+                    )
+                    .shortcut("m")
+                    .preview_shortcut("m"),
+                );
+                actions.push(
+                    PanelAction::new("account_detail.disconnect_prompt", "Disconnect")
+                        .shortcut("⌫")
+                        .tone(Tone::Alert),
+                );
+            }
+
+            PanelView {
+                id: panel.id,
+                key: panel.key.clone(),
+                kind_label: "Account".into(),
+                eyebrow: "ACCOUNT".into(),
+                title: acc.email.clone(),
+                about: format!(
+                    "Account {} ({}) mail={} calendar={}",
+                    acc.email,
+                    acc.provider.label(),
+                    acc.mail_enabled,
+                    acc.calendar_enabled
+                ),
+                max_width: panel.max_width,
+                document: UiDocument::new(bricks),
+                actions,
+                sql_queries: vec![SqlQuery {
+                    name: "load_account".into(),
+                    sql: format!(
+                        "SELECT id, provider, email, google_sub, mail_enabled, calendar_enabled FROM accounts WHERE id = '{}';",
+                        sql_escape(&acc.id)
+                    ),
+                    rows_returned: 1,
                 }],
                 supports_local_undo: false,
                 is_editable: false,
@@ -2816,12 +3183,15 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
             token_or_client_id,
             client_secret,
             display_name,
+            enable_mail,
+            enable_calendar,
+            reconnect_account_id,
             submitted,
         } => {
             let (eyebrow, title, instructions, fields, primary_action) = match provider {
                 MailProviderKind::Fastmail => (
                     "FASTMAIL · JMAP",
-                    "connect fastmail",
+                    "connect fastmail".to_string(),
                     "Generate an API token in Fastmail Settings → Privacy & Security → Integrations → API tokens (Mail read/write scope). The token is stored in OS Keychain / Android Keystore.",
                     vec![
                         FormField::TextLine {
@@ -2855,10 +3225,28 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     .tone(Tone::Strong),
                 ),
                 MailProviderKind::Gmail => (
-                    "GMAIL · OAUTH 2.0 PKCE",
-                    "connect gmail",
-                    "Sign in via Google OAuth 2.0 PKCE in your system browser. Google Desktop OAuth clients require both Client ID and Client Secret (or paste Google's downloaded OAuth JSON into Client ID, or set SUPERAPP_GMAIL_CLIENT_ID / SUPERAPP_GMAIL_CLIENT_SECRET).",
+                    "GOOGLE · OAUTH 2.0 PKCE",
+                    if reconnect_account_id.is_some() {
+                        "reconnect google".to_string()
+                    } else {
+                        "connect google".to_string()
+                    },
+                    "Sign in via Google OAuth 2.0 PKCE in your system browser. Select Mail and/or Calendar — union scopes are requested together so enabling Calendar never breaks Mail.",
                     vec![
+                        FormField::Toggle {
+                            id: "setup_enable_mail".into(),
+                            label: "MAIL".into(),
+                            checked: *enable_mail,
+                            detail: Some("Gmail REST API v1".into()),
+                            read_only: false,
+                        },
+                        FormField::Toggle {
+                            id: "setup_enable_calendar".into(),
+                            label: "CALENDAR".into(),
+                            checked: *enable_calendar,
+                            detail: Some("Google Calendar v3 + Meet + FreeBusy".into()),
+                            read_only: false,
+                        },
                         FormField::TextLine {
                             id: "client_id".into(),
                             label: "CLIENT ID".into(),
@@ -2888,7 +3276,8 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                         },
                     )
                     .shortcut("⌘⏎")
-                    .tone(Tone::Strong),
+                    .tone(Tone::Strong)
+                    .enabled(*enable_mail || *enable_calendar),
                 ),
             };
 
@@ -2897,13 +3286,13 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                 key: panel.key.clone(),
                 kind_label: format!("Connect {}", provider.label()),
                 eyebrow: eyebrow.into(),
-                title: title.into(),
+                title: title.clone(),
                 about: format!("Configure {} account", provider.label()),
                 max_width: panel.max_width,
                 document: UiDocument::new(vec![
                     Brick::Header {
                         eyebrow: Some(eyebrow.into()),
-                        title: title.into(),
+                        title,
                         stats: Vec::new(),
                     },
                     Brick::Text(vec![TextRunBlock {

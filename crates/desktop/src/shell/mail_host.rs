@@ -170,6 +170,12 @@ impl SuperappShell {
                         self.os_hooks.open_url(&auth_url);
                     }
                     MailEvent::GmailOAuthFinished => {}
+                    MailEvent::CalendarAccountsChanged => {
+                        if let Some(ref cal) = self.calendar_engine {
+                            cal.notify_accounts_changed();
+                        }
+                        changed = true;
+                    }
                     MailEvent::OpenMailto(payload) => {
                         self.state.open_mailto_draft(payload);
                         self.animate_camera_to_focus();
@@ -205,6 +211,9 @@ impl SuperappShell {
 
         let now_ms = self.now_ms(cx);
         if self.state.tick_draft_autosave(now_ms) > 0 {
+            changed = true;
+        }
+        if self.state.enqueue_dirty_calendar_draft_saves() > 0 {
             changed = true;
         }
 

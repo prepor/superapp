@@ -780,6 +780,36 @@ impl ShellState {
                     None,
                 ),
             };
+        let cal_persist = if ok
+            && matches!(
+                action_name,
+                "calendar.create_draft"
+                    | "calendar.update_draft"
+                    | "calendar.apply_availability_slot"
+            ) {
+            output_val
+                .get("draft_id")
+                .and_then(Value::as_str)
+                .and_then(|did| {
+                    self.store
+                        .calendar
+                        .drafts
+                        .iter()
+                        .find(|d| d.id == did)
+                        .cloned()
+                        .map(Box::new)
+                })
+        } else {
+            None
+        };
+        let cal_discard = if ok && action_name == "calendar.discard_draft" {
+            output_val
+                .get("draft_id")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
         let output_json = serde_json::to_string(&output_val).unwrap_or_else(|_| "{}".into());
         self.effects.push(Effect::AgentCoreActionResult {
             call_id,
@@ -787,6 +817,8 @@ impl ShellState {
             output_json,
             summary_label,
             draft_to_persist: saved_draft.clone().map(Box::new),
+            calendar_draft_to_persist: cal_persist,
+            calendar_draft_to_discard: cal_discard,
         });
         saved_draft
     }
@@ -1954,6 +1986,406 @@ impl ShellState {
                     None,
                 ))
             }
+            "calendar.create_draft" => {
+                use crate::calendar_model::{
+                    CalendarDraftForm, CalendarDraftLifecycle, CalendarDraftRecord,
+                    RecurrenceScope, classify_recurrence_preset,
+                };
+                let existing_ev = input
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .and_then(|eid| self.store.calendar.events.iter().find(|e| e.id == eid))
+                    .cloned();
+                let dup_ev = input
+                    .get("duplicate_from_id")
+                    .and_then(Value::as_str)
+                    .and_then(|eid| self.store.calendar.events.iter().find(|e| e.id == eid))
+                    .cloned();
+
+                let mut form = if let Some(ref ev) = existing_ev {
+                    CalendarDraftForm::from_event(ev)
+                } else if let Some(ref ev) = dup_ev {
+                    CalendarDraftForm::from_event(ev)
+                } else {
+                    let default_src = self
+                        .store
+                        .calendar
+                        .default_writable_source()
+                        .map(|s| s.id.clone())
+                        .unwrap_or_default();
+                    let today = if self.store.calendar.today_date.is_empty() {
+                        "2026-06-15".to_string()
+                    } else {
+                        self.store.calendar.today_date.clone()
+                    };
+                    CalendarDraftForm {
+                        source_id: default_src,
+                        start: format!("{today}T10:00"),
+                        end: format!("{today}T10:30"),
+                        zone: if self.store.calendar.display_zone.is_empty() {
+                            "UTC".into()
+                        } else {
+                            self.store.calendar.display_zone.clone()
+                        },
+                        ..CalendarDraftForm::default()
+                    }
+                };
+
+                if let Some(v) = input.get("source_id").and_then(Value::as_str) {
+                    form.source_id = v.trim().to_string();
+                }
+                if form.source_id.is_empty()
+                    && let Some(src) = self.store.calendar.default_writable_source()
+                {
+                    form.source_id = src.id.clone();
+                }
+                if let Some(v) = input.get("title").and_then(Value::as_str) {
+                    form.title = v.to_string();
+                }
+                if let Some(v) = input.get("start").and_then(Value::as_str) {
+                    form.start = v.to_string();
+                }
+                if let Some(v) = input.get("end").and_then(Value::as_str) {
+                    form.end = v.to_string();
+                }
+                if let Some(v) = input.get("zone").and_then(Value::as_str) {
+                    form.zone = v.to_string();
+                }
+                if let Some(v) = input.get("all_day").and_then(Value::as_bool) {
+                    form.all_day = v;
+                }
+                if let Some(v) = input.get("guests").and_then(Value::as_str) {
+                    form.guests = v.to_string();
+                }
+                if let Some(v) = input.get("location").and_then(Value::as_str) {
+                    form.location = v.to_string();
+                }
+                if let Some(v) = input.get("notes").and_then(Value::as_str) {
+                    form.notes = v.to_string();
+                }
+                if let Some(v) = input.get("meet").and_then(Value::as_bool) {
+                    form.meet = v;
+                }
+                if let Some(v) = input.get("recurrence").and_then(Value::as_str) {
+                    form.recurrence = v.to_string();
+                    form.recurrence_preset = classify_recurrence_preset(v).to_string();
+                }
+                if let Some(v) = input.get("scope").and_then(Value::as_str) {
+                    form.scope = RecurrenceScope::from_str_lossy(v);
+                }
+                if let Some(v) = input.get("busy").and_then(Value::as_bool) {
+                    form.busy = v;
+                }
+                if let Some(v) = input.get("visibility").and_then(Value::as_str) {
+                    form.visibility = v.to_string();
+                }
+                if let Some(v) = input.get("reminders").and_then(Value::as_str) {
+                    form.reminders = v.to_string();
+                }
+                if let Some(v) = input.get("notify").and_then(Value::as_bool) {
+                    form.notify = v;
+                }
+
+                let draft_id = crate::apps::calendar::allocate_calendar_id("cdraft");
+                let draft = CalendarDraftRecord {
+                    id: draft_id.clone(),
+                    event_id: existing_ev.as_ref().map(|e| e.id.clone()),
+                    revision: 1,
+                    form: form.clone(),
+                    initial_notes: existing_ev
+                        .as_ref()
+                        .map(|e| e.description_plain.clone())
+                        .unwrap_or_default(),
+                    initial_form: existing_ev
+                        .as_ref()
+                        .map(|e| Box::new(CalendarDraftForm::from_event(e))),
+                    client_event_id: None,
+                    base_etag: existing_ev.as_ref().map(|e| e.etag.clone()).unwrap_or_default(),
+                    conflict_remote_etag: None,
+                    pending_zone_conversion: false,
+                    lifecycle: CalendarDraftLifecycle::Draft,
+                    last_error: None,
+                    last_op_id: None,
+                    can_retry_op: false,
+                    is_recurring_event: existing_ev.as_ref().is_some_and(|e| e.is_recurring()),
+                    meet_status_label: None,
+                    updated_at_ms: self.store.calendar.now_ms,
+                };
+                crate::apps::calendar::upsert_store_draft(&mut self.store, &draft);
+                let title_disp = if form.title.trim().is_empty() {
+                    "New Event".to_string()
+                } else {
+                    form.title.clone()
+                };
+                let target = NavTarget::new(
+                    "calendar.draft",
+                    format!("draft:{draft_id}"),
+                    title_disp.clone(),
+                );
+                if let Some(anchor) = chat_pid {
+                    self.open_child_from(anchor, target, true);
+                } else {
+                    self.launch_into_main(PanelKey::new(
+                        "calendar.draft",
+                        format!("draft:{draft_id}"),
+                    ));
+                }
+                Ok((
+                    json!({
+                        "draft_id": draft_id,
+                        "revision": 1,
+                        "title": title_disp,
+                        "source_id": form.source_id,
+                        "start": form.start,
+                        "end": form.end,
+                        "zone": form.zone,
+                    }),
+                    format!("Drafted “{title_disp}”"),
+                    None,
+                ))
+            }
+            "calendar.update_draft" => {
+                use crate::calendar_model::{RecurrenceScope, classify_recurrence_preset};
+                let draft_id = input
+                    .get("draft_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let expected_rev = input.get("revision").and_then(Value::as_i64).unwrap_or(0);
+                let Some(d) = self
+                    .store
+                    .calendar
+                    .drafts
+                    .iter_mut()
+                    .find(|d| d.id == draft_id)
+                else {
+                    return Err(format!("Calendar draft `{draft_id}` not found"));
+                };
+                if d.is_locked() {
+                    return Err(format!(
+                        "Calendar draft `{draft_id}` is locked ({}) and cannot be modified",
+                        if d.pending_zone_conversion {
+                            "converting time zone"
+                        } else {
+                            d.lifecycle.as_str()
+                        }
+                    ));
+                }
+                if d.revision != expected_rev {
+                    return Err(format!(
+                        "Draft revision mismatch (expected {expected_rev}, current {})",
+                        d.revision
+                    ));
+                }
+                if let Some(v) = input.get("title").and_then(Value::as_str) {
+                    d.form.title = v.to_string();
+                }
+                if let Some(v) = input.get("source_id").and_then(Value::as_str) {
+                    d.form.source_id = v.to_string();
+                }
+                if let Some(v) = input.get("start").and_then(Value::as_str) {
+                    d.form.start = v.to_string();
+                }
+                if let Some(v) = input.get("end").and_then(Value::as_str) {
+                    d.form.end = v.to_string();
+                }
+                if let Some(v) = input.get("zone").and_then(Value::as_str) {
+                    d.form.zone = v.to_string();
+                }
+                if let Some(v) = input.get("all_day").and_then(Value::as_bool) {
+                    d.form.all_day = v;
+                }
+                if let Some(v) = input.get("guests").and_then(Value::as_str) {
+                    d.form.guests = v.to_string();
+                }
+                if let Some(v) = input.get("location").and_then(Value::as_str) {
+                    d.form.location = v.to_string();
+                }
+                if let Some(v) = input.get("notes").and_then(Value::as_str) {
+                    d.form.notes = v.to_string();
+                }
+                if let Some(v) = input.get("meet").and_then(Value::as_bool) {
+                    d.form.meet = v;
+                }
+                if let Some(v) = input.get("recurrence").and_then(Value::as_str) {
+                    d.form.recurrence = v.to_string();
+                    d.form.recurrence_preset = classify_recurrence_preset(v).to_string();
+                }
+                if let Some(v) = input.get("scope").and_then(Value::as_str) {
+                    d.form.scope = RecurrenceScope::from_str_lossy(v);
+                }
+                if let Some(v) = input.get("busy").and_then(Value::as_bool) {
+                    d.form.busy = v;
+                }
+                if let Some(v) = input.get("visibility").and_then(Value::as_str) {
+                    d.form.visibility = v.to_string();
+                }
+                if let Some(v) = input.get("reminders").and_then(Value::as_str) {
+                    d.form.reminders = v.to_string();
+                }
+                if let Some(v) = input.get("notify").and_then(Value::as_bool) {
+                    d.form.notify = v;
+                }
+                d.revision += 1;
+                let new_rev = d.revision;
+                let title_disp = d.form.title.clone();
+                self.sync_calendar_draft_panels_from_store();
+                Ok((
+                    json!({ "draft_id": draft_id, "revision": new_rev, "title": title_disp }),
+                    format!("Updated draft “{title_disp}” (rev {new_rev})"),
+                    None,
+                ))
+            }
+            "calendar.discard_draft" => {
+                let draft_id = input
+                    .get("draft_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                self.store.calendar.drafts.retain(|d| d.id != draft_id);
+                let pids: Vec<PanelId> = self
+                    .panels
+                    .iter()
+                    .filter_map(|(&pid, p)| match &p.state {
+                        PanelState::CalendarDraft { draft, .. } if draft.id == draft_id => {
+                            Some(pid)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for pid in pids {
+                    self.close_panel(pid);
+                }
+                Ok((
+                    json!({ "discarded": true, "draft_id": draft_id }),
+                    "Discarded calendar draft".into(),
+                    None,
+                ))
+            }
+            "calendar.apply_availability_slot" => {
+                use crate::calendar_model::{CivilDate, draft_guest_fingerprint, format_hm, parse_hm};
+                let avail_id = input
+                    .get("availability_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let start_hm = input
+                    .get("start_hm")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let raw_dur = input
+                    .get("duration_mins")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30);
+                if !(15..=480).contains(&raw_dur) || !raw_dur.is_multiple_of(15) {
+                    return Err(format!(
+                        "duration_mins must be a 15-minute increment between 15 and 480 (got {raw_dur})"
+                    ));
+                }
+                let duration_mins = raw_dur as u16;
+                let Some(start_min) = parse_hm(start_hm) else {
+                    return Err(format!("Invalid start_hm `{start_hm}` (expected HH:MM)"));
+                };
+                if !start_min.is_multiple_of(15) {
+                    return Err(format!(
+                        "start_hm `{start_hm}` must be aligned to a 15-minute boundary"
+                    ));
+                }
+                let Some(avail) = self
+                    .store
+                    .calendar
+                    .availabilities
+                    .iter()
+                    .find(|a| a.id == avail_id)
+                    .cloned()
+                else {
+                    return Err(format!("Availability result `{avail_id}` not found"));
+                };
+                if avail.state != "ready" {
+                    return Err(format!(
+                        "Availability result `{avail_id}` is not ready (state: {}) — wait or re-run calendar.check_availability.",
+                        avail.state
+                    ));
+                }
+                if self.store.calendar.now_ms > 0
+                    && avail.checked_at_ms > 0
+                    && self.store.calendar.now_ms.saturating_sub(avail.checked_at_ms) > 300_000
+                {
+                    return Err(
+                        "Availability result is stale (>5 minutes old) — run calendar.check_availability again."
+                            .into(),
+                    );
+                }
+                let end_min = start_min.saturating_add(duration_mins);
+                if start_min < avail.window_start_min || end_min > avail.window_end_min {
+                    return Err(format!(
+                        "Slot {}–{} falls outside checked availability window {}–{}.",
+                        format_hm(start_min),
+                        format_hm(end_min.min(1440)),
+                        format_hm(avail.window_start_min),
+                        format_hm(avail.window_end_min),
+                    ));
+                }
+                let Some(d) = self
+                    .store
+                    .calendar
+                    .drafts
+                    .iter_mut()
+                    .find(|d| d.id == avail.draft_id)
+                else {
+                    return Err(format!("Linked draft `{}` not found", avail.draft_id));
+                };
+                if d.is_locked() {
+                    return Err(format!(
+                        "Linked calendar draft `{}` is locked ({}) and cannot be modified",
+                        avail.draft_id,
+                        if d.pending_zone_conversion {
+                            "converting time zone"
+                        } else {
+                            d.lifecycle.as_str()
+                        }
+                    ));
+                }
+                let current_fp = draft_guest_fingerprint(&d.form.guests);
+                if avail.guests_fingerprint != current_fp {
+                    return Err(
+                        "Draft guests changed since availability check — run calendar.check_availability again."
+                            .into(),
+                    );
+                }
+                d.form.all_day = false;
+                d.form.start = format!("{}T{}", avail.date, format_hm(start_min));
+                d.form.end = if end_min >= 1440 {
+                    let next_day = CivilDate::parse(&avail.date)
+                        .map(|day| day.add_days(1).format())
+                        .unwrap_or_else(|| avail.date.clone());
+                    format!("{next_day}T00:00")
+                } else {
+                    format!("{}T{}", avail.date, format_hm(end_min))
+                };
+                d.form.zone = avail.zone.clone();
+                d.revision += 1;
+                let draft_id = d.id.clone();
+                let new_rev = d.revision;
+                let start_out = d.form.start.clone();
+                let end_out = d.form.end.clone();
+                self.sync_calendar_draft_panels_from_store();
+                Ok((
+                    json!({
+                        "draft_id": draft_id,
+                        "revision": new_rev,
+                        "start": start_out,
+                        "end": end_out,
+                    }),
+                    format!(
+                        "Applied slot {} – {}",
+                        format_hm(start_min),
+                        format_hm(end_min.min(1440))
+                    ),
+                    None,
+                ))
+            }
             other => Err(format!("Unhandled CoreShell action '{other}'")),
         }
     }
@@ -1987,6 +2419,8 @@ impl ShellState {
         let title = temp.title(&self.store, &self.effects);
         let kind_label = match key.kind.as_str() {
             k if k.starts_with("mail.") => "Mail",
+            k if k.starts_with("calendar.") => "Calendar",
+            k if k.starts_with("accounts.") => "Accounts",
             k if k.starts_with("agent.") => "Agents",
             k if k.starts_with("sql.") => "Data",
             k if k.starts_with("system.") => "System",
@@ -2308,6 +2742,11 @@ mod tests {
             remote_total: None,
             backfill_done: true,
             pending_ops: 0,
+            google_sub: String::new(),
+            granted_scopes: String::new(),
+            mail_enabled: true,
+            calendar_enabled: false,
+            calendar_last_error: None,
         });
         state.execute_agent_core_action(
             "chat-uuid-7",
@@ -2447,6 +2886,11 @@ mod tests {
             remote_total: None,
             backfill_done: true,
             pending_ops: 0,
+            google_sub: String::new(),
+            granted_scopes: String::new(),
+            mail_enabled: true,
+            calendar_enabled: false,
+            calendar_last_error: None,
         });
 
         let initial_draft = MailDraftRecord {

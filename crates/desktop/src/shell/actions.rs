@@ -49,6 +49,17 @@ impl SuperappShell {
                 ),
                 _ => None,
             },
+            PanelState::CalendarDraft { draft, .. } => match field_id {
+                "title" => Some(draft.form.title.clone()),
+                "start" => Some(draft.form.start.clone()),
+                "end" => Some(draft.form.end.clone()),
+                "zone" => Some(draft.form.zone.clone()),
+                "guests" => Some(draft.form.guests.clone()),
+                "location" => Some(draft.form.location.clone()),
+                "reminders" => Some(draft.form.reminders.clone()),
+                "recurrence" => Some(draft.form.recurrence.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -104,7 +115,10 @@ impl SuperappShell {
                 | Effect::MailLoadThread { .. }
                 | Effect::MailAddFastmailAccount { .. }
                 | Effect::MailStartGmailOAuth { .. }
-                | Effect::MailDisconnectAccount { .. } => {
+                | Effect::MailDisconnectAccount { .. }
+                | Effect::AccountStartGoogleOAuth { .. }
+                | Effect::AccountSetServices { .. }
+                | Effect::AccountDisconnect { .. } => {
                     if matches!(
                         eff,
                         Effect::MailMoveFolder { .. }
@@ -115,6 +129,23 @@ impl SuperappShell {
                     }
                     if let Some(ref engine) = self.mail_engine {
                         engine.dispatch_effect(Some(eid), eff);
+                    }
+                }
+                Effect::CalendarSync { .. }
+                | Effect::CalendarEnsureRange { .. }
+                | Effect::CalendarSetSourceVisible { .. }
+                | Effect::CalendarSaveDraft { .. }
+                | Effect::CalendarConvertDraftZone { .. }
+                | Effect::CalendarDiscardDraft { .. }
+                | Effect::CalendarCommitDraft { .. }
+                | Effect::CalendarQuickReschedule { .. }
+                | Effect::CalendarDeleteEvent { .. }
+                | Effect::CalendarRespond { .. }
+                | Effect::CalendarRetryOp { .. }
+                | Effect::CalendarDismissDraftError { .. }
+                | Effect::CalendarCheckAvailability { .. } => {
+                    if let Some(ref engine) = self.calendar_engine {
+                        engine.enqueue_effect(Some(eid), eff);
                     }
                 }
                 Effect::AgentCoreActionResult { .. } => {
@@ -148,6 +179,8 @@ impl SuperappShell {
                                         ),
                                         summary_label,
                                         draft_to_persist: None,
+                                        calendar_draft_to_persist: None,
+                                        calendar_draft_to_discard: None,
                                     }
                                 }
                                 (other, _) => other,
@@ -374,6 +407,7 @@ impl SuperappShell {
     ) {
         let now_ms = self.now_ms(cx);
         self.state.note_user_interaction(now_ms);
+        self.refresh_calendar_clock();
         window.focus(&self.focus_handle);
         match event {
             BlockEvent::List(lv) => match lv {
@@ -447,6 +481,7 @@ impl SuperappShell {
                     self.filter_cursor.borrow_mut().move_to_end("");
                     self.reset_list_scroll(panel_id);
                     self.refresh_mail_fts(panel_id);
+                    self.refresh_calendar_fts(panel_id);
                 }
                 ListWidgetEvent::InsertTag {
                     panel_id,
@@ -466,6 +501,7 @@ impl SuperappShell {
                     self.state.list_filter_insert_tag(panel_id, &tag);
                     self.reset_list_scroll(panel_id);
                     self.refresh_mail_fts(panel_id);
+                    self.refresh_calendar_fts(panel_id);
                     self.last_filter_focused_panel = Some(panel_id);
                     if let Some(ft) = self
                         .state
@@ -652,16 +688,37 @@ impl SuperappShell {
                     self.state.note_draft_edited(now_ms);
                 }
             }
+            BlockEvent::ToggleFormField { panel_id, field_id } => {
+                self.active_form_field = None;
+                self.editing_panel = None;
+                if self.state.toggle_panel_form_field(panel_id, &field_id) {
+                    let now_ms = self.now_ms(cx);
+                    self.state.note_draft_edited(now_ms);
+                }
+            }
             BlockEvent::AcceptFormSuggestion {
                 panel_id,
                 field_id,
                 value,
             } => {
                 let current = self.form_field_value(panel_id, &field_id).unwrap_or_default();
-                let next = if let Some((head, _)) = current.rsplit_once(',') {
-                    format!("{}, {}, ", head.trim_end(), value)
+                let is_csv_field = matches!(field_id.as_str(), "to" | "cc" | "guests" | "reminders");
+                let next = if !is_csv_field {
+                    value
+                } else if let Some((head, tail)) = current.rsplit_once(',') {
+                    let opt = if field_id == "guests" && tail.trim_start().starts_with('?') {
+                        "?"
+                    } else {
+                        ""
+                    };
+                    format!("{}, {opt}{value}, ", head.trim_end())
                 } else {
-                    format!("{value}, ")
+                    let opt = if field_id == "guests" && current.trim_start().starts_with('?') {
+                        "?"
+                    } else {
+                        ""
+                    };
+                    format!("{opt}{value}, ")
                 };
                 if self
                     .state
@@ -724,7 +781,11 @@ impl SuperappShell {
                     self.animate_camera_to_focus();
                     return;
                 }
-                if action_id == "draft.discard" || action_id.starts_with("thread.discard_draft") {
+                if matches!(
+                    action_id.as_str(),
+                    "draft.discard" | "cal_draft.discard" | "cal_draft.save"
+                ) || action_id.starts_with("thread.discard_draft")
+                {
                     self.active_form_field = None;
                     self.editing_panel = None;
                 }
@@ -738,6 +799,19 @@ impl SuperappShell {
                     self.open_terminal_find_bar(panel_id);
                 } else {
                     self.state.run_panel_action(panel_id, &action_id);
+                    if action_id == "cal.new_event"
+                        && let Some(draft_pid) = self.state.focused_panel_id()
+                        && matches!(
+                            self.state.panels.get(&draft_pid).map(|p| &p.state),
+                            Some(superapp_core::PanelState::CalendarDraft { .. })
+                        )
+                    {
+                        self.active_form_field = Some((draft_pid, "title".into()));
+                        let title_val = self
+                            .form_field_value(draft_pid, "title")
+                            .unwrap_or_default();
+                        self.form_cursor.borrow_mut().move_to_end(&title_val);
+                    }
                     self.animate_camera_to_focus();
                 }
             }
@@ -880,6 +954,103 @@ impl SuperappShell {
                 {
                     sess.find_clear();
                 }
+            }
+            BlockEvent::CalendarSelectEvent { panel_id, event_id } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+                self.state
+                    .calendar_grid_select_event(panel_id, &event_id, false);
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::CalendarSelectDate { panel_id, date } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+                self.state
+                    .calendar_month_select_date(panel_id, &date, false);
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::CalendarGridDragCreate {
+                panel_id,
+                date,
+                start_min,
+                end_min,
+            } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+                if self
+                    .state
+                    .calendar_grid_drag_create(panel_id, &date, start_min, end_min)
+                    && let Some(draft_pid) = self.state.focused_panel_id()
+                    && matches!(
+                        self.state.panels.get(&draft_pid).map(|p| &p.state),
+                        Some(superapp_core::PanelState::CalendarDraft { .. })
+                    )
+                {
+                    // Immediately focus the TITLE input so the user can type & press ⌘⏎ right away!
+                    self.active_form_field = Some((draft_pid, "title".into()));
+                    let title_val = self
+                        .form_field_value(draft_pid, "title")
+                        .unwrap_or_default();
+                    self.form_cursor.borrow_mut().move_to_end(&title_val);
+                }
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::CalendarGridDragReschedule {
+                panel_id,
+                event_id,
+                new_date,
+                new_start_min,
+                new_end_min,
+            } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+                self.state.calendar_grid_drag_reschedule(
+                    panel_id,
+                    &event_id,
+                    &new_date,
+                    new_start_min,
+                    new_end_min,
+                );
+                self.animate_camera_to_focus();
+            }
+            BlockEvent::CalendarTracksSelectSlot {
+                panel_id,
+                start_min,
+                duration_mins: _,
+            } => {
+                self.state.focus_panel(panel_id);
+                self.state.calendar_tracks_select_slot(panel_id, start_min);
+            }
+            BlockEvent::CalendarFocusFilter { panel_id } => {
+                self.editing_panel = None;
+                self.active_form_field = None;
+                self.state.focus_panel(panel_id);
+                if let Some(p) = self.state.panels.get_mut(&panel_id) {
+                    match &mut p.state {
+                        PanelState::CalendarGrid {
+                            filter_focused,
+                            filter_text,
+                            ..
+                        }
+                        | PanelState::CalendarMonth {
+                            filter_focused,
+                            filter_text,
+                            ..
+                        } => {
+                            *filter_focused = true;
+                            self.filter_cursor.borrow_mut().move_to_end(filter_text);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            BlockEvent::CalendarClearFilter { panel_id } => {
+                self.state.set_calendar_filter_text(panel_id, String::new());
+                self.refresh_calendar_fts(panel_id);
             }
         }
         self.flush_effects(cx);

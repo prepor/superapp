@@ -91,6 +91,8 @@ pub struct ListRow {
     pub search_blob: String,
     pub bool_tags: Vec<String>,
     pub field_tags: HashMap<String, Vec<String>>,
+    /// Optional section group header (e.g. `"Mon, Dec 7"` in Calendar Agenda).
+    pub section_header: Option<String>,
     /// When `true`, an authoritative server query already evaluated the active filter for this row
     /// (keeps syntax errors & autocomplete intact without dropping matches from clipped preview cells).
     pub server_matched: bool,
@@ -116,6 +118,7 @@ impl ListRow {
             search_blob: String::new(),
             bool_tags: Vec::new(),
             field_tags: HashMap::new(),
+            section_header: None,
             server_matched: false,
             server_ordered: false,
         }
@@ -168,6 +171,11 @@ impl ListRow {
 
     pub fn server_ordered(mut self, ordered: bool) -> Self {
         self.server_ordered = ordered;
+        self
+    }
+
+    pub fn section_header(mut self, header: impl Into<String>) -> Self {
+        self.section_header = Some(header.into());
         self
     }
 
@@ -224,6 +232,8 @@ pub struct ProjectedRow {
     pub is_cursor: bool,
     pub is_marked: bool,
     pub is_retained: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub section_header: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

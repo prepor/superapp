@@ -1205,6 +1205,8 @@ async fn off_ui_thread_draft_persist_executes_before_send_draft_fingerprint() {
                                 lifecycle: DraftLifecycle::Editing,
                                 ..MailDraftRecord::default()
                             })),
+                            calendar_draft_to_persist: None,
+                            calendar_draft_to_discard: None,
                         },
                     );
                 }

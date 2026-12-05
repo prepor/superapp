@@ -4,14 +4,17 @@ members = [
     "crates/core",
     "crates/storage",
     "crates/sync",
+    "crates/accounts",
     "crates/mail",
     "crates/notes",
+    "crates/calendar",
     "crates/agents",
     "crates/custom-panels",
     "crates/terminal",
     "crates/desktop",
     "crates/android-jni",
     "crates/mail-test-support",
+    "crates/calendar-test-support",
 ]
 
 [workspace.package]

@@ -65,6 +65,11 @@ class SuperappContractTest {
             "custom_panel",
             "notes_editor",
             "terminal_desktop_only",
+            "calendar_grid",
+            "calendar_month",
+            "calendar_agenda",
+            "calendar_draft",
+            "calendar_availability",
         )
         assertEquals(expectedKeys, suite.keys)
 
@@ -100,6 +105,9 @@ class SuperappContractTest {
         val termBricks = termSnap.panels.values.flatMap { it.bricks }.filterIsInstance<BrickDto.Terminal>()
         assertTrue("terminal_desktop_only golden must contain BrickDto.Terminal", termBricks.isNotEmpty())
         assertTrue("Android BrickDto.Terminal must have desktopSupported=false", termBricks.all { !it.desktopSupported })
+        assertTrue(allBricks.any { it is BrickDto.TimeGrid })
+        assertTrue(allBricks.any { it is BrickDto.MonthGrid })
+        assertTrue(allBricks.any { it is BrickDto.TimeTracks })
 
         val customKinds = mutableSetOf<String>()
         fun collectCustomKinds(n: CustomUiNodeDto) {
@@ -119,6 +127,7 @@ class SuperappContractTest {
         assertTrue(formFields.any { it is FormFieldDto.Select })
         assertTrue(formFields.any { it is FormFieldDto.TextLine })
         assertTrue(formFields.any { it is FormFieldDto.AttachmentList })
+        assertTrue(formFields.any { it is FormFieldDto.Toggle })
 
         val threadSnap = suite.getValue("mail_thread_rich_images")
         val richDocs = threadSnap.panels.values

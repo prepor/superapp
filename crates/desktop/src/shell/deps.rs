@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use superapp_agents::AgentEngine;
+use superapp_calendar::CalendarEngine;
 use superapp_core::ShellState;
 use superapp_custom_panels::CustomPanelEngine;
 use superapp_mail::MailEngine;
@@ -36,6 +37,19 @@ pub enum MailRuntimeMode {
         poll_interval: Option<Duration>,
     },
     /// Do not start or attach any `MailEngine` (pure UI / scroll tests).
+    Disabled,
+}
+
+/// How `SuperappShell` acquires its `CalendarEngine` runtime.
+pub enum CalendarRuntimeMode {
+    /// Start the real user `CalendarEngine` sharing `MailEngine`'s Google token manager.
+    Production,
+    /// Use a caller-constructed `CalendarEngine` (temp dir + mock Google Calendar v3 server).
+    Injected {
+        engine: Arc<CalendarEngine>,
+        wake_rx: Option<smol::channel::Receiver<()>>,
+    },
+    /// Do not start or attach any `CalendarEngine` (pure UI / scroll / mail-only tests).
     Disabled,
 }
 
@@ -230,6 +244,7 @@ pub struct ShellDeps {
     pub initial_state: ShellState,
     pub mail_mode: MailRuntimeMode,
     pub notes_mode: NotesRuntimeMode,
+    pub calendar_mode: CalendarRuntimeMode,
     pub agent_mode: AgentRuntimeMode,
     pub custom_panel_mode: CustomPanelRuntimeMode,
     pub sync_mode: SyncRuntimeMode,
@@ -262,6 +277,11 @@ impl ShellDeps {
                 NotesRuntimeMode::Disabled
             } else {
                 NotesRuntimeMode::Production
+            },
+            calendar_mode: if bench_overview || bench_sidebar {
+                CalendarRuntimeMode::Disabled
+            } else {
+                CalendarRuntimeMode::Production
             },
             agent_mode: if bench_overview || bench_sidebar {
                 AgentRuntimeMode::Disabled
@@ -297,6 +317,7 @@ impl ShellDeps {
             initial_state,
             mail_mode,
             notes_mode: NotesRuntimeMode::Disabled,
+            calendar_mode: CalendarRuntimeMode::Disabled,
             agent_mode: AgentRuntimeMode::Disabled,
             custom_panel_mode: CustomPanelRuntimeMode::Disabled,
             sync_mode: SyncRuntimeMode::Disabled,
@@ -312,6 +333,12 @@ impl ShellDeps {
     #[cfg(feature = "test-harness")]
     pub fn with_notes_mode(mut self, notes_mode: NotesRuntimeMode) -> Self {
         self.notes_mode = notes_mode;
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_calendar_mode(mut self, calendar_mode: CalendarRuntimeMode) -> Self {
+        self.calendar_mode = calendar_mode;
         self
     }
 

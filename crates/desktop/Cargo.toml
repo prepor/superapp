@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-test-harness = ["superapp-mail/test-harness", "superapp-custom-panels/test-harness", "gpui/test-support"]
+test-harness = ["superapp-mail/test-harness", "superapp-calendar/test-harness", "superapp-custom-panels/test-harness", "gpui/test-support"]
 
 [dependencies]
 futures = "0.3"
@@ -21,8 +21,10 @@ gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 smol = "2"
 superapp-core = { path = "../core" }
 superapp-storage = { path = "../storage" }
+superapp-accounts = { path = "../accounts" }
 superapp-mail = { path = "../mail" }
 superapp-notes = { path = "../notes" }
+superapp-calendar = { path = "../calendar" }
 superapp-agents = { path = "../agents" }
 superapp-custom-panels = { path = "../custom-panels" }
 superapp-sync = { path = "../sync" }
@@ -37,7 +39,9 @@ objc = "0.2.7"
 gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
 image = "0.25"
 mail-test-support = { path = "../mail-test-support" }
+calendar-test-support = { path = "../calendar-test-support" }
 serde_json = "1"
 superapp-desktop = { path = ".", features = ["test-harness"] }
 superapp-mail = { path = "../mail", features = ["test-harness"] }
+superapp-calendar = { path = "../calendar", features = ["test-harness"] }
 tempfile = "3"

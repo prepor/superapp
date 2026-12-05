@@ -582,6 +582,7 @@ impl ListState {
                 is_cursor: resolved_cursor_idx == Some(idx),
                 is_marked: self.marks.contains(&r.key),
                 is_retained: *is_retained,
+                section_header: r.section_header.as_deref().map(sanitize_single_line),
             })
             .collect();
 
@@ -605,6 +606,7 @@ impl ListState {
                 is_cursor: false,
                 is_marked: true,
                 is_retained: false,
+                section_header: None,
             })
             .collect();
 

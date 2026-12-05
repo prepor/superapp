@@ -3,7 +3,7 @@
 use super::model::{FilterTagDef, ListRow, TagKind};
 
 #[derive(Clone, Debug)]
-pub(super) enum FilterTerm {
+pub(crate) enum FilterTerm {
     Text(String),
     BoolTag { name: String, negated: bool },
     FieldTag { name: String, needle: String, negated: bool },
@@ -39,9 +39,9 @@ impl FilterTerm {
     }
 }
 
-pub(super) struct ParsedFilter {
-    pub(super) terms: Vec<FilterTerm>,
-    pub(super) errors: Vec<String>,
+pub(crate) struct ParsedFilter {
+    pub(crate) terms: Vec<FilterTerm>,
+    pub(crate) errors: Vec<String>,
 }
 
 /// Case-insensitive ASCII prefix strip (used for `@not:` / `@NOT:`).
@@ -58,7 +58,7 @@ pub(super) fn find_tag_def<'a>(name: &str, tags: &'a [FilterTagDef]) -> Option<&
     tags.iter().find(|t| t.name.eq_ignore_ascii_case(name))
 }
 
-pub(super) fn parse_filter(input: &str, tags: &[FilterTagDef], is_typing: bool) -> ParsedFilter {
+pub(crate) fn parse_filter(input: &str, tags: &[FilterTagDef], is_typing: bool) -> ParsedFilter {
     let (tokens, unclosed_quote) = tokenize_filter(input);
     let mut terms = Vec::new();
     let mut errors = Vec::new();

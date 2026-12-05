@@ -661,5 +661,57 @@ pub fn apply_command_at(state: &mut ShellState, cmd: CoreCommand, now_ms: u64) {
         CoreCommand::SetViewportPosture { .. } => {
             // Handled directly by `BridgeRuntime` to update `CustomPanelEngine` mounts.
         }
+        CoreCommand::ToggleFormField { panel_id, field_id } => {
+            state.toggle_panel_form_field(PanelId(panel_id), &field_id);
+        }
+        CoreCommand::CalendarSelectEvent {
+            panel_id,
+            event_id,
+            promote,
+        } => {
+            state.calendar_grid_select_event(PanelId(panel_id), &event_id, promote);
+        }
+        CoreCommand::CalendarSelectDate {
+            panel_id,
+            date,
+            open_agenda,
+        } => {
+            state.calendar_month_select_date(PanelId(panel_id), &date, open_agenda);
+        }
+        CoreCommand::CalendarStepCursor { panel_id, delta } => {
+            state.calendar_step_cursor(PanelId(panel_id), delta);
+        }
+        CoreCommand::CalendarGridDragCreate {
+            panel_id,
+            date,
+            start_min,
+            end_min,
+        } => {
+            state.calendar_grid_drag_create(PanelId(panel_id), &date, start_min, end_min);
+        }
+        CoreCommand::CalendarGridDragReschedule {
+            panel_id,
+            event_id,
+            new_date,
+            new_start_min,
+            new_end_min,
+        } => {
+            state.calendar_grid_drag_reschedule(
+                PanelId(panel_id),
+                &event_id,
+                &new_date,
+                new_start_min,
+                new_end_min,
+            );
+        }
+        CoreCommand::CalendarSetFilter { panel_id, text } => {
+            state.set_calendar_filter_text(PanelId(panel_id), text);
+        }
+        CoreCommand::CalendarTracksSelectSlot {
+            panel_id,
+            start_min,
+        } => {
+            state.calendar_tracks_select_slot(PanelId(panel_id), start_min);
+        }
     }
 }
