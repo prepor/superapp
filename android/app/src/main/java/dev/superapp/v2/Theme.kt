@@ -31,6 +31,7 @@ fun Text(
     textAlign: TextAlign = TextAlign.Unspecified,
     lineHeight: TextUnit = TextUnit.Unspecified,
     overflow: TextOverflow = TextOverflow.Clip,
+    softWrap: Boolean = true,
     maxLines: Int = Int.MAX_VALUE,
 ) {
     BasicText(
@@ -47,6 +48,7 @@ fun Text(
             lineHeight = lineHeight,
         ),
         overflow = overflow,
+        softWrap = softWrap,
         maxLines = maxLines,
     )
 }

@@ -1947,3 +1947,521 @@ fn agent_chat_link_click_pauses_in_flight_smooth_camera_spring(cx: &mut TestAppC
         resumed_seg.bounds
     );
 }
+
+#[gpui::test]
+fn desktop_agents_code_block_copy_button_e2e(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, px, size};
+    use std::time::Duration;
+    use superapp_core::{
+        AgentChatDetail, AgentChatSummary, AgentHydration, AgentStreamTail, AgentTurnRecord,
+        Effect, PanelKey,
+    };
+    use superapp_desktop::DesktopTestProbe;
+
+    let chat_id = "019a0000-0000-7000-8000-000000000998";
+    let sql_code = "SELECT id, subject\nFROM threads\nWHERE unread = 1;";
+    let shell_code = "git status -sb && cargo test";
+    let stream_initial = "echo step-1";
+    let stream_updated = "echo step-1\necho step-2";
+
+    let summary = AgentChatSummary {
+        id: chat_id.into(),
+        title: "Code Copy Test".into(),
+        model: "claude-opus-5-5".into(),
+        status: AgentRunStatus::Streaming,
+        last_preview: "Code blocks".into(),
+        updated_ms: 1_700_000_000_000,
+        updated_label: "now".into(),
+        turn_count: 1,
+        awaiting_approval: false,
+        last_error: None,
+        sync_excluded: false,
+        active_origin_label: None,
+    };
+    let assistant_md = format!(
+        "Run this query:\n\n```sql\n{sql_code}\n```\n\n- Next step:\n\n  ```sh\n  {shell_code}\n  ```"
+    );
+    let make_hydration = |stream_code: &str| AgentHydration {
+        chats: vec![summary.clone()],
+        chat_details: vec![AgentChatDetail {
+            summary: summary.clone(),
+            active_run_id: Some("run-copy".into()),
+            active_status: AgentRunStatus::Streaming,
+            active_stop_reason: None,
+            active_error: None,
+            turns: vec![AgentTurnRecord {
+                id: "t1".into(),
+                run_id: Some("run-copy".into()),
+                seq: 1,
+                role: "assistant".into(),
+                text: assistant_md.clone(),
+                thinking: None,
+                contexts: Vec::new(),
+                server_searches: Vec::new(),
+                calls: Vec::new(),
+                usage_label: None,
+                stop_reason: Some("end_turn".into()),
+                created_label: "12:00".into(),
+            }],
+            stream_tail: Some(AgentStreamTail {
+                run_id: "run-copy".into(),
+                thinking: String::new(),
+                text: format!("Drafting command:\n\n```sh\n{stream_code}"),
+                server_searches: Vec::new(),
+            }),
+            active_run_is_remote: false,
+            active_origin_device_name: None,
+            sync_excluded: false,
+            remote_cancel_requested: false,
+        }],
+        api_key_configured: true,
+        api_key_source: "test".into(),
+        default_model: "claude-opus-5-5".into(),
+        settings_status: None,
+        local_device_id: String::new(),
+    };
+
+    let mut state = ShellState::demo();
+    state.apply_agent_hydration(make_hydration(stream_initial));
+    state.launch_into_new_locus(PanelKey::new("agent.session", format!("chat:{chat_id}")));
+    let chat_pid = state.focused_panel_id().unwrap();
+
+    let probe = DesktopTestProbe::new();
+    cx.set_global(probe.clone());
+    let deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled);
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.activate_window();
+    vcx.simulate_resize(size(px(1000.0), px(900.0)));
+    vcx.simulate_frame();
+
+    let btns: Vec<_> = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .filter(|b| b.panel_id == chat_pid)
+        .collect();
+    assert_eq!(
+        btns.len(),
+        3,
+        "expected Copy buttons for top-level, nested-in-list, and streaming code blocks: {btns:?}"
+    );
+    assert!(btns.iter().all(|b| !b.copied));
+    for b in &btns {
+        let vis = b.bounds.intersect(&b.clip_bounds);
+        assert!(
+            f32::from(vis.size.width) > 20.0 && f32::from(vis.size.height) > 12.0,
+            "Copy button must be visible inside panel clip: {b:?}"
+        );
+    }
+
+    // 1. Click Copy on code block #1 (multi-line SQL)
+    vcx.simulate_click(btns[0].bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some(sql_code.to_string()),
+        "clicking Copy #1 must copy exact multi-line SQL"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert!(
+            s.state().effects.records().iter().any(|e| matches!(
+                &e.effect,
+                Effect::CopyToClipboard { text, .. } if text == sql_code
+            )),
+            "CopyCodeBlock must log Effect::CopyToClipboard"
+        );
+    });
+    let after1: Vec<_> = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .filter(|b| b.panel_id == chat_pid)
+        .collect();
+    assert!(after1[0].copied, "button #1 must show copied feedback");
+    assert!(!after1[1].copied, "button #2 must remain uncopied");
+    assert!(!after1[2].copied, "button #3 must remain uncopied");
+
+    // 2. Click Copy on code block #2 (nested inside list item) before the 1.5s timer expires
+    vcx.simulate_click(after1[1].bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some(shell_code.to_string()),
+        "clicking Copy #2 must copy exact nested list code block text"
+    );
+    let after2: Vec<_> = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .filter(|b| b.panel_id == chat_pid)
+        .collect();
+    assert!(!after2[0].copied, "button #1 must revert once #2 is copied");
+    assert!(after2[1].copied, "button #2 must show copied feedback");
+
+    // 3. Advancing past the 1.5s reset timer returns button #2 back to Copy
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(1600));
+    vcx.run_until_parked();
+    vcx.simulate_frame();
+    let after_timer: Vec<_> = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .filter(|b| b.panel_id == chat_pid)
+        .collect();
+    assert!(
+        after_timer.iter().all(|b| !b.copied),
+        "copied state must auto-reset after 1.5s: {after_timer:?}"
+    );
+
+    // 4. Copying a streaming code block flips it to copied; receiving new tokens resets it so the
+    //    user knows updated text is available, and copying again grabs the updated text!
+    vcx.simulate_click(after_timer[2].bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some(stream_initial.to_string())
+    );
+    let after_stream_copy: Vec<_> = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .filter(|b| b.panel_id == chat_pid)
+        .collect();
+    assert!(after_stream_copy[2].copied);
+
+    shell.update(vcx, |s, cx| {
+        assert!(s.state_mut().apply_agent_stream_delta(
+            chat_id,
+            AgentStreamTail {
+                run_id: "run-copy".into(),
+                thinking: String::new(),
+                text: format!("Drafting command:\n\n```sh\n{stream_updated}"),
+                server_searches: Vec::new(),
+            },
+        ));
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let after_stream_delta: Vec<_> = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .filter(|b| b.panel_id == chat_pid)
+        .collect();
+    assert!(
+        !after_stream_delta[2].copied,
+        "streaming additional tokens into a copied code block must reset its copied badge"
+    );
+    vcx.simulate_click(after_stream_delta[2].bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some(stream_updated.to_string())
+    );
+}
+
+#[gpui::test]
+fn desktop_agents_code_block_copy_unfocused_overflow_overview_and_sidebar_e2e(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{ClipboardItem, Modifiers, MouseButton, point, px, size};
+    use superapp_core::{
+        AgentChatDetail, AgentChatSummary, AgentHydration, AgentTurnRecord, PanelKey,
+    };
+    use superapp_desktop::{AnimMode, DesktopTestProbe};
+
+    let chat_id = "019a0000-0000-7000-8000-000000000999";
+    let code_text = "cargo test --workspace";
+    let summary = AgentChatSummary {
+        id: chat_id.into(),
+        title: "Unfocused Copy Test".into(),
+        model: "claude-opus-5-5".into(),
+        status: AgentRunStatus::Done,
+        last_preview: "Unfocused copy".into(),
+        updated_ms: 1_700_000_000_000,
+        updated_label: "now".into(),
+        turn_count: 1,
+        awaiting_approval: false,
+        last_error: None,
+        sync_excluded: false,
+        active_origin_label: None,
+    };
+    let hydration = AgentHydration {
+        chats: vec![summary.clone()],
+        chat_details: vec![AgentChatDetail {
+            summary,
+            active_run_id: Some("run-unfocused-copy".into()),
+            active_status: AgentRunStatus::Done,
+            active_stop_reason: None,
+            active_error: None,
+            turns: vec![AgentTurnRecord {
+                id: "t1".into(),
+                run_id: Some("run-unfocused-copy".into()),
+                seq: 1,
+                role: "assistant".into(),
+                text: format!("Run:\n\n```sh\n{code_text}\n```"),
+                thinking: None,
+                contexts: Vec::new(),
+                server_searches: Vec::new(),
+                calls: Vec::new(),
+                usage_label: None,
+                stop_reason: Some("end_turn".into()),
+                created_label: "12:00".into(),
+            }],
+            stream_tail: None,
+            active_run_is_remote: false,
+            active_origin_device_name: None,
+            sync_excluded: false,
+            remote_cancel_requested: false,
+        }],
+        api_key_configured: true,
+        api_key_source: "test".into(),
+        default_model: "claude-opus-5-5".into(),
+        settings_status: None,
+        local_device_id: String::new(),
+    };
+
+    let mut state = ShellState::demo();
+    state.apply_agent_hydration(hydration.clone());
+    state.launch_into_new_locus(PanelKey::new("agent.session", format!("chat:{chat_id}")));
+    let chat_pid = state.focused_panel_id().unwrap();
+
+    let probe = DesktopTestProbe::new();
+    cx.set_global(probe.clone());
+    let deps = ShellDeps::for_test(state, MailRuntimeMode::Disabled);
+    let (shell, vcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.activate_window();
+    vcx.simulate_resize(size(px(1000.0), px(800.0)));
+    vcx.simulate_frame();
+
+    // 1. Widen Agents chat + open a child MailDraft so total width overflows horizontally and the
+    //    camera scrolls > 50px right while the unfocused Agents panel's Copy button stays visible.
+    shell.update(vcx, |s, cx| {
+        for _ in 0..2 {
+            s.state_mut().run_panel_action(chat_pid, "width.widen");
+        }
+        s.state_mut().open_child_from(
+            chat_pid,
+            superapp_core::NavTarget::new("mail.draft", "new", "Compose"),
+            false,
+        );
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let draft_pid = shell.read_with(vcx, |s, _| s.state().focused_panel_id().unwrap());
+    assert_ne!(draft_pid, chat_pid);
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) > 50.0,
+        "widened Agents chat + child must scroll horizontal camera > 50px"
+    );
+
+    let before_btn = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .find(|b| b.panel_id == chat_pid)
+        .expect("missing Copy button in unfocused overflowing Agents panel");
+    let vis = before_btn.bounds.intersect(&before_btn.clip_bounds);
+    assert!(
+        f32::from(vis.size.width) > 20.0 && f32::from(vis.size.height) > 12.0,
+        "Copy button must be visible inside scrolled viewport: {before_btn:?}"
+    );
+    let click_pt = vis.center();
+
+    // MouseDown with an intervening frame BEFORE MouseUp MUST hold the camera stationary so the
+    // Copy button does not slide out from under the cursor and first click succeeds!
+    vcx.simulate_mouse_down(click_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    let held_btn = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .find(|b| b.panel_id == chat_pid)
+        .expect("missing Copy button during press");
+    assert!(
+        (f32::from(held_btn.bounds.origin.x) - f32::from(before_btn.bounds.origin.x)).abs() < 0.5,
+        "camera pan must be deferred while Copy button is pressed (before={:?}, held={:?})",
+        before_btn.bounds,
+        held_btn.bounds
+    );
+    vcx.simulate_mouse_up(click_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some(code_text.to_string()),
+        "clicking Copy in unfocused horizontally overflowing Agents panel must copy on first click"
+    );
+    assert_eq!(
+        shell.read_with(vcx, |s, _| s.state().focused_panel_id()),
+        Some(chat_pid),
+        "clicking Copy in unfocused Agents panel must transfer focus"
+    );
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) < 1.0,
+        "deferred camera pan must flush after MouseUp"
+    );
+    assert!(
+        probe
+            .snapshot()
+            .code_copy_buttons
+            .into_iter()
+            .find(|b| b.panel_id == chat_pid)
+            .expect("missing Copy button after click")
+            .copied
+    );
+
+    // 2. Pressing Copy in an unfocused overflowing panel, dragging OFF the button, and releasing
+    //    must cancel the copy cleanly AND still release the deferred camera pan!
+    vcx.write_to_clipboard(ClipboardItem::new_string("sentinel-before-cancel".into()));
+    shell.update(vcx, |s, cx| {
+        s.state_mut().focus_panel(draft_pid);
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    assert!(shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) > 50.0);
+    let cancel_btn = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .find(|b| b.panel_id == chat_pid)
+        .expect("missing Copy button for drag-off test");
+    let cancel_pt = cancel_btn.bounds.intersect(&cancel_btn.clip_bounds).center();
+    vcx.simulate_mouse_down(cancel_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame_if_dirty();
+    let drag_off_pt = point(cancel_pt.x - px(120.0), cancel_pt.y + px(80.0));
+    vcx.simulate_mouse_move(drag_off_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(drag_off_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some("sentinel-before-cancel".to_string()),
+        "dragging off Copy before MouseUp must not copy"
+    );
+    assert!(
+        shell.read_with(vcx, |s, _| s.state().current_locus().camera_x) < 1.0,
+        "deferred camera pan must still flush after drag-off MouseUp"
+    );
+
+    // 3. In Overview (non-interactive miniature), clicking the Copy button must be a no-op.
+    vcx.write_to_clipboard(ClipboardItem::new_string("sentinel-overview".into()));
+    vcx.simulate_keystrokes("cmd-o");
+    vcx.simulate_frame();
+    shell.read_with(vcx, |s, _| {
+        assert!(s.state().overview_open, "cmd-o must open Overview");
+    });
+    let ov_btn = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .find(|b| b.panel_id == chat_pid)
+        .expect("Copy button layout must stay mounted in Overview (zero zoom reflow)");
+    vcx.simulate_click(ov_btn.bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some("sentinel-overview".to_string()),
+        "clicking Copy while Overview is open must be a no-op"
+    );
+
+    // 4. Copy button inside an Agents chat mounted in the right Sidebar works cleanly.
+    vcx.simulate_keystrokes("escape");
+    vcx.simulate_frame();
+    shell.update(vcx, |s, cx| {
+        assert!(!s.state().overview_open, "escape must close Overview");
+        s.state_mut().launch_into_new_locus(PanelKey::new("mail.inbox", "inbox"));
+        s.state_mut()
+            .launch_into_sidebar(PanelKey::new("agent.session", format!("chat:{chat_id}")), true);
+        s.notify_state_changed_now(cx);
+    });
+    vcx.simulate_frame();
+    let sb_pid = shell.read_with(vcx, |s, _| s.state().focused_panel_id().unwrap());
+    let sb_btn = probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .find(|b| b.panel_id == sb_pid)
+        .expect("missing Copy button in Sidebar Agents panel");
+    vcx.simulate_click(sb_btn.bounds.center(), Modifiers::none());
+    vcx.simulate_frame();
+    assert_eq!(
+        vcx.read_from_clipboard().and_then(|c| c.text()),
+        Some(code_text.to_string()),
+        "clicking Copy in Sidebar Agents panel must copy code block"
+    );
+    assert!(
+        probe
+            .snapshot()
+            .code_copy_buttons
+            .into_iter()
+            .find(|b| b.panel_id == sb_pid)
+            .expect("missing Sidebar Copy button after click")
+            .copied
+    );
+
+    // 5. Smooth in-flight camera glide also pauses while Copy button is held and resumes on MouseUp.
+    let mut smooth_state = ShellState::demo();
+    smooth_state.apply_agent_hydration(hydration);
+    smooth_state.launch_into_new_locus(PanelKey::new("agent.session", format!("chat:{chat_id}")));
+    let smooth_pid = smooth_state.focused_panel_id().unwrap();
+    let smooth_probe = DesktopTestProbe::new();
+    cx.set_global(smooth_probe.clone());
+    let mut smooth_deps = ShellDeps::for_test(smooth_state, MailRuntimeMode::Disabled);
+    smooth_deps.anim_mode = AnimMode::Smooth;
+    let (smooth_shell, svcx) =
+        cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, smooth_deps));
+    svcx.activate_window();
+    svcx.simulate_resize(size(px(1000.0), px(800.0)));
+    svcx.simulate_frame();
+    svcx.write_to_clipboard(ClipboardItem::new_string("sentinel-smooth".into()));
+
+    smooth_shell.update(svcx, |s, cx| {
+        for _ in 0..2 {
+            s.state_mut().run_panel_action(smooth_pid, "width.widen");
+        }
+        s.state_mut().open_child_from(
+            smooth_pid,
+            superapp_core::NavTarget::new("mail.draft", "new", "Compose"),
+            false,
+        );
+        s.notify_state_changed_now(cx);
+    });
+    svcx.simulate_frame();
+    let smooth_before = smooth_probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .find(|b| b.panel_id == smooth_pid)
+        .expect("missing smooth Copy button");
+    let smooth_pt = smooth_before
+        .bounds
+        .intersect(&smooth_before.clip_bounds)
+        .center();
+    svcx.simulate_mouse_down(smooth_pt, MouseButton::Left, Modifiers::none());
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        svcx.simulate_frame();
+    }
+    let smooth_held = smooth_probe
+        .snapshot()
+        .code_copy_buttons
+        .into_iter()
+        .find(|b| b.panel_id == smooth_pid)
+        .expect("missing held smooth Copy button");
+    assert!(
+        (f32::from(smooth_held.bounds.origin.x) - f32::from(smooth_before.bounds.origin.x)).abs()
+            < 0.5,
+        "in-flight smooth camera glide must pause while Copy button is held (before={:?}, held={:?})",
+        smooth_before.bounds,
+        smooth_held.bounds
+    );
+    svcx.simulate_mouse_up(smooth_pt, MouseButton::Left, Modifiers::none());
+    svcx.simulate_frame();
+    assert_eq!(
+        svcx.read_from_clipboard().and_then(|c| c.text()),
+        Some(code_text.to_string()),
+        "releasing Copy after paused smooth glide must copy on first click"
+    );
+}

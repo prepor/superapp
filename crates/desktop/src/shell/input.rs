@@ -2890,6 +2890,13 @@ impl SuperappShell {
                 self.active_image_pan = None;
             }
         }
+        if self.pressed_copy_button && event.pressed_button != Some(MouseButton::Left) {
+            self.pressed_copy_button = false;
+            if self.deferred_camera_pan {
+                self.animate_camera_to_focus();
+                cx.notify();
+            }
+        }
         let moved = match self.last_pointer_pos {
             Some(prev) => {
                 let dx: f32 = (event.position.x - prev.x).into();
@@ -2917,5 +2924,12 @@ impl SuperappShell {
             self.finish_media_scrub(Some(f32::from(event.position.x)), cx);
         }
         self.active_image_pan = None;
+        if self.pressed_copy_button {
+            self.pressed_copy_button = false;
+            if self.deferred_camera_pan {
+                self.animate_camera_to_focus();
+                cx.notify();
+            }
+        }
     }
 }

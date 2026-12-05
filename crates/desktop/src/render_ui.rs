@@ -22,7 +22,9 @@ use crate::render_calendar::{
 };
 use crate::render_custom::render_custom_node;
 use crate::render_files::{DesktopViewerCache, render_file_viewer, render_path_bar};
-use crate::render_rich::{render_attachments_strip, render_form, render_rich_doc};
+use crate::render_rich::{
+    CopiedCodeBlock, render_attachments_strip, render_form, render_rich_doc,
+};
 use crate::render_terminal::{SharedTerminalViewState, render_terminal_brick};
 use crate::selectable::{SelectableText, SharedSelection};
 use crate::shell::SuperappShell;
@@ -273,6 +275,14 @@ pub enum BlockEvent {
         start_x: f32,
         start_y: f32,
     },
+    PressCodeCopyButton {
+        panel_id: PanelId,
+    },
+    CopyCodeBlock {
+        panel_id: PanelId,
+        block_id: String,
+        text: SharedString,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,6 +310,7 @@ pub fn render_document<F>(
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
     terminal_ctx: Option<&TerminalRenderCtx>,
     media_snapshots: Option<&std::collections::HashMap<String, crate::media_player::MediaViewSnapshot>>,
+    copied_code_block: Option<&CopiedCodeBlock>,
     on_event: F,
 ) -> Vec<AnyElement>
 where
@@ -336,6 +347,7 @@ where
                 caret_scroll,
                 terminal_ctx,
                 media_snapshots,
+                copied_code_block,
                 on_event.clone(),
             )
         })
@@ -383,6 +395,7 @@ fn render_brick<F>(
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
     terminal_ctx: Option<&TerminalRenderCtx>,
     media_snapshots: Option<&std::collections::HashMap<String, crate::media_player::MediaViewSnapshot>>,
+    copied_code_block: Option<&CopiedCodeBlock>,
     on_event: F,
 ) -> AnyElement
 where
@@ -1157,6 +1170,7 @@ where
                         theme,
                         selection,
                         media_snapshots,
+                        copied_code_block,
                         on_event.clone(),
                     ));
                 } else {
@@ -1205,6 +1219,7 @@ where
             theme,
             selection,
             media_snapshots,
+            copied_code_block,
             on_event,
         ),
 
@@ -1451,6 +1466,7 @@ where
             allow_hover,
             theme,
             selection,
+            copied_code_block,
             on_event,
         ),
         Brick::Composer(comp) => render_composer_brick(

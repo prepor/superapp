@@ -121,6 +121,41 @@ fn align_items<E: Styled>(el: E, align: Align) -> E {
     }
 }
 
+/// Transient UI state identifying the most recently copied `DocBlock::CodeBlock` so its Copy
+/// button shows `✓ Copied` until either the reset timer expires or the block's text changes
+/// (e.g. while an assistant response is still streaming).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopiedCodeBlock {
+    pub block_id: String,
+    pub text_hash: u64,
+    pub text_len: usize,
+}
+
+impl CopiedCodeBlock {
+    pub fn new(block_id: String, text: &str) -> Self {
+        Self {
+            block_id,
+            text_hash: hash_code_text(text),
+            text_len: text.len(),
+        }
+    }
+
+    pub fn matches(&self, block_id: &str, text: &str) -> bool {
+        self.block_id == block_id
+            && self.text_len == text.len()
+            && self.text_hash == hash_code_text(text)
+    }
+}
+
+fn hash_code_text(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in text.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_rich_doc<F>(
     panel_id: PanelId,
@@ -132,6 +167,7 @@ pub fn render_rich_doc<F>(
     theme: &Theme,
     selection: &SharedSelection,
     media_snapshots: Option<&HashMap<String, MediaViewSnapshot>>,
+    copied_code_block: Option<&CopiedCodeBlock>,
     on_event: F,
 ) -> AnyElement
 where
@@ -176,6 +212,7 @@ where
             theme,
             selection,
             media_snapshots,
+            copied_code_block,
             on_event.clone(),
         ));
     }
@@ -338,6 +375,7 @@ fn render_doc_block<F>(
     theme: &Theme,
     selection: &SharedSelection,
     media_snapshots: Option<&HashMap<String, MediaViewSnapshot>>,
+    copied_code_block: Option<&CopiedCodeBlock>,
     on_event: F,
 ) -> AnyElement
 where
@@ -560,6 +598,7 @@ where
                                 theme,
                                 selection,
                                 media_snapshots,
+                                copied_code_block,
                                 on_event.clone(),
                             )
                         })),
@@ -615,36 +654,137 @@ where
                                     theme,
                                     selection,
                                     media_snapshots,
+                                    copied_code_block,
                                     on_event.clone(),
                                 )
                             })),
                     )
             }))
             .into_any_element(),
-        DocBlock::CodeBlock { text } => div()
-            .w_full()
-            .min_w_0()
-            .p(px(11.0))
-            .rounded(px(7.0))
-            .bg(theme.inset_bg)
-            .border_1()
-            .border_color(theme.border_subtle)
-            .font_family(FONT_MONO)
-            .text_size(px(12.0))
-            .line_height(relative(1.5))
-            .text_color(theme.ink)
-            .child(if interactive {
-                SelectableText::new(
-                    format!("{bid}-code"),
-                    text.clone(),
-                    selection.clone(),
-                    theme.text_selection_bg,
+        DocBlock::CodeBlock { text } => {
+            let is_copied = copied_code_block.is_some_and(|c| c.matches(&bid, text));
+            let code_text = SharedString::from(std::sync::Arc::<str>::from(text.as_str()));
+            let copy_block_id = bid.clone();
+            let copy_text = code_text.clone();
+            let on_press = on_event.clone();
+            let on_copy = on_event;
+            let copy_btn = div()
+                .id(SharedString::from(format!("{bid}-copy")))
+                .flex_none()
+                .h(px(20.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .bg(if is_copied {
+                    theme.ink
+                } else {
+                    theme.panel_focused_bg
+                })
+                .border_1()
+                .border_color(if is_copied {
+                    theme.ink
+                } else {
+                    theme.border
+                })
+                .flex()
+                .items_center()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_copied {
+                    theme.ink_inverse
+                } else {
+                    theme.ink_secondary
+                })
+                .when(interactive, |d| {
+                    d.cursor_pointer()
+                        .when(allow_hover && !is_copied, |h| {
+                            h.hover(|s| s.border_color(theme.border_focused).text_color(theme.ink))
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            on_press(BlockEvent::PressCodeCopyButton { panel_id }, window, cx);
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_copy(
+                                BlockEvent::CopyCodeBlock {
+                                    panel_id,
+                                    block_id: copy_block_id.clone(),
+                                    text: copy_text.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                })
+                .child(if is_copied { "✓ Copied" } else { "Copy" });
+
+            #[cfg(feature = "test-harness")]
+            let copy_btn: AnyElement = {
+                let probe_bid = bid.clone();
+                crate::test_probe::probe_layout(
+                    copy_btn.into_any_element(),
+                    move |bounds, clip_bounds, _window, cx| {
+                        if let Some(probe) = cx.try_global::<crate::test_probe::DesktopTestProbe>()
+                        {
+                            probe.record_code_copy_button(
+                                panel_id,
+                                probe_bid,
+                                is_copied,
+                                bounds,
+                                clip_bounds,
+                            );
+                        }
+                    },
+                )
+            };
+            #[cfg(not(feature = "test-harness"))]
+            let copy_btn: AnyElement = copy_btn.into_any_element();
+
+            div()
+                .w_full()
+                .min_w_0()
+                .rounded(px(7.0))
+                .bg(theme.inset_bg)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(7.0))
+                        .pt(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .child(copy_btn),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(11.0))
+                        .pt(px(4.0))
+                        .pb(px(11.0))
+                        .font_family(FONT_MONO)
+                        .text_size(px(12.0))
+                        .line_height(relative(1.5))
+                        .text_color(theme.ink)
+                        .child(if interactive {
+                            SelectableText::new(
+                                format!("{bid}-code"),
+                                code_text,
+                                selection.clone(),
+                                theme.text_selection_bg,
+                            )
+                            .into_any_element()
+                        } else {
+                            code_text.into_any_element()
+                        }),
                 )
                 .into_any_element()
-            } else {
-                text.clone().into_any_element()
-            })
-            .into_any_element(),
+        }
         DocBlock::Rule => div()
             .w_full()
             .h(px(1.0))
@@ -809,6 +949,7 @@ where
             theme,
             selection,
             media_snapshots,
+            copied_code_block,
             on_event,
         ),
         DocBlock::Columns { cols } => render_columns_block(
@@ -823,6 +964,7 @@ where
             theme,
             selection,
             media_snapshots,
+            copied_code_block,
             on_event,
         ),
         DocBlock::ButtonLink {
@@ -1301,6 +1443,7 @@ fn render_card_block<F>(
     theme: &Theme,
     selection: &SharedSelection,
     media_snapshots: Option<&HashMap<String, MediaViewSnapshot>>,
+    copied_code_block: Option<&CopiedCodeBlock>,
     on_event: F,
 ) -> AnyElement
 where
@@ -1345,6 +1488,7 @@ where
                 theme,
                 selection,
                 media_snapshots,
+                copied_code_block,
                 on_event.clone(),
             ));
         }
@@ -1389,6 +1533,7 @@ where
             theme,
             selection,
             media_snapshots,
+            copied_code_block,
             on_event.clone(),
         ));
     }
@@ -1415,6 +1560,7 @@ fn render_columns_block<F>(
     theme: &Theme,
     selection: &SharedSelection,
     media_snapshots: Option<&HashMap<String, MediaViewSnapshot>>,
+    copied_code_block: Option<&CopiedCodeBlock>,
     on_event: F,
 ) -> AnyElement
 where
@@ -1615,6 +1761,7 @@ where
                 theme,
                 selection,
                 media_snapshots,
+                copied_code_block,
                 on_event.clone(),
             )
         }));

@@ -611,6 +611,7 @@ internal fun FeedBrick(
                                 interactive = interactive,
                                 store = store,
                                 surfaceBgHex = surfaceBgHex,
+                                idPrefix = "feed-${entry.id}",
                             )
                         } else {
                             val plainBody: @Composable () -> Unit = {

@@ -46,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -58,6 +59,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -686,6 +688,7 @@ internal fun RichDocumentBrick(
     interactive: Boolean,
     store: CoreStore,
     surfaceBgHex: Long = 0xFFFFFFL,
+    idPrefix: String = "doc",
 ) {
     val content: @Composable () -> Unit = {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -711,9 +714,10 @@ internal fun RichDocumentBrick(
                         )
                     }
                 }
-                for (block in visibleBlocks) {
+                visibleBlocks.forEachIndexed { idx, block ->
                     RenderDocBlock(
                         panelId = panelId,
+                        blockId = "p$panelId-$idPrefix-b$idx",
                         block = block,
                         mode = doc.mode,
                         availWidthDp = rootWidthDp,
@@ -741,6 +745,7 @@ internal fun RichDocumentBrick(
 @Composable
 private fun RenderDocBlock(
     panelId: Long,
+    blockId: String,
     block: DocBlockDto,
     mode: String,
     availWidthDp: Float,
@@ -890,9 +895,10 @@ private fun RenderDocBlock(
                             .padding(start = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        for (inner in innerBlocks) {
+                        innerBlocks.forEachIndexed { qi, inner ->
                             RenderDocBlock(
                                 panelId = panelId,
+                                blockId = "$blockId-q$qi",
                                 block = inner,
                                 mode = mode,
                                 availWidthDp = innerAvail,
@@ -933,9 +939,10 @@ private fun RenderDocBlock(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            for (inner in visibleItemBlocks) {
+                            visibleItemBlocks.forEachIndexed { bi, inner ->
                                 RenderDocBlock(
                                     panelId = panelId,
+                                    blockId = "$blockId-li$idx-$bi",
                                     block = inner,
                                     mode = mode,
                                     availWidthDp = innerAvail,
@@ -954,26 +961,13 @@ private fun RenderDocBlock(
             }
         }
         is DocBlockDto.CodeBlock -> {
-            val dark = isDarkSurface(surfaceBgHex)
-            val codeBg = if (dark) Color(0xFF1F1F1F) else SuperappColors.InsetBg
-            val codeInk = if (dark) Color(0xFFF0F0F0) else SuperappColors.Ink
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(codeBg)
-                    .border(1.dp, surfaceSubtleBorder(surfaceBgHex), RoundedCornerShape(8.dp))
-                    .horizontalScroll(rememberScrollState())
-                    .padding(11.dp),
-            ) {
-                Text(
-                    text = block.text,
-                    fontFamily = SuperappColors.Mono,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                    color = codeInk,
-                )
-            }
+            RenderCodeBlock(
+                blockId = blockId,
+                text = block.text,
+                surfaceBgHex = surfaceBgHex,
+                interactive = interactive,
+                store = store,
+            )
         }
         is DocBlockDto.Rule -> {
             Box(
@@ -1009,6 +1003,7 @@ private fun RenderDocBlock(
         is DocBlockDto.Card -> {
             RenderCardBlock(
                 panelId = panelId,
+                blockId = blockId,
                 block = block,
                 mode = mode,
                 availWidthDp = availWidthDp,
@@ -1022,6 +1017,7 @@ private fun RenderDocBlock(
         is DocBlockDto.Columns -> {
             RenderColumnsBlock(
                 panelId = panelId,
+                blockId = blockId,
                 block = block,
                 mode = mode,
                 availWidthDp = availWidthDp,
@@ -1210,6 +1206,107 @@ private fun RenderSegmentedBarBlock(block: DocBlockDto.SegmentedBar) {
                     .weight(seg.value.toFloat())
                     .fillMaxHeight()
                     .background(Color(0xFF000000L or (seg.color and 0xFFFFFFL))),
+            )
+        }
+    }
+}
+
+internal data class CodeCopyButtonPalette(
+    val bgHex: Long,
+    val borderHex: Long,
+    val inkHex: Long,
+)
+
+internal fun codeCopyButtonPalette(surfaceBgHex: Long, copied: Boolean): CodeCopyButtonPalette =
+    if (isDarkSurface(surfaceBgHex)) {
+        if (copied) {
+            CodeCopyButtonPalette(bgHex = 0xF0F0F0L, borderHex = 0xF0F0F0L, inkHex = 0x111111L)
+        } else {
+            CodeCopyButtonPalette(bgHex = 0x2C2C2CL, borderHex = 0x474747L, inkHex = 0xE0E0E0L)
+        }
+    } else if (copied) {
+        CodeCopyButtonPalette(bgHex = 0x111111L, borderHex = 0x111111L, inkHex = 0xFFFFFFL)
+    } else {
+        CodeCopyButtonPalette(bgHex = 0xFFFFFFL, borderHex = 0xE0E0E0L, inkHex = 0x525252L)
+    }
+
+@Composable
+private fun RenderCodeBlock(
+    blockId: String,
+    text: String,
+    surfaceBgHex: Long,
+    interactive: Boolean,
+    store: CoreStore,
+) {
+    val dark = isDarkSurface(surfaceBgHex)
+    val codeBg = if (dark) Color(0xFF1F1F1F) else SuperappColors.InsetBg
+    val codeInk = if (dark) Color(0xFFF0F0F0) else SuperappColors.Ink
+    val copied = store.copiedCodeBlock.value?.matches(blockId, text) == true
+    val palette = codeCopyButtonPalette(surfaceBgHex, copied)
+    val btnBg = Color(0xFF000000L or palette.bgHex)
+    val btnBorder = Color(0xFF000000L or palette.borderHex)
+    val btnInk = Color(0xFF000000L or palette.inkHex)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(codeBg)
+            .border(1.dp, surfaceSubtleBorder(surfaceBgHex), RoundedCornerShape(8.dp)),
+    ) {
+        DisableSelection {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 11.dp, end = 7.dp, top = 6.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(btnBg)
+                        .border(1.dp, btnBorder, RoundedCornerShape(5.dp))
+                        .then(
+                            if (interactive) {
+                                Modifier.clickable(role = Role.Button) {
+                                    store.copyCodeBlock(blockId, text)
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = if (copied) "✓ Copied" else "Copy",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = btnInk,
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (interactive) {
+                        Modifier.horizontalScroll(rememberScrollState())
+                    } else {
+                        Modifier.clipToBounds()
+                    },
+                )
+                .padding(start = 11.dp, end = 11.dp, top = 4.dp, bottom = 11.dp),
+        ) {
+            Text(
+                text = text,
+                fontFamily = SuperappColors.Mono,
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                color = codeInk,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
             )
         }
     }
@@ -1877,6 +1974,7 @@ private fun RenderTableBlock(
 @Composable
 private fun RenderCardBlock(
     panelId: Long,
+    blockId: String,
     block: DocBlockDto.Card,
     mode: String,
     availWidthDp: Float,
@@ -1917,6 +2015,7 @@ private fun RenderCardBlock(
                 block.blocks.firstOrNull()?.let { inner ->
                     RenderDocBlock(
                         panelId = panelId,
+                        blockId = "$blockId-b0",
                         block = inner,
                         mode = mode,
                         availWidthDp = side.toFloat(),
@@ -1965,9 +2064,10 @@ private fun RenderCardBlock(
             horizontalAlignment = horizontalAlignFor(block.align),
             verticalArrangement = Arrangement.spacedBy(if (cardDepth >= 1) 8.dp else 10.dp),
         ) {
-            for (inner in visibleChildren) {
+            visibleChildren.forEachIndexed { ci, inner ->
                 RenderDocBlock(
                     panelId = panelId,
+                    blockId = "$blockId-c$ci",
                     block = inner,
                     mode = mode,
                     availWidthDp = innerAvail,
@@ -1988,6 +2088,7 @@ private fun RenderCardBlock(
 @Composable
 private fun RenderColumnsBlock(
     panelId: Long,
+    blockId: String,
     block: DocBlockDto.Columns,
     mode: String,
     availWidthDp: Float,
@@ -2024,9 +2125,10 @@ private fun RenderColumnsBlock(
                     modifier = Modifier.width(cw.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    for (inner in colBlocks) {
+                    colBlocks.forEachIndexed { bi, inner ->
                         RenderDocBlock(
                             panelId = panelId,
+                            blockId = "$blockId-col$ci-$bi",
                             block = inner,
                             mode = mode,
                             availWidthDp = cw,
@@ -2077,16 +2179,17 @@ private fun RenderColumnsBlock(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            for (col in cols) {
+            cols.forEachIndexed { ci, col ->
                 val visible = col.filterNot { it.isVisiblyEmpty() }
-                if (visible.isEmpty()) continue
+                if (visible.isEmpty()) return@forEachIndexed
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    for (inner in visible) {
+                    visible.forEachIndexed { bi, inner ->
                         RenderDocBlock(
                             panelId = panelId,
+                            blockId = "$blockId-col$ci-$bi",
                             block = inner,
                             mode = mode,
                             availWidthDp = availWidthDp,
@@ -2173,9 +2276,10 @@ private fun RenderColumnsBlock(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
-                        for (inner in visible) {
+                        visible.forEachIndexed { bi, inner ->
                             RenderDocBlock(
                                 panelId = panelId,
+                                blockId = "$blockId-col$ci-$bi",
                                 block = inner,
                                 mode = mode,
                                 availWidthDp = cw,
@@ -2197,9 +2301,10 @@ private fun RenderColumnsBlock(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        for (inner in visible) {
+                        visible.forEachIndexed { bi, inner ->
                             RenderDocBlock(
                                 panelId = panelId,
+                                blockId = "$blockId-col$ci-$bi",
                                 block = inner,
                                 mode = mode,
                                 availWidthDp = cw,
@@ -2221,9 +2326,10 @@ private fun RenderColumnsBlock(
                         horizontalAlignment = Alignment.Start,
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        for (inner in visible) {
+                        visible.forEachIndexed { bi, inner ->
                             RenderDocBlock(
                                 panelId = panelId,
+                                blockId = "$blockId-col$ci-$bi",
                                 block = inner,
                                 mode = mode,
                                 availWidthDp = cw,
@@ -2249,6 +2355,7 @@ private fun RenderColumnsBlock(
                                 val rowFg = if (isTransactionRow && bi > 0) txSecondaryInk else inheritedFg
                                 RenderDocBlock(
                                     panelId = panelId,
+                                    blockId = "$blockId-col$ci-$bi",
                                     block = inner,
                                     mode = mode,
                                     availWidthDp = flexColW,
@@ -2276,6 +2383,7 @@ private fun RenderColumnsBlock(
                                 val rowFg = if (isTransactionRow && bi > 0) txSecondaryInk else inheritedFg
                                 RenderDocBlock(
                                     panelId = panelId,
+                                    blockId = "$blockId-col$ci-$bi",
                                     block = inner,
                                     mode = mode,
                                     availWidthDp = maxW,
@@ -2297,9 +2405,10 @@ private fun RenderColumnsBlock(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        for (inner in visible) {
+                        visible.forEachIndexed { bi, inner ->
                             RenderDocBlock(
                                 panelId = panelId,
+                                blockId = "$blockId-col$ci-$bi",
                                 block = inner,
                                 mode = mode,
                                 availWidthDp = flexColW,
@@ -2330,6 +2439,7 @@ private fun RenderColumnsBlock(
                             val rowFg = if (isTransactionRow && bi > 0) txSecondaryInk else inheritedFg
                             RenderDocBlock(
                                 panelId = panelId,
+                                blockId = "$blockId-col$ci-$bi",
                                 block = inner,
                                 mode = mode,
                                 availWidthDp = flexColW,

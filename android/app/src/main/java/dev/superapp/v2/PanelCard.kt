@@ -223,7 +223,7 @@ fun PanelCard(
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                for (brick in bodyBricks) {
+                bodyBricks.forEachIndexed { brickIdx, brick ->
                     when (brick) {
                         is BrickDto.Header -> HeaderBrick(brick, interactive = interactive)
                         is BrickDto.ListView -> key(brick.model.id) {
@@ -284,6 +284,7 @@ fun PanelCard(
                             isCompactWidth = isCoverMode || inSidebar,
                             interactive = interactive,
                             store = store,
+                            idPrefix = "doc-$brickIdx",
                         )
                         is BrickDto.Form -> FormBrick(
                             panelId = panel.id,

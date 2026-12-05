@@ -10,7 +10,7 @@ use superapp_core::{
     AgentCallStatus, ComposerView, ConversationView, NavTarget, PanelId, ToolCallCardView,
 };
 
-use crate::render_rich::render_rich_doc;
+use crate::render_rich::{CopiedCodeBlock, render_rich_doc};
 use crate::render_ui::BlockEvent;
 use crate::selectable::{SelectableText, SharedSelection};
 use crate::text_input::{EditableText, SharedCursor};
@@ -40,6 +40,7 @@ pub fn render_conversation_brick<F>(
     allow_hover: bool,
     theme: &Theme,
     selection: &SharedSelection,
+    copied_code_block: Option<&CopiedCodeBlock>,
     on_event: F,
 ) -> AnyElement
 where
@@ -377,6 +378,7 @@ where
                     theme,
                     selection,
                     None,
+                    copied_code_block,
                     on_event.clone(),
                 ));
             } else if !turn.text.trim().is_empty() {
@@ -462,6 +464,7 @@ where
                 theme,
                 selection,
                 None,
+                copied_code_block,
                 on_event.clone(),
             ));
         } else if !tail.text.is_empty() {

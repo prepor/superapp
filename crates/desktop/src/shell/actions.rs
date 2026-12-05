@@ -5,6 +5,7 @@ use superapp_core::{Effect, OverlayMode, PanelId, PanelState};
 
 use crate::list_widget::ListWidgetEvent;
 use crate::overlays::OverlayAction;
+use crate::render_rich::CopiedCodeBlock;
 use crate::render_ui::BlockEvent;
 
 use super::SuperappShell;
@@ -1275,6 +1276,36 @@ impl SuperappShell {
                     origin_offset_y: f32::from(off.y),
                 });
                 return;
+            }
+            BlockEvent::PressCodeCopyButton { panel_id: _ } => {
+                self.pressed_copy_button = true;
+                return;
+            }
+            BlockEvent::CopyCodeBlock {
+                panel_id: _,
+                block_id,
+                text,
+            } => {
+                self.pressed_copy_button = false;
+                let raw = text.to_string();
+                self.copied_code_gen = self.copied_code_gen.wrapping_add(1).max(1);
+                let copy_gen = self.copied_code_gen;
+                self.copied_code_block = Some(CopiedCodeBlock::new(block_id, &raw));
+                self.state.emit_copy_text(raw);
+                if self.deferred_camera_pan {
+                    self.animate_camera_to_focus();
+                }
+                self._copied_code_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(1500))
+                        .await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.copied_code_gen == copy_gen {
+                            shell.copied_code_block = None;
+                            cx.notify();
+                        }
+                    });
+                }));
             }
         }
         self.flush_effects(cx);
