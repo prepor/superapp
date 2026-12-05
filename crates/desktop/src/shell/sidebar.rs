@@ -61,6 +61,7 @@ impl SuperappShell {
         let terminal_ctx = view_opt
             .as_ref()
             .and_then(|v| self.terminal_render_ctx_for(pid, v, is_zoomed, 11.0, is_focused, cx));
+        let media_snapshots = self.media.snapshots_for_panel(pid);
         let doc_elements = view_opt
             .as_ref()
             .map(|view| {
@@ -85,6 +86,7 @@ impl SuperappShell {
                     Some(&panel_scroll),
                     Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
                     terminal_ctx.as_ref(),
+                    (!media_snapshots.is_empty()).then_some(&media_snapshots),
                     move |ev, window, cx| {
                         entity.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);

@@ -142,6 +142,34 @@ fn build_launch_catalog(
             default_width: PanelWidth::new(4),
         },
         LaunchTemplate {
+            key: PanelKey::new("rss.articles", ""),
+            title: "RSS".into(),
+            kind_label: "RSS".into(),
+            subtitle: "Oldest-first reading queue · @unseen @seen @feed: @author: @date:".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("rss.feeds", ""),
+            title: "Feeds".into(),
+            kind_label: "RSS".into(),
+            subtitle: "Subscribed RSS, Atom & JSON feeds · add, refresh, import OPML".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("rss.add_feed", ""),
+            title: "Add Feed".into(),
+            kind_label: "RSS".into(),
+            subtitle: "Subscribe to a feed URL or auto-discover from a website".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
+            key: PanelKey::new("rss.import", ""),
+            title: "Import OPML".into(),
+            kind_label: "RSS".into(),
+            subtitle: "Import subscriptions from a local OPML file or pasted XML".into(),
+            default_width: PanelWidth::new(5),
+        },
+        LaunchTemplate {
             key: PanelKey::new("sql.tables", "local"),
             title: "SQL Explorer".into(),
             kind_label: "Data".into(),
@@ -258,6 +286,17 @@ fn build_launch_catalog(
             kind_label: "Note".into(),
             subtitle,
             default_width: PanelWidth::new(6),
+        });
+    }
+
+    // Surface subscribed RSS feeds dynamically in ⌘K Launcher!
+    for f in &store.rss.feeds {
+        items.push(LaunchTemplate {
+            key: PanelKey::new("rss.articles", format!("@unseen @feed_id:{}", f.id)),
+            title: f.title.clone(),
+            kind_label: "Feed".into(),
+            subtitle: format!("{} unseen · {}", f.unseen_count, f.url),
+            default_width: PanelWidth::new(5),
         });
     }
 

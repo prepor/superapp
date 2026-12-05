@@ -58,6 +58,7 @@ impl ShellState {
             }
             self.request_sql_live_filter_if_needed(pid);
             self.request_notes_search_if_needed(pid);
+            self.request_rss_live_filter_if_needed(pid);
         }
     }
 
@@ -70,6 +71,7 @@ impl ShellState {
             }
             self.request_sql_live_filter_if_needed(pid);
             self.request_notes_search_if_needed(pid);
+            self.request_rss_live_filter_if_needed(pid);
         }
     }
 
@@ -84,6 +86,7 @@ impl ShellState {
         }
         self.request_sql_live_filter_if_needed(panel_id);
         self.request_notes_search_if_needed(panel_id);
+        self.request_rss_live_filter_if_needed(panel_id);
     }
 
     pub fn list_filter_clear(&mut self, panel_id: PanelId) {
@@ -95,6 +98,7 @@ impl ShellState {
         }
         self.request_sql_live_filter_if_needed(panel_id);
         self.request_notes_search_if_needed(panel_id);
+        self.request_rss_live_filter_if_needed(panel_id);
     }
 
     pub fn list_filter_insert_tag(&mut self, panel_id: PanelId, tag: &str) {
@@ -113,6 +117,7 @@ impl ShellState {
         }
         self.request_sql_live_filter_if_needed(panel_id);
         self.request_notes_search_if_needed(panel_id);
+        self.request_rss_live_filter_if_needed(panel_id);
     }
 
     pub fn list_autocomplete_step(&mut self, delta: isize) -> bool {
@@ -146,6 +151,7 @@ impl ShellState {
         if accepted {
             self.request_sql_live_filter_if_needed(panel_id);
             self.request_notes_search_if_needed(panel_id);
+            self.request_rss_live_filter_if_needed(panel_id);
         }
         accepted
     }
@@ -172,8 +178,12 @@ impl ShellState {
             && let Some(target) = target
         {
             let mail_tid = (target.kind == "mail.thread").then(|| target.arg.clone());
+            let rss_aid = (target.kind == "rss.article").then(|| target.arg.clone());
             if let Some(ref tid) = mail_tid {
                 self.note_active_thread_changed(tid);
+            }
+            if let Some(ref aid) = rss_aid {
+                self.note_active_rss_article_changed(aid);
             }
             self.open_child_from(pid, target, true);
             if !extend_marks
@@ -181,6 +191,16 @@ impl ShellState {
                 && let Some(ref tid) = mail_tid
             {
                 self.mark_thread_read(tid);
+            }
+            // RSS keyboard-walk preview defers mark-seen to the 650ms smart dwell timer so rapid
+            // arrow stepping never wipes unread articles; arm dwell when user has interacted.
+            if !extend_marks
+                && !self.is_fullscreen()
+                && rss_aid.is_some()
+                && self.has_user_interacted
+            {
+                let now = self.last_clock_ms;
+                self.schedule_rss_auto_read_dwell(now);
             }
         }
         if matches!(
@@ -260,8 +280,12 @@ impl ShellState {
         }
         if let Some(target) = target {
             let mail_tid = (target.kind == "mail.thread").then(|| target.arg.clone());
+            let rss_aid = (target.kind == "rss.article").then(|| target.arg.clone());
             if let Some(ref tid) = mail_tid {
                 self.note_active_thread_changed(tid);
+            }
+            if let Some(ref aid) = rss_aid {
+                self.note_active_rss_article_changed(aid);
             }
             if in_sidebar {
                 self.open_child_from(panel_id, target, false);
@@ -273,10 +297,20 @@ impl ShellState {
             {
                 self.mark_thread_read(tid);
             }
+            if (!self.is_fullscreen() || open_focused || in_sidebar)
+                && let Some(ref aid) = rss_aid
+            {
+                self.mark_rss_article_seen(aid);
+            }
         } else {
             let panel_state = self.panels.get(&panel_id).map(|p| &p.state);
             let is_custom = matches!(panel_state, Some(PanelState::CustomPanel { .. }));
             let is_history = matches!(panel_state, Some(PanelState::NavHistoryLog { .. }));
+            let is_rss_add_feed = matches!(panel_state, Some(PanelState::RssAddFeed { .. }));
+            if is_rss_add_feed {
+                self.run_panel_action(panel_id, "rss.add_feed.pick");
+                return;
+            }
             if is_custom {
                 // Verify the clicked `row_key` actually exists in the active list's current
                 // visible projection and became the resolved cursor (rejecting queued clicks on
@@ -405,12 +439,39 @@ impl ShellState {
                 _ => false,
             };
             if preview_matches && self.promote_preview() {
+                if let Some(t) = target.as_ref()
+                    && t.kind == "rss.article"
+                {
+                    self.mark_rss_article_seen(&t.arg);
+                }
                 return;
             }
         }
 
         if let Some(target) = target {
+            let rss_aid = (target.kind == "rss.article").then(|| target.arg.clone());
+            if let Some(ref aid) = rss_aid {
+                self.note_active_rss_article_changed(aid);
+            }
             self.open_child_from(pid, target, false);
+            if let Some(ref aid) = rss_aid {
+                self.mark_rss_article_seen(aid);
+            }
+        } else if matches!(
+            self.panels.get(&pid).map(|p| &p.state),
+            Some(PanelState::RssAddFeed { choices, .. }) if !choices.is_empty()
+        ) {
+            self.run_panel_action(pid, "rss.add_feed.pick");
+        } else if matches!(
+            self.panels.get(&pid).map(|p| &p.state),
+            Some(PanelState::RssAddFeed { .. })
+        ) {
+            self.run_panel_action(pid, "rss.add_feed.submit");
+        } else if matches!(
+            self.panels.get(&pid).map(|p| &p.state),
+            Some(PanelState::RssImport { .. })
+        ) {
+            self.run_panel_action(pid, "rss.import.submit");
         } else if matches!(
             self.panels.get(&pid).map(|p| &p.state),
             Some(PanelState::CustomPanel { .. })
@@ -561,6 +622,8 @@ impl ShellState {
                     | Effect::NotesLoad { .. }
                     | Effect::NotesSaveBody { .. }
                     | Effect::NotesSearch { .. }
+                    | Effect::RssQueryArticles { .. }
+                    | Effect::RssLoadArticle { .. }
             ) {
                 self.effects.push_ephemeral(eff);
                 continue;
@@ -580,6 +643,13 @@ impl ShellState {
                 perm_deleted_note_ids.extend(note_ids.iter().cloned());
                 emptied_notes_trash = true;
             }
+            let rss_unsub_ids = match &eff {
+                Effect::RssSetFeedsSubscribed {
+                    feed_ids,
+                    subscribed: false,
+                } if !feed_ids.is_empty() => Some(feed_ids.clone()),
+                _ => None,
+            };
             let opt_unread = match &eff {
                 Effect::MailSetFlags {
                     thread_ids,
@@ -644,6 +714,16 @@ impl ShellState {
             if let Some(draft) = opt_queue_send {
                 self.optimistic_saved_drafts.remove(&draft.id);
                 self.upsert_store_draft(draft);
+            }
+            if let Some(feed_ids) = rss_unsub_ids {
+                let n = feed_ids.len();
+                let noun = if n == 1 { "feed" } else { "feeds" };
+                let now_ms = self.last_clock_ms;
+                self.push_rss_undo_alert(
+                    format!("Unsubscribed from {n} {noun}"),
+                    super::GlobalAlertAction::UndoRssUnsubscribe { feed_ids },
+                    now_ms,
+                );
             }
         }
         // Close any *other* open `MailDraft` panels editing a draft that was just discarded
@@ -734,6 +814,34 @@ impl ShellState {
                     self.manual_unread_thread = None;
                 }
             }
+        } else if action_id == "rss.article.toggle_unread" {
+            if let Some(PanelState::RssArticle { article_id, .. }) =
+                self.panels.get(&panel_id).map(|p| &p.state)
+            {
+                let aid = article_id.clone();
+                if self.is_rss_article_unseen(&aid) {
+                    self.manual_unread_rss_article = Some(aid);
+                    self.pending_rss_auto_read = None;
+                } else if self.manual_unread_rss_article.as_deref() == Some(aid.as_str()) {
+                    self.manual_unread_rss_article = None;
+                }
+            }
+        } else if action_id == "rss.article.toggle_media" {
+            self.pending_media_toggle_panel = Some(panel_id);
+        } else if action_id == "rss.toggle_unread" {
+            let cur_aid = self
+                .panels
+                .get(&panel_id)
+                .and_then(|p| p.list_state())
+                .and_then(|ls| ls.cursor_key.clone());
+            if let Some(aid) = cur_aid {
+                if self.is_rss_article_unseen(&aid) {
+                    self.manual_unread_rss_article = Some(aid);
+                    self.pending_rss_auto_read = None;
+                } else if self.manual_unread_rss_article.as_deref() == Some(aid.as_str()) {
+                    self.manual_unread_rss_article = None;
+                }
+            }
         }
 
         match outcome.effect_action {
@@ -757,8 +865,13 @@ impl ShellState {
                             if in_main {
                                 let mail_tid =
                                     (target.kind == "mail.thread").then(|| target.arg.clone());
+                                let rss_aid =
+                                    (target.kind == "rss.article").then(|| target.arg.clone());
                                 if let Some(ref tid) = mail_tid {
                                     self.note_active_thread_changed(tid);
+                                }
+                                if let Some(ref aid) = rss_aid {
+                                    self.note_active_rss_article_changed(aid);
                                 }
                                 self.open_child_from(panel_id, target, true);
                                 if let Some(ref tid) = mail_tid {
@@ -900,13 +1013,18 @@ impl ShellState {
             return false;
         }
 
-        // Unshifted key: check focused panel first (`⏎`, `/`, `c`, `g`, or batch `e`/`m`/`!`/`⌫` when marks > 0).
+        // Unshifted key: check focused panel first (`⏎`, `/`, `c`, `g`, or batch `e`/`m`/`r`/`u`/`!`/`⌫` when marks > 0).
         if let Some(fid) = self.focused_panel_id()
             && let Some(view) = self.panel_view(fid)
-            && let Some(act) = view
-                .actions
-                .iter()
-                .find(|a| a.enabled && a.shortcut.as_deref() == Some(normalized))
+            && let Some(act) = view.actions.iter().find(|a| {
+                a.enabled
+                    && a.shortcut.as_deref().is_some_and(|sc| {
+                        sc == normalized
+                            || (sc.len() == 1
+                                && normalized.len() == 1
+                                && sc.eq_ignore_ascii_case(normalized))
+                    })
+            })
         {
             let aid = act.id.clone();
             self.run_panel_action(fid, &aid);
@@ -981,6 +1099,23 @@ impl ShellState {
                     self.run_panel_action(fid, fallback_id);
                     return true;
                 }
+            }
+            // Single-row RSS triage fallback (`r` Mark Read anytime when not multiselecting, and `u`
+            // Toggle Unread when no preview panel is open, e.g. Fullscreen or mobile Cover).
+            if matches!(normalized, "r" | "u")
+                && let Some(fid) = self.focused_panel_id()
+                && matches!(
+                    self.panels.get(&fid).map(|p| &p.state),
+                    Some(crate::apps::PanelState::RssArticles { .. })
+                )
+            {
+                let fallback_id = if normalized == "r" {
+                    "rss.mark_read"
+                } else {
+                    "rss.toggle_unread"
+                };
+                self.run_panel_action(fid, fallback_id);
+                return true;
             }
         }
         false

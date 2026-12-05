@@ -163,6 +163,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        if (::store.isInitialized) {
+            store.setMediaForeground(true)
+        }
         syncWindowActive()
         if (::store.isInitialized) {
             store.pollMailIfNeeded()
@@ -171,6 +174,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isFinishing) {
+            if (::store.isInitialized) {
+                store.releaseMedia()
+            }
             OAuthKeepAliveService.stop(applicationContext)
         }
         super.onDestroy()
@@ -178,6 +184,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         activityResumed = false
+        if (::store.isInitialized) {
+            store.setMediaForeground(false)
+        }
         syncWindowActive()
         super.onPause()
     }

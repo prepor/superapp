@@ -60,6 +60,14 @@ impl SuperappShell {
                 "recurrence" => Some(draft.form.recurrence.clone()),
                 _ => None,
             },
+            PanelState::RssAddFeed { url_input, .. } => match field_id {
+                "url" => Some(url_input.clone()),
+                _ => None,
+            },
+            PanelState::RssImport { input, .. } => match field_id {
+                "input" => Some(input.clone()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -67,6 +75,7 @@ impl SuperappShell {
     pub(super) fn flush_effects(&mut self, cx: &mut Context<Self>) {
         let mut dispatched_mail_local_write = false;
         let mut dispatched_notes_local_write = false;
+        let mut dispatched_rss_local_write = false;
         for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
                 Effect::CopyToClipboard { text, .. } => {
@@ -156,6 +165,9 @@ impl SuperappShell {
                         let notes_fence = dispatched_notes_local_write
                             .then(|| self.notes_engine.clone())
                             .flatten();
+                        let rss_fence = dispatched_rss_local_write
+                            .then(|| self.rss_engine.clone())
+                            .flatten();
                         let finish = move |flush_res: Result<(), String>| {
                             let final_eff = match (eff, flush_res) {
                                 (
@@ -187,14 +199,41 @@ impl SuperappShell {
                             };
                             agent_engine.dispatch_effect(Some(eid), final_eff);
                         };
+                        let run_rss = move |flush_res: Result<(), String>| {
+                            if let Some(r) = rss_fence {
+                                r.after_local_writes_cb(move || finish(flush_res));
+                            } else {
+                                finish(flush_res);
+                            }
+                        };
                         match (mail_fence, notes_fence) {
                             (Some(m), Some(n)) => m.after_local_writes(move || {
-                                n.after_local_writes(finish);
+                                n.after_local_writes(run_rss);
                             }),
-                            (Some(m), None) => m.after_local_writes(move || finish(Ok(()))),
-                            (None, Some(n)) => n.after_local_writes(finish),
-                            (None, None) => finish(Ok(())),
+                            (Some(m), None) => m.after_local_writes(move || run_rss(Ok(()))),
+                            (None, Some(n)) => n.after_local_writes(run_rss),
+                            (None, None) => run_rss(Ok(())),
                         }
+                    }
+                }
+                Effect::RssQueryArticles { .. }
+                | Effect::RssLoadArticle { .. }
+                | Effect::RssMarkSeen { .. }
+                | Effect::RssSubscribe { .. }
+                | Effect::RssSetFeedsSubscribed { .. }
+                | Effect::RssImportOpml { .. }
+                | Effect::RssRefresh { .. } => {
+                    if matches!(
+                        eff,
+                        Effect::RssMarkSeen { .. }
+                            | Effect::RssSetFeedsSubscribed { .. }
+                            | Effect::RssSubscribe { .. }
+                            | Effect::RssImportOpml { .. }
+                    ) {
+                        dispatched_rss_local_write = true;
+                    }
+                    if let Some(ref engine) = self.rss_engine {
+                        engine.dispatch_effect(Some(eid), eff);
                     }
                 }
                 Effect::AgentSendMessage { .. }
@@ -270,6 +309,9 @@ impl SuperappShell {
                         let notes_fence = dispatched_notes_local_write
                             .then(|| self.notes_engine.clone())
                             .flatten();
+                        let rss_fence = dispatched_rss_local_write
+                            .then(|| self.rss_engine.clone())
+                            .flatten();
                         let finish = move |flush_res: Result<(), String>| {
                             let final_eff = match (eff, flush_res) {
                                 (
@@ -293,13 +335,20 @@ impl SuperappShell {
                             };
                             cp_engine.dispatch_effect(Some(eid), final_eff);
                         };
+                        let run_rss = move |flush_res: Result<(), String>| {
+                            if let Some(r) = rss_fence {
+                                r.after_local_writes_cb(move || finish(flush_res));
+                            } else {
+                                finish(flush_res);
+                            }
+                        };
                         match (mail_fence, notes_fence) {
                             (Some(m), Some(n)) => m.after_local_writes(move || {
-                                n.after_local_writes(finish);
+                                n.after_local_writes(run_rss);
                             }),
-                            (Some(m), None) => m.after_local_writes(move || finish(Ok(()))),
-                            (None, Some(n)) => n.after_local_writes(finish),
-                            (None, None) => finish(Ok(())),
+                            (Some(m), None) => m.after_local_writes(move || run_rss(Ok(()))),
+                            (None, Some(n)) => n.after_local_writes(run_rss),
+                            (None, None) => run_rss(Ok(())),
                         }
                     }
                 }
@@ -1051,6 +1100,48 @@ impl SuperappShell {
             BlockEvent::CalendarClearFilter { panel_id } => {
                 self.state.set_calendar_filter_text(panel_id, String::new());
                 self.refresh_calendar_fts(panel_id);
+            }
+            BlockEvent::MediaTogglePlay {
+                panel_id,
+                media_id,
+                kind,
+                src_url,
+                muted,
+                looping,
+                autoplay,
+            } => {
+                self.state.focus_panel(panel_id);
+                let key = crate::media_player::MediaKey::new(panel_id, media_id);
+                let interactive = !self.media.is_muted(&key, muted);
+                self.toggle_media_playback(
+                    crate::media_player::MediaSpec {
+                        key,
+                        kind,
+                        src_url,
+                        muted,
+                        looping,
+                        autoplay,
+                    },
+                    interactive,
+                    cx,
+                );
+                return;
+            }
+            BlockEvent::MediaSeek {
+                panel_id,
+                media_id,
+                fraction,
+            } => {
+                self.seek_media_fraction(panel_id, media_id, fraction, cx);
+                return;
+            }
+            BlockEvent::MediaToggleMute {
+                panel_id,
+                media_id,
+                default_muted,
+            } => {
+                self.toggle_media_mute(panel_id, media_id, default_muted, cx);
+                return;
             }
         }
         self.flush_effects(cx);

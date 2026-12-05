@@ -33,6 +33,7 @@ use superapp_core::{CustomPanelMountSpec, Effect, PanelId, PanelState, ShellStat
 use superapp_custom_panels::{CustomPanelConfig, CustomPanelEngine, CustomPanelEvent};
 use superapp_mail::{CallbackCredentialStore, MailEngine, MailEngineConfig, MailEvent};
 use superapp_notes::{NotesEngine, NotesEvent};
+use superapp_rss::{RssEngine, RssEngineConfig, RssEvent};
 use superapp_sync::{
     CallbackSyncCredentialStore, GetSecretResult, HttpWsTransport, SyncCommand, SyncEngine,
     SyncEngineConfig, SyncEvent, SyncJoinMode, SyncSecretVault, hash_install_fingerprint,
@@ -113,6 +114,7 @@ pub struct BridgeRuntime {
     pub(crate) notes_engine: Option<Arc<NotesEngine>>,
     pub(crate) notes_events: Arc<Mutex<Vec<NotesEvent>>>,
     pub(crate) calendar_engine: Option<Arc<CalendarEngine>>,
+    pub(crate) rss_engine: Option<Arc<RssEngine>>,
     pub(crate) agent_engine: Option<Arc<AgentEngine>>,
     pub(crate) custom_panel_engine: Option<Arc<CustomPanelEngine>>,
     pub(crate) sync_engine: Option<Arc<SyncEngine>>,
@@ -121,6 +123,8 @@ pub struct BridgeRuntime {
     pub(crate) android_creds_bridge: Option<(Arc<jni::JavaVM>, Arc<GlobalRef>)>,
     pub(crate) last_open_agent_chats: Vec<String>,
     pub(crate) last_open_notes: Vec<String>,
+    pub(crate) last_open_rss_filters: Vec<String>,
+    pub(crate) last_open_rss_articles: Vec<String>,
     pub(crate) last_custom_panel_mounts: Vec<CustomPanelMountSpec>,
     pub(crate) viewport_posture: String,
     pub(crate) wake_seq: Arc<AtomicU64>,
@@ -158,6 +162,7 @@ impl BridgeRuntime {
             notes_engine: None,
             notes_events: Arc::new(Mutex::new(Vec::new())),
             calendar_engine: None,
+            rss_engine: None,
             agent_engine: None,
             custom_panel_engine: None,
             sync_engine: None,
@@ -166,6 +171,8 @@ impl BridgeRuntime {
             android_creds_bridge: None,
             last_open_agent_chats: Vec::new(),
             last_open_notes: Vec::new(),
+            last_open_rss_filters: Vec::new(),
+            last_open_rss_articles: Vec::new(),
             last_custom_panel_mounts: Vec::new(),
             viewport_posture: "fold_inner".into(),
             wake_seq,
@@ -189,6 +196,7 @@ impl BridgeRuntime {
         self.agent_engine
             .as_ref()
             .map(|e| e.db_path().to_path_buf())
+            .or_else(|| self.rss_engine.as_ref().map(|e| e.db_path().to_path_buf()))
             .or_else(|| self.engine.as_ref().map(|e| e.db_path().to_path_buf()))
     }
 
@@ -203,7 +211,11 @@ impl BridgeRuntime {
         let in_flight = Arc::clone(&self.sql_refresh_in_flight);
         let slot = Arc::clone(&self.pending_sql_tables);
         let wake = Arc::clone(&self.wake_seq);
+        let rss_fence = self.rss_engine.clone();
         std::thread::spawn(move || {
+            if let Some(rss) = rss_fence {
+                rss.after_local_writes_blocking();
+            }
             let res = superapp_storage::load_sql_explorer_snapshot(
                 &db_path,
                 superapp_core::default_registry(),
@@ -233,6 +245,7 @@ impl BridgeRuntime {
         req.cancel = Some(Arc::clone(&cancel));
         let slots = Arc::clone(&self.pending_sql_pages);
         let wake = Arc::clone(&self.wake_seq);
+        let rss_fence = self.rss_engine.clone();
         std::thread::spawn(move || {
             if debounce {
                 // Cooperative 90ms debounce on rapid filter typing: bail within 15ms if superseded!
@@ -245,6 +258,9 @@ impl BridgeRuntime {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
+            }
+            if let Some(rss) = rss_fence {
+                rss.after_local_writes_blocking();
             }
             let page = match superapp_storage::load_sql_table_page(&db_path, &req) {
                 Ok(Some(p)) => p,
@@ -309,7 +325,11 @@ impl BridgeRuntime {
         let slots = Arc::clone(&self.pending_sql_rows);
         let latest_reqs = Arc::clone(&self.latest_sql_row_reqs);
         let wake = Arc::clone(&self.wake_seq);
+        let rss_fence = self.rss_engine.clone();
         std::thread::spawn(move || {
+            if let Some(rss) = rss_fence {
+                rss.after_local_writes_blocking();
+            }
             let detail = match superapp_storage::load_sql_row_detail(&db_path, &req) {
                 Ok(Some(d)) => d,
                 Ok(None) => superapp_core::SqlRowDetail {
@@ -420,7 +440,7 @@ impl BridgeRuntime {
         let dwell_dl = if self.window_active {
             self.state.next_auto_read_deadline_ms()
         } else {
-            None
+            self.state.next_rss_undo_deadline_ms()
         };
         let autosave_dl = self.state.next_draft_autosave_deadline_ms();
         let earliest = match (dwell_dl, autosave_dl) {
@@ -671,6 +691,66 @@ impl BridgeRuntime {
             }
         }
 
+        if let Some(rss_engine) = self.rss_engine.clone() {
+            for ev in rss_engine.drain_events() {
+                match ev {
+                    RssEvent::Hydrated(hydration) => {
+                        self.state.apply_rss_hydration(hydration);
+                        changed = true;
+                    }
+                    RssEvent::ArticleLoaded { detail } => {
+                        self.state.apply_rss_article_loaded(detail);
+                        changed = true;
+                    }
+                    RssEvent::ArticleMissing { article_id } => {
+                        self.state.apply_rss_article_missing(article_id);
+                        changed = true;
+                    }
+                    RssEvent::Subscribed {
+                        panel_id,
+                        feed_id,
+                        title,
+                        ..
+                    } => {
+                        self.state.apply_rss_subscribed(panel_id, feed_id, title);
+                        changed = true;
+                    }
+                    RssEvent::DiscoveryChoices {
+                        panel_id,
+                        candidates,
+                        ..
+                    } => {
+                        self.state
+                            .apply_rss_discovery_choices(panel_id, candidates);
+                        changed = true;
+                    }
+                    RssEvent::SubscribeFailed { panel_id, error } => {
+                        self.state.apply_rss_subscribe_failed(panel_id, error);
+                        changed = true;
+                    }
+                    RssEvent::OpmlImported { panel_id, result } => {
+                        self.state
+                            .apply_rss_opml_imported(panel_id, result, now_ms);
+                        changed = true;
+                    }
+                    RssEvent::OpmlImportFailed { panel_id, error } => {
+                        self.state.apply_rss_opml_failed(panel_id, error);
+                        changed = true;
+                    }
+                    RssEvent::EffectCompleted { effect_id, detail } => {
+                        self.state
+                            .apply_rss_effect_outcome(Some(effect_id), true, detail);
+                        changed = true;
+                    }
+                    RssEvent::EffectFailed { effect_id, reason } => {
+                        self.state
+                            .apply_rss_effect_outcome(Some(effect_id), false, reason);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         if let Some(cp_engine) = self.custom_panel_engine.clone() {
             for ev in cp_engine.drain_events() {
                 match ev {
@@ -748,16 +828,70 @@ impl BridgeRuntime {
                                     },
                                 );
                             }
-                        } else if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
-                            request_id,
-                            PanelId(panel_id),
-                            &action_name,
-                            &input_json,
-                        ) && let Ok(mail_db) = superapp_mail::MailDb::open(cp_engine.db_path())
-                        {
-                            let _ = mail_db.upsert_draft(&saved_draft);
+                        } else if action_name.starts_with("rss.") {
+                            let spec = superapp_core::default_registry().action(&action_name);
+                            let allowed = spec
+                                .is_some_and(|s| s.gate == superapp_core::ActionGate::AutoRun);
+                            if !allowed {
+                                let reason = if spec.is_none() {
+                                    format!("Unknown action '{action_name}'")
+                                } else {
+                                    format!(
+                                        "Action '{action_name}' requires interactive user approval and cannot be auto-run from a custom panel"
+                                    )
+                                };
+                                cp_engine.dispatch_effect(
+                                    None,
+                                    Effect::CustomPanelCoreActionResult {
+                                        request_id,
+                                        ok: false,
+                                        output_json: reason,
+                                    },
+                                );
+                            } else if let Some(rss) = self.rss_engine.clone() {
+                                let cp_eng = cp_engine.clone();
+                                let act_name = action_name.clone();
+                                let parsed_input =
+                                    serde_json::from_str::<serde_json::Value>(&input_json)
+                                        .unwrap_or_else(|_| serde_json::json!({}));
+                                std::thread::spawn(move || {
+                                    let (ok, output_json) = match rss
+                                        .execute_agent_action_blocking(&act_name, parsed_input)
+                                    {
+                                        Ok(v) => (true, v.to_string()),
+                                        Err(e) => (false, e),
+                                    };
+                                    cp_eng.dispatch_effect(
+                                        None,
+                                        Effect::CustomPanelCoreActionResult {
+                                            request_id,
+                                            ok,
+                                            output_json,
+                                        },
+                                    );
+                                });
+                            } else {
+                                cp_engine.dispatch_effect(
+                                    None,
+                                    Effect::CustomPanelCoreActionResult {
+                                        request_id,
+                                        ok: false,
+                                        output_json: "RSS engine is not running".into(),
+                                    },
+                                );
+                            }
+                        } else {
+                            if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
+                                request_id,
+                                PanelId(panel_id),
+                                &action_name,
+                                &input_json,
+                            ) && let Ok(mail_db) = superapp_mail::MailDb::open(cp_engine.db_path())
+                            {
+                                let _ = mail_db.upsert_draft(&saved_draft);
+                            }
+                            changed = true;
                         }
-                        changed = true;
                     }
                     CustomPanelEvent::Audit {
                         slug,
@@ -923,6 +1057,13 @@ impl BridgeRuntime {
                                 touched_tables.iter().cloned().collect(),
                             );
                         }
+                        if touched_tables
+                            .iter()
+                            .any(|t| t == "rss_feeds" || t == "rss_seen")
+                            && let Some(ref rss) = self.rss_engine
+                        {
+                            rss.notify_remote_sync();
+                        }
                         if let Some(ref agent) = self.agent_engine {
                             agent.notify_external_db_change(touched_tables, touched_chat_ids);
                         }
@@ -1059,6 +1200,18 @@ impl BridgeRuntime {
         }
     }
 
+    fn sync_open_rss_state(&mut self) {
+        if let Some(ref eng) = self.rss_engine {
+            let filters = self.state.open_rss_filters();
+            let articles = self.state.open_rss_articles();
+            if filters != self.last_open_rss_filters || articles != self.last_open_rss_articles {
+                self.last_open_rss_filters = filters.clone();
+                self.last_open_rss_articles = articles.clone();
+                eng.sync_open_state(filters, articles);
+            }
+        }
+    }
+
     fn sync_open_custom_panels(&mut self) {
         if let Some(ref eng) = self.custom_panel_engine {
             let mounts = self
@@ -1085,12 +1238,14 @@ impl BridgeRuntime {
         let mail_engine = self.engine.clone();
         let notes_engine = self.notes_engine.clone();
         let calendar_engine = self.calendar_engine.clone();
+        let rss_engine = self.rss_engine.clone();
         let agent_engine = self.agent_engine.clone();
         let custom_panel_engine = self.custom_panel_engine.clone();
         let sync_engine = self.sync_engine.clone();
         if mail_engine.is_none()
             && notes_engine.is_none()
             && calendar_engine.is_none()
+            && rss_engine.is_none()
             && agent_engine.is_none()
             && custom_panel_engine.is_none()
             && sync_engine.is_none()
@@ -1100,6 +1255,7 @@ impl BridgeRuntime {
         let mut remaining_host = Vec::new();
         let mut dispatched_mail_local_write = false;
         let mut dispatched_notes_local_write = false;
+        let mut dispatched_rss_local_write = false;
         for (eid, eff) in self.state.effects.drain_pending_with_ids() {
             match eff {
                 Effect::NotesCreate { note_id, body } => {
@@ -1236,6 +1392,9 @@ impl BridgeRuntime {
                         let notes_fence = dispatched_notes_local_write
                             .then(|| notes_engine.clone())
                             .flatten();
+                        let rss_fence = dispatched_rss_local_write
+                            .then(|| rss_engine.clone())
+                            .flatten();
                         let finish = move |flush_res: Result<(), String>| {
                             let final_eff = match (eff, flush_res) {
                                 (
@@ -1261,14 +1420,41 @@ impl BridgeRuntime {
                             };
                             engine.dispatch_effect(Some(eid), final_eff);
                         };
+                        let run_rss = move |flush_res: Result<(), String>| {
+                            if let Some(r) = rss_fence {
+                                r.after_local_writes_cb(move || finish(flush_res));
+                            } else {
+                                finish(flush_res);
+                            }
+                        };
                         match (mail_fence, notes_fence) {
                             (Some(m), Some(n)) => m.after_local_writes(move || {
-                                n.after_local_writes(finish);
+                                n.after_local_writes(run_rss);
                             }),
-                            (Some(m), None) => m.after_local_writes(move || finish(Ok(()))),
-                            (None, Some(n)) => n.after_local_writes(finish),
-                            (None, None) => finish(Ok(())),
+                            (Some(m), None) => m.after_local_writes(move || run_rss(Ok(()))),
+                            (None, Some(n)) => n.after_local_writes(run_rss),
+                            (None, None) => run_rss(Ok(())),
                         }
+                    }
+                }
+                Effect::RssQueryArticles { .. }
+                | Effect::RssLoadArticle { .. }
+                | Effect::RssMarkSeen { .. }
+                | Effect::RssSubscribe { .. }
+                | Effect::RssSetFeedsSubscribed { .. }
+                | Effect::RssImportOpml { .. }
+                | Effect::RssRefresh { .. } => {
+                    if matches!(
+                        eff,
+                        Effect::RssMarkSeen { .. }
+                            | Effect::RssSetFeedsSubscribed { .. }
+                            | Effect::RssSubscribe { .. }
+                            | Effect::RssImportOpml { .. }
+                    ) {
+                        dispatched_rss_local_write = true;
+                    }
+                    if let Some(ref engine) = rss_engine {
+                        engine.dispatch_effect(Some(eid), eff);
                     }
                 }
                 Effect::AgentSendMessage { .. }
@@ -1303,6 +1489,9 @@ impl BridgeRuntime {
                         let notes_fence = dispatched_notes_local_write
                             .then(|| notes_engine.clone())
                             .flatten();
+                        let rss_fence = dispatched_rss_local_write
+                            .then(|| rss_engine.clone())
+                            .flatten();
                         let finish = move |flush_res: Result<(), String>| {
                             let final_eff = match (eff, flush_res) {
                                 (
@@ -1320,13 +1509,20 @@ impl BridgeRuntime {
                             };
                             engine.dispatch_effect(Some(eid), final_eff);
                         };
+                        let run_rss = move |flush_res: Result<(), String>| {
+                            if let Some(r) = rss_fence {
+                                r.after_local_writes_cb(move || finish(flush_res));
+                            } else {
+                                finish(flush_res);
+                            }
+                        };
                         match (mail_fence, notes_fence) {
                             (Some(m), Some(n)) => m.after_local_writes(move || {
-                                n.after_local_writes(finish);
+                                n.after_local_writes(run_rss);
                             }),
-                            (Some(m), None) => m.after_local_writes(move || finish(Ok(()))),
-                            (None, Some(n)) => n.after_local_writes(finish),
-                            (None, None) => finish(Ok(())),
+                            (Some(m), None) => m.after_local_writes(move || run_rss(Ok(()))),
+                            (None, Some(n)) => n.after_local_writes(run_rss),
+                            (None, None) => run_rss(Ok(())),
                         }
                     }
                 }
@@ -1631,6 +1827,7 @@ pub(crate) fn lock_runtime_with(
             let prev_notes = guard.notes_engine.clone();
             let prev_notes_events = Arc::clone(&guard.notes_events);
             let prev_calendar = guard.calendar_engine.clone();
+            let prev_rss = guard.rss_engine.clone();
             let prev_agent = guard.agent_engine.clone();
             let prev_custom = guard.custom_panel_engine.clone();
             let prev_posture = guard.viewport_posture.clone();
@@ -1643,6 +1840,7 @@ pub(crate) fn lock_runtime_with(
             fresh.notes_engine = prev_notes;
             fresh.notes_events = prev_notes_events;
             fresh.calendar_engine = prev_calendar;
+            fresh.rss_engine = prev_rss;
             fresh.agent_engine = prev_agent;
             fresh.custom_panel_engine = prev_custom;
             fresh.viewport_posture = prev_posture;
@@ -1664,16 +1862,26 @@ pub(crate) fn serialize_and_clear_pending(
     last_error: Option<String>,
 ) -> Result<String, String> {
     rt.sync_open_agent_chats();
+    rt.sync_open_rss_state();
     rt.sync_open_custom_panels();
     rt.sync_open_notes();
     if rt.engine.is_some()
         || rt.notes_engine.is_some()
         || rt.calendar_engine.is_some()
+        || rt.rss_engine.is_some()
         || rt.agent_engine.is_some()
         || rt.custom_panel_engine.is_some()
         || rt.sync_engine.is_some()
     {
         rt.forward_mail_effects();
+    }
+    if let Some(media_pid) = rt.state.take_pending_media_toggle() {
+        rt.host_effects.push(EffectDto {
+            kind: "toggleMedia".into(),
+            label: media_pid.0.to_string(),
+            text: None,
+            extra: None,
+        });
     }
     let now_ms = rt.current_now_ms();
     let timer_delay = rt.next_timer_delay_ms(now_ms);
@@ -2388,6 +2596,7 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
         let (
             need_mail,
             need_cal,
+            need_rss,
             need_sync,
             need_agent,
             need_notes,
@@ -2401,6 +2610,7 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
             (
                 rt.engine.is_none(),
                 rt.calendar_engine.is_none(),
+                rt.rss_engine.is_none(),
                 rt.sync_engine.is_none(),
                 rt.agent_engine.is_none(),
                 rt.notes_engine.is_none(),
@@ -2581,6 +2791,26 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                 }
             }
         }
+        let (started_rss, rss_start_err) = if need_rss {
+            let ws = Arc::clone(&wake_seq);
+            let rss_cfg = RssEngineConfig::new(data_path.clone());
+            let sync_dirty = active_sync_engine.as_ref().map(|s| {
+                let s_c = Arc::clone(s);
+                Arc::new(move || s_c.kick()) as Arc<dyn Fn() + Send + Sync>
+            });
+            match RssEngine::start(
+                rss_cfg,
+                Arc::new(move || {
+                    ws.fetch_add(1, Ordering::Release);
+                }),
+                sync_dirty,
+            ) {
+                Ok(eng) => (Some(Arc::new(eng)), None),
+                Err(err) => (None, Some(format!("RSS engine failed to start: {err}"))),
+            }
+        } else {
+            (None, None)
+        };
         let (started_custom, custom_start_err) = if need_custom {
             let ws = Arc::clone(&wake_seq);
             let cp_cfg = CustomPanelConfig::android(data_path);
@@ -2607,6 +2837,24 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
         if let Some(err) = notes_init_err {
             rt.state.apply_notes_effect_outcome(0, false, err);
         }
+        if rt.rss_engine.is_none()
+            && let Some(reng) = started_rss
+        {
+            if let Some(ref aeng) = rt.agent_engine {
+                aeng.set_rss_engine(Arc::clone(&reng));
+            }
+            if let Some(ref ceng) = rt.custom_panel_engine {
+                let rss_c = Arc::clone(&reng);
+                ceng.set_before_sql_read_fence(Arc::new(move || {
+                    rss_c.after_local_writes_blocking();
+                }));
+            }
+            rt.state.enable_live_rss();
+            rt.rss_engine = Some(reng);
+        }
+        if let Some(err) = rss_start_err {
+            rt.state.apply_rss_effect_outcome(None, false, err);
+        }
         if rt.custom_panel_engine.is_none()
             && let Some(ceng) = started_custom
         {
@@ -2614,6 +2862,12 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeInitMail(
                 let n = Arc::clone(neng);
                 ceng.set_before_sql_hook(Arc::new(move || {
                     n.flush_blocking(std::time::Duration::from_secs(2))
+                }));
+            }
+            if let Some(ref reng) = rt.rss_engine {
+                let rss_c = Arc::clone(reng);
+                ceng.set_before_sql_read_fence(Arc::new(move || {
+                    rss_c.after_local_writes_blocking();
                 }));
             }
             rt.custom_panel_engine = Some(ceng);
@@ -2674,4 +2928,65 @@ pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeDispatch(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Validates a media URL through the shared Rust SSRF-guarded local Range proxy (DNS-pinned
+/// across every redirect hop, blocking private/loopback/metadata IPs and unguardable HLS/DASH
+/// playlists) and returns `"ok:<127.0.0.1 proxy URL>"` or `"err:<reason>"` for Android `MediaPlayer`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativePrepareMediaProxyUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_url: JString,
+) -> jstring {
+    if raw_url.is_null() {
+        return return_jstring_or_throw(&mut env, Ok("err:Empty media URL".into()));
+    }
+    let url: String = match env.get_string(&raw_url) {
+        Ok(s) => s.into(),
+        Err(err) => {
+            return return_jstring_or_throw(
+                &mut env,
+                Ok(format!("err:Invalid media URL string: {err}")),
+            );
+        }
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Some(sanitized) = superapp_rich_html::html::policy::sanitize_media_url(url.trim(), None)
+        else {
+            return "err:Unsupported or unsafe media URL scheme".to_string();
+        };
+        let proxy = match superapp_rich_html::media_proxy::GuardedMediaProxy::global() {
+            Ok(p) => p,
+            Err(e) => return format!("err:Media proxy unavailable: {e}"),
+        };
+        match proxy.prepare_stream_url_blocking(&sanitized) {
+            Ok(proxy_url) => format!("ok:{proxy_url}"),
+            Err(e) => format!("err:Blocked media URL: {e}"),
+        }
+    }))
+    .unwrap_or_else(|_| "err:Media URL proxy preparation failed".to_string());
+    return_jstring_or_throw(&mut env, Ok(result))
+}
+
+/// Revokes a previously prepared local media proxy URL so any in-flight upstream stream for a
+/// paused/released Android `MediaPlayer` slot is cancelled immediately.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_superapp_v2_CoreBridge_nativeRevokeMediaProxyUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    proxy_url: JString,
+) {
+    if proxy_url.is_null() {
+        return;
+    }
+    let Ok(url) = env.get_string(&proxy_url) else {
+        return;
+    };
+    let url_str: String = url.into();
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(proxy) = superapp_rich_html::media_proxy::GuardedMediaProxy::global() {
+            proxy.revoke_stream_url(&url_str);
+        }
+    }));
 }

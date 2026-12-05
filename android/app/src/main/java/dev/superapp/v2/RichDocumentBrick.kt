@@ -7,10 +7,12 @@ package dev.superapp.v2
 
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.compose.foundation.AndroidEmbeddedExternalSurface
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +21,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -33,6 +37,7 @@ import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,7 +53,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
@@ -968,6 +976,351 @@ private fun RenderDocBlock(
                     }
                 }
             }
+        }
+        is DocBlockDto.Media -> {
+            RenderMediaBlock(
+                panelId = panelId,
+                block = block,
+                interactive = interactive,
+                store = store,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RenderMediaBlock(
+    panelId: Long,
+    block: DocBlockDto.Media,
+    interactive: Boolean,
+    store: CoreStore,
+) {
+    val key = remember(panelId, block.mediaId) { MediaKey(panelId, block.mediaId) }
+    val isVideo = block.kind == "video"
+    val coordinator = store.mediaCoordinator
+    val clipState by coordinator.observe(key, defaultMuted = block.muted)
+    val req = remember(panelId, block) {
+        MediaClipRequest(
+            key = key,
+            isVideo = isVideo,
+            srcUrl = block.srcUrl,
+            muted = block.muted,
+            looping = block.looping,
+            autoplay = block.autoplay,
+        )
+    }
+    var activeSurface by remember(key) { mutableStateOf<android.view.Surface?>(null) }
+
+    DisposableEffect(key) {
+        onDispose {
+            coordinator.setClipVisibility(req, visible = false)
+        }
+    }
+
+    val visibilityModifier = Modifier.onGloballyPositioned { coords ->
+        if (!interactive) {
+            coordinator.setClipVisibility(req, visible = false)
+            return@onGloballyPositioned
+        }
+        val sizeH = coords.size.height.toFloat()
+        val sizeW = coords.size.width.toFloat()
+        if (sizeH <= 1f || sizeW <= 1f) {
+            coordinator.setClipVisibility(req, visible = false)
+            return@onGloballyPositioned
+        }
+        val clipped = coords.boundsInWindow()
+        val isHalfVisible = (clipped.height / sizeH) >= 0.5f && (clipped.width / sizeW) >= 0.5f
+        coordinator.setClipVisibility(req, visible = isHalfVisible, surface = activeSurface)
+    }
+
+    val shape = RoundedCornerShape(6.dp)
+    if (clipState.status == MediaPlaybackStatus.Failed) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(SuperappColors.InsetBg)
+                .border(1.dp, SuperappColors.Border, shape)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Media unavailable · ${clipState.error ?: "error"}",
+                fontSize = 12.sp,
+                color = SuperappColors.InkSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            val pillShape = RoundedCornerShape(4.dp)
+            Box(
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(SuperappColors.Surface)
+                    .border(1.dp, SuperappColors.Border, pillShape)
+                    .then(
+                        if (interactive) {
+                            Modifier.clickable {
+                                coordinator.togglePlay(
+                                    req,
+                                    interactive = !coordinator.isMuted(key, req.muted),
+                                    surface = activeSurface,
+                                )
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(text = "Retry", fontSize = 11.5.sp, color = SuperappColors.Ink)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(SuperappColors.Surface)
+                    .border(1.dp, SuperappColors.BorderFocused, pillShape)
+                    .then(
+                        if (interactive) {
+                            Modifier.clickable { store.openExternalUrl(block.srcUrl, panelId = panelId) }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = block.fallbackLabel.ifBlank { if (isVideo) "Open video ↗" else "Open audio ↗" },
+                    fontSize = 11.5.sp,
+                    color = SuperappColors.Ink,
+                )
+            }
+        }
+        return
+    }
+
+    val isPlaying = clipState.status == MediaPlaybackStatus.Playing
+    val isLoading = clipState.status == MediaPlaybackStatus.Loading
+    val playGlyph = when {
+        isLoading -> "…"
+        isPlaying -> "❚❚"
+        else -> "▶"
+    }
+    val progress = clipState.durationMs?.takeIf { it > 0L }?.let { dur ->
+        (clipState.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+    } ?: 0f
+    val timeText = when {
+        clipState.durationMs != null && clipState.durationMs!! > 0L ->
+            "${formatMediaTimeMs(clipState.positionMs)} / ${formatMediaTimeMs(clipState.durationMs!!)}"
+        isLoading -> "Loading…"
+        clipState.positionMs > 0L -> formatMediaTimeMs(clipState.positionMs)
+        isVideo -> "Video"
+        else -> "Audio"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(visibilityModifier)
+            .clip(shape)
+            .background(SuperappColors.InsetBg)
+            .border(1.dp, SuperappColors.Border, shape),
+    ) {
+        if (isVideo) {
+            val aspect = if (block.width != null && block.height != null && block.width > 0 && block.height > 0) {
+                (block.width.toFloat() / block.height.toFloat()).coerceIn(0.5f, 2.5f)
+            } else {
+                16f / 9f
+            }
+            val posterBmp = (rememberLocalImageState(block.posterLocalPath) as? DecodedImageState.Ready)?.bitmap
+            val surfaceActive = clipState.status == MediaPlaybackStatus.Playing ||
+                clipState.status == MediaPlaybackStatus.Loading
+
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SuperappColors.InsetBg),
+            ) {
+                val targetHeightDp = (maxWidth.value / aspect).coerceIn(140f, 280f).dp
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(targetHeightDp)
+                        .then(
+                            if (interactive) {
+                                Modifier.clickable {
+                                    coordinator.togglePlay(
+                                        req,
+                                        interactive = !coordinator.isMuted(key, req.muted),
+                                        surface = activeSurface,
+                                    )
+                                }
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (surfaceActive) {
+                        AndroidEmbeddedExternalSurface(
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            onSurface { surface, _, _ ->
+                                activeSurface = surface
+                                coordinator.attachSurface(key, surface)
+                                surface.onDestroyed {
+                                    coordinator.detachSurface(key, surface)
+                                    if (activeSurface === surface) {
+                                        activeSurface = null
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!clipState.hasPreparedPlayer && posterBmp != null) {
+                        Image(
+                            bitmap = posterBmp,
+                            contentDescription = "Video poster",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    if (!isPlaying) {
+                        val badgeShape = RoundedCornerShape(999.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(badgeShape)
+                                .background(SuperappColors.Surface)
+                                .border(1.dp, SuperappColors.BorderFocused, badgeShape)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = if (isLoading) "Loading…" else "▶ Play",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = SuperappColors.Ink,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(SuperappColors.Border),
+            )
+        }
+
+        // Monochrome transport strip (shared by Video and Audio)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            val btnShape = RoundedCornerShape(4.dp)
+            Box(
+                modifier = Modifier
+                    .size(width = 28.dp, height = 24.dp)
+                    .clip(btnShape)
+                    .background(SuperappColors.Surface)
+                    .border(1.dp, SuperappColors.Border, btnShape)
+                    .then(
+                        if (interactive) {
+                            Modifier.clickable {
+                                coordinator.togglePlay(
+                                    req,
+                                    interactive = !coordinator.isMuted(key, req.muted),
+                                    surface = activeSurface,
+                                )
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = playGlyph, fontSize = 11.sp, color = SuperappColors.Ink)
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(22.dp)
+                    .then(
+                        if (interactive && clipState.durationMs != null && clipState.durationMs!! > 0L) {
+                            Modifier.pointerInput(key) {
+                                detectTapGestures { offset ->
+                                    if (size.width > 0) {
+                                        val frac = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                        coordinator.seekFraction(key, frac)
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .background(SuperappColors.Border),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progress)
+                            .fillMaxHeight()
+                            .background(SuperappColors.Ink),
+                    )
+                }
+            }
+
+            Text(
+                text = timeText,
+                fontSize = 10.5.sp,
+                fontFamily = SuperappColors.Mono,
+                color = SuperappColors.InkSecondary,
+                maxLines = 1,
+            )
+
+            Text(
+                text = if (clipState.muted) "muted" else "audio",
+                fontSize = 10.5.sp,
+                color = if (clipState.muted) SuperappColors.InkMuted else SuperappColors.InkSecondary,
+                modifier = Modifier
+                    .then(
+                        if (interactive) {
+                            Modifier.clickable { coordinator.toggleMute(key, defaultMuted = block.muted) }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+
+            Text(
+                text = "↗",
+                fontSize = 12.sp,
+                color = SuperappColors.InkSecondary,
+                modifier = Modifier
+                    .then(
+                        if (interactive) {
+                            Modifier.clickable { store.openExternalUrl(block.srcUrl, panelId = panelId) }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
         }
     }
 }

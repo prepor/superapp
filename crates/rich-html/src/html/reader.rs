@@ -4,13 +4,13 @@
 
 use std::collections::HashMap;
 
-use superapp_core::ui::{Align, DocBlock, DocMode, InlineSpan, RichDoc};
+use superapp_core::ui::{Align, DocBlock, DocMode, InlineSpan, MediaKind, RichDoc};
 
 use super::policy::{
-    ImageSrcKind, background_of, border_color_of, classify_image_src, declarations,
-    is_bold_weight, is_hidden, is_tracking_pixel, normalize_cid, normalized_url, parse_css_color,
-    parse_image_dim, parse_px_clamped, re, readable_on, resolve_image_dims, sanitize_href,
-    source_space, split_bare_urls, style_prop, undrawn, url_hash,
+    ImageSrcKind, background_of, border_color_of, classify_image_src_with_base, declarations,
+    is_bold_weight, is_hidden, is_tracking_pixel, normalize_cid, parse_css_color, parse_image_dim,
+    parse_px_clamped, re, readable_on, resolve_image_dims, sanitize_href_with_base,
+    sanitize_media_url, source_space, split_bare_urls, style_prop, undrawn, url_hash,
 };
 use super::tree::{MAX_DEPTH, Node};
 
@@ -41,23 +41,40 @@ struct InlineStyle {
     link: Option<String>,
 }
 
+/// Options controlling HTML -> `RichDoc` projection (used by Mail and RSS).
+#[derive(Clone, Debug, Default)]
+pub struct HtmlOptions {
+    /// Optional `http://` or `https://` base URL for resolving relative links, images, and media.
+    pub base_url: Option<String>,
+    /// When `true`, `<video>` and `<audio>` elements emit `DocBlock::Media` blocks (used by RSS).
+    pub allow_media: bool,
+}
+
 pub(crate) struct ReaderCtx<'a> {
     pub resolver: &'a ImageResolver,
+    pub base_url: Option<String>,
+    pub allow_media: bool,
     pub remote_urls: Vec<String>,
     pub inline_data_uris: Vec<(String, String)>,
     pub max_images: usize,
     pub image_count: usize,
+    pub max_media: usize,
+    pub media_count: usize,
     pub next_quote_id: usize,
 }
 
 impl<'a> ReaderCtx<'a> {
-    pub fn new(resolver: &'a ImageResolver) -> Self {
+    pub fn new_with_options(resolver: &'a ImageResolver, opts: &HtmlOptions) -> Self {
         Self {
             resolver,
+            base_url: opts.base_url.clone(),
+            allow_media: opts.allow_media,
             remote_urls: Vec::new(),
             inline_data_uris: Vec::new(),
             max_images: 64,
             image_count: 0,
+            max_media: 16,
+            media_count: 0,
             next_quote_id: 1,
         }
     }
@@ -566,6 +583,7 @@ pub(crate) fn detect_cta_button(
     outer_bg: u32,
     outer_fg: Option<u32>,
     outer_align: Align,
+    base_url: Option<&str>,
 ) -> Option<DocBlock> {
     let styles = declarations(node.attr("style"));
     let class_lower = node.attr("class").to_ascii_lowercase();
@@ -623,7 +641,7 @@ pub(crate) fn detect_cta_button(
         if has_visible_image(node, 0) {
             return None;
         }
-        let href = sanitize_href(node.attr("href"))?;
+        let href = sanitize_href_with_base(node.attr("href"), base_url)?;
         let raw_bg = background_of(node, &styles);
         let has_box_chrome = style_prop(&styles, "padding").is_some()
             || style_prop(&styles, "padding-left").is_some()
@@ -673,7 +691,7 @@ pub(crate) fn detect_cta_button(
         if has_visible_image(link, 0) {
             return None;
         }
-        let href = sanitize_href(link.attr("href"))?;
+        let href = sanitize_href_with_base(link.attr("href"), base_url)?;
         let label = source_space(&undrawn(&link.plain_text_concat()));
         let link_styles = declarations(link.attr("style"));
         let link_bg = background_of(link, &link_styles)
@@ -898,7 +916,7 @@ pub(crate) fn resolve_image_node(
         return None;
     }
     let raw_src = node.attr("src");
-    let kind = classify_image_src(raw_src);
+    let (kind, resolved_src) = classify_image_src_with_base(raw_src, ctx.base_url.as_deref());
     let alt = source_space(&undrawn(node.attr("alt")))
         .trim()
         .to_string();
@@ -932,12 +950,7 @@ pub(crate) fn resolve_image_node(
             if ctx.image_count >= ctx.max_images {
                 return None;
             }
-            let norm = normalized_url(raw_src);
-            let full_url = if norm.starts_with("//") {
-                format!("https:{}", norm)
-            } else {
-                norm
-            };
+            let full_url = resolved_src;
             let hash = url_hash(&full_url);
             ctx.record_remote_url(&full_url);
             let cached = ctx.resolver.remote_cache.get(&hash);
@@ -967,7 +980,7 @@ pub(crate) fn resolve_image_node(
             if ctx.image_count >= ctx.max_images {
                 return None;
             }
-            let norm = normalized_url(raw_src);
+            let norm = resolved_src;
             let hash = url_hash(&norm);
             let cached = ctx.resolver.remote_cache.get(&hash);
             let (local_path, width, height) = match cached {
@@ -999,6 +1012,144 @@ pub(crate) fn resolve_image_node(
         }
         ImageSrcKind::None | ImageSrcKind::Unsafe => None,
     }
+}
+
+fn media_candidate_score(kind: MediaKind, mime: Option<&str>, url: &str) -> u8 {
+    let mime_base = mime
+        .map(|m| m.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    let path_ext = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path()
+                .rsplit('/')
+                .next()
+                .and_then(|seg| seg.rsplit_once('.'))
+                .map(|(_, ext)| ext.to_ascii_lowercase())
+        });
+    match kind {
+        MediaKind::Video => match (mime_base.as_deref(), path_ext.as_deref()) {
+            (Some("video/mp4"), _) | (None, Some("mp4" | "m4v")) => 100,
+            (Some("video/quicktime"), _) | (None, Some("mov")) => 90,
+            (Some("application/vnd.apple.mpegurl" | "application/x-mpegurl"), _)
+            | (None, Some("m3u8")) => 80,
+            (Some("video/webm"), _) | (None, Some("webm")) => 50,
+            (Some("video/ogg"), _) | (None, Some("ogv")) => 40,
+            (Some(m), _) if m.starts_with("video/") => 45,
+            _ => 30,
+        },
+        MediaKind::Audio => match (mime_base.as_deref(), path_ext.as_deref()) {
+            (Some("audio/mpeg" | "audio/mp3"), _) | (None, Some("mp3")) => 100,
+            (Some("audio/mp4" | "audio/aac" | "audio/x-m4a"), _) | (None, Some("m4a" | "aac")) => 95,
+            (Some("audio/wav" | "audio/x-wav" | "audio/wave"), _) | (None, Some("wav")) => 85,
+            (Some("audio/flac"), _) | (None, Some("flac")) => 80,
+            (Some("audio/ogg" | "audio/opus"), _) | (None, Some("ogg" | "oga" | "opus")) => 70,
+            (Some("audio/webm"), _) | (None, Some("weba" | "webm")) => 55,
+            (Some(m), _) if m.starts_with("audio/") => 45,
+            _ => 30,
+        },
+    }
+}
+
+/// Resolves a `<video>` or `<audio>` element into a native `DocBlock::Media` (or clickable link
+/// fallback if per-document media quota is exceeded). Picks the highest-compatibility public
+/// `http(s)` source across the element's `src` and child `<source>` elements.
+pub(crate) fn resolve_media_node(node: &Node, ctx: &mut ReaderCtx<'_>) -> Option<DocBlock> {
+    if !ctx.allow_media {
+        return None;
+    }
+    let kind = match node.name.as_str() {
+        "video" => MediaKind::Video,
+        "audio" => MediaKind::Audio,
+        _ => return None,
+    };
+
+    let mut candidates: Vec<(u8, usize, String, Option<String>)> = Vec::new();
+    let mut push_candidate = |raw_src: &str, raw_type: &str, idx: usize| {
+        if raw_src.trim().is_empty() {
+            return;
+        }
+        let Some(clean_url) = sanitize_media_url(raw_src, ctx.base_url.as_deref()) else {
+            return;
+        };
+        let mime = (!raw_type.trim().is_empty()).then(|| raw_type.trim().to_string());
+        let score = media_candidate_score(kind, mime.as_deref(), &clean_url);
+        candidates.push((score, idx, clean_url, mime));
+    };
+
+    push_candidate(node.attr("src"), node.attr("type"), 0);
+    for (idx, child) in node.children.iter().enumerate() {
+        if child.is_element() && child.name == "source" {
+            push_candidate(child.attr("src"), child.attr("type"), idx + 1);
+        }
+    }
+
+    // Highest compatibility score wins; preserve document order on tie.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let (_, _, src_url, mime_type) = candidates.into_iter().next()?;
+
+    let fallback_label = match kind {
+        MediaKind::Video => "Open video ↗".to_string(),
+        MediaKind::Audio => "Open audio ↗".to_string(),
+    };
+
+    if ctx.media_count >= ctx.max_media {
+        return Some(DocBlock::ButtonLink {
+            label: fallback_label,
+            href: src_url,
+            bg: None,
+            fg: None,
+            align: Align::Left,
+            full_width: false,
+        });
+    }
+
+    let (poster_hash, poster_url, poster_local_path, poster_dims) = if kind == MediaKind::Video {
+        let raw_poster = node.attr("poster");
+        let (pkind, resolved_poster) =
+            classify_image_src_with_base(raw_poster, ctx.base_url.as_deref());
+        if pkind == ImageSrcKind::Remote && !resolved_poster.is_empty() {
+            let phash = url_hash(&resolved_poster);
+            ctx.record_remote_url(&resolved_poster);
+            let cached = ctx.resolver.remote_cache.get(&phash);
+            let (local_path, dims) = match cached {
+                Some((p, w, h)) => (Some(p.clone()), Some((*w, *h))),
+                None => (None, None),
+            };
+            (Some(phash), Some(resolved_poster), local_path, dims)
+        } else {
+            (None, None, None, None)
+        }
+    } else {
+        (None, None, None, None)
+    };
+
+    let attr_w = parse_image_dim(node, "width", 1600);
+    let attr_h = parse_image_dim(node, "height", 1600);
+    let (width, height) = match (attr_w, attr_h, poster_dims) {
+        (Some(w), Some(h), _) => (Some(w), Some(h)),
+        (w, h, Some((pw, ph))) => resolve_image_dims(w, h, pw, ph),
+        (w, h, None) => (w, h),
+    };
+
+    let media_id = format!("{}-{}", &url_hash(&src_url)[..16], ctx.media_count);
+    ctx.media_count += 1;
+
+    Some(DocBlock::Media {
+        media_id,
+        kind,
+        src_url,
+        mime_type,
+        poster_hash,
+        poster_url,
+        poster_local_path,
+        width,
+        height,
+        autoplay: node.has("autoplay"),
+        muted: node.has("muted"),
+        looping: node.has("loop"),
+        fallback_label,
+    })
 }
 
 fn build_data_table(table: &Node, ctx: &mut ReaderCtx<'_>, depth: usize) -> Option<DocBlock> {
@@ -1224,6 +1375,24 @@ fn walk_reader(
         return;
     }
     let name = node.name.as_str();
+    if ctx.allow_media && matches!(name, "video" | "audio") {
+        let styles = declarations(node.attr("style"));
+        if is_hidden(node, &styles) {
+            return;
+        }
+        if let Some(media_block) = resolve_media_node(node, ctx) {
+            out.flush_paragraph();
+            out.blocks.push(media_block);
+            return;
+        }
+        // No playable public media source: render fallback HTML children (e.g. `<a href>` link).
+        for child in &node.children {
+            if !matches!(child.name.as_str(), "source" | "track") {
+                walk_reader(child, out, style, ctx, allow_tables, depth + 1);
+            }
+        }
+        return;
+    }
     if is_dropped_reader(name) {
         return;
     }
@@ -1234,7 +1403,8 @@ fn walk_reader(
 
     // Detect clean CTA buttons in Reader mode (monochrome pill button).
     if style.link.is_none()
-        && let Some(btn) = detect_cta_button(node, false, 0xFFFFFF, None, Align::Left)
+        && let Some(btn) =
+            detect_cta_button(node, false, 0xFFFFFF, None, Align::Left, ctx.base_url.as_deref())
     {
         out.flush_paragraph();
         out.blocks.push(btn);
@@ -1300,7 +1470,7 @@ fn walk_reader(
         "a" => {
             let mut next = style.clone();
             if next.link.is_none()
-                && let Some(href) = sanitize_href(node.attr("href"))
+                && let Some(href) = sanitize_href_with_base(node.attr("href"), ctx.base_url.as_deref())
             {
                 next.link = Some(href);
             }
@@ -1631,7 +1801,16 @@ pub(crate) fn build_blocks(
 
 /// Projects a parsed DOM into an Omamail-style pure-monochrome Reader View `RichDoc`.
 pub fn build_reader_doc(root: &Node, resolver: &ImageResolver) -> PreparedDoc {
-    let mut ctx = ReaderCtx::new(resolver);
+    build_reader_doc_with_options(root, resolver, &HtmlOptions::default())
+}
+
+/// Projects a parsed DOM into Reader View with explicit [`HtmlOptions`] (`base_url`, `allow_media`).
+pub fn build_reader_doc_with_options(
+    root: &Node,
+    resolver: &ImageResolver,
+    opts: &HtmlOptions,
+) -> PreparedDoc {
+    let mut ctx = ReaderCtx::new_with_options(resolver, opts);
     let blocks = build_blocks(root, &mut ctx, true, 0);
     PreparedDoc {
         doc: RichDoc {

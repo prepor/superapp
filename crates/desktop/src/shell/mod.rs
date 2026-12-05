@@ -18,6 +18,7 @@ mod input;
 mod mail_host;
 mod metrics;
 mod notes_host;
+mod rss_host;
 mod sidebar;
 pub mod smoke;
 mod sync_host;
@@ -87,6 +88,7 @@ pub struct SuperappShell {
     pub(super) mail_engine: Option<Arc<superapp_mail::MailEngine>>,
     pub(super) notes_engine: Option<Arc<superapp_notes::NotesEngine>>,
     pub(super) calendar_engine: Option<Arc<superapp_calendar::CalendarEngine>>,
+    pub(super) rss_engine: Option<Arc<superapp_rss::RssEngine>>,
     pub(super) agent_engine: Option<Arc<superapp_agents::AgentEngine>>,
     #[cfg(target_os = "macos")]
     pub(super) secret_vault: Option<Arc<superapp_storage::SecretVault>>,
@@ -98,6 +100,7 @@ pub struct SuperappShell {
     pub(super) terminal_views: RefCell<HashMap<PanelId, crate::render_terminal::SharedTerminalViewState>>,
     pub(super) terminal_ime_marked: Option<String>,
     pub(super) last_focused_terminal_session: Option<String>,
+    pub(super) media: crate::media_player::MediaCoordinator,
     pub(super) os_hooks: Arc<dyn OsHooks>,
     pub(super) anim_mode: AnimMode,
     pub(super) clock_base: Instant,
@@ -108,6 +111,8 @@ pub struct SuperappShell {
     pub(super) _mail_host_task: Option<Task<()>>,
     pub(super) _notes_host_task: Option<Task<()>>,
     pub(super) _calendar_host_task: Option<Task<()>>,
+    pub(super) _rss_host_task: Option<Task<()>>,
+    pub(super) _media_tick_task: Option<Task<()>>,
     pub(super) _agent_host_task: Option<Task<()>>,
     pub(super) _custom_panel_host_task: Option<Task<()>>,
     pub(super) _sync_host_task: Option<Task<()>>,
@@ -127,6 +132,9 @@ pub struct SuperappShell {
     pub(super) saved_editor_cursors: HashMap<PanelId, TextCursorState>,
     pub(super) caret_scroll_epoch: u64,
     pub(super) caret_scrolled_epoch: Rc<Cell<u64>>,
+    pub(super) last_open_rss_filters: Vec<String>,
+    pub(super) last_open_rss_articles: Vec<String>,
+    pub(super) last_visible_media: Rc<RefCell<std::collections::HashSet<crate::media_player::MediaKey>>>,
     pub(super) last_custom_panel_mounts: Vec<superapp_core::CustomPanelMountSpec>,
     pub(super) last_filter_focused_panel: Option<PanelId>,
     pub(super) text_kill_ring: String,
@@ -219,6 +227,7 @@ impl SuperappShell {
             mail_mode,
             notes_mode,
             calendar_mode,
+            rss_mode,
             agent_mode,
             custom_panel_mode,
             sync_mode,
@@ -272,11 +281,14 @@ impl SuperappShell {
                 if let Some(ref sync) = this.sync_engine {
                     sync.kick();
                 }
+                // Trigger a frame repaint so viewport-visible silent autoplay loops auto-resume!
+                this.notify_ui_only_changed(cx);
             } else {
                 this.state.pause_auto_read_dwell();
                 if let Some(ref notes) = this.notes_engine {
                     notes.flush_all();
                 }
+                this.reconcile_media_lifecycle(cx);
                 this.reschedule_core_timers(cx);
                 if this.state.locus_switcher.is_some() {
                     this.cancel_switcher_now();
@@ -287,11 +299,13 @@ impl SuperappShell {
             this.reconcile_terminal_sessions();
         });
 
-        let app_quit_sub = cx.on_app_quit(|this, _cx| {
+        let app_quit_sub = cx.on_app_quit(|this, cx| {
             // `on_app_quit` runs inside macOS `applicationWillTerminate:` and cannot cancel quit;
             // use `force_flush_notes_on_quit` so any SQLite outage falls back to the atomic
             // `.notes_recovery.json` journal and zero drafts are lost on Dock/OS quit!
             this.force_flush_notes_on_quit();
+            let dropped = this.media.release_all();
+            this.drop_media_images(dropped, cx);
             if let Some(ref engine) = this.custom_panel_engine {
                 engine.shutdown();
             }
@@ -315,6 +329,7 @@ impl SuperappShell {
             mail_engine: None,
             notes_engine: None,
             calendar_engine: None,
+            rss_engine: None,
             agent_engine: None,
             #[cfg(target_os = "macos")]
             secret_vault: None,
@@ -326,6 +341,7 @@ impl SuperappShell {
             terminal_views: RefCell::new(HashMap::new()),
             terminal_ime_marked: None,
             last_focused_terminal_session: None,
+            media: crate::media_player::MediaCoordinator::new(),
             os_hooks,
             anim_mode,
             clock_base,
@@ -336,6 +352,8 @@ impl SuperappShell {
             _mail_host_task: None,
             _notes_host_task: None,
             _calendar_host_task: None,
+            _rss_host_task: None,
+            _media_tick_task: None,
             _agent_host_task: None,
             _custom_panel_host_task: None,
             _sync_host_task: None,
@@ -355,6 +373,9 @@ impl SuperappShell {
             saved_editor_cursors: HashMap::new(),
             caret_scroll_epoch: 0,
             caret_scrolled_epoch: Rc::new(Cell::new(0)),
+            last_open_rss_filters: Vec::new(),
+            last_open_rss_articles: Vec::new(),
+            last_visible_media: Rc::new(RefCell::new(std::collections::HashSet::new())),
             last_custom_panel_mounts: Vec::new(),
             last_filter_focused_panel: None,
             text_kill_ring: String::new(),
@@ -417,6 +438,7 @@ impl SuperappShell {
         shell.start_calendar_runtime(calendar_mode, cx);
         shell.start_agent_runtime(agent_mode, defer_startup_sweep, cx);
         shell.start_notes_runtime(notes_mode, cx);
+        shell.start_rss_runtime(rss_mode, cx);
         shell.start_custom_panel_runtime(custom_panel_mode, cx);
         shell
     }
@@ -455,7 +477,7 @@ impl SuperappShell {
         let next_dwell = if self.window_active {
             self.state.next_auto_read_deadline_ms()
         } else {
-            None
+            self.state.next_rss_undo_deadline_ms()
         };
         let next_save = self.state.next_draft_autosave_deadline_ms();
         let earliest = match (next_dwell, next_save) {
@@ -557,18 +579,33 @@ impl SuperappShell {
             && !cur_overview
             && cur_focused != prev_focused
             && let Some(fid) = cur_focused
-            && let Some(superapp_core::PanelState::AgentConversation {
-                session_id,
-                draft_input,
-                ..
-            }) = self.state.panels.get(&fid).map(|p| &p.state)
-            && session_id == "new"
         {
-            self.active_form_field = None;
-            self.editing_panel = Some(fid);
-            self.editor_cursor
-                .borrow_mut()
-                .move_to_end(draft_input.current());
+            match self.state.panels.get(&fid).map(|p| &p.state) {
+                Some(superapp_core::PanelState::AgentConversation {
+                    session_id,
+                    draft_input,
+                    ..
+                }) if session_id == "new" => {
+                    self.active_form_field = None;
+                    self.editing_panel = Some(fid);
+                    self.editor_cursor
+                        .borrow_mut()
+                        .move_to_end(draft_input.current());
+                }
+                Some(superapp_core::PanelState::RssAddFeed {
+                    url_input, choices, ..
+                }) if choices.is_empty() => {
+                    self.editing_panel = None;
+                    self.active_form_field = Some((fid, "url".into()));
+                    self.form_cursor.borrow_mut().move_to_end(url_input);
+                }
+                Some(superapp_core::PanelState::RssImport { input, .. }) => {
+                    self.editing_panel = None;
+                    self.active_form_field = Some((fid, "input".into()));
+                    self.form_cursor.borrow_mut().move_to_end(input);
+                }
+                _ => {}
+            }
         }
 
         // Auto-activate and restore caret when focusing (or returning from an overlay/overview to)
@@ -772,11 +809,14 @@ impl SuperappShell {
         let prev_focused = self.last_focus_context.1;
         self.sync_open_agent_chats();
         self.sync_open_notes();
+        self.sync_open_rss_state();
         self.sync_open_custom_panels();
         self.reconcile_terminal_sessions();
         self.flush_effects(cx);
         let now_ms = self.now_ms(cx);
         self.reconcile_focus_state(now_ms);
+        self.drain_pending_media_toggle(cx);
+        self.reconcile_media_lifecycle(cx);
         if self.last_focus_context.1 != prev_focused
             && let Some(pid) = self.last_focus_context.1
             && let Some(panel) = self.state.panels.get(&pid)
@@ -800,6 +840,8 @@ impl SuperappShell {
         let now_ms = self.now_ms(cx);
         self.reconcile_focus_state(now_ms);
         self.reconcile_terminal_sessions();
+        self.drain_pending_media_toggle(cx);
+        self.reconcile_media_lifecycle(cx);
         self.reschedule_core_timers(cx);
         self.sync_sidebar_spring();
         self.sync_macos_menu_bar(cx);
@@ -1214,6 +1256,36 @@ impl SuperappShell {
     }
 
     #[cfg(feature = "test-harness")]
+    pub fn inject_media_frame_for_test(
+        &mut self,
+        panel_id: PanelId,
+        media_id: &str,
+        frame: Arc<gpui::RenderImage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.media.inject_frame_for_test(panel_id, media_id, frame);
+        self.notify_ui_only_changed(cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn toggle_media_for_test(
+        &mut self,
+        spec: crate::media_player::MediaSpec,
+        interactive: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_media_playback(spec, interactive, cx);
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn media_snapshots_for_test(
+        &self,
+        panel_id: PanelId,
+    ) -> HashMap<String, crate::media_player::MediaViewSnapshot> {
+        self.media.snapshots_for_panel(panel_id)
+    }
+
+    #[cfg(feature = "test-harness")]
     pub fn list_scroll_offset(&self, id: PanelId) -> (f32, f32) {
         let handle = self.list_scroll_handle(id);
         let base = &handle.0.borrow().base_handle;
@@ -1385,6 +1457,10 @@ impl Render for SuperappShell {
         }
 
         let theme = Theme::monochrome();
+        cx.default_global::<crate::media_player::MediaVisibilityGlobal>()
+            .visible
+            .borrow_mut()
+            .clear();
         let entity_ol = cx.entity().clone();
         let overlay_el: Option<AnyElement> = match self.state.overlay {
             OverlayMode::None => None,
@@ -1467,6 +1543,30 @@ impl Render for SuperappShell {
             None
         };
 
+        let entity_vis = cx.entity().clone();
+        let last_vis_paint = self.last_visible_media.clone();
+        let media_vis_commit = gpui::canvas(
+            |_, _, _| {},
+            move |_, _, _window, cx| {
+                let vis_now = cx
+                    .try_global::<crate::media_player::MediaVisibilityGlobal>()
+                    .map(|g| g.visible.borrow().clone())
+                    .unwrap_or_default();
+                if *last_vis_paint.borrow() != vis_now {
+                    *last_vis_paint.borrow_mut() = vis_now.clone();
+                    let ent = entity_vis.clone();
+                    cx.defer(move |cx| {
+                        ent.update(cx, |shell, cx| {
+                            shell.reconcile_media_with_visible_clips(&vis_now, cx);
+                        });
+                    });
+                }
+            },
+        )
+        .absolute()
+        .w(px(0.0))
+        .h(px(0.0));
+
         let root = div()
             .id("superapp-root")
             .relative()
@@ -1487,7 +1587,9 @@ impl Render for SuperappShell {
             // Lightweight sheets (Launcher / Context / Nav History / Help)
             .when_some(overlay_el, |this, el| this.child(el))
             // macOS Cmd+Tab-style Ctrl+Tab MRU Locus switcher HUD
-            .when_some(switcher_el, |this, el| this.child(el));
+            .when_some(switcher_el, |this, el| this.child(el))
+            // Post-prepaint viewport media visibility observer (0% idle CPU when unchanged)
+            .child(media_vis_commit);
 
         if self.perf_log && self.metrics.active {
             let render_cpu_ms = render_start.elapsed().as_secs_f32() * 1000.0;

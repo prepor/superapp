@@ -15,6 +15,7 @@ use superapp_core::ShellState;
 use superapp_custom_panels::CustomPanelEngine;
 use superapp_mail::MailEngine;
 use superapp_notes::{NotesEngine, NotesEvent};
+use superapp_rss::RssEngine;
 use superapp_sync::{SyncEngine, SyncEvent};
 
 use crate::macos;
@@ -50,6 +51,19 @@ pub enum CalendarRuntimeMode {
         wake_rx: Option<smol::channel::Receiver<()>>,
     },
     /// Do not start or attach any `CalendarEngine` (pure UI / scroll / mail-only tests).
+    Disabled,
+}
+
+/// How `SuperappShell` acquires its `RssEngine` runtime.
+pub enum RssRuntimeMode {
+    /// Start the real user `RssEngine` against unified `superapp.db`.
+    Production,
+    /// Use a caller-constructed `RssEngine` (temp dir + mock HTTP feed server).
+    Injected {
+        engine: Arc<RssEngine>,
+        wake_rx: Option<smol::channel::Receiver<()>>,
+    },
+    /// Do not start or attach any `RssEngine` (pure UI / bench / non-RSS tests).
     Disabled,
 }
 
@@ -245,6 +259,7 @@ pub struct ShellDeps {
     pub mail_mode: MailRuntimeMode,
     pub notes_mode: NotesRuntimeMode,
     pub calendar_mode: CalendarRuntimeMode,
+    pub rss_mode: RssRuntimeMode,
     pub agent_mode: AgentRuntimeMode,
     pub custom_panel_mode: CustomPanelRuntimeMode,
     pub sync_mode: SyncRuntimeMode,
@@ -283,6 +298,11 @@ impl ShellDeps {
             } else {
                 CalendarRuntimeMode::Production
             },
+            rss_mode: if bench_overview || bench_sidebar {
+                RssRuntimeMode::Disabled
+            } else {
+                RssRuntimeMode::Production
+            },
             agent_mode: if bench_overview || bench_sidebar {
                 AgentRuntimeMode::Disabled
             } else {
@@ -318,6 +338,7 @@ impl ShellDeps {
             mail_mode,
             notes_mode: NotesRuntimeMode::Disabled,
             calendar_mode: CalendarRuntimeMode::Disabled,
+            rss_mode: RssRuntimeMode::Disabled,
             agent_mode: AgentRuntimeMode::Disabled,
             custom_panel_mode: CustomPanelRuntimeMode::Disabled,
             sync_mode: SyncRuntimeMode::Disabled,
@@ -339,6 +360,12 @@ impl ShellDeps {
     #[cfg(feature = "test-harness")]
     pub fn with_calendar_mode(mut self, calendar_mode: CalendarRuntimeMode) -> Self {
         self.calendar_mode = calendar_mode;
+        self
+    }
+
+    #[cfg(feature = "test-harness")]
+    pub fn with_rss_mode(mut self, rss_mode: RssRuntimeMode) -> Self {
+        self.rss_mode = rss_mode;
         self
     }
 

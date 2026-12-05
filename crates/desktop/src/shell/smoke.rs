@@ -239,6 +239,7 @@ pub fn build_smoke_shell(window: &mut Window, cx: &mut Context<SuperappShell>) -
         initial_state: state,
         mail_mode: MailRuntimeMode::Disabled,
         calendar_mode: super::deps::CalendarRuntimeMode::Disabled,
+        rss_mode: super::deps::RssRuntimeMode::Disabled,
         agent_mode: super::deps::AgentRuntimeMode::Disabled,
         custom_panel_mode: super::deps::CustomPanelRuntimeMode::Disabled,
         notes_mode: super::deps::NotesRuntimeMode::Disabled,

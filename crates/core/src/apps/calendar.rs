@@ -587,6 +587,7 @@ fn event_matches_filter(
                     return (false, errors);
                 }
             }
+            FilterTerm::DateTag { .. } => {}
         }
     }
 

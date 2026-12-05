@@ -3339,6 +3339,20 @@ impl Window {
         Ok(())
     }
 
+    /// Returns `true` if frame 0 of `data` is currently resident in this window's sprite atlas.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_image_cached_in_atlas(&self, data: &RenderImage) -> bool {
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index: 0,
+        };
+        matches!(
+            self.sprite_atlas
+                .get_or_insert_with(&params.into(), &mut || Ok(None)),
+            Ok(Some(_))
+        )
+    }
+
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
     /// layout is being requested, along with the layout ids of any children. This method is called during
     /// calls to the [`Element::request_layout`] trait method and enables any element to participate in layout.

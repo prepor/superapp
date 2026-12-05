@@ -270,6 +270,80 @@ impl ShellState {
             }
         }
 
+        // 3. Also score subscribed RSS feeds & currently hydrated RSS articles for instant ⌘K jump.
+        let rss_base_offset = base_order_offset + 100_000;
+        for (fi, f) in self.store.rss.feeds.iter().enumerate() {
+            let key = PanelKey::new("rss.articles", format!("@unseen @feed_id:{}", f.id));
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            let existing = existing_by_key.get(&key).cloned();
+            let key_display = key.display();
+            let subtitle = if f.unseen_count > 0 {
+                format!("{} unseen · {}", f.unseen_count, f.url)
+            } else {
+                f.url.clone()
+            };
+            if let Some(score) = score_launcher_entry_prepared(
+                &pq,
+                &f.title,
+                "RSS Feed",
+                &key_display,
+                &subtitle,
+                existing.is_some(),
+                true,
+            ) {
+                let template = LaunchTemplate {
+                    key,
+                    title: f.title.clone(),
+                    kind_label: "RSS Feed".into(),
+                    subtitle,
+                    default_width: PanelWidth::new(5),
+                };
+                scored.push((
+                    score,
+                    rss_base_offset + fi,
+                    LauncherItem { template, existing },
+                ));
+            }
+        }
+        let rss_art_offset = rss_base_offset + self.store.rss.feeds.len() + 1;
+        for (ai, a) in self.store.rss.articles.iter().enumerate() {
+            let key = PanelKey::new("rss.article", &a.id);
+            if seen_keys.contains(&key) {
+                continue;
+            }
+            let existing = existing_by_key.get(&key).cloned();
+            let key_display = key.display();
+            let subtitle = if a.author.is_empty() {
+                a.feed_title.clone()
+            } else {
+                format!("{} · {}", a.feed_title, a.author)
+            };
+            if let Some(score) = score_launcher_entry_prepared(
+                &pq,
+                &a.title,
+                "RSS Article",
+                &key_display,
+                &subtitle,
+                existing.is_some(),
+                false,
+            ) {
+                let template = LaunchTemplate {
+                    key,
+                    title: a.title.clone(),
+                    kind_label: "RSS Article".into(),
+                    subtitle,
+                    default_width: PanelWidth::new(6),
+                };
+                scored.push((
+                    score,
+                    rss_art_offset + ai,
+                    LauncherItem { template, existing },
+                ));
+            }
+        }
+
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         scored.truncate(MAX_SEARCH_RESULTS);
         scored.into_iter().map(|(_, _, item)| item).collect()

@@ -2421,6 +2421,7 @@ impl ShellState {
             k if k.starts_with("mail.") => "Mail",
             k if k.starts_with("calendar.") => "Calendar",
             k if k.starts_with("accounts.") => "Accounts",
+            k if k.starts_with("rss.") => "RSS",
             k if k.starts_with("agent.") => "Agents",
             k if k.starts_with("sql.") => "Data",
             k if k.starts_with("system.") => "System",

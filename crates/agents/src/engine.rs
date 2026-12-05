@@ -348,6 +348,7 @@ struct SharedState {
     on_db_mutated: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     notes_engine: Mutex<Option<Arc<superapp_notes::NotesEngine>>>,
     terminal_reader: Mutex<Option<Arc<dyn TerminalReadBridge>>>,
+    rss_engine: Mutex<Option<Arc<superapp_rss::RssEngine>>>,
     defer_startup_sweep: AtomicBool,
     fts_drain_running: AtomicBool,
     open_chats: Mutex<HashSet<String>>,
@@ -794,6 +795,7 @@ impl AgentEngine {
             on_db_mutated: Mutex::new(None),
             notes_engine: Mutex::new(None),
             terminal_reader: Mutex::new(None),
+            rss_engine: Mutex::new(None),
             defer_startup_sweep: AtomicBool::new(config.defer_startup_sweep),
             fts_drain_running: AtomicBool::new(false),
             open_chats: Mutex::new(HashSet::new()),
@@ -871,6 +873,16 @@ impl AgentEngine {
             .calendar_engine
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(engine);
+    }
+
+    /// Attaches the live [`superapp_rss::RssEngine`] so `rss.*` agent tools serialize through its
+    /// single actor, push UI hydration, and trigger background refreshes + sync immediately.
+    pub fn set_rss_engine(&self, rss: Arc<superapp_rss::RssEngine>) {
+        *self
+            .shared
+            .rss_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(rss);
     }
 
     /// Returns `true` iff `call_id` is still actively awaited by an uncancelled, non-deleted `run_id`
@@ -2789,6 +2801,16 @@ async fn execute_single_call(
                         }
                     }
                 }
+                // FIFO write fence: ensure any queued local RSS mutations commit to SQLite
+                // BEFORE opening the read-only SQLite snapshot!
+                let rss_opt = shared
+                    .rss_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(rss) = rss_opt {
+                    rss.after_local_writes().await;
+                }
                 let sql = input
                     .get("sql")
                     .and_then(Value::as_str)
@@ -3046,6 +3068,48 @@ async fn execute_single_call(
                             true,
                             &body,
                             Some(&summary),
+                            &[],
+                        );
+                    }
+                    Err(e) => {
+                        record_call_outcome(shared, chat_id, &call.id, false, &e, None, &[]);
+                    }
+                }
+            }
+            name if name.starts_with("rss.") => {
+                let rss_opt = shared
+                    .rss_engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let res = if let Some(rss) = rss_opt {
+                    rss.execute_agent_action(name, input.clone()).await
+                } else {
+                    let dirty_cb = shared
+                        .on_db_mutated
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    superapp_rss::execute_agent_action_standalone(
+                        &shared.db_path,
+                        name,
+                        &input,
+                        dirty_cb.as_ref(),
+                    )
+                    .await
+                };
+                match res {
+                    Ok(val) => {
+                        let out_str =
+                            serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
+                        let label = format_initial_call_label(name, &input);
+                        record_call_outcome(
+                            shared,
+                            chat_id,
+                            &call.id,
+                            true,
+                            &out_str,
+                            Some(&label),
                             &[],
                         );
                     }
@@ -3977,6 +4041,18 @@ fn format_initial_call_label(canonical_name: &str, input: &Value) -> String {
         "notes.trash" => "Move note to Trash".into(),
         "notes.restore" => "Restore note from Trash".into(),
         "notes.permanent_delete" => "Permanently delete note".into(),
+        "rss.subscribe" => "Subscribe to RSS feed".into(),
+        "rss.unsubscribe" => "Unsubscribe from RSS feed".into(),
+        "rss.mark_seen" => {
+            if input.get("seen").and_then(Value::as_bool) == Some(false) {
+                "Mark RSS article(s) unread".into()
+            } else {
+                "Mark RSS article(s) read".into()
+            }
+        }
+        "rss.refresh" => "Refresh RSS feed(s)".into(),
+        "rss.read_article" => "Read RSS article".into(),
+        "rss.import_opml" => "Import OPML subscriptions".into(),
         "custom_panels.guide" => "Read custom panels guide".into(),
         "custom_panels.list" => "List custom panels".into(),
         "custom_panels.get" => {

@@ -50,6 +50,12 @@ impl SuperappShell {
                 n.flush_blocking(std::time::Duration::from_secs(2))
             }));
         }
+        if let Some(ref rss) = self.rss_engine {
+            let rss_c = Arc::clone(rss);
+            engine.set_before_sql_read_fence(Arc::new(move || {
+                rss_c.after_local_writes_blocking();
+            }));
+        }
         self.custom_panel_engine = Some(engine);
         self.sync_open_custom_panels();
         self.poll_custom_panel_runtime(cx);
@@ -173,17 +179,71 @@ impl SuperappShell {
                                 },
                             );
                         }
-                    } else if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
-                        request_id,
-                        PanelId(panel_id),
-                        &action_name,
-                        &input_json,
-                    ) && let Ok(mail_db) = superapp_mail::MailDb::open(engine.db_path())
-                    {
-                        let _ = mail_db.upsert_draft(&saved_draft);
+                    } else if action_name.starts_with("rss.") {
+                        let spec = superapp_core::default_registry().action(&action_name);
+                        let is_allowed = spec
+                            .is_some_and(|s| s.gate == superapp_core::ActionGate::AutoRun);
+                        if !is_allowed {
+                            let reason = if spec.is_none() {
+                                format!("Unknown action '{action_name}'")
+                            } else {
+                                format!(
+                                    "Action '{action_name}' requires interactive user approval and cannot be auto-run from a custom panel"
+                                )
+                            };
+                            engine.dispatch_effect(
+                                None,
+                                superapp_core::Effect::CustomPanelCoreActionResult {
+                                    request_id,
+                                    ok: false,
+                                    output_json: reason,
+                                },
+                            );
+                        } else if let Some(rss) = self.rss_engine.clone() {
+                            let cp_eng = engine.clone();
+                            let act_name = action_name.clone();
+                            let parsed_input = serde_json::from_str::<serde_json::Value>(&input_json)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let (ok, output_json) =
+                                        match rss.execute_agent_action_blocking(&act_name, parsed_input) {
+                                            Ok(v) => (true, v.to_string()),
+                                            Err(e) => (false, e),
+                                        };
+                                    cp_eng.dispatch_effect(
+                                        None,
+                                        superapp_core::Effect::CustomPanelCoreActionResult {
+                                            request_id,
+                                            ok,
+                                            output_json,
+                                        },
+                                    );
+                                })
+                                .detach();
+                        } else {
+                            engine.dispatch_effect(
+                                None,
+                                superapp_core::Effect::CustomPanelCoreActionResult {
+                                    request_id,
+                                    ok: false,
+                                    output_json: "RSS engine is not running".into(),
+                                },
+                            );
+                        }
+                    } else {
+                        if let Some(saved_draft) = self.state.execute_custom_panel_core_action(
+                            request_id,
+                            PanelId(panel_id),
+                            &action_name,
+                            &input_json,
+                        ) && let Ok(mail_db) = superapp_mail::MailDb::open(engine.db_path())
+                        {
+                            let _ = mail_db.upsert_draft(&saved_draft);
+                        }
+                        needs_camera = true;
+                        changed = true;
                     }
-                    needs_camera = true;
-                    changed = true;
                 }
                 CustomPanelEvent::Audit {
                     slug,

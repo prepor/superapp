@@ -164,6 +164,14 @@ impl InlineSpan {
     }
 }
 
+/// Media modality for inline `DocBlock::Media` playback (RSS, Files, Telegram).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum MediaKind {
+    Video,
+    Audio,
+}
+
 /// Semantic native block inside a `RichDoc` (rendered directly by GPUI Metal & Compose, zero WebView).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -253,6 +261,41 @@ pub enum DocBlock {
         align: Align,
         #[cfg_attr(feature = "serde", serde(default))]
         full_width: bool,
+    },
+    /// Inline streaming `<video>` or `<audio>` block rendered inside native GPU layers (Overview-safe).
+    Media {
+        /// Stable per-block identifier (`sha256(src_url)[..16]` + index) for playback coordination.
+        media_id: String,
+        kind: MediaKind,
+        /// Validated public `http://` or `https://` media stream URL.
+        src_url: String,
+        /// Optional declared MIME type (e.g. `video/mp4`, `audio/mpeg`).
+        #[cfg_attr(feature = "serde", serde(default))]
+        mime_type: Option<String>,
+        /// Optional poster image hash (for shared image cache lookup).
+        #[cfg_attr(feature = "serde", serde(default))]
+        poster_hash: Option<String>,
+        /// Optional resolved public poster URL.
+        #[cfg_attr(feature = "serde", serde(default))]
+        poster_url: Option<String>,
+        /// Locally cached poster path populated once downloaded.
+        #[cfg_attr(feature = "serde", serde(default))]
+        poster_local_path: Option<String>,
+        /// Optional HTML-declared or natural pixel width hint.
+        #[cfg_attr(feature = "serde", serde(default))]
+        width: Option<u16>,
+        /// Optional HTML-declared or natural pixel height hint.
+        #[cfg_attr(feature = "serde", serde(default))]
+        height: Option<u16>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        autoplay: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        muted: bool,
+        #[cfg_attr(feature = "serde", serde(default))]
+        looping: bool,
+        /// Fallback label if platform cannot decode or stream fails (degrades to clickable link).
+        #[cfg_attr(feature = "serde", serde(default))]
+        fallback_label: String,
     },
 }
 

@@ -2,11 +2,70 @@
 
 use super::model::{FilterTagDef, ListRow, TagKind};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DateCompareOp {
+    Eq,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum FilterTerm {
     Text(String),
     BoolTag { name: String, negated: bool },
     FieldTag { name: String, needle: String, negated: bool },
+    DateTag {
+        name: String,
+        op: DateCompareOp,
+        literal: String,
+        negated: bool,
+    },
+}
+
+fn date_literal_bounds(lit: &str) -> Option<(String, String)> {
+    let lower = lit.trim().to_ascii_lowercase();
+    if lower.len() == 4 && lower.bytes().all(|b| b.is_ascii_digit()) {
+        return Some((format!("{lower}-01-01"), format!("{lower}-12-31")));
+    }
+    if lower.len() == 7
+        && lower.as_bytes()[4] == b'-'
+        && lower[..4].bytes().all(|b| b.is_ascii_digit())
+        && lower[5..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some((format!("{lower}-01"), format!("{lower}-31")));
+    }
+    if lower.len() == 10
+        && lower.as_bytes()[4] == b'-'
+        && lower.as_bytes()[7] == b'-'
+        && lower[..4].bytes().all(|b| b.is_ascii_digit())
+        && lower[5..7].bytes().all(|b| b.is_ascii_digit())
+        && lower[8..10].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some((lower.clone(), lower));
+    }
+    None
+}
+
+fn match_date_value(row_iso_day: &str, op: DateCompareOp, literal: &str) -> bool {
+    let Some((lo, hi)) = date_literal_bounds(literal) else {
+        // Relative literals (`today`, `yesterday`) are evaluated authoritatively by SQLite in
+        // live mode (`server_matched = true`); match verbatim if a row directly carries it.
+        return row_iso_day.eq_ignore_ascii_case(literal);
+    };
+    let day = row_iso_day.trim();
+    if day.len() < 10 {
+        return false;
+    }
+    let day10 = &day[..10];
+    match op {
+        DateCompareOp::Eq => day10 >= lo.as_str() && day10 <= hi.as_str(),
+        DateCompareOp::Gt => day10 > hi.as_str(),
+        DateCompareOp::Ge => day10 >= lo.as_str(),
+        DateCompareOp::Lt => day10 < lo.as_str(),
+        DateCompareOp::Le => day10 <= hi.as_str(),
+    }
 }
 
 impl FilterTerm {
@@ -32,6 +91,19 @@ impl FilterTerm {
                     .field_tags
                     .get(name)
                     .map(|vals| vals.iter().any(|v| v.to_lowercase().contains(needle)))
+                    .unwrap_or(false);
+                if *negated { !matched } else { matched }
+            }
+            FilterTerm::DateTag {
+                name,
+                op,
+                literal,
+                negated,
+            } => {
+                let matched = row
+                    .field_tags
+                    .get(name)
+                    .map(|vals| vals.iter().any(|v| match_date_value(v, *op, literal)))
                     .unwrap_or(false);
                 if *negated { !matched } else { matched }
             }
@@ -208,6 +280,44 @@ pub(super) fn plain_text_relevance(row: &ListRow, terms: &[&str]) -> u8 {
     7
 }
 
+fn is_valid_date_literal(v: &str) -> bool {
+    if v.eq_ignore_ascii_case("today") || v.eq_ignore_ascii_case("yesterday") {
+        return true;
+    }
+    let b = v.as_bytes();
+    if b.len() == 4 && b.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    if b.len() == 7
+        && b[4] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && let Ok(m) = v[5..7].parse::<u8>()
+    {
+        return (1..=12).contains(&m);
+    }
+    if b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && let (Ok(m), Ok(d)) = (v[5..7].parse::<u8>(), v[8..10].parse::<u8>())
+    {
+        return (1..=12).contains(&m) && (1..=31).contains(&d);
+    }
+    false
+}
+
+fn split_date_operator(expr: &str) -> Option<(&str, &str, &str)> {
+    for op in [">=", "<=", ">", "<", "=", ":"] {
+        if let Some((name, val)) = expr.split_once(op) {
+            return Some((name, op, val));
+        }
+    }
+    None
+}
+
 fn parse_tag_expr(
     expr: &str,
     negated: bool,
@@ -217,6 +327,40 @@ fn parse_tag_expr(
     errors: &mut Vec<String>,
 ) {
     let prefix = if negated { "@not:" } else { "@" };
+
+    if let Some((tag_name, op, val)) = split_date_operator(expr)
+        && let Some(def) = find_tag_def(&tag_name.to_lowercase(), tags)
+        && matches!(def.kind, TagKind::Date)
+    {
+        let needle = val.trim_matches('"').trim();
+        if needle.is_empty() {
+            if !is_last_unfinished {
+                errors.push(format!("Expected date after `{}{}{}`", prefix, tag_name, op));
+            }
+        } else if !is_valid_date_literal(needle) {
+            if !is_last_unfinished {
+                errors.push(format!(
+                    "Invalid date `{}` (use YYYY-MM-DD, YYYY-MM, YYYY, today, or yesterday)",
+                    needle
+                ));
+            }
+        } else {
+            let cmp_op = match op {
+                ">" => DateCompareOp::Gt,
+                ">=" => DateCompareOp::Ge,
+                "<" => DateCompareOp::Lt,
+                "<=" => DateCompareOp::Le,
+                _ => DateCompareOp::Eq,
+            };
+            terms.push(FilterTerm::DateTag {
+                name: def.name.to_lowercase(),
+                op: cmp_op,
+                literal: needle.to_lowercase(),
+                negated,
+            });
+        }
+        return;
+    }
 
     if let Some((tag_name, val)) = expr.split_once(':') {
         let name = tag_name.to_lowercase();
@@ -241,6 +385,27 @@ fn parse_tag_expr(
                         });
                     }
                 }
+                TagKind::Date => {
+                    if needle.is_empty() {
+                        if !is_last_unfinished {
+                            errors.push(format!("Expected date after `{}{}:`", prefix, tag_name));
+                        }
+                    } else if !is_valid_date_literal(&needle) {
+                        if !is_last_unfinished {
+                            errors.push(format!(
+                                "Invalid date `{}` (use YYYY-MM-DD, YYYY-MM, YYYY, today, or yesterday)",
+                                needle
+                            ));
+                        }
+                    } else {
+                        terms.push(FilterTerm::DateTag {
+                            name,
+                            op: DateCompareOp::Eq,
+                            literal: needle,
+                            negated,
+                        });
+                    }
+                }
             },
             None => {
                 if !is_last_unfinished {
@@ -253,7 +418,7 @@ fn parse_tag_expr(
         match find_tag_def(&name, tags) {
             Some(def) => match def.kind {
                 TagKind::Bool => terms.push(FilterTerm::BoolTag { name, negated }),
-                TagKind::Valued { .. } => {
+                TagKind::Valued { .. } | TagKind::Date => {
                     if !is_last_unfinished {
                         errors.push(format!("`{}{}` requires a value", prefix, def.name));
                     }

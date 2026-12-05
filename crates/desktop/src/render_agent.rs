@@ -376,6 +376,7 @@ where
                     allow_hover,
                     theme,
                     selection,
+                    None,
                     on_event.clone(),
                 ));
             } else if !turn.text.trim().is_empty() {
@@ -460,6 +461,7 @@ where
                 allow_hover,
                 theme,
                 selection,
+                None,
                 on_event.clone(),
             ));
         } else if !tail.text.is_empty() {

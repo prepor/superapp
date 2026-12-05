@@ -21,6 +21,7 @@ mod mru;
 mod navigation;
 mod notes_ops;
 mod relocate;
+mod rss_ops;
 mod sync_ops;
 mod terminal_ops;
 mod types;
@@ -110,6 +111,16 @@ pub struct ShellState {
     pub(super) pending_approval_calls: HashMap<String, bool>,
     /// True on Galaxy Fold 8 mobile clients where panels render in fixed `4u` slots (Cover 4u / Inner 2×4u).
     pub mobile_compact_slots: bool,
+    /// RSS article explicitly marked Unread by the user (`U`) — suppresses immediate auto-read until navigation.
+    pub(super) manual_unread_rss_article: Option<String>,
+    /// Logical-clock 650ms smart preview dwell for unread RSS articles.
+    pub(super) pending_rss_auto_read: Option<(String, u64)>,
+    /// `(alert_id, deadline_ms)` pairs for 10-second RSS Unsubscribe / OPML Import Undo alerts.
+    pub(super) rss_undo_deadlines: Vec<(u64, u64)>,
+    /// Most recent logical clock timestamp observed by `note_user_interaction` / `tick_auto_read`.
+    pub(super) last_clock_ms: u64,
+    /// Pending `Y` (`rss.article.toggle_media`) request for host media coordinator (macOS / Android).
+    pub(super) pending_media_toggle_panel: Option<PanelId>,
 }
 
 impl Default for ShellState {
@@ -158,6 +169,11 @@ impl ShellState {
             pending_agent_sends: HashMap::new(),
             pending_approval_calls: HashMap::new(),
             mobile_compact_slots: false,
+            manual_unread_rss_article: None,
+            pending_rss_auto_read: None,
+            rss_undo_deadlines: Vec::new(),
+            last_clock_ms: 0,
+            pending_media_toggle_panel: None,
         };
 
         // --- Locus 1: Mail ---
@@ -291,13 +307,41 @@ impl ShellState {
         } else {
             None
         };
+        let (rss_load_article, rss_query_filter) = if self.store.rss_live_mode {
+            match &inst.state {
+                crate::apps::PanelState::RssArticle { article_id, .. } => {
+                    (Some(article_id.clone()), None)
+                }
+                crate::apps::PanelState::RssArticles { list, .. } => {
+                    (None, Some(list.filter_text.clone()))
+                }
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         self.panels.insert(id, inst);
         self.sync_new_note_editor_from_peer(id);
         if let Some(draft_id) = draft_to_restore {
             self.effects
                 .push(Effect::MailEnsureDraftAttachments { draft_id });
         }
+        if let Some(article_id) = rss_load_article {
+            self.effects
+                .push_ephemeral(Effect::RssLoadArticle { article_id });
+        }
+        if let Some(filter) = rss_query_filter {
+            self.effects.push_ephemeral(Effect::RssQueryArticles {
+                filter,
+                persist_filter: false,
+            });
+        }
         id
+    }
+
+    /// Pops any pending `rss.article.toggle_media` (`Y`) panel target for the host media coordinator.
+    pub fn take_pending_media_toggle(&mut self) -> Option<PanelId> {
+        self.pending_media_toggle_panel.take()
     }
 
     pub fn push_global_alert(
@@ -365,6 +409,20 @@ impl ShellState {
             }
             GlobalAlertAction::RestoreTrashedNotes { note_ids } => {
                 self.restore_trashed_notes_from_alert(note_ids);
+            }
+            GlobalAlertAction::UndoRssUnsubscribe { feed_ids } => {
+                self.rss_undo_deadlines.retain(|&(id, _)| id != alert_id);
+                self.effects.push(Effect::RssSetFeedsSubscribed {
+                    feed_ids,
+                    subscribed: true,
+                });
+            }
+            GlobalAlertAction::UndoRssOpmlImport { feed_ids } => {
+                self.rss_undo_deadlines.retain(|&(id, _)| id != alert_id);
+                self.effects.push(Effect::RssSetFeedsSubscribed {
+                    feed_ids,
+                    subscribed: false,
+                });
             }
         }
     }
@@ -698,6 +756,7 @@ impl ShellState {
         match p.key.kind.as_str() {
             k if k.starts_with("mail.") => "Mail".into(),
             k if k.starts_with("notes.") => "Notes".into(),
+            k if k.starts_with("rss.") => "RSS".into(),
             k if k.starts_with("sql.") => "Data".into(),
             k if k.starts_with("agent.") => "Agents".into(),
             k if k.starts_with("system.") => "System".into(),

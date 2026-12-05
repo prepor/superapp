@@ -87,7 +87,10 @@ fn collect_doc_images(doc: &RichDoc) -> HashMap<String, (Option<String>, bool, S
                         walk_blocks(col, out);
                     }
                 }
-                DocBlock::CodeBlock { .. } | DocBlock::Rule | DocBlock::ButtonLink { .. } => {}
+                DocBlock::CodeBlock { .. }
+                | DocBlock::Rule
+                | DocBlock::ButtonLink { .. }
+                | DocBlock::Media { .. } => {}
             }
         }
     }

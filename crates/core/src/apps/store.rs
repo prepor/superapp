@@ -12,6 +12,7 @@ use crate::notes_model::{
     NoteRecord, NotesHydration, NotesScope, compute_note_revision, derive_note_excerpt,
     derive_note_title,
 };
+use crate::rss_model::{RssArticleDetail, RssHydration};
 use crate::sync_model::SyncHydration;
 use crate::ui::FeedEntry;
 
@@ -685,6 +686,9 @@ pub struct DemoStore {
     pub custom_panels: CustomPanelsHydration,
     pub transient_custom_panels: HashMap<String, TransientCustomPanelMeta>,
     pub custom_snapshots: HashMap<u64, CustomPanelSnapshot>,
+    pub rss: RssHydration,
+    pub rss_live_mode: bool,
+    pub rss_article_cache: HashMap<String, RssArticleDetail>,
     pub sync: SyncHydration,
     pub notes: NotesHydration,
     pub notes_live_mode: bool,
@@ -1153,6 +1157,7 @@ impl DemoStore {
             trashed_notes: Vec::new(),
             loaded_notes,
         };
+        let (rss, rss_article_cache) = super::rss::seeded_demo_rss();
 
         Self {
             threads,
@@ -1177,6 +1182,9 @@ impl DemoStore {
             custom_panels: CustomPanelsHydration::default(),
             transient_custom_panels: HashMap::new(),
             custom_snapshots: HashMap::new(),
+            rss,
+            rss_live_mode: false,
+            rss_article_cache,
             sync: SyncHydration::default(),
             notes,
             notes_live_mode: false,

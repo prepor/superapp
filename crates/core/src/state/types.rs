@@ -24,6 +24,8 @@ pub enum GlobalAlertAction {
     OpenPanel(NavTarget),
     CancelPendingSend { draft_id: String },
     RestoreTrashedNotes { note_ids: Vec<String> },
+    UndoRssUnsubscribe { feed_ids: Vec<String> },
+    UndoRssOpmlImport { feed_ids: Vec<String> },
 }
 
 /// Global error or actionable global notification shown on the right of the single footer bar.

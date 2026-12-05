@@ -10,6 +10,7 @@ superapp-storage = { path = "../storage" }
 superapp-mail = { path = "../mail" }
 superapp-notes = { path = "../notes" }
 superapp-calendar = { path = "../calendar" }
+superapp-rss = { path = "../rss" }
 superapp-custom-panels = { path = "../custom-panels" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

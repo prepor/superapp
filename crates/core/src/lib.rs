@@ -17,6 +17,7 @@ pub mod markdown;
 pub mod notes_model;
 pub mod panel;
 pub mod registry;
+pub mod rss_model;
 pub mod spring;
 pub mod state;
 pub mod sync_model;
@@ -95,6 +96,10 @@ pub use registry::{
     SyncTablePolicy, TableSchemaDoc, canonical_to_wire_name, default_registry,
     wire_to_canonical_name,
 };
+pub use rss_model::{
+    RssArticleDetail, RssArticleSummary, RssDiscoveredFeed, RssFeedSummary, RssHydration,
+    RssImportResult,
+};
 pub use spring::Spring;
 pub use sync_model::{
     SyncConnectionState, SyncDeviceRecord, SyncHydration, SyncJoinPreview, SyncSecretHandle,
@@ -110,8 +115,8 @@ pub use state::{
 };
 pub use ui::{
     Align, AttachmentChip, Brick, ComposerView, ConversationTurnView, ConversationView, DocBlock,
-    DocMode, FeedEntry, FormField, InlineSpan, InlineStat, MetaEntry, NavTarget, RichDoc,
-    SelectOption, TextKind, TextRunBlock, Tone, ToolCallCardView, UiDocument,
+    DocMode, FeedEntry, FormField, InlineSpan, InlineStat, MediaKind, MetaEntry, NavTarget,
+    RichDoc, SelectOption, TextKind, TextRunBlock, Tone, ToolCallCardView, UiDocument,
 };
 
 #[cfg(test)]

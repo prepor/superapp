@@ -8,6 +8,7 @@
  */
 package dev.superapp.v2
 
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -70,6 +71,7 @@ class SuperappContractTest {
             "calendar_agenda",
             "calendar_draft",
             "calendar_availability",
+            "rss_article_media",
         )
         assertEquals(expectedKeys, suite.keys)
 
@@ -196,6 +198,46 @@ class SuperappContractTest {
         assertNotNull("assistant Markdown turn must decode richBody", asstRich)
         assertTrue(asstRich!!.blocks.any { it is DocBlockDto.Heading })
         assertTrue(asstRich.blocks.any { it is DocBlockDto.ListBlock })
+
+        // Verify rss_article_media golden decodes DocBlockDto.Media cleanly
+        val rssSnap = suite.getValue("rss_article_media")
+        val mediaBlocks = rssSnap.panels.values
+            .flatMap { it.bricks }
+            .filterIsInstance<BrickDto.RichDocument>()
+            .flatMap { it.doc.blocks }
+            .filterIsInstance<DocBlockDto.Media>()
+        assertTrue("expected DocBlockDto.Media in rss_article_media", mediaBlocks.isNotEmpty())
+        val firstMedia = mediaBlocks.first()
+        assertEquals("video", firstMedia.kind)
+        assertEquals(480, firstMedia.width)
+        assertEquals(270, firstMedia.height)
+        assertEquals("https://example.com/workshop/media/hover.mp4", firstMedia.srcUrl)
+    }
+
+    @Test
+    fun androidMediaSlotPolicyEnforcesLruCapThreeSingleLockAndResumePosition() {
+        val policy = MediaSlotPolicy(maxSlots = 3)
+        val k0 = MediaKey(1L, "clip-0")
+        val k1 = MediaKey(1L, "clip-1")
+        val k2 = MediaKey(1L, "clip-2")
+        val k3 = MediaKey(1L, "clip-3")
+
+        assertTrue(policy.touch(k0, MediaPlaybackStatus.Playing, interactive = true, positionMs = 0L).evicted.isEmpty())
+        policy.updatePosition(k0, 9_500L)
+        assertEquals(listOf(k0), policy.pauseOthers(k1))
+        assertTrue(policy.touch(k1, MediaPlaybackStatus.Playing, interactive = true, positionMs = 0L).evicted.isEmpty())
+        assertEquals(listOf(k1), policy.pauseOthers(k2))
+        assertTrue(policy.touch(k2, MediaPlaybackStatus.Playing, interactive = true, positionMs = 0L).evicted.isEmpty())
+        assertEquals(listOf(k2), policy.pauseOthers(k3))
+
+        // 4th clip must LRU-evict clip-0 while preserving its 9_500ms resume position!
+        val outcome = policy.touch(k3, MediaPlaybackStatus.Playing, interactive = true, positionMs = 0L)
+        assertTrue(outcome.admitted)
+        assertEquals(listOf(k0), outcome.evicted)
+        assertEquals(3, policy.slots.size)
+        assertEquals(9_500L, policy.savedPositions[k0])
+        assertEquals(MediaPlaybackStatus.Playing, policy.slots[k3]?.status)
+        assertEquals(MediaPlaybackStatus.Paused, policy.slots[k2]?.status)
     }
 
     @Test
@@ -466,5 +508,103 @@ class SuperappContractTest {
         )
         assertTrue(editJson.contains("\"selectionStart\":5"))
         assertTrue(editJson.contains("\"beforeSelectionStart\":0"))
+    }
+
+    @Test
+    fun androidMediaSlotPolicyEnforcesLru3InteractiveLockAndPreparedGate() {
+        val policy = MediaSlotPolicy(maxSlots = 3)
+        val loopKey = MediaKey(1L, "gif-loop")
+        val audio1 = MediaKey(1L, "pod-1")
+        val audio2 = MediaKey(1L, "pod-2")
+        val audio3 = MediaKey(1L, "pod-3")
+        val loop2 = MediaKey(1L, "gif-loop-2")
+
+        // 1. Silent autoplay loop starts; interactive playback lock MUST NOT pause it!
+        assertTrue(policy.touch(loopKey, MediaPlaybackStatus.Playing, interactive = false, positionMs = 100L).admitted)
+        assertTrue(policy.touch(audio1, MediaPlaybackStatus.Playing, interactive = true, positionMs = 5000L).admitted)
+        val pausedForAudio1 = policy.pauseOthers(audio1)
+        assertTrue("interactive playback must NOT pause silent autoplay loop", loopKey !in pausedForAudio1)
+        assertEquals(MediaPlaybackStatus.Playing, policy.slots[loopKey]?.status)
+
+        // 2. Second interactive clip DOES pause first interactive clip (still leaving silent loop Playing!)
+        assertTrue(policy.touch(audio2, MediaPlaybackStatus.Playing, interactive = true, positionMs = 1200L).admitted)
+        val pausedForAudio2 = policy.pauseOthers(audio2)
+        assertEquals(listOf(audio1), pausedForAudio2)
+        assertEquals(MediaPlaybackStatus.Paused, policy.slots[audio1]?.status)
+        assertEquals(MediaPlaybackStatus.Playing, policy.slots[loopKey]?.status)
+
+        // 3. All 3 slots occupied (1 Playing silent loop + 1 Paused interactive + 1 Playing interactive):
+        //    A 4th silent autoplay MUST be rejected (never evicting interactive or Playing slots)!
+        assertTrue(!policy.canAdmit(loop2, interactive = false))
+        val denied = policy.touch(loop2, MediaPlaybackStatus.Loading, interactive = false)
+        assertTrue(!denied.admitted)
+        assertEquals(3, policy.slots.size)
+
+        // 4. Interactive 4th clip CAN evict oldest paused interactive slot while preserving resumeAtMs!
+        val evictedOutcome = policy.touch(audio3, MediaPlaybackStatus.Playing, interactive = true, positionMs = 0L)
+        assertTrue(evictedOutcome.admitted)
+        assertEquals(listOf(audio1), evictedOutcome.evicted)
+        assertEquals(5000L, policy.savedPositions[audio1])
+
+        // 5. Prepared playback gate MUST block start after Activity.onPause or during Overview!
+        assertTrue(shouldStartPreparedMedia(slotMatches = true, wantPlay = true, isForeground = true, isOverviewOpen = false))
+        assertTrue(!shouldStartPreparedMedia(slotMatches = true, wantPlay = true, isForeground = false, isOverviewOpen = false))
+        assertTrue(!shouldStartPreparedMedia(slotMatches = true, wantPlay = true, isForeground = true, isOverviewOpen = true))
+        assertTrue(!shouldStartPreparedMedia(slotMatches = true, wantPlay = false, isForeground = true, isOverviewOpen = false))
+        assertTrue(!shouldStartPreparedMedia(slotMatches = false, wantPlay = true, isForeground = true, isOverviewOpen = false))
+
+        // 6. Autoplay MUST check effective mute state (explicitly unmuted clip never auto-resumes audibly)!
+        assertTrue(isEligibleForSilentAutoplay(autoplay = true, effectiveMuted = true))
+        assertTrue(!isEligibleForSilentAutoplay(autoplay = true, effectiveMuted = false))
+        assertTrue(!isEligibleForSilentAutoplay(autoplay = false, effectiveMuted = true))
+
+        // 7. NativePlayerPermitPool holds permits across delayed off-main-thread releases so live
+        //    native MediaPlayer handle count NEVER exceeds 3!
+        val pool = NativePlayerPermitPool(maxPermits = 3)
+        kotlinx.coroutines.runBlocking {
+            val jobs = (0 until 8).map {
+                launch(kotlinx.coroutines.Dispatchers.Default) {
+                    val permit = pool.acquire()
+                    try {
+                        kotlinx.coroutines.delay(25L)
+                        assertTrue("live native handles must never exceed 3", pool.activeCount <= 3)
+                    } finally {
+                        permit.release()
+                    }
+                }
+            }
+            jobs.forEach { it.join() }
+        }
+        assertTrue("peak live native handles must be <= 3 (was ${pool.peakActiveCount})", pool.peakActiveCount <= 3)
+        assertEquals(0, pool.activeCount)
+
+        // 8. MediaPlayer() constructor failure MUST run inside try/catch, release the acquired
+        //    native permit, revoke the guarded proxy URL, remove the slot, and transition UI to Failed!
+        val revokedUrls = mutableListOf<String>()
+        val coord = MediaPlaybackCoordinator(
+            appContext = null,
+            prepareProxyUrl = { "ok:http://127.0.0.1:4321/m/tok/s1.mp4" },
+            revokeProxyUrl = { revokedUrls += it },
+            mediaPlayerFactory = { throw RuntimeException("native_setup allocation failed") },
+            mainDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            useMainLooperHandler = false,
+        )
+        val failReq = MediaClipRequest(
+            key = MediaKey(99L, "ctor-fail"),
+            isVideo = true,
+            srcUrl = "https://cdn.example/fail.mp4",
+            muted = false,
+            looping = false,
+            autoplay = false,
+        )
+        val failState = coord.observe(failReq.key, failReq.muted)
+        coord.togglePlay(failReq, interactive = true, surface = null)
+        assertEquals(0, coord.activePermitCountForTest)
+        assertEquals(0, coord.nativeSlotCountForTest)
+        assertEquals(listOf("http://127.0.0.1:4321/m/tok/s1.mp4"), revokedUrls)
+        assertEquals(MediaPlaybackStatus.Failed, failState.value.status)
+        assertEquals("native_setup allocation failed", failState.value.error)
+        coord.releaseAll()
     }
 }

@@ -521,6 +521,24 @@ impl SuperappShell {
             );
             let is_multiline = custom_meta.map(|(m, _, _)| m).unwrap_or(false);
 
+            if !is_custom_input && key == "enter" && !cmd && !ctrl && !alt && !shift {
+                let submit_action = match self.state.panels.get(&fpid).map(|p| &p.state) {
+                    Some(superapp_core::PanelState::RssAddFeed { .. }) if field_id == "url" => {
+                        Some("rss.add_feed.submit")
+                    }
+                    Some(superapp_core::PanelState::RssImport { .. }) if field_id == "input" => {
+                        Some("rss.import.submit")
+                    }
+                    _ => None,
+                };
+                if let Some(act) = submit_action {
+                    self.active_form_field = None;
+                    self.state.run_panel_action(fpid, act);
+                    self.animate_camera_to_focus();
+                    return Some(KeyOutcome::Handled);
+                }
+            }
+
             if is_custom_input
                 && key == "enter"
                 && !ctrl
@@ -560,7 +578,25 @@ impl SuperappShell {
                 return None;
             }
             if outcome.text_changed {
-                if is_custom_input {
+                if !is_custom_input && key == "enter" && !cmd && !ctrl && !alt && !shift {
+                let submit_action = match self.state.panels.get(&fpid).map(|p| &p.state) {
+                    Some(superapp_core::PanelState::RssAddFeed { .. }) if field_id == "url" => {
+                        Some("rss.add_feed.submit")
+                    }
+                    Some(superapp_core::PanelState::RssImport { .. }) if field_id == "input" => {
+                        Some("rss.import.submit")
+                    }
+                    _ => None,
+                };
+                if let Some(act) = submit_action {
+                    self.active_form_field = None;
+                    self.state.run_panel_action(fpid, act);
+                    self.animate_camera_to_focus();
+                    return Some(KeyOutcome::Handled);
+                }
+            }
+
+            if is_custom_input {
                     let on_change = custom_meta.and_then(|(_, oc, _)| oc);
                     let input_gen = self.active_custom_input_gen.unwrap_or(0);
                     self.state
@@ -1047,6 +1083,20 @@ impl SuperappShell {
                     self.state.open_effects_panel(None, true);
                     self.animate_camera_to_focus();
                     return KeyOutcome::Handled;
+                }
+                "r" if shift => {
+                    if let Some(fid) = self.state.focused_panel_id()
+                        && let Some(p) = self.state.panels.get(&fid)
+                        && p.key.kind.starts_with("rss.")
+                    {
+                        let act = if p.key.kind == "rss.feeds" {
+                            "rss.feeds.refresh"
+                        } else {
+                            "rss.refresh"
+                        };
+                        self.state.run_panel_action(fid, act);
+                        return KeyOutcome::Handled;
+                    }
                 }
                 "i" => {
                     if let Some(ref engine) = self.notes_engine {
