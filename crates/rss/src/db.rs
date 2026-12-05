@@ -24,7 +24,7 @@ use crate::parse::{
     render_article_doc,
 };
 
-pub const RSS_APP_MIGRATION_VERSION: i64 = 1;
+pub const RSS_APP_MIGRATION_VERSION: i64 = 2;
 /// Bumps independently on top of `rich-html::DOC_VERSION` whenever RSS's rendering mode changes
 /// (e.g. defaulting every article to `DocMode::Original`), while still cascading automatically on
 /// any future `rich-html::DOC_VERSION` bump.
@@ -169,6 +169,33 @@ impl RssDb {
                     value TEXT NOT NULL
                 );",
             )?;
+            set_app_migration_version(&self.conn, "rss", 1)?;
+        }
+        if ver < 2 {
+            // Invalidate pre-v6 cached RichDoc JSON so no incompatible blobs remain on disk;
+            // `load_article_detail` lazily rebuilds each opened article from `raw_content`.
+            self.conn.execute_batch("SAVEPOINT rss_mig_v2;")?;
+            let mig_res = (|| -> StorageResult<()> {
+                self.conn.execute(
+                    "UPDATE rss_articles
+                     SET reader_doc_json = '', original_doc_json = NULL
+                     WHERE doc_version < ?1
+                       AND (reader_doc_json != '' OR original_doc_json IS NOT NULL)",
+                    params![RSS_DOC_VERSION as i64],
+                )?;
+                set_app_migration_version(&self.conn, "rss", RSS_APP_MIGRATION_VERSION)?;
+                Ok(())
+            })();
+            match mig_res {
+                Ok(()) => self.conn.execute_batch("RELEASE SAVEPOINT rss_mig_v2;")?,
+                Err(err) => {
+                    let _ = self.conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT rss_mig_v2; RELEASE SAVEPOINT rss_mig_v2;",
+                    );
+                    return Err(err);
+                }
+            }
+        } else if ver < RSS_APP_MIGRATION_VERSION {
             set_app_migration_version(&self.conn, "rss", RSS_APP_MIGRATION_VERSION)?;
         }
         Ok(())
@@ -1209,6 +1236,7 @@ impl RssDb {
                         attempt + 1,
                     );
                 }
+                doc_json = next_doc_json;
             }
         }
 
@@ -1375,7 +1403,7 @@ fn patch_blocks_rec(
             DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
                 patch_inline_images(spans, images_dir, failed_hashes, missing_urls, seen_urls);
             }
-            DocBlock::Table { headers, rows } => {
+            DocBlock::Table { headers, rows, .. } => {
                 for cell in headers {
                     patch_inline_images(cell, images_dir, failed_hashes, missing_urls, seen_urls);
                 }
@@ -1437,7 +1465,11 @@ fn patch_blocks_rec(
                     }
                 }
             }
-            DocBlock::CodeBlock { .. } | DocBlock::Rule | DocBlock::ButtonLink { .. } => {}
+            DocBlock::CodeBlock { .. }
+            | DocBlock::Rule
+            | DocBlock::ButtonLink { .. }
+            | DocBlock::BarChart { .. }
+            | DocBlock::SegmentedBar { .. } => {}
         }
     }
 }
@@ -2247,5 +2279,69 @@ mod tests {
             )
             .unwrap();
         assert!(stored_len <= 512, "oversized OPML title must be clamped <=512 bytes");
+    }
+
+    #[test]
+    fn migration_v2_invalidates_stale_v5_docs_and_rebuilds_on_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("superapp.db");
+        let db = RssDb::open(&db_path).unwrap();
+        let url = "https://mig.example/feed.xml";
+        let parsed = crate::parse::parse_feed(
+            br#"<rss version="2.0"><channel><title>MigBlog</title>
+                <item><guid>m1</guid><title>Entry</title><link>https://mig.example/1</link>
+                <description><![CDATA[<p>Hello <b>RSS</b></p><table><tr><td>Cell</td></tr></table>]]></description></item>
+            </channel></rss>"#,
+            url,
+            None,
+        )
+        .unwrap();
+        let _ = db
+            .subscribe_feed(url, "MigBlog", Some((&parsed, "", "")), 1000)
+            .unwrap();
+        let aid = article_id_for(url, "m1");
+
+        let v5_doc_json = r#"{"mode":"Original","blocks":[{"Paragraph":{"align":"Left","spans":[{"Text":{"text":"Old"}}]}}],"fallback_note":null}"#;
+        assert!(serde_json::from_str::<RichDoc>(v5_doc_json).is_err());
+
+        db.conn()
+            .execute(
+                "UPDATE rss_articles SET reader_doc_json = ?1, original_doc_json = ?1, doc_version = 6 WHERE id = ?2",
+                params![v5_doc_json, &aid],
+            )
+            .unwrap();
+        set_app_migration_version(db.conn(), "rss", 1).unwrap();
+        drop(db);
+
+        let db2 = RssDb::open(&db_path).unwrap();
+        assert_eq!(
+            app_migration_version(db2.conn(), "rss").unwrap(),
+            RSS_APP_MIGRATION_VERSION
+        );
+        let (stored_reader, stored_orig): (String, Option<String>) = db2
+            .conn()
+            .query_row(
+                "SELECT reader_doc_json, original_doc_json FROM rss_articles WHERE id = ?1",
+                params![&aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(stored_reader.is_empty());
+        assert!(stored_orig.is_none());
+
+        let (detail, _) = db2
+            .load_article_detail(&aid, tmp.path(), &HashSet::new())
+            .unwrap()
+            .expect("article should rebuild on open");
+        assert!(!detail.reader_doc.blocks.is_empty());
+        let ver: i64 = db2
+            .conn()
+            .query_row(
+                "SELECT doc_version FROM rss_articles WHERE id = ?1",
+                params![&aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, RSS_DOC_VERSION as i64);
     }
 }

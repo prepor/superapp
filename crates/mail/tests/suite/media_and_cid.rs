@@ -64,7 +64,7 @@ fn collect_doc_images(doc: &RichDoc) -> HashMap<String, (Option<String>, bool, S
                 DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
                     walk_spans(spans, out);
                 }
-                DocBlock::Table { headers, rows } => {
+                DocBlock::Table { headers, rows, .. } => {
                     for c in headers {
                         walk_spans(c, out);
                     }
@@ -90,7 +90,9 @@ fn collect_doc_images(doc: &RichDoc) -> HashMap<String, (Option<String>, bool, S
                 DocBlock::CodeBlock { .. }
                 | DocBlock::Rule
                 | DocBlock::ButtonLink { .. }
-                | DocBlock::Media { .. } => {}
+                | DocBlock::Media { .. }
+                | DocBlock::BarChart { .. }
+                | DocBlock::SegmentedBar { .. } => {}
             }
         }
     }

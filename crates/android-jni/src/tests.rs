@@ -723,10 +723,13 @@ fn golden_snapshots_match_or_update() {
                             link: None,
                             failed: false,
                         }]]],
+                        col_aligns: vec![Align::Left],
                     },
                     DocBlock::Paragraph {
                         align: Align::Left,
+                        truncate: false,
                         spans: vec![
+                            InlineSpan::Swatch { color: 0x7553FF },
                             InlineSpan::Text {
                                 text: "First line".into(),
                                 bold: false,
@@ -736,6 +739,11 @@ fn golden_snapshots_match_or_update() {
                                 code: false,
                                 color: Some(0x1A56DB),
                                 link: Some("https://example.com/docs".into()),
+                            },
+                            InlineSpan::Badge {
+                                text: "↑ 144%".into(),
+                                bg: 0xF9F0D2,
+                                color: Some(0xA45200),
                             },
                             InlineSpan::LineBreak,
                             InlineSpan::Text {
@@ -750,10 +758,43 @@ fn golden_snapshots_match_or_update() {
                             },
                         ],
                     },
+                    DocBlock::BarChart {
+                        bars: vec![
+                            superapp_core::BarChartColumn {
+                                label: "S".into(),
+                                segments: vec![superapp_core::BarSegment {
+                                    value: 110,
+                                    color: 0x7553FF,
+                                }],
+                            },
+                            superapp_core::BarChartColumn {
+                                label: "M".into(),
+                                segments: vec![superapp_core::BarSegment {
+                                    value: 81,
+                                    color: 0x7553FF,
+                                }],
+                            },
+                        ],
+                        max_height_px: 110,
+                    },
+                    DocBlock::SegmentedBar {
+                        segments: vec![
+                            superapp_core::BarSegment {
+                                value: 290,
+                                color: 0xEDCA60,
+                            },
+                            superapp_core::BarSegment {
+                                value: 710,
+                                color: 0xDAD9DE,
+                            },
+                        ],
+                        height_px: 12,
+                    },
                     DocBlock::List {
                         ordered: false,
                         items: vec![vec![DocBlock::Paragraph {
                             align: Align::Left,
+                            truncate: false,
                             spans: vec![InlineSpan::Text {
                                 text: "Bullet item".into(),
                                 bold: false,
@@ -883,6 +924,7 @@ fn golden_snapshots_match_or_update() {
                 fallback_note: None,
                 blocks: vec![DocBlock::Paragraph {
                     align: Align::Left,
+                    truncate: false,
                     spans: vec![InlineSpan::Text {
                         text: "Quoted rich preview".into(),
                         bold: false,
@@ -1379,6 +1421,12 @@ fn golden_snapshots_match_or_update() {
             InlineSpanDto::InlineImage { .. } => {
                 out.insert("InlineImage");
             }
+            InlineSpanDto::Swatch { .. } => {
+                out.insert("Swatch");
+            }
+            InlineSpanDto::Badge { .. } => {
+                out.insert("Badge");
+            }
             InlineSpanDto::LineBreak => {
                 out.insert("LineBreak");
             }
@@ -1426,7 +1474,7 @@ fn golden_snapshots_match_or_update() {
             DocBlockDto::Image { .. } => {
                 blocks_out.insert("Image");
             }
-            DocBlockDto::Table { headers, rows } => {
+            DocBlockDto::Table { headers, rows, .. } => {
                 blocks_out.insert("Table");
                 for cell in headers {
                     for s in cell {
@@ -1460,6 +1508,12 @@ fn golden_snapshots_match_or_update() {
             }
             DocBlockDto::Media { .. } => {
                 blocks_out.insert("Media");
+            }
+            DocBlockDto::BarChart { .. } => {
+                blocks_out.insert("BarChart");
+            }
+            DocBlockDto::SegmentedBar { .. } => {
+                blocks_out.insert("SegmentedBar");
             }
         }
     }
@@ -1552,8 +1606,8 @@ fn golden_snapshots_match_or_update() {
     }
     assert_eq!(seen_bricks.len(), 17, "missing BrickDto variants: {seen_bricks:?}");
     assert_eq!(seen_forms.len(), 4, "missing FormFieldDto variants: {seen_forms:?}");
-    assert_eq!(seen_spans.len(), 3, "missing InlineSpanDto variants: {seen_spans:?}");
-    assert_eq!(seen_blocks.len(), 12, "missing DocBlockDto variants: {seen_blocks:?}");
+    assert_eq!(seen_spans.len(), 5, "missing InlineSpanDto variants: {seen_spans:?}");
+    assert_eq!(seen_blocks.len(), 14, "missing DocBlockDto variants: {seen_blocks:?}");
     assert_eq!(
         seen_custom_nodes.len(),
         18,

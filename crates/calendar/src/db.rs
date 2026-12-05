@@ -37,7 +37,7 @@ use crate::dates::{
 use crate::html::{CALENDAR_DOC_VERSION, parse_event_description};
 use crate::provider::{ProviderCalendar, ProviderEvent};
 
-pub const CALENDAR_SCHEMA_VERSION: i64 = 1;
+pub const CALENDAR_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum CalendarDbError {
@@ -2233,7 +2233,53 @@ pub fn init_calendar_schema(conn: &Connection) -> CalendarDbResult<()> {
         );",
     )?;
 
-    if app_migration_version(conn, "calendar")? < CALENDAR_SCHEMA_VERSION {
+    let ver = app_migration_version(conn, "calendar")?;
+    if ver < 2 {
+        // Migrate persisted event `description_doc_json` rows to `CALENDAR_DOC_VERSION` (strict RichDoc v6 schema).
+        let mut stmt = conn.prepare(
+            "SELECT id, description_html, description_plain
+             FROM calendar_events
+             WHERE doc_version < ?1",
+        )?;
+        let stale_rows: Vec<(String, String, String)> = stmt
+            .query_map(params![CALENDAR_DOC_VERSION], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        conn.execute_batch("SAVEPOINT calendar_mig_v2;")?;
+        let mig_res = (|| -> CalendarDbResult<()> {
+            for (id, desc_html, desc_plain_existing) in stale_rows {
+                let raw = if !desc_html.trim().is_empty() {
+                    desc_html.as_str()
+                } else {
+                    desc_plain_existing.as_str()
+                };
+                let (_, desc_doc) = parse_event_description(raw);
+                let desc_doc_json = desc_doc
+                    .as_ref()
+                    .and_then(|d| serde_json::to_string(d).ok());
+                conn.execute(
+                    "UPDATE calendar_events
+                     SET description_doc_json = ?2, doc_version = ?3
+                     WHERE id = ?1",
+                    params![id, desc_doc_json, CALENDAR_DOC_VERSION],
+                )?;
+            }
+            set_app_migration_version(conn, "calendar", CALENDAR_SCHEMA_VERSION)?;
+            Ok(())
+        })();
+        match mig_res {
+            Ok(()) => conn.execute_batch("RELEASE SAVEPOINT calendar_mig_v2;")?,
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT calendar_mig_v2; RELEASE SAVEPOINT calendar_mig_v2;",
+                );
+                return Err(err);
+            }
+        }
+    } else if ver < CALENDAR_SCHEMA_VERSION {
         set_app_migration_version(conn, "calendar", CALENDAR_SCHEMA_VERSION)?;
     }
     Ok(())
@@ -2244,21 +2290,28 @@ fn upsert_event_in_tx(
     source_id: &str,
     ev: &ProviderEvent,
 ) -> CalendarDbResult<String> {
-    let existing: Option<(String, String, String, i64, String)> = tx
+    let existing: Option<(String, String, String, i64, String, i64)> = tx
         .query_row(
-            "SELECT id, etag, raw_json, active, event_tz FROM calendar_events WHERE source_id = ?1 AND remote_id = ?2",
+            "SELECT id, etag, raw_json, active, event_tz, doc_version FROM calendar_events WHERE source_id = ?1 AND remote_id = ?2",
             params![source_id, ev.remote_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
 
     // Diff before writing: skip unchanged active rows so periodic sync causes ZERO FTS5 delete+reinsert churn!
-    if let Some((ref existing_id, ref existing_etag, ref existing_raw, active, ref existing_tz)) =
-        existing
+    if let Some((
+        ref existing_id,
+        ref existing_etag,
+        ref existing_raw,
+        active,
+        ref existing_tz,
+        existing_doc_version,
+    )) = existing
         && active == 1
         && existing_etag == &ev.etag
         && existing_raw == &ev.raw_json
         && existing_tz == &ev.event_tz
+        && existing_doc_version == CALENDAR_DOC_VERSION
     {
         return Ok(existing_id.clone());
     }
@@ -2734,5 +2787,107 @@ mod tests {
         assert_eq!(snap.events.len(), 1);
         assert_eq!(snap.events[0].title, "Architecture Review");
         assert!(snap.known_locations.contains(&"Room 4B".to_string()));
+    }
+
+    #[test]
+    fn migration_v2_rebuilds_stale_calendar_event_description_docs() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("superapp.db");
+        let db = CalendarDb::open(&db_path).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, provider, email, calendar_enabled) VALUES ('gm:a@co.com', 'gmail', 'a@co.com', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let sources = db
+            .upsert_sources_for_account(
+                "gm:a@co.com",
+                &[ProviderCalendar {
+                    remote_id: "primary".into(),
+                    title: "Work".into(),
+                    time_zone: "UTC".into(),
+                    access_role: CalendarAccessRole::Owner,
+                    is_primary: true,
+                    supports_meet: true,
+                }],
+                1000,
+            )
+            .unwrap();
+        let sid = &sources[0].id;
+        let ev = ProviderEvent {
+            remote_id: "ev-mig".into(),
+            ical_uid: "uid-mig".into(),
+            recurring_event_id: None,
+            title: "Sync".into(),
+            start_ms: 1_781_517_600_000,
+            end_ms: 1_781_521_200_000,
+            start_date: "2026-06-15".into(),
+            end_date: "2026-06-15".into(),
+            all_day: false,
+            event_tz: "UTC".into(),
+            location: String::new(),
+            description_raw: "<p>Agenda at <a href=\"https://example.com/agenda\">doc</a></p>".into(),
+            organizer_email: "a@co.com".into(),
+            organizer_name: "Alice".into(),
+            attendees_json: "[]".into(),
+            guests_search: String::new(),
+            self_response: "accepted".into(),
+            status: "confirmed".into(),
+            event_type: "default".into(),
+            visibility: "default".into(),
+            transparency: "opaque".into(),
+            video_url: None,
+            video_provider: None,
+            html_link: None,
+            etag: "\"etag-mig\"".into(),
+            raw_json: "{}".into(),
+        };
+        db.replace_events_in_window(sid, 1_781_000_000_000, 1_782_000_000_000, &[ev], 2000)
+            .unwrap();
+
+        // Simulate a v1 calendar DB holding pre-v6 RichDoc JSON (missing `truncate` on Paragraph).
+        let v5_doc_json = r#"{"mode":"Reader","blocks":[{"Paragraph":{"align":"Left","spans":[{"Text":{"text":"Old"}}]}}],"fallback_note":null}"#;
+        assert!(
+            serde_json::from_str::<RichDoc>(v5_doc_json).is_err(),
+            "strict RichDoc schema must reject pre-v6 Paragraph JSON"
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE calendar_events SET description_doc_json = ?1, doc_version = 1",
+                params![v5_doc_json],
+            )?;
+            set_app_migration_version(conn, "calendar", 1)?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+
+        // Re-opening runs migration v2 and re-parses description_doc_json to CALENDAR_DOC_VERSION = 2.
+        let db2 = CalendarDb::open(&db_path).unwrap();
+        let (mig_ver, doc_ver): (i64, i64) = db2
+            .with_conn(|conn| {
+                let mv = app_migration_version(conn, "calendar")?;
+                let dv: i64 = conn.query_row(
+                    "SELECT doc_version FROM calendar_events WHERE remote_id = 'ev-mig'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((mv, dv))
+            })
+            .unwrap();
+        assert_eq!(mig_ver, CALENDAR_SCHEMA_VERSION);
+        assert_eq!(doc_ver, CALENDAR_DOC_VERSION);
+
+        let snap = db2.hydrate_snapshot("UTC", 2500).unwrap();
+        assert_eq!(snap.events.len(), 1);
+        let doc = snap.events[0]
+            .description_doc
+            .as_ref()
+            .expect("migrated event must deserialize strictly into RichDoc");
+        assert!(!doc.blocks.is_empty());
     }
 }

@@ -877,6 +877,14 @@ impl WorkerEnv {
     }
 
     fn emit_hydration(&self, syncing: bool) {
+        let open_set = self.hydrate_scope.open_set();
+        if !open_set.is_empty()
+            && let Ok(db) = MailDb::open(&self.db_path)
+        {
+            for tid in &open_set {
+                let _ = db.rebuild_thread_rich_docs_if_stale(tid, Some(&self.images_dir));
+            }
+        }
         for _ in 0..3 {
             let Ok(db) = MailDb::open(&self.db_path) else {
                 return;
@@ -884,7 +892,7 @@ impl WorkerEnv {
             let Ok((snapshot_rev, snap)) = db.hydrate_snapshot_scoped_with_rev(
                 syncing,
                 &self.hydrate_scope.phases(),
-                &self.hydrate_scope.open_set(),
+                &open_set,
             ) else {
                 return;
             };

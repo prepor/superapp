@@ -2813,6 +2813,7 @@ pub(super) fn render_view(panel: &PanelInstance, store: &DemoStore) -> PanelView
                     }
                     quote_blocks.push(DocBlock::Paragraph {
                         align: crate::ui::Align::Left,
+                        truncate: false,
                         spans: hdr_spans,
                     });
                 }
@@ -3354,7 +3355,7 @@ fn mask_blocked_remote_images(blocks: &mut [DocBlock]) {
             DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
                 mask_blocked_remote_spans(spans);
             }
-            DocBlock::Table { headers, rows } => {
+            DocBlock::Table { headers, rows, .. } => {
                 for cell in headers {
                     mask_blocked_remote_spans(cell);
                 }

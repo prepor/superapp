@@ -506,6 +506,86 @@ impl MailDb {
             })?;
             let _ = self.conn.execute("PRAGMA user_version = 7", []);
             let _ = superapp_storage::set_app_migration_version(&self.conn, "mail", 7);
+        }
+        if user_version < 8 {
+            // Migrate persisted RichDocs to the strict v6 schema (`DOC_VERSION = 6`, no legacy serde defaults):
+            // 1) Invalidate stale cached message RichDoc JSON so rows with `body_html_raw` rebuild cleanly
+            //    from source HTML (top-25 on startup + lazily on open/hydrate/reply) and plain-only rows
+            //    advance to `DOC_VERSION`.
+            // 2) Re-parse persisted `drafts.quoted_json` `preview_doc` fields from `quoted.html` so no
+            //    draft loses its quoted content on strict deserialization.
+            self.with_transaction(|tx| {
+                tx.conn.execute(
+                    "UPDATE messages
+                     SET reader_doc_json = NULL,
+                         original_doc_json = NULL,
+                         doc_version = CASE WHEN body_html_raw IS NULL THEN ?1 ELSE doc_version END
+                     WHERE doc_version < ?1
+                       AND (reader_doc_json IS NOT NULL OR original_doc_json IS NOT NULL OR body_html_raw IS NULL)",
+                    params![DOC_VERSION as i64],
+                )?;
+
+                let ready_cache = tx.ready_images_map()?;
+                let mut draft_stmt = tx.conn.prepare(
+                    "SELECT id, quoted_json FROM drafts WHERE quoted_json != '{}' AND quoted_json != ''",
+                )?;
+                let draft_rows: Vec<(String, String)> = draft_stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(draft_stmt);
+
+                for (draft_id, raw_quoted) in draft_rows {
+                    if serde_json::from_str::<QuotedRichContent>(&raw_quoted).is_ok() {
+                        continue;
+                    }
+                    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_quoted) else {
+                        continue;
+                    };
+                    let Some(obj) = val.as_object_mut() else {
+                        continue;
+                    };
+                    if obj.get("preview_doc").is_some_and(|v| !v.is_null()) {
+                        let cid_paths: HashMap<String, String> = obj
+                            .get("inline_parts")
+                            .and_then(|v| {
+                                serde_json::from_value::<Vec<MailInlinePart>>(v.clone()).ok()
+                            })
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|p| (crate::html::normalize_cid(&p.content_id), p.local_path))
+                            .collect();
+                        let html_opt = obj
+                            .get("html")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let new_preview = if let Some(html) = html_opt {
+                            let resolver = crate::html::ImageResolver {
+                                cid_paths,
+                                remote_cache: ready_cache.clone(),
+                            };
+                            let doc =
+                                crate::html::parse_email_html(html, DocMode::Original, &resolver)
+                                    .doc;
+                            serde_json::to_value(&doc)?
+                        } else {
+                            serde_json::Value::Null
+                        };
+                        obj.insert("preview_doc".to_string(), new_preview);
+                        if serde_json::from_value::<QuotedRichContent>(val.clone()).is_ok() {
+                            let updated_json = serde_json::to_string(&val)?;
+                            tx.conn.execute(
+                                "UPDATE drafts SET quoted_json = ?2 WHERE id = ?1",
+                                params![draft_id, updated_json],
+                            )?;
+                        }
+                    }
+                }
+                superapp_storage::set_app_migration_version(&tx.conn, "mail", 8)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                Ok(())
+            })?;
+            let _ = self.conn.execute("PRAGMA user_version = 8", []);
         } else if app_ver < user_version {
             let _ = superapp_storage::set_app_migration_version(&self.conn, "mail", user_version);
         }
@@ -1816,6 +1896,17 @@ impl MailDb {
         &self,
         message_id: &str,
     ) -> DbResult<Option<ReplyMessageContext>> {
+        if let Some(stale_tid) = self
+            .conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE id = ?1 AND body_html_raw IS NOT NULL AND doc_version < ?2",
+                params![message_id, DOC_VERSION as i64],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            self.rebuild_thread_rich_docs(&stale_tid, None)?;
+        }
         let row = self
             .conn
             .query_row(
@@ -2934,12 +3025,19 @@ impl MailDb {
         &self,
         thread_id: &str,
     ) -> DbResult<Option<(u64, MailThreadRecord)>> {
-        let (rev, opt) = self.with_read_snapshot(|db| db.load_thread_with_messages(thread_id))?;
+        self.rebuild_thread_rich_docs_if_stale(thread_id, None)?;
+        let (rev, opt) =
+            self.with_read_snapshot(|db| db.load_thread_with_messages_inner(thread_id))?;
         Ok(opt.map(|t| (rev, t)))
     }
 
     /// Loads a single thread with full messages, attachments, and image-patched `RichDoc`s (<1ms).
     pub fn load_thread_with_messages(&self, thread_id: &str) -> DbResult<Option<MailThreadRecord>> {
+        self.rebuild_thread_rich_docs_if_stale(thread_id, None)?;
+        self.load_thread_with_messages_inner(thread_id)
+    }
+
+    fn load_thread_with_messages_inner(&self, thread_id: &str) -> DbResult<Option<MailThreadRecord>> {
         let account_label_map: HashMap<String, String> = self
             .list_accounts()?
             .into_iter()
@@ -3155,6 +3253,30 @@ impl MailDb {
         Ok(out)
     }
 
+    fn rebuild_stale_for_hydration(
+        &self,
+        open_thread_ids: &HashSet<String>,
+        images_dir: Option<&Path>,
+    ) -> DbResult<()> {
+        for tid in open_thread_ids {
+            self.rebuild_thread_rich_docs_if_stale(tid, images_dir)?;
+        }
+        let first_inbox: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM threads WHERE LOWER(folder) = 'inbox' ORDER BY last_message_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(tid) = first_inbox
+            && !open_thread_ids.contains(&tid)
+        {
+            self.rebuild_thread_rich_docs_if_stale(&tid, images_dir)?;
+        }
+        Ok(())
+    }
+
     /// Convenience snapshot hydrator (loads all thread headers + full messages for top Inbox thread).
     pub fn hydrate_snapshot(&self, syncing: bool) -> DbResult<MailHydration> {
         self.hydrate_snapshot_scoped(syncing, &HashMap::new(), &HashSet::new())
@@ -3167,8 +3289,9 @@ impl MailDb {
         active_phases: &HashMap<String, MailSyncPhase>,
         open_thread_ids: &HashSet<String>,
     ) -> DbResult<(u64, MailHydration)> {
+        self.rebuild_stale_for_hydration(open_thread_ids, None)?;
         self.with_read_snapshot(|db| {
-            db.hydrate_snapshot_scoped(syncing, active_phases, open_thread_ids)
+            db.hydrate_snapshot_scoped_inner(syncing, active_phases, open_thread_ids)
         })
     }
 
@@ -3177,6 +3300,16 @@ impl MailDb {
     /// - Loads full message bodies + attachments + `RichDoc` ONLY for `open_thread_ids` (plus top Inbox thread on cold boot)
     /// - Includes exact per-account sync progress (`synced_messages`, `synced_threads`, `remote_total`, `sync_phase`, `backfill_done`)
     pub fn hydrate_snapshot_scoped(
+        &self,
+        syncing: bool,
+        active_phases: &HashMap<String, MailSyncPhase>,
+        open_thread_ids: &HashSet<String>,
+    ) -> DbResult<MailHydration> {
+        self.rebuild_stale_for_hydration(open_thread_ids, None)?;
+        self.hydrate_snapshot_scoped_inner(syncing, active_phases, open_thread_ids)
+    }
+
+    fn hydrate_snapshot_scoped_inner(
         &self,
         syncing: bool,
         active_phases: &HashMap<String, MailSyncPhase>,
@@ -3488,7 +3621,7 @@ fn patch_blocks(
             DocBlock::Paragraph { spans, .. } | DocBlock::Heading { spans, .. } => {
                 patch_span_vec(spans, cache, include_cid);
             }
-            DocBlock::Table { headers, rows } => {
+            DocBlock::Table { headers, rows, .. } => {
                 for cell in headers.iter_mut() {
                     patch_span_vec(cell, cache, include_cid);
                 }
@@ -4317,6 +4450,7 @@ mod tests {
                             failed: false,
                         },
                     ]]],
+                    col_aligns: Vec::new(),
                 },
             ],
         };
@@ -4653,6 +4787,214 @@ mod tests {
             extract_clean_snippet(multi),
             "This week on MultiBuild Community · November 26 - December 3, 2026"
         );
+    }
+
+    #[test]
+    fn migration_v8_migrates_stale_messages_and_draft_quoted_preview_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("superapp.db");
+        let db = MailDb::open(&db_path).unwrap();
+
+        let acc = StoredAccountRow {
+            id: "gm:test@example.com".into(),
+            provider: MailProviderKind::Gmail,
+            email: "test@example.com".into(),
+            display_name: "Test".into(),
+            api_url: String::new(),
+            upload_url: String::new(),
+            download_url: String::new(),
+            remote_account_id: String::new(),
+            sync_cursor: String::new(),
+            folder_map_json: "{}".into(),
+            last_synced_at: 1000,
+            last_error: None,
+            backfill_cursor: String::new(),
+            backfill_done: true,
+            remote_total: 2,
+            resync_gen: 0,
+            resync_active: false,
+        };
+        db.upsert_account(&acc).unwrap();
+
+        // Seed an Inbox HTML message, an Archived HTML message, and a plain-only message.
+        let make_thread = |id: &str, subject: &str, folder: MailFolder, ts: i64| MailThreadRecord {
+            id: id.into(),
+            account_id: acc.id.clone(),
+            account_label: "Test".into(),
+            remote_thread_id: id.into(),
+            folder,
+            subject: subject.into(),
+            snippet: "Weekly report summary".into(),
+            from_name: "Sentry".into(),
+            from_email: "noreply@sentry.io".into(),
+            last_message_at: ts,
+            time_label: String::new(),
+            unread: true,
+            starred: false,
+            has_attachments: false,
+            has_draft: false,
+            message_count: 1,
+            messages_loaded: false,
+            messages: Vec::new(),
+        };
+        db.upsert_thread(&make_thread("t-inbox", "Weekly Report", MailFolder::Inbox, 2000))
+            .unwrap();
+        db.upsert_thread(&make_thread(
+            "t-archive",
+            "Archived Report",
+            MailFolder::Archive,
+            1000,
+        ))
+        .unwrap();
+        db.upsert_thread(&make_thread("t-plain", "Plain Note", MailFolder::Archive, 500))
+            .unwrap();
+
+        let make_msg = |id: &str, tid: &str, date_ms: i64, has_html: bool| MailMessageRecord {
+            id: id.into(),
+            thread_id: tid.into(),
+            account_id: acc.id.clone(),
+            remote_message_id: id.into(),
+            rfc_message_id: None,
+            in_reply_to: None,
+            references: None,
+            from_name: "Sentry".into(),
+            from_email: "noreply@sentry.io".into(),
+            reply_to: None,
+            to: vec!["test@example.com".into()],
+            cc: Vec::new(),
+            date_ms,
+            date_label: String::new(),
+            unread: true,
+            starred: false,
+            is_draft: false,
+            body_plain: "Weekly report summary".into(),
+            has_html,
+            reader_doc: None,
+            original_doc: None,
+            attachments: Vec::new(),
+            inline_parts: Vec::new(),
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+        };
+        db.upsert_message(
+            &make_msg("m-inbox", "t-inbox", 2000, true),
+            "Weekly Report",
+            Some("<p>Inbox <b>HTML</b></p><table><tr><td>A</td></tr></table>"),
+            Some(MailFolder::Inbox),
+        )
+        .unwrap();
+        db.upsert_message(
+            &make_msg("m-archive", "t-archive", 1000, true),
+            "Archived Report",
+            Some("<p>Archived <b>HTML</b></p>"),
+            Some(MailFolder::Archive),
+        )
+        .unwrap();
+        db.upsert_message(
+            &make_msg("m-plain", "t-plain", 500, false),
+            "Plain Note",
+            None,
+            Some(MailFolder::Archive),
+        )
+        .unwrap();
+
+        // Pre-v6 RichDoc JSON (missing `truncate` on Paragraph and `col_aligns` on Table).
+        let v5_doc_json = r#"{"mode":"Original","blocks":[{"Paragraph":{"align":"Left","spans":[{"Text":{"text":"Old"}}]}},{"Table":{"headers":[],"rows":[[]]}}],"fallback_note":null}"#;
+        assert!(
+            serde_json::from_str::<RichDoc>(v5_doc_json).is_err(),
+            "strict RichDoc schema must reject legacy v5 JSON without serde defaults"
+        );
+
+        let v5_quoted_html = format!(
+            r#"{{"kind":"Reply","header":"On Dec 1, Sentry wrote:","plain":"Old quote","html":"<p>Quoted <b>HTML</b></p>","preview_doc":{v5_doc_json},"inline_parts":[],"source_message_id":"m-inbox"}}"#
+        );
+        let v5_quoted_plain = format!(
+            r#"{{"kind":"Reply","header":"On Dec 1, Bob wrote:","plain":"Plain quote","html":null,"preview_doc":{v5_doc_json},"inline_parts":[],"source_message_id":"m-plain"}}"#
+        );
+        assert!(serde_json::from_str::<QuotedRichContent>(&v5_quoted_html).is_err());
+
+        db.conn()
+            .execute(
+                "INSERT INTO drafts (id, account_id, subject, body_plain, quoted_json, include_quoted, lifecycle, updated_at)
+                 VALUES ('d-html', ?1, 'Re: Weekly Report', 'Reply text', ?2, 1, 'editing', 2100)",
+                params![&acc.id, &v5_quoted_html],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO drafts (id, account_id, subject, body_plain, quoted_json, include_quoted, lifecycle, updated_at)
+                 VALUES ('d-plain', ?1, 'Re: Plain Note', 'Plain reply', ?2, 1, 'editing', 2050)",
+                params![&acc.id, &v5_quoted_plain],
+            )
+            .unwrap();
+
+        // Downgrade DB state to v7 with v5 message RichDoc JSON.
+        db.conn()
+            .execute(
+                "UPDATE messages SET original_doc_json = ?1, reader_doc_json = ?1, doc_version = 5",
+                params![v5_doc_json],
+            )
+            .unwrap();
+        db.conn().execute("PRAGMA user_version = 7", []).unwrap();
+        superapp_storage::set_app_migration_version(db.conn(), "mail", 7).unwrap();
+        drop(db);
+
+        // Re-opening runs migration v8 automatically.
+        let db2 = MailDb::open(&db_path).unwrap();
+        assert_eq!(
+            superapp_storage::app_migration_version(db2.conn(), "mail").unwrap(),
+            8
+        );
+
+        // No stale v5 JSON remains in `messages`; plain-only row advanced to DOC_VERSION.
+        let stale_json_count: i64 = db2
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE original_doc_json IS NOT NULL OR reader_doc_json IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_json_count, 0);
+        let plain_ver: i64 = db2
+            .conn()
+            .query_row(
+                "SELECT doc_version FROM messages WHERE id = 'm-plain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plain_ver, DOC_VERSION as i64);
+
+        // Both drafts migrated losslessly with strict QuotedRichContent deserialization.
+        let drafts = db2.list_drafts().unwrap();
+        let d_html = drafts.iter().find(|d| d.id == "d-html").unwrap();
+        assert_eq!(d_html.quoted.header, "On Dec 1, Sentry wrote:");
+        assert_eq!(d_html.quoted.plain, "Old quote");
+        assert!(d_html.quoted.preview_doc.is_some());
+        let d_plain = drafts.iter().find(|d| d.id == "d-plain").unwrap();
+        assert_eq!(d_plain.quoted.header, "On Dec 1, Bob wrote:");
+        assert_eq!(d_plain.quoted.plain, "Plain quote");
+        assert!(d_plain.quoted.preview_doc.is_none());
+
+        // Hydrating rebuilds the top Inbox thread cleanly on demand.
+        let snap = db2.hydrate_snapshot(false).unwrap();
+        let inbox_thread = snap.threads.iter().find(|t| t.id == "t-inbox").unwrap();
+        assert!(inbox_thread.messages_loaded);
+        assert!(inbox_thread.messages[0].original_doc.is_some());
+
+        // Replying to an unopened older message rebuilds its RichDoc cleanly on demand too.
+        let (_, _, reply_msg, _) = db2.get_message_for_reply("m-archive").unwrap().unwrap();
+        assert!(reply_msg.original_doc.is_some());
+        let arch_ver: i64 = db2
+            .conn()
+            .query_row(
+                "SELECT doc_version FROM messages WHERE id = 'm-archive'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(arch_ver, DOC_VERSION as i64);
     }
 
     #[test]

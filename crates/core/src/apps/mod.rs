@@ -1648,6 +1648,7 @@ mod tests {
             blocks: vec![
                 DocBlock::Paragraph {
                     align: Align::Left,
+                    truncate: false,
                     spans: vec![InlineSpan::plain("Hello from Reader View")],
                 },
                 DocBlock::Quote {
@@ -1656,6 +1657,7 @@ mod tests {
                     expanded: false,
                     blocks: vec![DocBlock::Paragraph {
                         align: Align::Left,
+                        truncate: false,
                         spans: vec![InlineSpan::plain("Quoted reply text")],
                     }],
                 },
@@ -2040,6 +2042,7 @@ mod tests {
                             link: None,
                             failed: false,
                         }]]],
+                        col_aligns: Vec::new(),
                     },
                 ],
             }),

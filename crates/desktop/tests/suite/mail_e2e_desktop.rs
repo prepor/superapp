@@ -852,6 +852,7 @@ fn email_inline_links_register_pointer_cursor_hitboxes_and_open_on_click(cx: &mu
         blocks: vec![
             DocBlock::Paragraph {
                 align: Align::Left,
+                truncate: false,
                 spans: vec![
                     InlineSpan::plain("Read the "),
                     InlineSpan::Text {
@@ -869,6 +870,7 @@ fn email_inline_links_register_pointer_cursor_hitboxes_and_open_on_click(cx: &mu
             },
             DocBlock::Paragraph {
                 align: Align::Left,
+                truncate: false,
                 spans: vec![
                     InlineSpan::plain("Wrapped link: "),
                     InlineSpan::Text {
@@ -885,6 +887,7 @@ fn email_inline_links_register_pointer_cursor_hitboxes_and_open_on_click(cx: &mu
             },
             DocBlock::Paragraph {
                 align: Align::Center,
+                truncate: false,
                 spans: vec![
                     InlineSpan::plain("Manage preferences · "),
                     InlineSpan::Text {

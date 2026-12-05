@@ -156,6 +156,11 @@ class SuperappContractTest {
         assertTrue(blocks.any { it is DocBlockDto.Table })
         assertTrue(blocks.any { it is DocBlockDto.Card })
         assertTrue(blocks.any { it is DocBlockDto.Columns })
+        assertTrue(blocks.any { it is DocBlockDto.BarChart })
+        assertTrue(blocks.any { it is DocBlockDto.SegmentedBar })
+        val allParaSpans = blocks.filterIsInstance<DocBlockDto.Paragraph>().flatMap { it.spans }
+        assertTrue(allParaSpans.any { it is InlineSpanDto.Swatch })
+        assertTrue(allParaSpans.any { it is InlineSpanDto.Badge })
 
         val imageBlocks = blocks.filterIsInstance<DocBlockDto.Image>()
         assertTrue(imageBlocks.any { it.hash == "h-ready" && it.localPath != null && !it.failed })

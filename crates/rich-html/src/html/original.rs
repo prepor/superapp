@@ -2,12 +2,16 @@
 //! 2–3 column newsletter story rows & picture grids, alignment, and WCAG >= 3.0:1
 //! contrast-checked colors — natively in `RichDoc` with zero WebView.
 
-use superapp_core::ui::{Align, DocBlock, DocMode, InlineSpan, RichDoc};
+use superapp_core::ui::{
+    Align, BarChartColumn, BarSegment, DocBlock, DocMode, InlineSpan, RichDoc,
+};
 
 use super::policy::{
-    background_of, border_color_of, declarations, explicit_height_px, explicit_width_px,
-    has_horizontal_border, is_bold_weight, is_hidden, is_mjml_or_inline_column,
-    is_thin_divider_box, is_tracking_pixel, parse_css_color, parse_px_clamped, readable_on,
+    background_of, border_color_of, css_float, declarations, explicit_height_px,
+    explicit_width_px, has_horizontal_border, has_margin_left_auto, is_bold_weight,
+    is_explicitly_hidden_box, is_flex_row, is_hidden, is_mjml_or_inline_column,
+    is_single_line_ellipsis, is_thin_divider_box, is_tracking_pixel, parse_css_color,
+    parse_percent_width, parse_px_clamped, parse_small_box_dim_px, readable_on,
     sanitize_href_with_base, source_space, split_bare_urls, style_prop, undrawn,
 };
 use super::reader::{
@@ -144,7 +148,10 @@ impl OrigBuilder {
             }
             return;
         }
-        if cleaned.starts_with(' ') && self.has_content {
+        if cleaned.starts_with(' ')
+            && self.has_content
+            && !matches!(self.spans.last(), Some(InlineSpan::LineBreak))
+        {
             self.pending_space = true;
         }
         let ends_space = cleaned.ends_with(' ');
@@ -247,6 +254,27 @@ impl OrigBuilder {
         )
     }
 
+    fn push_swatch(&mut self, color: u32) {
+        self.pending_space = false;
+        self.spans.push(InlineSpan::Swatch { color });
+        self.has_content = true;
+    }
+
+    fn push_badge(
+        &mut self,
+        text: String,
+        bg: u32,
+        color: Option<u32>,
+        style: &OrigInlineStyle,
+        box_ctx: BoxContext,
+    ) {
+        let safe_space_color = box_ctx.sender_fg.map(|fg| readable_on(box_ctx.bg, Some(fg)));
+        self.emit_space(style, safe_space_color);
+        self.spans.push(InlineSpan::Badge { text, bg, color });
+        self.has_content = true;
+        self.pending_space = false;
+    }
+
     fn flush_paragraph(&mut self) {
         let mut spans = std::mem::take(&mut self.spans);
         self.pending_space = false;
@@ -255,6 +283,22 @@ impl OrigBuilder {
         if spans_meaningful(&spans) {
             self.blocks.push(DocBlock::Paragraph {
                 align: self.align,
+                truncate: false,
+                spans,
+            });
+        }
+    }
+
+    fn flush_truncated_paragraph(&mut self) {
+        let mut spans = std::mem::take(&mut self.spans);
+        self.pending_space = false;
+        self.has_content = false;
+        trim_spans(&mut spans);
+        if spans_meaningful(&spans) {
+            flatten_and_cap_truncated_spans(&mut spans);
+            self.blocks.push(DocBlock::Paragraph {
+                align: self.align,
+                truncate: true,
                 spans,
             });
         }
@@ -473,8 +517,30 @@ fn walk_original(
             if let Some(c) = style_prop(&styles, "color").and_then(parse_css_color) {
                 next.color = Some(c);
             }
-            for c in &node.children {
-                walk_original(c, out, &next, box_ctx, ctx, depth + 1);
+            if is_bold_weight(&styles, 600) {
+                next.bold = true;
+            } else if style_prop(&styles, "font-weight")
+                .is_some_and(|w| w.trim().eq_ignore_ascii_case("normal") || w.trim() == "400")
+            {
+                next.bold = false;
+            }
+            let is_block_link = style_prop(&styles, "display")
+                .is_some_and(|d| d.trim().eq_ignore_ascii_case("block"));
+            let trunc = is_single_line_ellipsis(&styles);
+            if is_block_link || trunc {
+                out.flush_paragraph();
+                for c in &node.children {
+                    walk_original(c, out, &next, box_ctx, ctx, depth + 1);
+                }
+                if trunc {
+                    out.flush_truncated_paragraph();
+                } else {
+                    out.flush_paragraph();
+                }
+            } else {
+                for c in &node.children {
+                    walk_original(c, out, &next, box_ctx, ctx, depth + 1);
+                }
             }
         }
         "b" | "strong" => {
@@ -513,6 +579,17 @@ fn walk_original(
             }
         }
         "span" | "font" | "small" => {
+            if let Some(swatch_color) = try_detect_inline_swatch(node, &styles, box_ctx) {
+                out.push_swatch(swatch_color);
+                return;
+            }
+            if style.link.is_none()
+                && let Some((badge_text, badge_bg, badge_fg)) =
+                    try_detect_inline_badge(node, &styles, box_ctx)
+            {
+                out.push_badge(badge_text, badge_bg, badge_fg, style, box_ctx);
+                return;
+            }
             let mut next = style.clone();
             if let Some(c) = style_prop(&styles, "color")
                 .and_then(parse_css_color)
@@ -520,11 +597,12 @@ fn walk_original(
             {
                 next.color = Some(c);
             }
-            if let Some(fw) = style_prop(&styles, "font-weight")
-                && (fw.eq_ignore_ascii_case("bold")
-                    || fw.parse::<u16>().is_ok_and(|w| w >= 600))
-            {
+            if is_bold_weight(&styles, 600) {
                 next.bold = true;
+            } else if style_prop(&styles, "font-weight")
+                .is_some_and(|w| w.trim().eq_ignore_ascii_case("normal") || w.trim() == "400")
+            {
+                next.bold = false;
             }
             for c in &node.children {
                 walk_original(c, out, &next, box_ctx, ctx, depth + 1);
@@ -535,6 +613,12 @@ fn walk_original(
             let level = name.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
             let align = align_of(node, &styles).unwrap_or(box_ctx.align);
             let inner = build_orig_blocks(node, box_ctx, ctx, depth + 1);
+            // Preserve logo-only headings (`<h1><a href="..."><img ...></a></h1>`) as native Image blocks
+            // so column classifiers pin them to their natural logo width instead of stretching 50%.
+            if inner.len() == 1 && matches!(&inner[0], DocBlock::Image { .. }) {
+                out.blocks.extend(inner);
+                return;
+            }
             let spans = flatten_blocks_to_spans(inner);
             if !spans.is_empty() && spans_char_len(&spans) <= 180 {
                 out.blocks.push(DocBlock::Heading {
@@ -574,7 +658,17 @@ fn walk_original(
         }
         "table" => {
             out.flush_paragraph();
-            // Data tables with headers keep tabular layout.
+            // 1. HTML-table vertical bar charts (Sentry / Datadog / Stripe / analytics reports).
+            if let Some(chart) = try_build_bar_chart_table(node, box_ctx) {
+                out.blocks.push(chart);
+                return;
+            }
+            // 2. HTML-table horizontal proportional breakdown / progress bars.
+            if let Some(bar) = try_build_segmented_bar_table(node, box_ctx) {
+                out.blocks.push(bar);
+                return;
+            }
+            // 3. Data tables with headers keep tabular layout.
             if is_grid_table(node)
                 && is_orig_data_table(node)
                 && let Some(tbl) = build_orig_data_table(node, box_ctx, ctx, depth + 1)
@@ -584,6 +678,12 @@ fn walk_original(
             }
             // Otherwise render layout table rows, preserving picture grids, story rows, step bars, and painted cards.
             let next_ctx = derive_box_context(node, &styles, box_ctx);
+            let table_fixed_layout = style_prop(&styles, "table-layout")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("fixed"));
+            let hide_outer_cell_borders = style_prop(&styles, "border-style")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("hidden"))
+                && style_prop(&styles, "border-collapse")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("collapse"));
             let mut rows = Vec::new();
             collect_own_rows(node, &mut rows);
             let mut body_blocks = Vec::new();
@@ -620,7 +720,11 @@ fn walk_original(
                     body_blocks.push(link_para);
                     continue;
                 }
-                if is_picture_row(r) || is_story_row(r) || is_semantic_columns_row(r) {
+                if is_picture_row(r)
+                    || is_story_row(r)
+                    || is_semantic_columns_row(r)
+                    || is_fixed_or_card_deck_row(r, table_fixed_layout, next_ctx.bg)
+                {
                     let mut cols = Vec::new();
                     for cell in &r.children {
                         if cell.is_element()
@@ -644,7 +748,26 @@ fn walk_original(
                                     }
                                 }
                             }
-                            wrap_card_if_painted(cell, &c_styles, next_ctx, &mut cb);
+                            // A narrow width-pinned logo cell (`<td width="117px" style="text-align:right"><img width="117px">`)
+                            // fills its own cell width on the left; keep Left alignment if columns ever stack.
+                            if cb.len() == 1
+                                && let Some(cell_w) = explicit_width_px(cell, &c_styles)
+                                && let DocBlock::Image {
+                                    width: Some(img_w),
+                                    align,
+                                    ..
+                                } = &mut cb[0]
+                                && cell_w <= img_w.saturating_add(16)
+                            {
+                                *align = Align::Left;
+                            }
+                            let skip_border_card = hide_outer_cell_borders
+                                && background_of(cell, &c_styles)
+                                    .filter(|&c| c != next_ctx.bg)
+                                    .is_none();
+                            if !skip_border_card {
+                                wrap_card_if_painted(cell, &c_styles, next_ctx, &mut cb);
+                            }
                             if !cb.is_empty() {
                                 cols.push(cb);
                             }
@@ -678,7 +801,7 @@ fn walk_original(
                             let inner = build_orig_blocks(cell, c_ctx, ctx, depth + 2);
                             if let Some(level) = inferred_heading_level(&c_styles)
                                 && inner.len() == 1
-                                && let DocBlock::Paragraph { align, spans } = &inner[0]
+                                && let DocBlock::Paragraph { align, spans, .. } = &inner[0]
                                 && spans_char_len(spans) <= 140
                             {
                                 vec![DocBlock::Heading {
@@ -690,7 +813,13 @@ fn walk_original(
                                 inner
                             }
                         };
-                        wrap_card_if_painted(cell, &c_styles, next_ctx, &mut cb);
+                        let skip_border_card = hide_outer_cell_borders
+                            && background_of(cell, &c_styles)
+                                .filter(|&c| c != next_ctx.bg)
+                                .is_none();
+                        if !skip_border_card {
+                            wrap_card_if_painted(cell, &c_styles, next_ctx, &mut cb);
+                        }
                         body_blocks.extend(cb);
                         if has_horizontal_border(&c_styles, "border-bottom") {
                             body_blocks.push(DocBlock::Rule);
@@ -756,12 +885,41 @@ fn walk_original(
                     out.blocks.push(DocBlock::Rule);
                 }
                 let next_ctx = derive_box_context(node, &styles, box_ctx);
+                if is_flex_row(&styles) {
+                    if let Some(bar) = try_build_flex_segmented_bar(node, next_ctx) {
+                        out.blocks.push(bar);
+                        if has_horizontal_border(&styles, "border-bottom") {
+                            out.blocks.push(DocBlock::Rule);
+                        }
+                        return;
+                    }
+                    if let Some(mut cols_block) =
+                        try_build_flex_row_columns(node, next_ctx, ctx, depth + 1)
+                    {
+                        wrap_card_if_painted(node, &styles, box_ctx, &mut cols_block);
+                        out.blocks.extend(cols_block);
+                        if has_horizontal_border(&styles, "border-bottom") {
+                            out.blocks.push(DocBlock::Rule);
+                        }
+                        return;
+                    }
+                }
+                if let Some(mut split_block) =
+                    try_build_float_split_row(node, next_ctx, ctx, depth + 1)
+                {
+                    wrap_card_if_painted(node, &styles, box_ctx, &mut split_block);
+                    out.blocks.extend(split_block);
+                    if has_horizontal_border(&styles, "border-bottom") {
+                        out.blocks.push(DocBlock::Rule);
+                    }
+                    return;
+                }
                 if style.link.is_none()
                     && let Some(level) = inferred_heading_level(&styles)
                 {
                     let inner = build_orig_blocks(node, next_ctx, ctx, depth + 1);
                     if inner.len() == 1
-                        && let DocBlock::Paragraph { align, spans } = &inner[0]
+                        && let DocBlock::Paragraph { align, spans, .. } = &inner[0]
                         && spans_char_len(spans) <= 120
                     {
                         out.blocks.push(DocBlock::Heading {
@@ -775,6 +933,17 @@ fn walk_original(
                     return;
                 }
                 let mut inner = build_orig_blocks(node, next_ctx, ctx, depth + 1);
+                if is_single_line_ellipsis(&styles) {
+                    for b in &mut inner {
+                        if let DocBlock::Paragraph {
+                            truncate, spans, ..
+                        } = b
+                        {
+                            *truncate = true;
+                            flatten_and_cap_truncated_spans(spans);
+                        }
+                    }
+                }
                 // Preserve empty rounded step/status indicator dots (e.g. Amazon Pending step circles
                 // whose inner 1x1 `pixel.gif` spacer was stripped).
                 if inner.is_empty()
@@ -966,6 +1135,7 @@ fn try_build_inline_link_row(
     }
     Some(DocBlock::Paragraph {
         align: box_ctx.align,
+        truncate: false,
         spans,
     })
 }
@@ -1111,9 +1281,14 @@ fn build_orig_data_table(
     if raw_rows.is_empty() || raw_rows.len() > 40 {
         return None;
     }
-    let mut headers = Vec::new();
-    let mut rows = Vec::new();
+    let mut headers: Vec<Vec<InlineSpan>> = Vec::new();
+    let mut rows: Vec<Vec<Vec<InlineSpan>>> = Vec::new();
+    let mut col_aligns: Vec<Option<Align>> = Vec::new();
     for (idx, r) in raw_rows.into_iter().enumerate() {
+        let r_st = declarations(r.attr("style"));
+        if is_hidden(r, &r_st) {
+            continue;
+        }
         let cells: Vec<&Node> = r
             .children
             .iter()
@@ -1122,11 +1297,26 @@ fn build_orig_data_table(
         if cells.is_empty() || cells.len() > 8 {
             return None;
         }
+        if col_aligns.len() < cells.len() {
+            col_aligns.resize(cells.len(), None);
+        }
         let is_hdr = idx == 0 && cells.iter().any(|c| c.name == "th");
-        let built: Vec<Vec<InlineSpan>> = cells
-            .into_iter()
-            .map(|c| flatten_blocks_to_spans(build_orig_blocks(c, box_ctx, ctx, depth + 1)))
-            .collect();
+        let mut built: Vec<Vec<InlineSpan>> = Vec::with_capacity(cells.len());
+        for (ci, c) in cells.into_iter().enumerate() {
+            let c_st = declarations(c.attr("style"));
+            if col_aligns[ci].is_none()
+                && let Some(al) = align_of_node(c, &c_st)
+            {
+                col_aligns[ci] = Some(al);
+            }
+            let c_ctx = derive_box_context(c, &c_st, box_ctx);
+            built.push(flatten_blocks_to_spans(build_orig_blocks(
+                c,
+                c_ctx,
+                ctx,
+                depth + 1,
+            )));
+        }
         if is_hdr {
             headers = built;
         } else {
@@ -1136,7 +1326,674 @@ fn build_orig_data_table(
     if headers.is_empty() && rows.is_empty() {
         return None;
     }
-    Some(DocBlock::Table { headers, rows })
+    // Prune completely empty columns (neither header nor any row has text, image, swatch, or badge).
+    let max_cols = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    let mut aligns: Vec<Align> = col_aligns
+        .into_iter()
+        .map(|a| a.unwrap_or(Align::Left))
+        .collect();
+    aligns.resize(max_cols, Align::Left);
+    for col in (0..max_cols).rev() {
+        let hdr_empty = headers.get(col).is_none_or(|c| !spans_meaningful(c));
+        let body_empty = rows
+            .iter()
+            .all(|r| r.get(col).is_none_or(|c| !spans_meaningful(c)));
+        if hdr_empty && body_empty {
+            if col < headers.len() {
+                headers.remove(col);
+            }
+            for r in &mut rows {
+                if col < r.len() {
+                    r.remove(col);
+                }
+            }
+            if col < aligns.len() {
+                aligns.remove(col);
+            }
+        }
+    }
+    // Center standalone swatch columns cleanly.
+    for (col, align_slot) in aligns.iter_mut().enumerate() {
+        let hdr_empty = headers.get(col).is_none_or(|c| c.is_empty());
+        let all_swatches = !rows.is_empty()
+            && rows.iter().all(|r| {
+                r.get(col).is_some_and(|c| {
+                    c.len() == 1 && matches!(&c[0], InlineSpan::Swatch { .. })
+                })
+            });
+        if hdr_empty && all_swatches {
+            *align_slot = Align::Center;
+        }
+    }
+    if headers.is_empty() && rows.iter().all(Vec::is_empty) {
+        return None;
+    }
+    Some(DocBlock::Table {
+        headers,
+        rows,
+        col_aligns: aligns,
+    })
+}
+
+/// Detects an inline painted color swatch (`<span style="display:inline-block;width:14px;height:14px;background:#EDCA60"></span>`
+/// or `<span style="background:#7553FF;display:inline-block;width:1em;height:1em">&nbsp;</span>`).
+fn try_detect_inline_swatch(
+    node: &Node,
+    styles: &[(String, String)],
+    outer: BoxContext,
+) -> Option<u32> {
+    let is_inline_box = style_prop(styles, "display").is_some_and(|d| {
+        let ld = d.trim().to_ascii_lowercase();
+        ld.starts_with("inline-block") || ld.starts_with("inline-flex")
+    });
+    if !is_inline_box {
+        return None;
+    }
+    let bg = background_of(node, styles).filter(|&c| c != outer.bg)?;
+    parse_small_box_dim_px(styles, "width")?;
+    parse_small_box_dim_px(styles, "height")?;
+    if has_any_image(node, 0) {
+        return None;
+    }
+    if !source_space(&undrawn(&node.plain_text_concat()))
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    Some(bg)
+}
+
+/// Detects an inline painted status/delta pill badge (e.g. `↑ 144%`, `Ongoing`, `Escalating`).
+fn try_detect_inline_badge(
+    node: &Node,
+    styles: &[(String, String)],
+    outer: BoxContext,
+) -> Option<(String, u32, Option<u32>)> {
+    let bg = background_of(node, styles).filter(|&c| c != outer.bg)?;
+    let has_pill_cue = radius_of(styles) > 0
+        || padding_of(styles) > 0
+        || style_prop(styles, "display").is_some_and(|d| {
+            let ld = d.trim().to_ascii_lowercase();
+            ld.starts_with("inline-block") || ld.starts_with("inline-flex")
+        })
+        || style_prop(styles, "white-space")
+            .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("nowrap"));
+    if !has_pill_cue || has_any_image(node, 0) {
+        return None;
+    }
+    if node.children.iter().any(|c| {
+        c.is_element() && matches!(c.name.as_str(), "a" | "table" | "div" | "p" | "ul" | "ol")
+    }) {
+        return None;
+    }
+    let text = source_space(&undrawn(&node.plain_text_concat()))
+        .trim()
+        .to_string();
+    let chars = text.chars().count();
+    if chars == 0 || chars > 36 {
+        return None;
+    }
+    let own_fg = style_prop(styles, "color")
+        .and_then(parse_css_color)
+        .or_else(|| parse_css_color(node.attr("color")))
+        .or(outer.sender_fg);
+    let safe_fg = Some(readable_on(bg, own_fg));
+    Some((text, bg, safe_fg))
+}
+
+/// Collapses line breaks in single-line truncated paragraphs and bounds pathological multi-KB dumps
+/// while keeping plenty of characters for responsive pixel-exact ellipsis in GPUI/Compose.
+fn flatten_and_cap_truncated_spans(spans: &mut Vec<InlineSpan>) {
+    const MAX_TRUNCATED_CHARS: usize = 320;
+    let mut out = Vec::with_capacity(spans.len());
+    let mut count = 0usize;
+    for s in spans.drain(..) {
+        if count >= MAX_TRUNCATED_CHARS {
+            break;
+        }
+        match s {
+            InlineSpan::LineBreak => {
+                if let Some(InlineSpan::Text { text, .. }) = out.last_mut()
+                    && !text.ends_with(' ')
+                {
+                    text.push(' ');
+                    count += 1;
+                }
+            }
+            InlineSpan::Text {
+                text,
+                bold,
+                italic,
+                underline,
+                strike,
+                code,
+                color,
+                link,
+            } => {
+                let clean = text.replace(['\r', '\n'], " ");
+                let rem = MAX_TRUNCATED_CHARS.saturating_sub(count);
+                let taken: String = clean.chars().take(rem).collect();
+                let n = taken.chars().count();
+                if n > 0 {
+                    count += n;
+                    out.push(InlineSpan::Text {
+                        text: taken,
+                        bold,
+                        italic,
+                        underline,
+                        strike,
+                        code,
+                        color,
+                        link,
+                    });
+                }
+            }
+            other => {
+                count += 2;
+                out.push(other);
+            }
+        }
+    }
+    *spans = out;
+}
+
+/// Extracts vertical colored bar segments from a single bar-chart `<td>` column.
+/// Returns `(segments, container_height_px, from_nested_bar)`.
+fn extract_bar_cell_segments(cell: &Node, outer_bg: u32) -> Option<(Vec<BarSegment>, Option<u16>, bool)> {
+    if has_any_image(cell, 0) {
+        return None;
+    }
+    if !source_space(&undrawn(&cell.plain_text_concat()))
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    let cell_st = declarations(cell.attr("style"));
+    let container_h = explicit_height_px(cell, &cell_st);
+    let mut segs: Vec<BarSegment> = Vec::new();
+
+    // Case A: nested `<table class="bar"><tr><td height="110" style="background:#7553FF">&nbsp;</td></tr>...</table>`
+    if let Some(inner_tbl) = cell
+        .children
+        .iter()
+        .find(|c| c.is_element() && c.name == "table")
+    {
+        let mut inner_rows = Vec::new();
+        collect_own_rows(inner_tbl, &mut inner_rows);
+        for ir in inner_rows {
+            let ir_st = declarations(ir.attr("style"));
+            if is_explicitly_hidden_box(ir, &ir_st) {
+                continue;
+            }
+            let tds: Vec<&Node> = ir
+                .children
+                .iter()
+                .filter(|c| c.is_element() && matches!(c.name.as_str(), "td" | "th"))
+                .collect();
+            if tds.len() != 1 {
+                return None;
+            }
+            let td = tds[0];
+            let td_st = declarations(td.attr("style"));
+            if is_explicitly_hidden_box(td, &td_st) {
+                continue;
+            }
+            if let Some(bg) = background_of(td, &td_st).filter(|&c| c != outer_bg)
+                && let Some(h) = explicit_height_px(td, &td_st)
+                && h > 0
+            {
+                segs.push(BarSegment { value: h, color: bg });
+            }
+        }
+        return Some((segs, container_h, true));
+    }
+
+    // Case B: child `<div>` bars with explicit height + background-color
+    let child_divs: Vec<&Node> = cell
+        .children
+        .iter()
+        .filter(|c| c.is_element() && c.name == "div")
+        .collect();
+    if !child_divs.is_empty() {
+        for d in child_divs {
+            let d_st = declarations(d.attr("style"));
+            if is_explicitly_hidden_box(d, &d_st) {
+                continue;
+            }
+            if let Some(bg) = background_of(d, &d_st).filter(|&c| c != outer_bg)
+                && let Some(h) = explicit_height_px(d, &d_st)
+                && h > 0
+            {
+                segs.push(BarSegment { value: h, color: bg });
+            }
+        }
+        return Some((segs, container_h, true));
+    }
+
+    // Case C: direct painted height on the bar cell itself
+    if let Some(bg) = background_of(cell, &cell_st).filter(|&c| c != outer_bg)
+        && let Some(h) = container_h
+        && h >= 4
+    {
+        segs.push(BarSegment { value: h, color: bg });
+    }
+    Some((segs, container_h, false))
+}
+
+/// Detects an HTML-table vertical bar chart (bar row + optional 1-2px axis row + optional N-cell label row).
+fn try_build_bar_chart_table(table: &Node, box_ctx: BoxContext) -> Option<DocBlock> {
+    let mut rows = Vec::new();
+    collect_own_rows(table, &mut rows);
+    let visible_rows: Vec<&Node> = rows
+        .into_iter()
+        .filter(|r| !is_explicitly_hidden_box(r, &declarations(r.attr("style"))))
+        .collect();
+    if visible_rows.is_empty() || visible_rows.len() > 3 {
+        return None;
+    }
+    let bar_cells: Vec<&Node> = visible_rows[0]
+        .children
+        .iter()
+        .filter(|c| c.is_element() && matches!(c.name.as_str(), "td" | "th"))
+        .collect();
+    if !(2..=31).contains(&bar_cells.len()) {
+        return None;
+    }
+    let n_bars = bar_cells.len();
+    let mut columns: Vec<BarChartColumn> = Vec::with_capacity(n_bars);
+    let mut non_empty_bars = 0usize;
+    let mut max_bar_h = 0u16;
+    let mut min_bar_h = u16::MAX;
+    let mut max_container_h = 0u16;
+    let mut any_nested_bar = false;
+    for cell in &bar_cells {
+        let c_st = declarations(cell.attr("style"));
+        if is_explicitly_hidden_box(cell, &c_st) {
+            return None;
+        }
+        let (segs, ch, from_nested) = extract_bar_cell_segments(cell, box_ctx.bg)?;
+        any_nested_bar |= from_nested;
+        let total: u16 = segs.iter().map(|s| s.value).fold(0u16, u16::saturating_add);
+        if total > 0 {
+            non_empty_bars += 1;
+            max_bar_h = max_bar_h.max(total);
+            min_bar_h = min_bar_h.min(total);
+        }
+        if let Some(h) = ch {
+            max_container_h = max_container_h.max(h);
+        }
+        columns.push(BarChartColumn {
+            label: String::new(),
+            segments: segs,
+        });
+    }
+    if non_empty_bars == 0 || max_bar_h < 6 {
+        return None;
+    }
+    // Single bar charts need at least 2 painted bars unless there are >= 3 columns (e.g. sparse weekly graph).
+    if non_empty_bars < 2 && n_bars < 3 {
+        return None;
+    }
+
+    let mut row_idx = 1usize;
+    let mut has_axis_or_labels = false;
+    // Optional axis divider row (`<td colspan="N" height="1" style="background-color:...">`)
+    if row_idx < visible_rows.len() {
+        let cells: Vec<&Node> = visible_rows[row_idx]
+            .children
+            .iter()
+            .filter(|c| c.is_element() && matches!(c.name.as_str(), "td" | "th"))
+            .collect();
+        if cells.len() == 1 {
+            let c0 = cells[0];
+            let c0_st = declarations(c0.attr("style"));
+            if is_thin_divider_box(c0, &c0_st)
+                && source_space(&undrawn(&c0.plain_text_concat()))
+                    .trim()
+                    .is_empty()
+                && !has_any_image(c0, 0)
+            {
+                row_idx += 1;
+                has_axis_or_labels = true;
+            }
+        }
+    }
+    // Optional N-cell axis label row (`S S M T W T F`, `Mon Tue ...`, etc.)
+    if row_idx < visible_rows.len() {
+        let label_cells: Vec<&Node> = visible_rows[row_idx]
+            .children
+            .iter()
+            .filter(|c| c.is_element() && matches!(c.name.as_str(), "td" | "th"))
+            .collect();
+        if label_cells.len() != n_bars {
+            return None;
+        }
+        for (col, lc) in columns.iter_mut().zip(label_cells.iter()) {
+            if has_any_image(lc, 0) || has_nested_table(lc, 0) {
+                return None;
+            }
+            let lbl = source_space(&undrawn(&lc.plain_text_concat()))
+                .trim()
+                .to_string();
+            if lbl.chars().count() > 14 {
+                return None;
+            }
+            col.label = lbl;
+        }
+        row_idx += 1;
+        has_axis_or_labels = true;
+    }
+    if row_idx != visible_rows.len() {
+        return None;
+    }
+    // Reject 1-row uniform-height decorative color stripes (e.g. Galaxus 12px brand ribbon):
+    // a genuine vertical bar chart has nested bar wrappers, an axis/label row, or tall varying bars.
+    let has_varying_heights = min_bar_h < max_bar_h || non_empty_bars < n_bars;
+    if !any_nested_bar && !has_axis_or_labels && !(max_bar_h >= 24 && has_varying_heights) {
+        return None;
+    }
+    let max_height_px = max_container_h.max(max_bar_h).clamp(48, 160);
+    Some(DocBlock::BarChart {
+        bars: columns,
+        max_height_px,
+    })
+}
+
+/// Detects a 1-row HTML-table horizontal proportional segmented/stacked bar
+/// (e.g. `<td width="29%" style="background:#EDCA60">&nbsp;</td>...`).
+fn try_build_segmented_bar_table(table: &Node, box_ctx: BoxContext) -> Option<DocBlock> {
+    let mut rows = Vec::new();
+    collect_own_rows(table, &mut rows);
+    let visible_rows: Vec<&Node> = rows
+        .into_iter()
+        .filter(|r| !is_explicitly_hidden_box(r, &declarations(r.attr("style"))))
+        .collect();
+    if visible_rows.len() != 1 {
+        return None;
+    }
+    let cells: Vec<&Node> = visible_rows[0]
+        .children
+        .iter()
+        .filter(|c| c.is_element() && matches!(c.name.as_str(), "td" | "th"))
+        .collect();
+    if !(2..=12).contains(&cells.len()) {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut painted_pct_cells = 0usize;
+    let mut total_pct = 0.0f32;
+    let mut height_hint: Option<u16> = explicit_height_px(table, &declarations(table.attr("style")));
+    for cell in &cells {
+        let st = declarations(cell.attr("style"));
+        if is_explicitly_hidden_box(cell, &st) {
+            continue;
+        }
+        if has_any_image(cell, 0)
+            || !source_space(&undrawn(&cell.plain_text_concat()))
+                .trim()
+                .is_empty()
+        {
+            return None;
+        }
+        let pct = parse_percent_width(cell, &st)?;
+        let bg = background_of(cell, &st).filter(|&c| c != box_ctx.bg)?;
+        painted_pct_cells += 1;
+        total_pct += pct;
+        if height_hint.is_none() {
+            height_hint = explicit_height_px(cell, &st);
+        }
+        let val = (pct * 10.0).round().clamp(0.0, 1000.0) as u16;
+        if val > 0 {
+            segments.push(BarSegment {
+                value: val,
+                color: bg,
+            });
+        }
+    }
+    if painted_pct_cells < 2 || segments.is_empty() || !(50.0..=105.0).contains(&total_pct) {
+        return None;
+    }
+    let height_px = height_hint.map(|h| h.clamp(6, 20) as u8).unwrap_or(12);
+    Some(DocBlock::SegmentedBar {
+        segments,
+        height_px,
+    })
+}
+
+/// Detects a horizontal segmented bar built from `display: flex` with `%`-width empty painted `<div>`s.
+fn try_build_flex_segmented_bar(node: &Node, box_ctx: BoxContext) -> Option<DocBlock> {
+    let items: Vec<&Node> = node
+        .children
+        .iter()
+        .filter(|c| c.is_element() && !is_dropped_reader(&c.name))
+        .collect();
+    if !(2..=12).contains(&items.len()) {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut painted_pct_items = 0usize;
+    let mut total_pct = 0.0f32;
+    let mut height_hint = explicit_height_px(node, &declarations(node.attr("style")));
+    for it in &items {
+        let st = declarations(it.attr("style"));
+        if is_explicitly_hidden_box(it, &st) {
+            continue;
+        }
+        if has_any_image(it, 0)
+            || !source_space(&undrawn(&it.plain_text_concat()))
+                .trim()
+                .is_empty()
+        {
+            return None;
+        }
+        let pct = parse_percent_width(it, &st)?;
+        let bg = background_of(it, &st).filter(|&c| c != box_ctx.bg)?;
+        painted_pct_items += 1;
+        total_pct += pct;
+        if height_hint.is_none() {
+            height_hint = explicit_height_px(it, &st);
+        }
+        let val = (pct * 10.0).round().clamp(0.0, 1000.0) as u16;
+        if val > 0 {
+            segments.push(BarSegment {
+                value: val,
+                color: bg,
+            });
+        }
+    }
+    if painted_pct_items < 2 || segments.is_empty() || !(50.0..=105.0).contains(&total_pct) {
+        return None;
+    }
+    let height_px = height_hint.map(|h| h.clamp(6, 20) as u8).unwrap_or(12);
+    Some(DocBlock::SegmentedBar {
+        segments,
+        height_px,
+    })
+}
+
+/// Detects a 2–3 column card/metric deck row inside a `table-layout: fixed` table or where
+/// every contentful cell carries a border/card fill (e.g. side-by-side KPI/chart decks).
+fn is_fixed_or_card_deck_row(row: &Node, table_fixed_layout: bool, outer_bg: u32) -> bool {
+    if row.name != "tr" {
+        return false;
+    }
+    let cells: Vec<&Node> = row
+        .children
+        .iter()
+        .filter(|c| {
+            c.is_element() && matches!(c.name.as_str(), "td" | "th") && !is_furniture_cell(c)
+        })
+        .collect();
+    if !(2..=3).contains(&cells.len()) {
+        return false;
+    }
+    let text_ok = cells.iter().all(|c| {
+        source_space(&undrawn(&c.plain_text_concat()))
+            .trim()
+            .chars()
+            .count()
+            <= 480
+    });
+    if !text_ok {
+        return false;
+    }
+    if table_fixed_layout {
+        return true;
+    }
+    cells.iter().all(|c| {
+        let st = declarations(c.attr("style"));
+        border_color_of(c, &st).is_some()
+            || background_of(c, &st).is_some_and(|bg| bg != outer_bg)
+    })
+}
+
+/// Converts a CSS horizontal flex container (`display: flex; flex-direction: row`) with 2–4
+/// element children into a native `DocBlock::Columns` row, preserving `margin-left: auto` alignment
+/// and inline badge children (`<span>`).
+fn try_build_flex_row_columns(
+    node: &Node,
+    box_ctx: BoxContext,
+    ctx: &mut ReaderCtx<'_>,
+    depth: usize,
+) -> Option<Vec<DocBlock>> {
+    let mut child_els: Vec<&Node> = Vec::new();
+    for c in &node.children {
+        if c.is_text() {
+            if !c.raw && !source_space(&undrawn(&c.text)).trim().is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if is_dropped_reader(&c.name) {
+            continue;
+        }
+        let st = declarations(c.attr("style"));
+        if is_hidden(c, &st) {
+            continue;
+        }
+        child_els.push(c);
+    }
+    if !(2..=4).contains(&child_els.len()) {
+        return None;
+    }
+    let base = OrigInlineStyle {
+        bold: box_ctx.bold,
+        ..OrigInlineStyle::default()
+    };
+    let mut cols: Vec<Vec<DocBlock>> = Vec::with_capacity(child_els.len());
+    let last_idx = child_els.len() - 1;
+    for (idx, child) in child_els.into_iter().enumerate() {
+        let c_st = declarations(child.attr("style"));
+        let push_right = (idx == last_idx && has_margin_left_auto(&c_st))
+            || align_of(child, &c_st) == Some(Align::Right);
+        let col_align = if push_right {
+            Align::Right
+        } else {
+            align_of(child, &c_st).unwrap_or(box_ctx.align)
+        };
+        let mut col_ctx = box_ctx;
+        if push_right {
+            col_ctx.align = Align::Right;
+            col_ctx.align_by_attr = false;
+        }
+        let mut col_out = OrigBuilder::new(col_align);
+        walk_original(child, &mut col_out, &base, col_ctx, ctx, depth + 1);
+        col_out.flush_paragraph();
+        if push_right {
+            for b in &mut col_out.blocks {
+                if let DocBlock::Paragraph { align, .. } | DocBlock::Heading { align, .. } = b {
+                    *align = Align::Right;
+                }
+            }
+        }
+        if !col_out.blocks.is_empty() {
+            cols.push(col_out.blocks);
+        }
+    }
+    if cols.len() >= 2 {
+        Some(vec![DocBlock::Columns { cols }])
+    } else {
+        None
+    }
+}
+
+/// Converts a compact container with a `float: right` child and non-floated sibling(s)
+/// (e.g. `<div class="footer"><a style="float:right">Home</a><a>Notification Settings</a></div>`)
+/// into a clean 2-column left/right `DocBlock::Columns` row in visual left-to-right order.
+fn try_build_float_split_row(
+    node: &Node,
+    box_ctx: BoxContext,
+    ctx: &mut ReaderCtx<'_>,
+    depth: usize,
+) -> Option<Vec<DocBlock>> {
+    let mut left_nodes: Vec<&Node> = Vec::new();
+    let mut right_nodes: Vec<&Node> = Vec::new();
+    let mut total_chars = 0usize;
+    for c in &node.children {
+        if c.is_text() {
+            if !c.raw && !source_space(&undrawn(&c.text)).trim().is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if is_dropped_reader(&c.name) {
+            continue;
+        }
+        let st = declarations(c.attr("style"));
+        if is_hidden(c, &st) {
+            continue;
+        }
+        total_chars += source_space(&undrawn(&c.plain_text_concat()))
+            .trim()
+            .chars()
+            .count();
+        if total_chars > 140 {
+            return None;
+        }
+        if css_float(&st) == Some("right") {
+            right_nodes.push(c);
+        } else {
+            left_nodes.push(c);
+        }
+    }
+    if left_nodes.is_empty() || right_nodes.is_empty() {
+        return None;
+    }
+    let base = OrigInlineStyle {
+        bold: box_ctx.bold,
+        ..OrigInlineStyle::default()
+    };
+    let mut left_out = OrigBuilder::new(Align::Left);
+    let mut left_ctx = box_ctx;
+    left_ctx.align = Align::Left;
+    for n in left_nodes {
+        walk_original(n, &mut left_out, &base, left_ctx, ctx, depth + 1);
+    }
+    left_out.flush_paragraph();
+
+    let mut right_out = OrigBuilder::new(Align::Right);
+    let mut right_ctx = box_ctx;
+    right_ctx.align = Align::Right;
+    for n in right_nodes {
+        walk_original(n, &mut right_out, &base, right_ctx, ctx, depth + 1);
+    }
+    right_out.flush_paragraph();
+    for b in &mut right_out.blocks {
+        if let DocBlock::Paragraph { align, .. } | DocBlock::Heading { align, .. } = b {
+            *align = Align::Right;
+        }
+    }
+
+    if left_out.blocks.is_empty() || right_out.blocks.is_empty() {
+        return None;
+    }
+    Some(vec![DocBlock::Columns {
+        cols: vec![left_out.blocks, right_out.blocks],
+    }])
 }
 
 fn build_orig_blocks(

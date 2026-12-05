@@ -1459,6 +1459,7 @@ fn panel_headers_align_and_compact_right_columns_never_crush(cx: &mut TestAppCon
                     }],
                     vec![DocBlock::Paragraph {
                         align: Align::Right,
+                        truncate: false,
                         spans: vec![
                             InlineSpan::Text {
                                 text: "Your Orders".into(),
@@ -1498,6 +1499,7 @@ fn panel_headers_align_and_compact_right_columns_never_crush(cx: &mut TestAppCon
                 cols: vec![
                     vec![DocBlock::Paragraph {
                         align: Align::Left,
+                        truncate: false,
                         spans: vec![InlineSpan::Text {
                             text: "Total".into(),
                             bold: false,
@@ -1511,6 +1513,7 @@ fn panel_headers_align_and_compact_right_columns_never_crush(cx: &mut TestAppCon
                     }],
                     vec![DocBlock::Paragraph {
                         align: Align::Right,
+                        truncate: false,
                         spans: vec![InlineSpan::Text {
                             text: "€24.00".into(),
                             bold: true,
@@ -1554,6 +1557,7 @@ fn panel_headers_align_and_compact_right_columns_never_crush(cx: &mut TestAppCon
             },
             DocBlock::Paragraph {
                 align: Align::Left,
+                truncate: false,
                 spans: vec![InlineSpan::Text {
                     text: long_text("Body", 35),
                     bold: false,
@@ -1634,6 +1638,175 @@ fn panel_headers_align_and_compact_right_columns_never_crush(cx: &mut TestAppCon
         "scrolling thread must keep pinned header aligned with inbox header: inbox={:?}, thread={:?}",
         inbox_hdr2.origin.y,
         thread_hdr2.origin.y
+    );
+}
+
+#[gpui::test]
+fn sentry_weekly_report_rich_layout_renders_columns_charts_and_truncated_rows_cleanly(
+    cx: &mut TestAppContext,
+) {
+    use superapp_core::DocMode;
+    use superapp_rich_html::html::{ImageResolver, parse_email_html};
+
+    let html = r##"
+    <table class="main" style="max-width:700px;border-radius:4px;border:1px solid #c7d0d4;background-color:#fff;color:#2f2936">
+      <tr><td>
+        <div class="header" style="border-bottom:1px solid #dee7eb">
+          <table style="width:100%"><tr>
+            <td width="117px" style="text-align:right">
+              <h1><a href="https://sentry.io"><img src="https://s1.sentry-cdn.com/logo.png" width="117px" height="32px" alt="Sentry"></a></h1>
+            </td>
+            <td style="text-align:right">
+              <strong>Weekly Report for Stelaxis</strong><br>
+              November 28th, 2026 &#8211; December 5th, 2026
+            </td>
+          </tr></table>
+        </div>
+      </td></tr>
+      <tr><td>
+        <table style="width:100%;border-collapse:collapse;table-layout:fixed;border-style:hidden">
+          <tbody><tr>
+            <td style="border:1px solid #C4C4C4">
+              <h4>Total Issues</h4>
+              <h1>66 <span style="border-radius:6px;background-color:#F9F0D2;color:#A45200;padding:2px 8px">&#8593;&#160;144%</span></h1>
+              <a href="https://stelaxis.sentry.io/issues/" style="font-weight:bold;color:#4674ca;display:block">View All Issues</a>
+              <table class="graph" style="width:100%;table-layout:fixed">
+                <tr>
+                  <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="110" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                  <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="81" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                  <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="37" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                </tr>
+                <tr><td colspan="3" height="1" style="font-size:0;height:1px;background-color:#C0BEC6">&#160;</td></tr>
+                <tr><td style="text-align:center">S</td><td style="text-align:center">M</td><td style="text-align:center">T</td></tr>
+              </table>
+            </td>
+            <td style="border:1px solid #C4C4C4">
+              <h4>Total Errors</h4>
+              <h1>5.7k <span style="border-radius:6px;background-color:#F9F0D2;color:#A45200;padding:2px 8px">&#8593;&#160;15%</span></h1>
+              <a href="https://stelaxis.sentry.io/errors/" style="font-weight:bold;color:#4674ca;display:block">View All Errors</a>
+              <table class="graph" style="width:100%;table-layout:fixed">
+                <tr>
+                  <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="110" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                  <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="71" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                  <td valign="bottom" style="font-size:0;height:110px;width:14%"><table><tr><td height="66" style="font-size:0;background-color:#7553FF">&#160;</td></tr></table></td>
+                </tr>
+                <tr><td colspan="3" height="1" style="font-size:0;height:1px;background-color:#C0BEC6">&#160;</td></tr>
+                <tr><td style="text-align:center">S</td><td style="text-align:center">M</td><td style="text-align:center">T</td></tr>
+              </table>
+            </td>
+          </tr></tbody>
+        </table>
+        <table class="summary" style="width:100%">
+          <thead><tr>
+            <th style="width:2em"></th>
+            <th style="text-align:left">Project name</th>
+            <th style="text-align:right">Errors</th>
+            <th style="text-align:right">New<br>Issues</th>
+          </tr></thead>
+          <tbody><tr>
+            <td><span style="background:#7553FF;display:inline-block;height:1em;width:1em">&#160;</span></td>
+            <td><a href="https://stelaxis.sentry.io/p" style="font-weight:700;color:#4674ca">elixir</a></td>
+            <td style="text-align:right">5.7k</td>
+            <td style="text-align:right"><a href="https://stelaxis.sentry.io/n">19</a></td>
+          </tr></tbody>
+        </table>
+        <table class="issue-breakdown" style="width:100%">
+          <tr>
+            <td style="text-align:left"><h4>Issues Breakdown</h4></td>
+            <td style="text-align:right">
+              <span class="swatch" style="width:14px;height:14px;display:inline-block;background-color:#EDCA60"></span>New<span> (19)</span>
+              <span class="swatch" style="width:14px;height:14px;display:inline-block;background-color:#DAD9DE"></span>Ongoing<span> (45)</span>
+            </td>
+          </tr>
+          <tr>
+            <td colspan="2">
+              <table style="width:100%"><tr>
+                <td width="29%" style="background-color:#EDCA60">&#160;</td>
+                <td width="71%" style="background-color:#DAD9DE">&#160;</td>
+              </tr></table>
+            </td>
+          </tr>
+        </table>
+        <div id="top-issues">
+          <h4>Top Issues</h4>
+          <div style="display:flex;flex-direction:row;align-items:flex-start">
+            <div style="width:10%">3.2k</div>
+            <div style="width:65%;min-width:0;overflow:hidden">
+              <a href="https://stelaxis.sentry.io/issues/1" style="font-weight:700;color:#4674ca;display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden">'Elixir.StelaxisFixLog.Pipeline.Broadway.Producer_0.Client' reconnect aborted</a>
+              <div style="display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;max-height:1.2em;color:#80708F">very long multi-line error dump that must truncate to a single clean line without blowing up row height in Superapp desktop</div>
+              <div style="color:#80708F">elixir</div>
+            </div>
+            <span style="background-color:#FEE7E4;color:#D50000;border-radius:8px;margin-left:auto;white-space:nowrap;padding:0 10px">Escalating</span>
+          </div>
+        </div>
+        <div class="footer" style="border-top:1px solid #E7EBEE">
+          <a href="https://sentry.io" style="float:right;color:#687276">Home</a>
+          <a href="https://sentry.io/settings/" style="color:#687276">Notification Settings</a>
+        </div>
+      </td></tr>
+    </table>
+    "##;
+
+    let mut state = build_overflowing_workspace_state(4);
+    let parsed = parse_email_html(html, DocMode::Original, &ImageResolver::default());
+    state.store.mail.threads[0].messages[0].original_doc = Some(parsed.doc);
+    let (_shell, cx, probe) = mount_shell(cx, state);
+    let thread_pid = _shell.read_with(cx, |s, _| s.state().preview_panel_id().unwrap());
+
+    cx.simulate_frame();
+    cx.simulate_frame();
+
+    let snap = probe.snapshot();
+    let cols: Vec<_> = snap
+        .rich_column_bounds
+        .iter()
+        .filter(|(pid, _, _)| *pid == thread_pid)
+        .collect();
+
+    // Helper to look up probed bounds by column block suffix (e.g. "-c0-col0").
+    let find_col = |suffix: &str| {
+        cols.iter()
+            .find(|(_, cid, _)| cid.ends_with(suffix))
+            .map(|(_, _, b)| *b)
+            .unwrap_or_else(|| panic!("missing column {suffix}; got: {cols:#?}"))
+    };
+
+    // 1. Header row (c0): logo pinned ~117px on left, date right of logo on same row
+    let hdr_l = find_col("-c0-col0");
+    let hdr_r = find_col("-c0-col1");
+    assert!(
+        f32::from(hdr_l.size.width) <= 130.0 && f32::from(hdr_r.origin.x) > f32::from(hdr_l.origin.x) + 100.0,
+        "Sentry header logo must stay pinned left (~117px) beside date: left={hdr_l:?}, right={hdr_r:?}"
+    );
+
+    // 2. KPI graph deck (c2): Total Issues & Total Errors sit side-by-side (same y, non-overlapping x)
+    let kpi_l = find_col("-c2-col0");
+    let kpi_r = find_col("-c2-col1");
+    assert!(
+        (f32::from(kpi_l.origin.y) - f32::from(kpi_r.origin.y)).abs() < 2.0
+            && f32::from(kpi_r.origin.x) >= f32::from(kpi_l.origin.x + kpi_l.size.width),
+        "Total Issues and Total Errors cards MUST render side-by-side: left={kpi_l:?}, right={kpi_r:?}"
+    );
+
+    // 3. Top Issues flex row (c7): 3 horizontal aligned columns [54px count | wide flex middle | right badge], compact height!
+    let iss_count = find_col("-c7-col0");
+    let iss_body = find_col("-c7-col1");
+    let iss_badge = find_col("-c7-col2");
+    assert!(
+        f32::from(iss_count.size.width) <= 60.0
+            && f32::from(iss_body.size.width) >= 180.0
+            && f32::from(iss_badge.origin.x) > f32::from(iss_body.origin.x) + 160.0
+            && f32::from(iss_body.size.height) <= 92.0,
+        "Top Issue row must be horizontal 3-col with truncated body (no multi-line explosion): count={iss_count:?}, body={iss_body:?}, badge={iss_badge:?}"
+    );
+
+    // 4. Footer (c9): Notification Settings (left) and Home (right) on one horizontal row
+    let ftr_l = find_col("-c9-col0");
+    let ftr_r = find_col("-c9-col1");
+    assert!(
+        (f32::from(ftr_l.origin.y) - f32::from(ftr_r.origin.y)).abs() < 2.0
+            && f32::from(ftr_r.origin.x) > f32::from(ftr_l.origin.x) + 100.0,
+        "Footer links must sit left/right on same row: left={ftr_l:?}, right={ftr_r:?}"
     );
 }
 

@@ -126,9 +126,10 @@ pub use state::{
     SidebarViewInfo, fuzzy_match_ranges,
 };
 pub use ui::{
-    Align, AttachmentChip, Brick, ComposerView, ConversationTurnView, ConversationView, DocBlock,
-    DocMode, FeedEntry, FormField, InlineSpan, InlineStat, MediaKind, MetaEntry, NavTarget,
-    RichDoc, SelectOption, TextKind, TextRunBlock, Tone, ToolCallCardView, UiDocument,
+    Align, AttachmentChip, BarChartColumn, BarSegment, Brick, ComposerView, ConversationTurnView,
+    ConversationView, DocBlock, DocMode, FeedEntry, FormField, InlineSpan, InlineStat, MediaKind,
+    MetaEntry, NavTarget, RichDoc, SelectOption, TextKind, TextRunBlock, Tone, ToolCallCardView,
+    UiDocument,
 };
 
 #[cfg(test)]

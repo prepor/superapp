@@ -1445,6 +1445,7 @@ pub(super) fn seeded_demo_rss() -> (
                 blocks: vec![
                     DocBlock::Paragraph {
                         align: Align::Left,
+                        truncate: false,
                         spans: vec![InlineSpan::plain(
                             "Good reading starts with a little space. A quiet column, a useful typeface, and something worth your attention.",
                         )],
@@ -1456,6 +1457,7 @@ pub(super) fn seeded_demo_rss() -> (
                     },
                     DocBlock::Paragraph {
                         align: Align::Left,
+                        truncate: false,
                         spans: vec![InlineSpan::plain(
                             "Let the oldest story lead. New stories can wait their turn while you finish the thought in front of you.",
                         )],
@@ -1498,6 +1500,7 @@ pub(super) fn seeded_demo_rss() -> (
                     },
                     DocBlock::Paragraph {
                         align: Align::Left,
+                        truncate: false,
                         spans: vec![InlineSpan::plain(
                             "On the left the menu item answers the pointer. On the right the hover follows it.",
                         )],
@@ -1525,6 +1528,7 @@ pub(super) fn seeded_demo_rss() -> (
                 blocks: vec![
                     DocBlock::Paragraph {
                         align: Align::Left,
+                        truncate: false,
                         spans: vec![InlineSpan::plain("Forty minutes on why small tools last.")],
                     },
                     DocBlock::Media {

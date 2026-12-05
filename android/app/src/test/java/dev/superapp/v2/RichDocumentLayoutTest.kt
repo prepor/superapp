@@ -185,6 +185,49 @@ class RichDocumentLayoutTest {
         // 6. CompactRight max width stays bounded below half of row width
         val maxW = computeCompactRightMaxWidthDp(listOf(textPara("€14.20", align = "right")), 320f)
         assertTrue("compact right width should fit cleanly: $maxW", maxW in 52f..147.2f)
+
+        // 7. Sentry Top Issues flex row: [CompactLead(50dp), Flexible, CompactRight(Badge)] stays horizontal on Cover 310dp
+        val issueCols = listOf(
+            listOf(textPara("3.2k")),
+            listOf(
+                DocBlockDto.Paragraph(align = "left", truncate = true, spans = listOf(InlineSpanDto.Text("Phoenix.ActionClauseError", bold = true))),
+                DocBlockDto.Paragraph(align = "left", truncate = true, spans = listOf(InlineSpanDto.Text("no function clause matching..."))),
+                textPara("elixir"),
+            ),
+            listOf(DocBlockDto.Paragraph(align = "right", spans = listOf(InlineSpanDto.Badge("Ongoing", bg = 0xF0F0F2L, color = 0x6A6772L)))),
+        )
+        val issueKinds = classifyRichColumns(issueCols, 310f)
+        assertEquals(RichColKind.CompactLead(50f), issueKinds[0])
+        assertEquals(RichColKind.Flexible, issueKinds[1])
+        assertEquals(RichColKind.CompactRight, issueKinds[2])
+        val issueCompact = issueCols.mapIndexed { i, c ->
+            if (issueKinds[i] is RichColKind.CompactRight) computeCompactRightMaxWidthDp(c, 310f) else 0f
+        }
+        assertFalse(
+            "Top Issue row [3.2k | details | Ongoing] stays horizontal on 310dp Cover",
+            shouldStackColumns(issueKinds, 310f, issueCompact),
+        )
+
+        // 8. Heading + right-aligned swatched legend row stacks on narrow Cover (310dp) and sits on one row on 600dp
+        val breakdownCols = listOf(
+            listOf(DocBlockDto.Heading(level = 4, align = "left", spans = listOf(InlineSpanDto.Text("Issues Breakdown")))),
+            listOf(
+                DocBlockDto.Paragraph(
+                    align = "right",
+                    spans = listOf(
+                        InlineSpanDto.Swatch(0xEDCA60L),
+                        InlineSpanDto.Text("New (19) "),
+                        InlineSpanDto.Swatch(0xDAD9DEL),
+                        InlineSpanDto.Text("Ongoing (45)"),
+                    ),
+                ),
+            ),
+        )
+        val breakdownKindsCover = classifyRichColumns(breakdownCols, 310f)
+        assertTrue(breakdownKindsCover[0] is RichColKind.CompactLead)
+        assertTrue("heading + legend stacks on 310dp Cover", shouldStackColumns(breakdownKindsCover, 310f))
+        val breakdownKindsWide = classifyRichColumns(breakdownCols, 600f)
+        assertFalse("heading + legend sits side-by-side on 600dp", shouldStackColumns(breakdownKindsWide, 600f))
     }
 
     @Test
@@ -234,6 +277,28 @@ class RichDocumentLayoutTest {
         assertTrue("4-col receipt table on 310dp must scroll horizontally", wide.needsHorizontalScroll)
         assertEquals(4, wide.colCount)
         assertTrue(wide.colWidthsDp.all { it >= 56f })
+
+        // 3. Swatch-leading summary table keeps the swatch column compact at 28dp (no flex bloat!)
+        val swatched = computeTableColumnWidthsDp(
+            headers = listOf(
+                emptyList(),
+                listOf(InlineSpanDto.Text("Project name")),
+                listOf(InlineSpanDto.Text("Errors")),
+                listOf(InlineSpanDto.Text("New\nIssues")),
+            ),
+            rows = listOf(
+                listOf(
+                    listOf(InlineSpanDto.Swatch(0x7553FFL)),
+                    listOf(InlineSpanDto.Text("elixir")),
+                    listOf(InlineSpanDto.Text("5.7k")),
+                    listOf(InlineSpanDto.Text("19")),
+                ),
+            ),
+            availWidthDp = 420f,
+        )
+        assertFalse(swatched.needsHorizontalScroll)
+        assertEquals(28f, swatched.colWidthsDp[0], 0.01f)
+        assertEquals(420f, swatched.colWidthsDp.sum(), 0.5f)
     }
 
     @Test

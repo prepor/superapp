@@ -183,6 +183,7 @@ internal data class ImageDisplayDp(val widthDp: Float, val heightDp: Float)
 internal sealed interface RichColKind {
     data class Icon(val sizeDp: Float) : RichColKind
     data class Thumbnail(val widthDp: Float) : RichColKind
+    data class CompactLead(val widthDp: Float) : RichColKind
     data object StepBadge : RichColKind
     data object CompactRight : RichColKind
     data object Flexible : RichColKind
@@ -292,6 +293,8 @@ internal fun spansPlainText(spans: List<InlineSpanDto>): String {
                 val clean = sanitizeImageAlt(s.alt)
                 if (clean.isNotEmpty()) sb.append(clean)
             }
+            is InlineSpanDto.Swatch -> {}
+            is InlineSpanDto.Badge -> sb.append(s.text)
             is InlineSpanDto.LineBreak -> sb.append('\n')
         }
     }
@@ -331,18 +334,74 @@ internal fun classifyRichColumn(blocks: List<DocBlockDto>): RichColKind {
     return RichColKind.Flexible
 }
 
+internal fun classifyRichColumns(
+    cols: List<List<DocBlockDto>>,
+    availWidthDp: Float,
+): List<RichColKind> {
+    val kinds = cols.map { classifyRichColumn(it) }.toMutableList()
+    if (cols.size in 2..3 && kinds[0] is RichColKind.Flexible) {
+        val c0 = cols[0]
+        // Pattern 1: Leading compact metric/count column (e.g. `3.2k | Title+Msg+Tag | Ongoing`).
+        val p0 = c0.singleOrNull() as? DocBlockDto.Paragraph
+        if (p0 != null && p0.align == "left" &&
+            p0.spans.none { it is InlineSpanDto.LineBreak || it is InlineSpanDto.InlineImage }
+        ) {
+            val chars = spansPlainText(p0.spans).trim().charCount()
+            val hasRichFlexSibling = cols.drop(1).zip(kinds.drop(1)).any { (col, k) ->
+                k is RichColKind.Flexible && (
+                    col.size >= 2 || col.any { b ->
+                        when (b) {
+                            is DocBlockDto.Paragraph -> spansPlainText(b.spans).charCount() > 16
+                            is DocBlockDto.Heading -> spansPlainText(b.spans).charCount() > 16
+                            else -> true
+                        }
+                    }
+                    )
+            }
+            if (chars in 1..8 && hasRichFlexSibling) {
+                kinds[0] = RichColKind.CompactLead(50f)
+                return kinds
+            }
+        }
+        // Pattern 2: Compact heading paired with a right-aligned legend/metadata line.
+        if (cols.size == 2 && (kinds[1] is RichColKind.Flexible || kinds[1] is RichColKind.CompactRight)) {
+            val h0 = c0.singleOrNull() as? DocBlockDto.Heading
+            val p1 = cols[1].singleOrNull() as? DocBlockDto.Paragraph
+            if (h0 != null && p1 != null && p1.align == "right") {
+                val hChars = spansPlainText(h0.spans).trim().charCount()
+                val pChars = spansPlainText(p1.spans).trim().charCount()
+                val pHasSwatches = p1.spans.any { it is InlineSpanDto.Swatch }
+                if (hChars in 1..28 && (pChars > 20 || pHasSwatches)) {
+                    val leadW = (hChars * 8.5f + 18f).coerceIn(96f, (availWidthDp * 0.42f).coerceAtLeast(110f))
+                    kinds[0] = RichColKind.CompactLead(leadW)
+                    kinds[1] = RichColKind.Flexible
+                }
+            }
+        }
+    }
+    return kinds
+}
+
 internal fun computeCompactRightMaxWidthDp(
     blocks: List<DocBlockDto>,
     availWidthDp: Float,
 ): Float {
+    var hasBadge = false
     val maxLineChars = blocks.maxOfOrNull { b ->
         when (b) {
-            is DocBlockDto.Paragraph -> spansPlainText(b.spans).lines().maxOfOrNull { it.charCount() } ?: 0
-            is DocBlockDto.Heading -> spansPlainText(b.spans).lines().maxOfOrNull { it.charCount() } ?: 0
+            is DocBlockDto.Paragraph -> {
+                if (b.spans.any { it is InlineSpanDto.Badge }) hasBadge = true
+                spansPlainText(b.spans).lines().maxOfOrNull { it.charCount() } ?: 0
+            }
+            is DocBlockDto.Heading -> {
+                if (b.spans.any { it is InlineSpanDto.Badge }) hasBadge = true
+                spansPlainText(b.spans).lines().maxOfOrNull { it.charCount() } ?: 0
+            }
             else -> 0
         }
     } ?: 0
-    val est = maxLineChars * 8.4f + 16f
+    val badgePad = if (hasBadge) 18f else 0f
+    val est = maxLineChars * 8.4f + 16f + badgePad
     val upper = (availWidthDp * 0.46f).coerceAtLeast(100f)
     return est.coerceIn(52f, upper)
 }
@@ -369,8 +428,15 @@ internal fun shouldStackColumns(
     if (allIconsOrThumbs) return false
     if (isStepBar) return availWidthDp < 240f
 
+    val isHeadingLegendRow = colKinds.size == 2 &&
+        colKinds[0] is RichColKind.CompactLead &&
+        (colKinds[0] as RichColKind.CompactLead).widthDp >= 80f &&
+        colKinds[1] is RichColKind.Flexible
+    if (isHeadingLegendRow) return availWidthDp < 440f
+
     val isMediaOrKvRow = colKinds.any {
-        it is RichColKind.Icon || it is RichColKind.Thumbnail || it is RichColKind.CompactRight
+        it is RichColKind.Icon || it is RichColKind.Thumbnail ||
+            it is RichColKind.CompactLead || it is RichColKind.CompactRight
     }
     if (isMediaOrKvRow) {
         if (availWidthDp < 200f) return true
@@ -379,14 +445,19 @@ internal fun shouldStackColumns(
         val isTransactionRow = colKinds.size == 3 &&
             colKinds[0] is RichColKind.Icon &&
             colKinds[2] is RichColKind.CompactRight
+        val isListItemRow = colKinds.size == 3 &&
+            colKinds[0] is RichColKind.CompactLead &&
+            colKinds[1] is RichColKind.Flexible &&
+            colKinds[2] is RichColKind.CompactRight
         val isKvRow = colKinds.size == 2 &&
             colKinds[0] is RichColKind.Flexible &&
             colKinds[1] is RichColKind.CompactRight
-        val gapDp = if (isTransactionRow || isKvRow) 10f else 12f
+        val gapDp = if (isTransactionRow || isListItemRow || isKvRow) 10f else 12f
         val fixedSum = colKinds.mapIndexed { ci, k ->
             when (k) {
                 is RichColKind.Icon -> k.sizeDp
                 is RichColKind.Thumbnail -> effectiveThumbWidthDp(k.widthDp, availWidthDp, hasCompactRight)
+                is RichColKind.CompactLead -> k.widthDp
                 is RichColKind.CompactRight -> if (hasFlexible) (compactMaxWidths.getOrNull(ci) ?: 80f) else 0f
                 else -> 0f
             }
@@ -516,10 +587,17 @@ internal fun computeTableColumnWidthsDp(
         return TableLayoutSpec(colCount = 0, colWidthsDp = emptyList(), needsHorizontalScroll = false)
     }
     val safeAvail = availWidthDp.coerceAtLeast(160f)
+    val isSwatchCol = BooleanArray(colCount) { ci ->
+        val hdrEmpty = headers.getOrNull(ci).isNullOrEmpty()
+        hdrEmpty && rows.isNotEmpty() && rows.all { row ->
+            val cell = row.getOrNull(ci).orEmpty()
+            cell.size == 1 && cell[0] is InlineSpanDto.Swatch
+        }
+    }
     val charEsts = IntArray(colCount) { 4 }
 
     fun observe(colIndex: Int, spans: List<InlineSpanDto>) {
-        if (colIndex !in 0 until colCount) return
+        if (colIndex !in 0 until colCount || isSwatchCol[colIndex]) return
         val txt = spansPlainText(spans).trim()
         val longest = txt.lines().maxOfOrNull { it.charCount() } ?: 0
         val capped = longest.coerceIn(4, 34)
@@ -533,16 +611,18 @@ internal fun computeTableColumnWidthsDp(
         row.forEachIndexed { ci, cell -> observe(ci, cell) }
     }
 
-    val minWidths = charEsts.map { chars ->
-        (chars * 7.0f + 20f).coerceIn(48f, 210f)
+    val minWidths = (0 until colCount).map { ci ->
+        if (isSwatchCol[ci]) 28f else (charEsts[ci] * 7.0f + 20f).coerceIn(48f, 210f)
     }
     val totalMin = minWidths.sum()
     if (totalMin <= safeAvail) {
-        val weights = charEsts.map { it.toDouble().pow(0.75).toFloat() }
+        val weights = (0 until colCount).map { ci ->
+            if (isSwatchCol[ci]) 0f else charEsts[ci].toDouble().pow(0.75).toFloat()
+        }
         val totalWeight = weights.sum().coerceAtLeast(1f)
         val extra = (safeAvail - totalMin).coerceAtLeast(0f)
         val fitted = minWidths.indices.map { ci ->
-            minWidths[ci] + extra * (weights[ci] / totalWeight)
+            if (isSwatchCol[ci]) 28f else minWidths[ci] + extra * (weights[ci] / totalWeight)
         }
         return TableLayoutSpec(
             colCount = colCount,
@@ -551,8 +631,8 @@ internal fun computeTableColumnWidthsDp(
         )
     }
 
-    val scrollWidths = charEsts.map { chars ->
-        (chars * 7.4f + 22f).coerceIn(56f, 220f)
+    val scrollWidths = (0 until colCount).map { ci ->
+        if (isSwatchCol[ci]) 28f else (charEsts[ci] * 7.4f + 22f).coerceIn(56f, 220f)
     }
     return TableLayoutSpec(
         colCount = colCount,
@@ -703,21 +783,56 @@ private fun RenderDocBlock(
             }
         }
         is DocBlockDto.Paragraph -> {
-            val fontSize = if (compactParagraph) 11.5.sp else 14.sp
-            val lineHeight = if (compactParagraph) 15.5.sp else 21.sp
-            RenderInlineSpans(
-                panelId = panelId,
-                spans = block.spans,
-                fontSize = fontSize,
-                lineHeight = lineHeight,
-                baseWeight = FontWeight.Normal,
-                surfaceBgHex = surfaceBgHex,
-                baseColor = defaultInk,
-                align = block.align,
-                fillWidth = fillWidth,
-                interactive = interactive,
-                store = store,
-            )
+            val singleBadge = block.spans.singleOrNull() as? InlineSpanDto.Badge
+            if (singleBadge != null) {
+                val badgeBg = Color(0xFF000000L or (singleBadge.bg and 0xFFFFFFL))
+                val badgeInk = Color(0xFF000000L or ensureContrastHex(singleBadge.bg, singleBadge.color))
+                val shape = RoundedCornerShape(7.dp)
+                val pill: @Composable () -> Unit = {
+                    Box(
+                        modifier = Modifier
+                            .clip(shape)
+                            .background(badgeBg)
+                            .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = singleBadge.text,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = badgeInk,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (fillWidth) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = horizontalAlignFor(block.align),
+                    ) {
+                        pill()
+                    }
+                } else {
+                    pill()
+                }
+            } else {
+                val fontSize = if (compactParagraph) 11.5.sp else 14.sp
+                val lineHeight = if (compactParagraph) 15.5.sp else 21.sp
+                RenderInlineSpans(
+                    panelId = panelId,
+                    spans = block.spans,
+                    fontSize = fontSize,
+                    lineHeight = lineHeight,
+                    baseWeight = FontWeight.Normal,
+                    surfaceBgHex = surfaceBgHex,
+                    baseColor = defaultInk,
+                    align = block.align,
+                    fillWidth = fillWidth,
+                    truncate = block.truncate,
+                    interactive = interactive,
+                    store = store,
+                )
+            }
         }
         is DocBlockDto.Quote -> {
             val isCollapsible = block.collapsedLabel != null
@@ -983,6 +1098,118 @@ private fun RenderDocBlock(
                 block = block,
                 interactive = interactive,
                 store = store,
+            )
+        }
+        is DocBlockDto.BarChart -> {
+            RenderBarChartBlock(
+                block = block,
+                surfaceBgHex = surfaceBgHex,
+            )
+        }
+        is DocBlockDto.SegmentedBar -> {
+            RenderSegmentedBarBlock(block = block)
+        }
+    }
+}
+
+@Composable
+private fun RenderBarChartBlock(
+    block: DocBlockDto.BarChart,
+    surfaceBgHex: Long,
+) {
+    if (block.bars.isEmpty()) return
+    val chartH = block.maxHeightPx.toFloat().coerceIn(48f, 112f)
+    val maxBarVal = block.bars.maxOfOrNull { col -> col.segments.sumOf { it.value }.toFloat() } ?: 0f
+    val scaleMax = maxOf(block.maxHeightPx.toFloat(), maxBarVal, 1f)
+    val barGap = when {
+        block.bars.size > 14 -> 2.dp
+        block.bars.size > 8 -> 4.dp
+        else -> 6.dp
+    }
+    val axisColor = surfaceSubtleBorder(surfaceBgHex)
+    val labelInk = surfaceMutedInk(surfaceBgHex)
+    val hasLabels = block.bars.any { it.label.isNotEmpty() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(chartH.dp),
+            horizontalArrangement = Arrangement.spacedBy(barGap),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            for (col in block.bars) {
+                val active = col.segments.filter { it.value > 0 }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.Bottom,
+                ) {
+                    active.forEachIndexed { si, seg ->
+                        val segH = ((seg.value.toFloat() / scaleMax) * chartH).coerceIn(2f, chartH)
+                        val shape = if (si == 0) RoundedCornerShape(topStart = 1.5.dp, topEnd = 1.5.dp) else RoundedCornerShape(0.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(segH.dp)
+                                .clip(shape)
+                                .background(Color(0xFF000000L or (seg.color and 0xFFFFFFL))),
+                        )
+                    }
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(axisColor),
+        )
+        if (hasLabels) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(barGap),
+            ) {
+                for (col in block.bars) {
+                    Text(
+                        text = col.label,
+                        fontSize = 10.sp,
+                        color = labelInk,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenderSegmentedBarBlock(block: DocBlockDto.SegmentedBar) {
+    val active = block.segments.filter { it.value > 0 }
+    if (active.isEmpty()) return
+    val barH = block.heightPx.coerceIn(6, 20).dp
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(barH)
+            .clip(RoundedCornerShape(3.dp)),
+    ) {
+        for (seg in active) {
+            Box(
+                modifier = Modifier
+                    .weight(seg.value.toFloat())
+                    .fillMaxHeight()
+                    .background(Color(0xFF000000L or (seg.color and 0xFFFFFFL))),
             )
         }
     }
@@ -1548,12 +1775,13 @@ private fun RenderTableBlock(
                 ) {
                     for (ci in 0 until layout.colCount) {
                         val cell = block.headers.getOrNull(ci).orEmpty()
+                        val colAlign = block.colAligns.getOrNull(ci) ?: "left"
                         val cellMod = if (layout.needsHorizontalScroll) {
                             Modifier.width(layout.colWidthsDp[ci].dp)
                         } else {
                             Modifier.weight(layout.colWidthsDp[ci].coerceAtLeast(1f))
                         }
-                        Box(modifier = cellMod.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                        Box(modifier = cellMod.padding(horizontal = 6.dp, vertical = 6.dp)) {
                             RenderInlineSpans(
                                 panelId = panelId,
                                 spans = cell,
@@ -1562,7 +1790,7 @@ private fun RenderTableBlock(
                                 baseWeight = FontWeight.SemiBold,
                                 surfaceBgHex = headerBgHex,
                                 baseColor = headerInk,
-                                align = "left",
+                                align = colAlign,
                                 fillWidth = true,
                                 interactive = interactive,
                                 store = store,
@@ -1586,29 +1814,48 @@ private fun RenderTableBlock(
                 }
                 Row(
                     modifier = if (layout.needsHorizontalScroll) Modifier else Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Top,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     for (ci in 0 until layout.colCount) {
                         val cell = row.getOrNull(ci).orEmpty()
+                        val colAlign = block.colAligns.getOrNull(ci) ?: "left"
+                        val isOnlySwatch = cell.size == 1 && cell[0] is InlineSpanDto.Swatch
                         val cellMod = if (layout.needsHorizontalScroll) {
                             Modifier.width(layout.colWidthsDp[ci].dp)
                         } else {
                             Modifier.weight(layout.colWidthsDp[ci].coerceAtLeast(1f))
                         }
-                        Box(modifier = cellMod.padding(horizontal = 8.dp, vertical = 6.dp)) {
-                            RenderInlineSpans(
-                                panelId = panelId,
-                                spans = cell,
-                                fontSize = 12.5.sp,
-                                lineHeight = 17.sp,
-                                baseWeight = FontWeight.Normal,
-                                surfaceBgHex = surfaceBgHex,
-                                baseColor = defaultInk,
-                                align = "left",
-                                fillWidth = true,
-                                interactive = interactive,
-                                store = store,
-                            )
+                        Box(
+                            modifier = cellMod.padding(
+                                horizontal = if (isOnlySwatch) 4.dp else 6.dp,
+                                vertical = 6.dp,
+                            ),
+                            contentAlignment = if (isOnlySwatch) Alignment.Center else Alignment.CenterStart,
+                        ) {
+                            if (isOnlySwatch) {
+                                val sw = cell[0] as InlineSpanDto.Swatch
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(RoundedCornerShape(2.5.dp))
+                                        .background(Color(0xFF000000L or (sw.color and 0xFFFFFFL)))
+                                        .border(0.5.dp, Color(0x22000000), RoundedCornerShape(2.5.dp)),
+                                )
+                            } else {
+                                RenderInlineSpans(
+                                    panelId = panelId,
+                                    spans = cell,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 17.sp,
+                                    baseWeight = FontWeight.Normal,
+                                    surfaceBgHex = surfaceBgHex,
+                                    baseColor = defaultInk,
+                                    align = colAlign,
+                                    fillWidth = true,
+                                    interactive = interactive,
+                                    store = store,
+                                )
+                            }
                         }
                     }
                 }
@@ -1754,7 +2001,7 @@ private fun RenderColumnsBlock(
         block.cols.map { col -> col.filterNot { it.isVisiblyEmpty() } }.filter { it.isNotEmpty() }
     }
     if (cols.isEmpty()) return
-    val colKinds = remember(cols) { cols.map { classifyRichColumn(it) } }
+    val colKinds = remember(cols, availWidthDp) { classifyRichColumns(cols, availWidthDp) }
     val isStepBar = cols.size >= 2 && colKinds.all { it is RichColKind.StepBadge }
     val allIconsOrThumbs = cols.size >= 2 &&
         colKinds.all { it is RichColKind.Icon || it is RichColKind.Thumbnail }
@@ -1802,10 +2049,18 @@ private fun RenderColumnsBlock(
     val isTransactionRow = cols.size == 3 &&
         colKinds[0] is RichColKind.Icon &&
         colKinds[2] is RichColKind.CompactRight
+    val isListItemRow = cols.size == 3 &&
+        colKinds[0] is RichColKind.CompactLead &&
+        colKinds[1] is RichColKind.Flexible &&
+        colKinds[2] is RichColKind.CompactRight
+    val isHeadingLegendRow = cols.size == 2 &&
+        colKinds[0] is RichColKind.CompactLead &&
+        (colKinds[0] as RichColKind.CompactLead).widthDp >= 80f &&
+        colKinds[1] is RichColKind.Flexible
     val isKvRow = cols.size == 2 &&
         colKinds[0] is RichColKind.Flexible &&
         colKinds[1] is RichColKind.CompactRight
-    val isMediaRow = !isStepBar && colKinds.any {
+    val isMediaRow = !isStepBar && !isListItemRow && !isHeadingLegendRow && colKinds.any {
         it is RichColKind.Icon || it is RichColKind.Thumbnail || it is RichColKind.CompactRight
     }
     val compactMaxWidths = cols.mapIndexed { ci, col ->
@@ -1852,7 +2107,7 @@ private fun RenderColumnsBlock(
 
     val gapDp = when {
         isStepBar -> 6f
-        isTransactionRow || isKvRow -> 10f
+        isTransactionRow || isListItemRow || isKvRow -> 10f
         else -> 12f
     }
     val hasCompactRight = colKinds.any { it is RichColKind.CompactRight }
@@ -1860,6 +2115,7 @@ private fun RenderColumnsBlock(
         when (kind) {
             is RichColKind.Icon -> kind.sizeDp
             is RichColKind.Thumbnail -> effectiveThumbWidthDp(kind.widthDp, availWidthDp, hasCompactRight)
+            is RichColKind.CompactLead -> kind.widthDp
             is RichColKind.CompactRight -> if (hasFlexible) compactMaxWidths[ci] else 0f
             else -> 0f
         }
@@ -1872,7 +2128,8 @@ private fun RenderColumnsBlock(
     val flexColW = ((availWidthDp - fixedUsed - totalGaps) / flexCount.toFloat()).coerceAtLeast(80f)
 
     val rowVerticalAlign = when {
-        isStepBar -> Alignment.Top
+        isStepBar || isListItemRow -> Alignment.Top
+        isHeadingLegendRow -> Alignment.CenterVertically
         colKinds.any { it is RichColKind.Thumbnail } && colKinds.none { it is RichColKind.CompactRight } -> Alignment.Top
         isMediaRow -> Alignment.CenterVertically
         else -> Alignment.Top
@@ -1950,6 +2207,30 @@ private fun RenderColumnsBlock(
                                 inheritedFg = inheritedFg,
                                 cardDepth = cardDepth,
                                 fillWidth = false,
+                                compactParagraph = false,
+                                interactive = interactive,
+                                store = store,
+                            )
+                        }
+                    }
+                }
+                is RichColKind.CompactLead -> {
+                    val cw = kind.widthDp
+                    Column(
+                        modifier = Modifier.width(cw.dp),
+                        horizontalAlignment = Alignment.Start,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        for (inner in visible) {
+                            RenderDocBlock(
+                                panelId = panelId,
+                                block = inner,
+                                mode = mode,
+                                availWidthDp = cw,
+                                surfaceBgHex = surfaceBgHex,
+                                inheritedFg = inheritedFg,
+                                cardDepth = cardDepth,
+                                fillWidth = true,
                                 compactParagraph = false,
                                 interactive = interactive,
                                 store = store,
@@ -2039,7 +2320,7 @@ private fun RenderColumnsBlock(
                         horizontalAlignment = Alignment.Start,
                         verticalArrangement = Arrangement.spacedBy(
                             when {
-                                isTransactionRow -> 2.dp
+                                isTransactionRow || isListItemRow -> 2.dp
                                 isMediaRow -> 4.dp
                                 else -> 7.dp
                             },
@@ -2083,67 +2364,139 @@ private fun RenderInlineSpans(
     baseColor: Color,
     align: String,
     fillWidth: Boolean,
+    truncate: Boolean = false,
     interactive: Boolean,
     store: CoreStore,
 ) {
     val density = LocalDensity.current
-    val inlineContents = remember(panelId, spans, interactive, density, surfaceBgHex) {
+    val inlineContents = remember(panelId, spans, fontSize, interactive, density, surfaceBgHex) {
         val map = mutableMapOf<String, InlineTextContent>()
         spans.forEachIndexed { idx, span ->
-            if (span is InlineSpanDto.InlineImage && !span.localPath.isNullOrBlank()) {
-                val id = "iimg_$idx"
-                val dims = computeInlineImageSizeDp(span.width, span.height)
-                val wSp = with(density) { dims.widthDp.dp.toSp() }
-                val hSp = with(density) { dims.heightDp.dp.toSp() }
-                val cleanAlt = sanitizeImageAlt(span.alt)
-                map[id] = InlineTextContent(
-                    placeholder = Placeholder(
-                        width = wSp,
-                        height = hSp,
-                        placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
-                    ),
-                ) {
-                    val imgState = rememberLocalImageState(span.localPath)
-                    val clickMod = if (interactive && !span.link.isNullOrBlank()) {
-                        Modifier.clickable { store.openExternalUrl(span.link, panelId = panelId) }
-                    } else {
-                        Modifier
-                    }
-                    when (imgState) {
-                        is DecodedImageState.Ready -> {
-                            Image(
-                                bitmap = imgState.bitmap,
-                                contentDescription = cleanAlt.ifBlank { "Image" },
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .size(width = dims.widthDp.dp, height = dims.heightDp.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .then(clickMod),
-                            )
+            when (span) {
+                is InlineSpanDto.InlineImage -> if (!span.localPath.isNullOrBlank()) {
+                    val id = "iimg_$idx"
+                    val dims = computeInlineImageSizeDp(span.width, span.height)
+                    val wSp = with(density) { dims.widthDp.dp.toSp() }
+                    val hSp = with(density) { dims.heightDp.dp.toSp() }
+                    val cleanAlt = sanitizeImageAlt(span.alt)
+                    map[id] = InlineTextContent(
+                        placeholder = Placeholder(
+                            width = wSp,
+                            height = hSp,
+                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                        ),
+                    ) {
+                        val imgState = rememberLocalImageState(span.localPath)
+                        val clickMod = if (interactive && !span.link.isNullOrBlank()) {
+                            Modifier.clickable { store.openExternalUrl(span.link, panelId = panelId) }
+                        } else {
+                            Modifier
                         }
-                        is DecodedImageState.Failed -> {
-                            if (cleanAlt.isNotBlank()) {
-                                Text(
-                                    text = cleanAlt,
-                                    fontSize = 10.sp,
-                                    color = surfaceMutedInk(surfaceBgHex),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = clickMod,
+                        when (imgState) {
+                            is DecodedImageState.Ready -> {
+                                Image(
+                                    bitmap = imgState.bitmap,
+                                    contentDescription = cleanAlt.ifBlank { "Image" },
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .size(width = dims.widthDp.dp, height = dims.heightDp.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .then(clickMod),
+                                )
+                            }
+                            is DecodedImageState.Failed -> {
+                                if (cleanAlt.isNotBlank()) {
+                                    Text(
+                                        text = cleanAlt,
+                                        fontSize = 10.sp,
+                                        color = surfaceMutedInk(surfaceBgHex),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = clickMod,
+                                    )
+                                }
+                            }
+                            is DecodedImageState.Loading -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = dims.widthDp.dp, height = dims.heightDp.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(surfaceCodeBg(surfaceBgHex))
+                                        .then(clickMod),
                                 )
                             }
                         }
-                        is DecodedImageState.Loading -> {
+                    }
+                }
+                is InlineSpanDto.Swatch -> {
+                    val id = "sw_$idx"
+                    val padStart = if (idx > 0) 6f else 0f
+                    val padEnd = if (spans.size > 1) 4f else 0f
+                    val totalW = 10f + padStart + padEnd
+                    val wSp = with(density) { totalW.dp.toSp() }
+                    val hSp = with(density) { 12.dp.toSp() }
+                    map[id] = InlineTextContent(
+                        placeholder = Placeholder(
+                            width = wSp,
+                            height = hSp,
+                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                        ),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = padStart.dp, end = padEnd.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .size(width = dims.widthDp.dp, height = dims.heightDp.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(surfaceCodeBg(surfaceBgHex))
-                                    .then(clickMod),
+                                    .size(10.dp)
+                                    .clip(RoundedCornerShape(2.5.dp))
+                                    .background(Color(0xFF000000L or (span.color and 0xFFFFFFL)))
+                                    .border(0.5.dp, Color(0x22000000), RoundedCornerShape(2.5.dp)),
                             )
                         }
                     }
                 }
+                is InlineSpanDto.Badge -> {
+                    val id = "bdg_$idx"
+                    val estW = (span.text.charCount() * 7.6f + 18f).coerceIn(36f, 180f)
+                    val wSp = with(density) { estW.dp.toSp() }
+                    val hSp = with(density) { 20.dp.toSp() }
+                    val bgColor = Color(0xFF000000L or (span.bg and 0xFFFFFFL))
+                    val inkColor = Color(0xFF000000L or ensureContrastHex(span.bg, span.color))
+                    val pillFont = if (fontSize.value > 15f) 11.5.sp else 11.sp
+                    map[id] = InlineTextContent(
+                        placeholder = Placeholder(
+                            width = wSp,
+                            height = hSp,
+                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                        ),
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(bgColor)
+                                    .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = span.text,
+                                    fontSize = pillFont,
+                                    fontWeight = FontWeight.Medium,
+                                    color = inkColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+                else -> {}
             }
         }
         map
@@ -2151,11 +2504,11 @@ private fun RenderInlineSpans(
 
     val codeBg = surfaceCodeBg(surfaceBgHex)
     val baseColorHex = baseColor.toRgbHex24()
-    val annotated = remember(panelId, spans, surfaceBgHex, baseColor, baseColorHex, baseWeight, interactive) {
+    val annotated = remember(panelId, spans, surfaceBgHex, baseColor, baseColorHex, baseWeight, truncate, interactive) {
         buildAnnotatedString {
             spans.forEachIndexed { idx, span ->
                 when (span) {
-                    is InlineSpanDto.LineBreak -> append("\n")
+                    is InlineSpanDto.LineBreak -> append(if (truncate) " " else "\n")
                     is InlineSpanDto.InlineImage -> {
                         val cleanAlt = sanitizeImageAlt(span.alt)
                         val altText = if (cleanAlt.isNotBlank()) "[$cleanAlt]" else "…"
@@ -2166,6 +2519,12 @@ private fun RenderInlineSpans(
                         } else if (cleanAlt.isNotBlank()) {
                             append(altText)
                         }
+                    }
+                    is InlineSpanDto.Swatch -> {
+                        appendInlineContent("sw_$idx", "■")
+                    }
+                    is InlineSpanDto.Badge -> {
+                        appendInlineContent("bdg_$idx", span.text)
                     }
                     is InlineSpanDto.Text -> {
                         val ink = Color(
@@ -2193,6 +2552,7 @@ private fun RenderInlineSpans(
                             fontFamily = if (span.code) SuperappColors.Mono else SuperappColors.Sans,
                             background = if (span.code) codeBg else Color.Unspecified,
                         )
+                        val displayText = if (truncate) span.text.replace('\n', ' ').replace('\r', ' ') else span.text
                         if (interactive && !span.link.isNullOrBlank()) {
                             val href = span.link
                             pushLink(
@@ -2204,11 +2564,11 @@ private fun RenderInlineSpans(
                                     },
                                 ),
                             )
-                            append(span.text)
+                            append(displayText)
                             pop()
                         } else {
                             val start = length
-                            append(span.text)
+                            append(displayText)
                             addStyle(style, start, length)
                         }
                     }
@@ -2221,6 +2581,8 @@ private fun RenderInlineSpans(
         text = annotated,
         modifier = if (fillWidth) Modifier.fillMaxWidth() else Modifier,
         inlineContent = inlineContents,
+        maxLines = if (truncate) 1 else Int.MAX_VALUE,
+        overflow = if (truncate) TextOverflow.Ellipsis else TextOverflow.Clip,
         style = TextStyle(
             color = baseColor,
             fontSize = fontSize,
