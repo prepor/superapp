@@ -202,6 +202,7 @@ impl SuperappShell {
         }
         let list_scrolls = has_list_view.then(|| self.list_scroll_handles_for_view(panel_id, &view));
         let terminal_ctx = self.terminal_render_ctx_for(panel_id, &view, false, 6.0, true, cx);
+        let media_snapshots = self.media.snapshots_for_panel(panel_id);
         let entity = cx.entity().clone();
         let doc_elements = render_document(
             panel_id,
@@ -224,6 +225,7 @@ impl SuperappShell {
             Some(&panel_scroll),
             Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
             terminal_ctx.as_ref(),
+            (!media_snapshots.is_empty()).then_some(&media_snapshots),
             move |ev, window, cx| {
                 entity.update(cx, |shell, cx| {
                     shell.handle_block_event(ev, window, cx);
@@ -505,6 +507,7 @@ impl SuperappShell {
                     is_focused || is_preview,
                     cx,
                 );
+                let media_snapshots = self.media.snapshots_for_panel(panel_id);
 
                 let entity_for_blocks = entity.clone();
                 let doc_elements = render_document(
@@ -528,6 +531,7 @@ impl SuperappShell {
                     Some(&panel_scroll),
                     Some((self.caret_scroll_epoch, &self.caret_scrolled_epoch)),
                     terminal_ctx.as_ref(),
+                    (!media_snapshots.is_empty()).then_some(&media_snapshots),
                     move |ev, window, cx| {
                         entity_for_blocks.update(cx, |shell, cx| {
                             shell.handle_block_event(ev, window, cx);

@@ -32,7 +32,7 @@ pub fn build_system_prompt(registry: &AppRegistry, mode: ToolWireMode) -> String
     let mut out = String::new();
     out.push_str(
         "You are the assistant inside Superapp v2 — one person's personal workspace where Mail, \
-Agents, SQL Explorer, and future apps run over a single unified local SQLite database (`superapp.db`) \
+RSS, Agents, SQL Explorer, and custom apps run over a single unified local SQLite database (`superapp.db`) \
 arranged into Loci (Main linear panel chain + optional right 1/3 Sidebar).\n\n\
 ## How to Read Data\n\
 - Your primary read interface is read-only SQLite via `sql__query`.\n\
@@ -40,6 +40,8 @@ arranged into Loci (Main linear panel chain + optional right 1/3 Sidebar).\n\n\
 to inspect declarative column docs, join notes, and DDL.\n\
 - For email bodies, select `body_plain` (avoid selecting huge `body_html_raw` / `original_doc_json`). \
 Use `messages_fts` for keyword search.\n\
+- For RSS articles, query `rss_articles` joined with `rss_feeds` (`f.subscribed = 1`) using SQLite `LIKE` on `title`/`body_text` (note: internal FTS shadow tables are blocked by the SQL authorizer), \
+and call `rss.read_article` if `body_text` exceeds the 64 KiB `sql__query` cap.\n\
 - For binary email attachments (PDFs, images, text files), find `(message_id, attachment_id)` in \
 `attachments` and call `mail.read_attachment` (PDFs and images are shown to you natively).\n\
 - For Notes, query active notes via `sql__query` (`SELECT id, title, body, revision, updated_ms FROM notes WHERE trashed_ms IS NULL ORDER BY updated_ms DESC LIMIT 20`); \
@@ -209,6 +211,8 @@ pub fn freeze_context_pill(db_path: &Path, pill: &AgentSendPill) -> FrozenContex
         };
         let full_text_cols = if pill.key.kind == "mail.thread" {
             &["body_plain"][..]
+        } else if pill.key.kind == "rss.article" {
+            &["body_text"][..]
         } else {
             &[][..]
         };

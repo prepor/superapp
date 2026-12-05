@@ -72,6 +72,15 @@ pub async fn resolve_public_target(raw_url: &str) -> Result<(Url, String, Vec<So
     .await
 }
 
+/// Validates a URL and resolves DNS with optional dev/test host overrides (test-harness only).
+#[cfg(feature = "test-harness")]
+pub async fn resolve_public_target_with_overrides(
+    raw_url: &str,
+    overrides: Option<&MediaHostOverrides>,
+) -> Result<(Url, String, Vec<SocketAddr>), String> {
+    resolve_public_target_inner(raw_url, overrides).await
+}
+
 async fn resolve_public_target_inner(
     raw_url: &str,
     #[cfg(feature = "test-harness")] overrides: Option<&MediaHostOverrides>,
@@ -107,6 +116,39 @@ async fn resolve_public_target_inner(
 
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
+        .map_err(|e| format!("dns error: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("dns returned no addresses".into());
+    }
+    if addrs.iter().any(|sa| !is_public_ip(sa.ip())) {
+        return Err("resolved private/loopback IP rejected".into());
+    }
+    Ok((parsed, host, addrs))
+}
+
+/// Synchronous DNS + public-IP SSRF guard for callers on non-Tokio worker pools (e.g. GPUI
+/// background executor or Android JNI before handing a media URL to `AVPlayer` / `MediaPlayer`).
+pub fn resolve_public_target_blocking(raw_url: &str) -> Result<(Url, String, Vec<SocketAddr>), String> {
+    use std::net::ToSocketAddrs;
+
+    if !is_public_url(raw_url) {
+        return Err("non-public media URL rejected".into());
+    }
+    let parsed = Url::parse(raw_url).map_err(|e| format!("invalid url: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("unsupported scheme".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("userinfo in media URL rejected".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "missing host".to_string())?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
         .map_err(|e| format!("dns error: {e}"))?
         .collect();
     if addrs.is_empty() {
@@ -160,18 +202,15 @@ async fn fetch_and_cache_image_inner(
             Err(reason) => return ImageFetchOutcome::Failed { hash, reason },
         };
 
-        #[allow(unused_mut)]
-        let mut builder = Client::builder()
+        let client = match Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(6))
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) SuperappMail/2.0")
-            .resolve_to_addrs(&host, &addrs);
-        #[cfg(feature = "test-harness")]
-        if overrides.is_some() {
-            builder = builder.no_proxy();
-        }
-        let client = match builder.build() {
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+        {
             Ok(c) => c,
             Err(e) => {
                 return ImageFetchOutcome::Failed {

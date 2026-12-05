@@ -9,13 +9,18 @@ pub mod tree;
 
 use superapp_core::ui::{DocMode, RichDoc};
 
-pub use original::build_original_doc;
-pub use policy::{is_public_ip, is_public_url, normalize_cid, url_hash};
-pub use reader::{ImageResolver, PreparedDoc, build_reader_doc};
+pub use original::{build_original_doc, build_original_doc_with_options};
+pub use policy::{
+    is_public_ip, is_public_url, normalize_cid, resolve_url_with_base, sanitize_href_with_base,
+    sanitize_media_url, url_hash,
+};
+pub use reader::{
+    HtmlOptions, ImageResolver, PreparedDoc, build_reader_doc, build_reader_doc_with_options,
+};
 pub use sanitize::{extract_cid_refs, sanitize_for_browser, sanitize_quoted_html};
 
-/// Bump whenever HTML->RichDoc logic changes so cached SQLite docs rebuild from `body_html_raw`.
-pub const DOC_VERSION: u32 = 4;
+/// Bump whenever HTML->RichDoc logic changes so cached SQLite docs rebuild from raw source.
+pub const DOC_VERSION: u32 = 5;
 
 /// True when `raw` appears to contain genuine HTML markup (as opposed to plain text
 /// that JMAP RFC 8621 `htmlBody` mirrored from a `text/plain` part).
@@ -29,14 +34,19 @@ pub fn looks_like_html(raw: &str) -> bool {
     TAGS.iter().any(|t| lower.contains(t))
 }
 
-/// Parses raw email HTML into a native `RichDoc`,
-/// returning both the native document and discovered public remote image URLs.
-pub fn parse_email_html(raw_html: &str, mode: DocMode, resolver: &ImageResolver) -> PreparedDoc {
+/// Parses raw HTML into a native `RichDoc` with explicit options (`base_url`, `allow_media`),
+/// returning both the native document and discovered public remote image/poster URLs.
+pub fn parse_html_with_options(
+    raw_html: &str,
+    mode: DocMode,
+    resolver: &ImageResolver,
+    opts: &HtmlOptions,
+) -> PreparedDoc {
     let Ok(root) = tree::parse(raw_html) else {
         return PreparedDoc {
             doc: RichDoc {
-                mode: DocMode::Original,
-                fallback_note: Some("Message HTML exceeded size limit · Press O to open in browser".into()),
+                mode,
+                fallback_note: Some("Document HTML exceeded size limit · Press O to open in browser".into()),
                 blocks: Vec::new(),
             },
             remote_image_urls: Vec::new(),
@@ -44,9 +54,15 @@ pub fn parse_email_html(raw_html: &str, mode: DocMode, resolver: &ImageResolver)
         };
     };
     match mode {
-        DocMode::Reader => build_reader_doc(&root, resolver),
-        DocMode::Original => build_original_doc(&root, resolver),
+        DocMode::Reader => build_reader_doc_with_options(&root, resolver, opts),
+        DocMode::Original => build_original_doc_with_options(&root, resolver, opts),
     }
+}
+
+/// Parses raw email HTML into a native `RichDoc`,
+/// returning both the native document and discovered public remote image URLs.
+pub fn parse_email_html(raw_html: &str, mode: DocMode, resolver: &ImageResolver) -> PreparedDoc {
+    parse_html_with_options(raw_html, mode, resolver, &HtmlOptions::default())
 }
 
 /// Extracts clean plain text from HTML for snippets, search indexing, and plain-text fallbacks.
@@ -144,6 +160,10 @@ fn append_blocks_plain(blocks: &[superapp_core::ui::DocBlock], out: &mut String)
                 out.push_str(" (");
                 out.push_str(href);
                 out.push_str(")\n\n");
+            }
+            DocBlock::Media { .. } => {
+                // Intentionally omitted from plain-text snippets & FTS so "Open video ↗ (url)"
+                // boilerplate never pollutes search results or article previews.
             }
         }
     }
@@ -575,5 +595,72 @@ mod tests {
             out.doc.blocks
         );
         assert!(rich_doc_to_plain(&out.doc).contains("Real content"));
+    }
+
+    #[test]
+    fn rss_base_url_and_inline_media_extraction_work_cleanly() {
+        let html = r#"
+            <p>Read <a href="./follow-up#part-2">part 2</a> and <a href="javascript:alert(1)">no</a>.</p>
+            <p><img src="/img/diagram.png" alt="Diagram"></p>
+            <p><video autoplay muted loop controls width="480" height="270" poster="posters/p1.jpg">
+                <source src="clips/hover.webm">
+                <source src="clips/hover.mp4" type="video/mp4">
+            </video></p>
+            <p><audio controls src="https://media.example.com/ep1.mp3" type="audio/mpeg"></audio></p>
+            <p><video src="http://127.0.0.1/private.mp4"></video></p>
+        "#;
+        let opts = HtmlOptions {
+            base_url: Some("https://grumpy.website/post/123/index.html".into()),
+            allow_media: true,
+        };
+        let out = parse_html_with_options(html, DocMode::Reader, &ImageResolver::default(), &opts);
+        // 1. Relative link resolved with fragment preserved; javascript: stripped.
+        assert!(out.doc.blocks.iter().any(|b| matches!(
+            b,
+            DocBlock::Paragraph { spans, .. }
+                if spans.iter().any(|s| matches!(
+                    s,
+                    InlineSpan::Text { link: Some(href), .. }
+                        if href == "https://grumpy.website/post/123/follow-up#part-2"
+                )) && !spans.iter().any(|s| matches!(
+                    s,
+                    InlineSpan::Text { link: Some(href), .. } if href.starts_with("javascript:")
+                ))
+        )));
+        // 2. Relative image resolved + queued for remote fetch.
+        assert!(out.remote_image_urls.iter().any(|u| u == "https://grumpy.website/img/diagram.png"));
+        // 3. Video prefers .mp4 over bare .webm, preserves autoplay/muted/loop & resolves poster.
+        assert!(out.doc.blocks.iter().any(|b| matches!(
+            b,
+            DocBlock::Media {
+                kind: superapp_core::ui::MediaKind::Video,
+                src_url,
+                poster_url: Some(poster),
+                width: Some(480),
+                height: Some(270),
+                autoplay: true,
+                muted: true,
+                looping: true,
+                ..
+            } if src_url == "https://grumpy.website/post/123/clips/hover.mp4"
+              && poster == "https://grumpy.website/post/123/posters/p1.jpg"
+        )));
+        assert!(out.remote_image_urls.iter().any(|u| u == "https://grumpy.website/post/123/posters/p1.jpg"));
+        // 4. Audio extracted; private loopback video rejected.
+        assert!(out.doc.blocks.iter().any(|b| matches!(
+            b,
+            DocBlock::Media {
+                kind: superapp_core::ui::MediaKind::Audio,
+                src_url,
+                ..
+            } if src_url == "https://media.example.com/ep1.mp3"
+        )));
+        assert!(!out.doc.blocks.iter().any(|b| matches!(
+            b,
+            DocBlock::Media { src_url, .. } if src_url.contains("127.0.0.1")
+        )));
+        // 5. Mail default (`allow_media: false`) continues to drop <video>/<audio>.
+        let mail_out = parse_email_html(html, DocMode::Reader, &ImageResolver::default());
+        assert!(!mail_out.doc.blocks.iter().any(|b| matches!(b, DocBlock::Media { .. })));
     }
 }

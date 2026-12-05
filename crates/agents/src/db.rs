@@ -1472,6 +1472,48 @@ impl AgentDb {
                     ..Default::default()
                 }
             }
+            "rss.import_opml" => {
+                let xml = parsed
+                    .get("opml_xml")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut fields = Vec::new();
+                match superapp_rss::opml::parse_opml(xml.as_bytes()) {
+                    Ok(doc) => {
+                        fields.push((
+                            "Action".into(),
+                            format!(
+                                "Import {} RSS feed subscription(s) ({} skipped)",
+                                doc.feeds.len(),
+                                doc.skipped
+                            ),
+                        ));
+                        for f in doc.feeds.iter().take(6) {
+                            let label = if f.title.is_empty() {
+                                f.url.clone()
+                            } else {
+                                format!("{} ({})", clip_chars(&f.title, 48), clip_chars(&f.url, 60))
+                            };
+                            fields.push(("Feed".into(), label));
+                        }
+                        if doc.feeds.len() > 6 {
+                            fields.push((
+                                "More".into(),
+                                format!("+{} additional feed(s)", doc.feeds.len() - 6),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        fields.push(("Error".into(), format!("Invalid OPML XML: {err}")));
+                    }
+                }
+                ApprovalMeta {
+                    fields,
+                    draft_fingerprint: None,
+                    command_sha256: None,
+                    target_session_id: None,
+                }
+            }
             "custom_panels.open_transient"
             | "custom_panels.create"
             | "custom_panels.update"

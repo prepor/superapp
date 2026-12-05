@@ -407,6 +407,33 @@ pub enum Effect {
         zone: String,
         guests: Vec<String>,
     },
+    // --- RSS Reader Effects ---
+    RssQueryArticles {
+        filter: String,
+        persist_filter: bool,
+    },
+    RssLoadArticle {
+        article_id: String,
+    },
+    RssMarkSeen {
+        article_ids: Vec<String>,
+        seen: bool,
+    },
+    RssSubscribe {
+        panel_id: Option<crate::panel::PanelId>,
+        raw_url: String,
+    },
+    RssSetFeedsSubscribed {
+        feed_ids: Vec<String>,
+        subscribed: bool,
+    },
+    RssImportOpml {
+        panel_id: Option<crate::panel::PanelId>,
+        input: String,
+    },
+    RssRefresh {
+        feed_ids: Option<Vec<String>>,
+    },
 }
 
 impl Effect {
@@ -501,6 +528,13 @@ impl Effect {
             Effect::CalendarRetryOp { .. } => "calendar.op.retry",
             Effect::CalendarDismissDraftError { .. } => "calendar.draft.dismiss_error",
             Effect::CalendarCheckAvailability { .. } => "calendar.availability",
+            Effect::RssQueryArticles { .. } => "rss.query",
+            Effect::RssLoadArticle { .. } => "rss.article.load",
+            Effect::RssMarkSeen { .. } => "rss.seen",
+            Effect::RssSubscribe { .. } => "rss.subscribe",
+            Effect::RssSetFeedsSubscribed { .. } => "rss.feeds.subscribed",
+            Effect::RssImportOpml { .. } => "rss.import_opml",
+            Effect::RssRefresh { .. } => "rss.refresh",
         }
     }
 
@@ -595,6 +629,13 @@ impl Effect {
             | Effect::CalendarRetryOp { .. }
             | Effect::CalendarDismissDraftError { .. }
             | Effect::CalendarCheckAvailability { .. } => "calendar",
+            Effect::RssQueryArticles { .. }
+            | Effect::RssLoadArticle { .. }
+            | Effect::RssMarkSeen { .. }
+            | Effect::RssSubscribe { .. }
+            | Effect::RssSetFeedsSubscribed { .. }
+            | Effect::RssImportOpml { .. }
+            | Effect::RssRefresh { .. } => "rss",
         }
     }
 
@@ -844,6 +885,35 @@ impl Effect {
             Effect::CalendarCheckAvailability { date, guests, .. } => {
                 format!("Check availability · {} ({} guest(s))", date, guests.len())
             }
+            Effect::RssQueryArticles { filter, .. } => {
+                if filter.is_empty() {
+                    "Query RSS archive".into()
+                } else {
+                    format!("Query RSS · {filter}")
+                }
+            }
+            Effect::RssLoadArticle { article_id, .. } => {
+                format!("Load RSS article {}", short_id(article_id))
+            }
+            Effect::RssMarkSeen { article_ids, seen } => format!(
+                "Mark {} RSS article(s) {}",
+                article_ids.len(),
+                if *seen { "seen" } else { "unseen" }
+            ),
+            Effect::RssSubscribe { raw_url, .. } => format!("Subscribe RSS · {raw_url}"),
+            Effect::RssSetFeedsSubscribed {
+                feed_ids,
+                subscribed,
+            } => format!(
+                "{} {} RSS feed(s)",
+                if *subscribed { "Restore" } else { "Unsubscribe" },
+                feed_ids.len()
+            ),
+            Effect::RssImportOpml { .. } => "Import RSS OPML".into(),
+            Effect::RssRefresh { feed_ids } => match feed_ids {
+                Some(ids) => format!("Refresh {} RSS feed(s)", ids.len()),
+                None => "Refresh all RSS feeds".into(),
+            },
         }
     }
 
@@ -1048,6 +1118,33 @@ impl Effect {
                 zone,
                 ..
             } => format!("{date} · {duration_mins}m ({zone})"),
+            Effect::RssQueryArticles {
+                filter,
+                persist_filter,
+            } => format!("filter={filter} persist={persist_filter}"),
+            Effect::RssLoadArticle { article_id } => format!("article={}", short_id(article_id)),
+            Effect::RssMarkSeen { article_ids, .. } => article_ids
+                .iter()
+                .take(4)
+                .map(|id| short_id(id))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Effect::RssSubscribe { raw_url, .. } => raw_url.clone(),
+            Effect::RssSetFeedsSubscribed { feed_ids, .. } => feed_ids
+                .iter()
+                .take(4)
+                .map(|id| short_id(id))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Effect::RssImportOpml { input, .. } => {
+                let trimmed = input.trim();
+                if trimmed.starts_with('<') {
+                    format!("pasted XML ({} bytes)", trimmed.len())
+                } else {
+                    trimmed.chars().take(72).collect()
+                }
+            }
+            Effect::RssRefresh { .. } => "Sequential conditional HTTP refresh".into(),
         }
     }
 
@@ -1535,6 +1632,32 @@ impl Effect {
                 "kind: calendar.availability\nrequest_id: {request_id}\ndraft_id: {draft_id}\naccount_id: {account_id}\ndate: {date}\nduration_mins: {duration_mins}\nzone: {zone}\nguests: {}",
                 guests.join(", ")
             ),
+            Effect::RssQueryArticles {
+                filter,
+                persist_filter,
+            } => format!("kind: rss.query\nfilter: {filter}\npersist: {persist_filter}"),
+            Effect::RssLoadArticle { article_id } => {
+                format!("kind: rss.article.load\narticle_id: {article_id}")
+            }
+            Effect::RssMarkSeen { article_ids, seen } => format!(
+                "kind: rss.seen\nseen: {seen}\narticles:\n- {}",
+                article_ids.join("\n- ")
+            ),
+            Effect::RssSubscribe { raw_url, .. } => format!("kind: rss.subscribe\nurl: {raw_url}"),
+            Effect::RssSetFeedsSubscribed {
+                feed_ids,
+                subscribed,
+            } => format!(
+                "kind: rss.feeds.subscribed\nsubscribed: {subscribed}\nfeeds:\n- {}",
+                feed_ids.join("\n- ")
+            ),
+            Effect::RssImportOpml { input, .. } => {
+                format!("kind: rss.import_opml\nbytes: {}", input.len())
+            }
+            Effect::RssRefresh { feed_ids } => match feed_ids {
+                Some(ids) => format!("kind: rss.refresh\nfeeds:\n- {}", ids.join("\n- ")),
+                None => "kind: rss.refresh\nall: true".into(),
+            },
         }
     }
 }

@@ -1,17 +1,22 @@
 //! Native GPUI Metal renderers for `Brick::RichDocument`, `Brick::Form`,
 //! and received message attachment chips — 100% native GPU surfaces, zero WebView.
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, FontStyle, FontWeight, HighlightStyle, Hsla, MouseButton, ObjectFit, SharedString,
-    StrikethroughStyle, UnderlineStyle, div, img, prelude::*, px, relative, rgb,
+    StrikethroughStyle, UnderlineStyle, canvas, div, img, prelude::*, px, relative, rgb,
 };
 use superapp_core::{
-    Align, AttachmentChip, DocBlock, FormField, InlineSpan, PanelId, RichDoc,
+    Align, AttachmentChip, DocBlock, FormField, InlineSpan, MediaKind, PanelId, RichDoc,
 };
 
+use crate::media_player::{
+    MediaKey, MediaStatus, MediaViewSnapshot, MediaVisibilityGlobal, format_media_time,
+};
 use crate::render_ui::BlockEvent;
 use crate::selectable::{SelectableText, SharedSelection};
 use crate::text_input::{EditableText, SharedCursor};
@@ -118,6 +123,7 @@ pub fn render_rich_doc<F>(
     allow_hover: bool,
     theme: &Theme,
     selection: &SharedSelection,
+    media_snapshots: Option<&HashMap<String, MediaViewSnapshot>>,
     on_event: F,
 ) -> AnyElement
 where
@@ -161,6 +167,7 @@ where
             allow_hover,
             theme,
             selection,
+            media_snapshots,
             on_event.clone(),
         ));
     }
@@ -244,6 +251,7 @@ fn render_doc_block<F>(
     allow_hover: bool,
     theme: &Theme,
     selection: &SharedSelection,
+    media_snapshots: Option<&HashMap<String, MediaViewSnapshot>>,
     on_event: F,
 ) -> AnyElement
 where
@@ -378,6 +386,7 @@ where
                                 allow_hover,
                                 theme,
                                 selection,
+                                media_snapshots,
                                 on_event.clone(),
                             )
                         })),
@@ -432,6 +441,7 @@ where
                                     allow_hover,
                                     theme,
                                     selection,
+                                    media_snapshots,
                                     on_event.clone(),
                                 )
                             })),
@@ -609,6 +619,7 @@ where
             allow_hover,
             theme,
             selection,
+            media_snapshots,
             on_event,
         ),
         DocBlock::Columns { cols } => render_columns_block(
@@ -622,6 +633,7 @@ where
             allow_hover,
             theme,
             selection,
+            media_snapshots,
             on_event,
         ),
         DocBlock::ButtonLink {
@@ -701,6 +713,38 @@ where
                 .child(btn)
                 .into_any_element()
         }
+        DocBlock::Media {
+            media_id,
+            kind,
+            src_url,
+            poster_local_path,
+            width,
+            height,
+            autoplay,
+            muted,
+            looping,
+            fallback_label,
+            ..
+        } => render_media_block(
+            panel_id,
+            bid,
+            media_id,
+            *kind,
+            src_url,
+            poster_local_path.as_deref(),
+            *width,
+            *height,
+            *autoplay,
+            *muted,
+            *looping,
+            fallback_label,
+            panel_width_px,
+            interactive,
+            allow_hover,
+            theme,
+            media_snapshots.and_then(|m| m.get(media_id)),
+            on_event,
+        ),
     }
 }
 
@@ -950,6 +994,7 @@ fn render_card_block<F>(
     allow_hover: bool,
     theme: &Theme,
     selection: &SharedSelection,
+    media_snapshots: Option<&HashMap<String, MediaViewSnapshot>>,
     on_event: F,
 ) -> AnyElement
 where
@@ -993,6 +1038,7 @@ where
                 allow_hover,
                 theme,
                 selection,
+                media_snapshots,
                 on_event.clone(),
             ));
         }
@@ -1036,6 +1082,7 @@ where
             allow_hover,
             theme,
             selection,
+            media_snapshots,
             on_event.clone(),
         ));
     }
@@ -1061,6 +1108,7 @@ fn render_columns_block<F>(
     allow_hover: bool,
     theme: &Theme,
     selection: &SharedSelection,
+    media_snapshots: Option<&HashMap<String, MediaViewSnapshot>>,
     on_event: F,
 ) -> AnyElement
 where
@@ -1236,6 +1284,7 @@ where
                 allow_hover,
                 theme,
                 selection,
+                media_snapshots,
                 on_event.clone(),
             )
         }));
@@ -2199,5 +2248,507 @@ where
                     icon
                 ))
         }))
+        .into_any_element()
+}
+
+/// Strictly monochrome native inline `<video>` and `<audio>` renderer (`docs/RSS_SPEC.md` §5.3).
+/// Video frames render through GPUI's native `img(Arc<RenderImage>)` pipeline so Overview zoom
+/// scales live video cleanly on GPU with zero floating `AVPlayerLayer` overlays.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn render_media_block<F>(
+    panel_id: PanelId,
+    bid: String,
+    media_id: &str,
+    kind: MediaKind,
+    src_url: &str,
+    poster_local_path: Option<&str>,
+    width: Option<u16>,
+    height: Option<u16>,
+    autoplay: bool,
+    muted: bool,
+    looping: bool,
+    fallback_label: &str,
+    panel_width_px: f32,
+    interactive: bool,
+    allow_hover: bool,
+    theme: &Theme,
+    snapshot: Option<&MediaViewSnapshot>,
+    on_event: F,
+) -> AnyElement
+where
+    F: Fn(BlockEvent, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
+{
+    let default_snap = MediaViewSnapshot {
+        status: MediaStatus::Idle,
+        position_ms: 0,
+        duration_ms: None,
+        muted,
+        frame: None,
+    };
+    let snap = snapshot.unwrap_or(&default_snap);
+
+    let fallback_text = if fallback_label.trim().is_empty() {
+        match kind {
+            MediaKind::Video => "Open video ↗".to_string(),
+            MediaKind::Audio => "Open audio ↗".to_string(),
+        }
+    } else {
+        fallback_label.to_string()
+    };
+
+    // Error / unsupported fallback strip with Retry + clickable external URL fallback.
+    if let MediaStatus::Failed(ref err_msg) = snap.status {
+        let mid_retry = media_id.to_string();
+        let url_retry = src_url.to_string();
+        let url_ext = src_url.to_string();
+        let on_ev_retry = on_event.clone();
+        let on_ev_ext = on_event.clone();
+        return div()
+            .id(SharedString::from(format!("{bid}-media-err")))
+            .w_full()
+            .min_w_0()
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(6.0))
+            .bg(theme.inset_bg)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.ink_secondary)
+                    .child(format!("Media unavailable · {err_msg}")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{bid}-media-retry")))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.panel_focused_bg)
+                            .text_size(px(11.5))
+                            .text_color(theme.ink)
+                            .when(interactive, |d| {
+                                d.cursor_pointer()
+                                    .when(allow_hover, |h| {
+                                        h.hover(|s| s.border_color(theme.border_focused))
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        on_ev_retry(
+                                            BlockEvent::MediaTogglePlay {
+                                                panel_id,
+                                                media_id: mid_retry.clone(),
+                                                kind,
+                                                src_url: url_retry.clone(),
+                                                muted,
+                                                looping,
+                                                autoplay,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                            })
+                            .child("Retry"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{bid}-media-ext-err")))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(theme.border_focused)
+                            .bg(theme.panel_focused_bg)
+                            .text_size(px(11.5))
+                            .text_color(theme.ink)
+                            .when(interactive, |d| {
+                                d.cursor_pointer().on_click(move |_, window, cx| {
+                                    on_ev_ext(
+                                        BlockEvent::OpenExternalUrl {
+                                            panel_id,
+                                            url: url_ext.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })
+                            })
+                            .child(fallback_text),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let is_playing = matches!(snap.status, MediaStatus::Playing);
+    let is_loading = matches!(snap.status, MediaStatus::Loading);
+    let play_glyph = if is_loading {
+        "…"
+    } else if is_playing {
+        "❚❚"
+    } else {
+        "▶"
+    };
+    let progress_frac = match snap.duration_ms {
+        Some(dur) if dur > 0 => (snap.position_ms as f32 / dur as f32).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let time_label = match snap.duration_ms {
+        Some(dur) if dur > 0 => format!(
+            "{} / {}",
+            format_media_time(snap.position_ms),
+            format_media_time(dur)
+        ),
+        _ if is_loading => "Loading…".to_string(),
+        _ if snap.position_ms > 0 => format_media_time(snap.position_ms),
+        _ => match kind {
+            MediaKind::Video => "Video".to_string(),
+            MediaKind::Audio => "Audio".to_string(),
+        },
+    };
+
+    let mid_play = media_id.to_string();
+    let url_play = src_url.to_string();
+    let on_ev_play = on_event.clone();
+
+    let mid_seek = media_id.to_string();
+    let on_ev_seek = on_event.clone();
+    let track_bounds = Rc::new(Cell::new((0.0_f32, 1.0_f32)));
+    let track_bounds_canvas = track_bounds.clone();
+
+    let mid_mute = media_id.to_string();
+    let on_ev_mute = on_event.clone();
+
+    let url_open = src_url.to_string();
+    let on_ev_open = on_event.clone();
+
+    let transport = div()
+        .w_full()
+        .min_w_0()
+        .h(px(32.0))
+        .px(px(10.0))
+        .bg(theme.inset_bg)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .id(SharedString::from(format!("{bid}-media-play")))
+                .flex_none()
+                .w(px(24.0))
+                .h(px(22.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.panel_focused_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.5))
+                .text_color(theme.ink)
+                .when(interactive, |d| {
+                    d.cursor_pointer()
+                        .when(allow_hover, |h| {
+                            h.hover(|s| s.border_color(theme.border_focused))
+                        })
+                        .on_click(move |_, window, cx| {
+                            on_ev_play(
+                                BlockEvent::MediaTogglePlay {
+                                    panel_id,
+                                    media_id: mid_play.clone(),
+                                    kind,
+                                    src_url: url_play.clone(),
+                                    muted,
+                                    looping,
+                                    autoplay,
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                })
+                .child(play_glyph),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{bid}-media-track")))
+                .relative()
+                .flex_1()
+                .min_w(px(48.0))
+                .h(px(18.0))
+                .flex()
+                .items_center()
+                .when(interactive && snap.duration_ms.is_some(), |d| {
+                    d.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        move |ev, window, cx| {
+                            let (left, width) = track_bounds.get();
+                            if width > 1.0 {
+                                let x: f32 = ev.position.x.into();
+                                let frac = ((x - left) / width).clamp(0.0, 1.0);
+                                on_ev_seek(
+                                    BlockEvent::MediaSeek {
+                                        panel_id,
+                                        media_id: mid_seek.clone(),
+                                        fraction: frac,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(2.0))
+                        .bg(theme.border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h(px(2.0))
+                                .w(relative(progress_frac))
+                                .bg(theme.ink),
+                        ),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _window, _cx| {
+                            let x: f32 = bounds.origin.x.into();
+                            let w: f32 = bounds.size.width.into();
+                            track_bounds_canvas.set((x, w));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_family(FONT_MONO)
+                .text_size(px(10.5))
+                .text_color(theme.ink_secondary)
+                .child(time_label),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{bid}-media-mute")))
+                .flex_none()
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .text_size(px(10.5))
+                .text_color(if snap.muted {
+                    theme.ink_muted
+                } else {
+                    theme.ink_secondary
+                })
+                .when(interactive, |d| {
+                    d.cursor_pointer()
+                        .when(allow_hover, |h| h.hover(|s| s.text_color(theme.ink)))
+                        .on_click(move |_, window, cx| {
+                            on_ev_mute(
+                                BlockEvent::MediaToggleMute {
+                                    panel_id,
+                                    media_id: mid_mute.clone(),
+                                    default_muted: muted,
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                })
+                .child(if snap.muted { "muted" } else { "audio" }),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{bid}-media-ext")))
+                .flex_none()
+                .px(px(5.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .text_size(px(11.0))
+                .text_color(theme.ink_secondary)
+                .when(interactive, |d| {
+                    d.cursor_pointer()
+                        .when(allow_hover, |h| h.hover(|s| s.text_color(theme.ink)))
+                        .on_click(move |_, window, cx| {
+                            on_ev_open(
+                                BlockEvent::OpenExternalUrl {
+                                    panel_id,
+                                    url: url_open.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                })
+                .child("↗"),
+        );
+
+    let mid_vis = media_id.to_string();
+    let vis_observer = move || {
+        let mid_c = mid_vis.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let clip = window.content_mask().bounds;
+                let inter = bounds.intersect(&clip);
+                let bh: f32 = bounds.size.height.into();
+                let bw: f32 = bounds.size.width.into();
+                let ih: f32 = inter.size.height.into();
+                let iw: f32 = inter.size.width.into();
+                if bh > 1.0
+                    && bw > 1.0
+                    && (ih / bh) >= 0.5
+                    && (iw / bw) >= 0.5
+                    && let Some(vis) = cx.try_global::<MediaVisibilityGlobal>()
+                {
+                    vis.visible
+                        .borrow_mut()
+                        .insert(MediaKey::new(panel_id, mid_c.clone()));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    };
+
+    if kind == MediaKind::Audio {
+        return div()
+            .id(SharedString::from(format!("{bid}-audio")))
+            .relative()
+            .w_full()
+            .min_w_0()
+            .rounded(px(6.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.border)
+            .child(transport)
+            .when(interactive, |d| d.child(vis_observer()))
+            .into_any_element();
+    }
+
+    // Video block: aspect-preserved native surface (max height 320px) + attached monochrome transport.
+    let box_w = panel_width_px.clamp(160.0, 620.0);
+    let aspect = match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w as f32 / h as f32).clamp(0.5, 2.5),
+        _ => 16.0 / 9.0,
+    };
+    let box_h = (box_w / aspect).clamp(120.0, 320.0);
+
+    let mid_surface = media_id.to_string();
+    let url_surface = src_url.to_string();
+    let on_ev_surface = on_event.clone();
+
+    let mut stage = div()
+        .id(SharedString::from(format!("{bid}-video-stage")))
+        .relative()
+        .w_full()
+        .h(px(box_h))
+        .bg(theme.inset_bg)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(interactive, |d| {
+            d.cursor_pointer().on_click(move |_, window, cx| {
+                on_ev_surface(
+                    BlockEvent::MediaTogglePlay {
+                        panel_id,
+                        media_id: mid_surface.clone(),
+                        kind,
+                        src_url: url_surface.clone(),
+                        muted,
+                        looping,
+                        autoplay,
+                    },
+                    window,
+                    cx,
+                );
+            })
+        });
+
+    if let Some(ref frame) = snap.frame {
+        stage = stage.child(
+            img(frame.clone())
+                .w_full()
+                .h_full()
+                .object_fit(ObjectFit::Contain),
+        );
+    } else if let Some(poster) = poster_local_path
+        && !poster.is_empty()
+    {
+        stage = stage.child(
+            img(PathBuf::from(poster))
+                .w_full()
+                .h_full()
+                .object_fit(ObjectFit::Contain),
+        );
+    }
+
+    if !is_playing {
+        stage = stage.child(
+            div()
+                .absolute()
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(999.0))
+                .bg(theme.panel_focused_bg)
+                .border_1()
+                .border_color(theme.border_focused)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.ink)
+                .child(if is_loading {
+                    "Loading…"
+                } else {
+                    "▶ Play"
+                }),
+        );
+    }
+
+    div()
+        .id(SharedString::from(format!("{bid}-video")))
+        .relative()
+        .w_full()
+        .min_w_0()
+        .rounded(px(6.0))
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .child(stage)
+        .child(
+            div()
+                .w_full()
+                .border_t_1()
+                .border_color(theme.border)
+                .child(transport),
+        )
+        .when(interactive, |d| d.child(vis_observer()))
         .into_any_element()
 }

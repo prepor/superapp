@@ -41,9 +41,9 @@ enum PanelScrollClass {
     SpatialGrid,
 }
 
-const PANEL_STATE_VARIANT_SLOTS: [usize; 29] = [
+const PANEL_STATE_VARIANT_SLOTS: [usize; 34] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27, 28,
+    26, 27, 28, 29, 30, 31, 32, 33,
 ];
 
 fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
@@ -77,6 +77,11 @@ fn classify_panel_state(state: &PanelState) -> (PanelScrollClass, usize) {
         PanelState::CalendarDraft { .. } => (PanelScrollClass::ScrollableDocument, 26),
         PanelState::CalendarAvailability { .. } => (PanelScrollClass::ScrollableDocument, 27),
         PanelState::CalendarSources { .. } => (PanelScrollClass::ListView, 28),
+        PanelState::RssArticles { .. } => (PanelScrollClass::ListView, 29),
+        PanelState::RssFeeds { .. } => (PanelScrollClass::ListView, 30),
+        PanelState::RssArticle { .. } => (PanelScrollClass::ScrollableDocument, 31),
+        PanelState::RssAddFeed { .. } => (PanelScrollClass::ScrollableDocument, 32),
+        PanelState::RssImport { .. } => (PanelScrollClass::ScrollableDocument, 33),
     }
 }
 
@@ -482,6 +487,62 @@ fn build_overflowing_workspace_state(inbox_count: usize) -> ShellState {
         tracks: avail_tracks,
     });
     state.apply_calendar_hydration(cal);
+
+    // Seed 35 RSS feeds + 40 unread articles + long article body for all 5 RSS panels.
+    let mut rss_feeds = Vec::new();
+    for i in 0..35 {
+        rss_feeds.push(superapp_core::rss_model::RssFeedSummary {
+            id: format!("rss-feed-{i:02}"),
+            url: format!("https://feed{i:02}.example.com/rss.xml"),
+            title: format!("Engineering Feed #{i:02}"),
+            unseen_count: if i == 0 { 40 } else { 1 },
+            checked_ms: Some(1_788_256_800_000),
+            error: String::new(),
+            refreshing: false,
+        });
+    }
+    let mut rss_articles = Vec::new();
+    for i in 0..40 {
+        rss_articles.push(superapp_core::rss_model::RssArticleSummary {
+            id: format!("rss-art-{i:02}"),
+            feed_id: "rss-feed-00".into(),
+            feed_title: "Engineering Feed #00".into(),
+            title: format!("RSS Scroll Article #{i:02}"),
+            url: format!("https://feed00.example.com/posts/{i:02}"),
+            author: "Ada Lovelace".into(),
+            published_ms: 1_787_904_000_000 + (i as i64) * 3_600_000,
+            local_date: String::new(),
+            snippet: format!("Snippet for RSS scroll article #{i:02}."),
+            seen: false,
+        });
+    }
+    state.store.rss = superapp_core::rss_model::RssHydration {
+        feeds: rss_feeds,
+        articles: rss_articles,
+        articles_by_filter: std::collections::BTreeMap::new(),
+        total_unseen: 40,
+        active_filter: "@unseen".into(),
+        persisted_filter: "@unseen".into(),
+        refreshing: false,
+        authors: vec!["Ada Lovelace".into()],
+        db_rev: 1,
+    };
+    state.store.rss_article_cache.insert(
+        "rss-art-00".into(),
+        superapp_core::rss_model::RssArticleDetail {
+            id: "rss-art-00".into(),
+            feed_id: "rss-feed-00".into(),
+            feed_title: "Engineering Feed #00".into(),
+            title: "RSS Scroll Article #00".into(),
+            url: "https://feed00.example.com/posts/00".into(),
+            author: "Ada Lovelace".into(),
+            published_ms: 1_787_904_000_000,
+            seen: false,
+            has_body: true,
+            reader_doc: superapp_core::RichDoc::plain_text(&long_text("RSS Article paragraph", 50)),
+            original_doc: None,
+        },
+    );
 
     state
 }
@@ -970,7 +1031,9 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("system.history", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("custom.panels", "all"), PanelScrollClass::ListView, 640.0),
         (PanelKey::new("notes.list", "active"), PanelScrollClass::ListView, 640.0),
-        // 11 ScrollableDocument variants
+        (PanelKey::new("rss.articles", ""), PanelScrollClass::ListView, 640.0),
+        (PanelKey::new("rss.feeds", ""), PanelScrollClass::ListView, 640.0),
+        // ScrollableDocument variants
         (PanelKey::new("mail.thread", "fm:test:t:0000"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.draft", "draft:draft-scroll-00"), PanelScrollClass::ScrollableDocument, 640.0),
         (PanelKey::new("mail.account_setup", "fastmail"), PanelScrollClass::ScrollableDocument, 280.0),
@@ -993,6 +1056,10 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
         (PanelKey::new("calendar.draft", "new"), PanelScrollClass::ScrollableDocument, 320.0),
         (PanelKey::new("calendar.availability", "avail-scroll-00"), PanelScrollClass::ScrollableDocument, 300.0),
         (PanelKey::new("calendar.sources", "all"), PanelScrollClass::ListView, 640.0),
+        // RSS Reader variants
+        (PanelKey::new("rss.article", "rss-art-00"), PanelScrollClass::ScrollableDocument, 640.0),
+        (PanelKey::new("rss.add_feed", ""), PanelScrollClass::ScrollableDocument, 280.0),
+        (PanelKey::new("rss.import", ""), PanelScrollClass::ScrollableDocument, 280.0),
     ];
 
     let mut seen_slots = HashSet::new();
@@ -1039,6 +1106,18 @@ fn scroll_runtime_coverage_for_all_14_panel_state_variants(cx: &mut TestAppConte
                         sql_queries: Vec::new(),
                         error: None,
                     });
+            } else if key.kind == "rss.add_feed"
+                && let Some(pid) = s.state().focused_panel_id()
+                && let Some(PanelState::RssAddFeed { status, .. }) =
+                    s.state_mut().panels.get_mut(&pid).map(|p| &mut p.state)
+            {
+                *status = long_text("Discovery status detail", 12);
+            } else if key.kind == "rss.import"
+                && let Some(pid) = s.state().focused_panel_id()
+                && let Some(PanelState::RssImport { status, .. }) =
+                    s.state_mut().panels.get_mut(&pid).map(|p| &mut p.state)
+            {
+                *status = long_text("OPML import summary detail", 12);
             }
             s.notify_state_changed_now(cx);
         });

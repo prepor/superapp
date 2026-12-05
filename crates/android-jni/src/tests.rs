@@ -1311,8 +1311,15 @@ fn golden_snapshots_match_or_update() {
         .launch_into_main(superapp_core::PanelKey::new("calendar.availability", "avail-golden-1"));
     goldens.insert("calendar_availability", build_snapshot(&rt11.state, 13, None));
 
-    // Compile-time exhaustive variant coverage check across all 51 polymorphic DTO variants
-    // (15 BrickDto + 4 FormFieldDto + 3 InlineSpanDto + 11 DocBlockDto + 18 CustomNodeKindDto).
+    // 12. RSS Reader with inline `<video>` (`DocBlockDto::Media`)
+    let mut rt_rss = BridgeRuntime::fresh(14);
+    rt_rss
+        .state
+        .launch_into_new_locus(superapp_core::PanelKey::new("rss.article", "demo-art-5"));
+    goldens.insert("rss_article_media", build_snapshot(&rt_rss.state, 14, None));
+
+    // Compile-time exhaustive variant coverage check across all 52 polymorphic DTO variants
+    // (15 BrickDto + 4 FormFieldDto + 3 InlineSpanDto + 12 DocBlockDto + 18 CustomNodeKindDto).
     let mut seen_bricks = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_forms = std::collections::BTreeSet::<&'static str>::new();
     let mut seen_spans = std::collections::BTreeSet::<&'static str>::new();
@@ -1437,6 +1444,9 @@ fn golden_snapshots_match_or_update() {
             DocBlockDto::ButtonLink { .. } => {
                 blocks_out.insert("ButtonLink");
             }
+            DocBlockDto::Media { .. } => {
+                blocks_out.insert("Media");
+            }
         }
     }
 
@@ -1523,7 +1533,7 @@ fn golden_snapshots_match_or_update() {
     assert_eq!(seen_bricks.len(), 15, "missing BrickDto variants: {seen_bricks:?}");
     assert_eq!(seen_forms.len(), 4, "missing FormFieldDto variants: {seen_forms:?}");
     assert_eq!(seen_spans.len(), 3, "missing InlineSpanDto variants: {seen_spans:?}");
-    assert_eq!(seen_blocks.len(), 11, "missing DocBlockDto variants: {seen_blocks:?}");
+    assert_eq!(seen_blocks.len(), 12, "missing DocBlockDto variants: {seen_blocks:?}");
     assert_eq!(
         seen_custom_nodes.len(),
         18,

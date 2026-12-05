@@ -5650,6 +5650,7 @@ dependencies = [
  "superapp-custom-panels",
  "superapp-mail",
  "superapp-notes",
+ "superapp-rss",
  "superapp-storage",
  "superapp-sync",
  "tempfile",
@@ -5673,6 +5674,8 @@ dependencies = [
  "superapp-custom-panels",
  "superapp-mail",
  "superapp-notes",
+ "superapp-rich-html",
+ "superapp-rss",
  "superapp-storage",
  "superapp-sync",
  "tempfile",
@@ -5745,6 +5748,7 @@ dependencies = [
  "mail-test-support",
  "objc",
  "serde_json",
+ "smallvec",
  "smol",
  "superapp-accounts",
  "superapp-agents",
@@ -5754,6 +5758,8 @@ dependencies = [
  "superapp-desktop",
  "superapp-mail",
  "superapp-notes",
+ "superapp-rich-html",
+ "superapp-rss",
  "superapp-storage",
  "superapp-sync",
  "superapp-terminal",
@@ -5781,6 +5787,7 @@ dependencies = [
  "superapp-accounts",
  "superapp-core",
  "superapp-mail",
+ "superapp-rich-html",
  "superapp-storage",
  "tempfile",
  "thiserror 2.0.21",
@@ -5803,6 +5810,46 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "superapp-rich-html"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "superapp-core",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "superapp-rss"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "encoding_rs",
+ "quick-xml",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "superapp-core",
+ "superapp-rich-html",
+ "superapp-rss",
+ "superapp-storage",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
 ]
 
 [[package]]

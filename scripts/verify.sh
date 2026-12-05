@@ -165,6 +165,9 @@ run_fast_gate() {
   run_step "Layer 1: superapp-accounts shared Google OAuth & accounts schema tests" \
     run_cargo_test_nonempty "superapp-accounts" -p superapp-accounts --features test-harness
 
+  run_step "Layer 1: superapp-rich-html unit tests (shared HTML sanitization, base URL & inline media)" \
+    run_cargo_test_nonempty "superapp-rich-html" -p superapp-rich-html
+
   run_step "Layer 1: superapp-mail unit tests (HTML/SSRF/DB/MIME)" \
     run_cargo_test_nonempty "superapp-mail --lib" -p superapp-mail --lib
 
@@ -173,6 +176,9 @@ run_fast_gate() {
 
   run_step "Layer 1: superapp-calendar unit tests (IANA TZ/DST, HTML, SQLite schema parity)" \
     run_cargo_test_nonempty "superapp-calendar --lib" -p superapp-calendar --lib
+
+  run_step "Layer 1/2: superapp-rss unit, DB, FTS5, OPML, discovery & sync convergence suite" \
+    run_cargo_test_nonempty "superapp-rss" -p superapp-rss --features test-harness
 
   run_step "Layer 1/2: superapp-custom-panels QuickJS-NG runtime, DB, check & hot-reload suite" \
     run_cargo_test_nonempty "superapp-custom-panels" -p superapp-custom-panels
@@ -205,13 +211,15 @@ run_fast_gate() {
     run_cargo_test_nonempty "superapp-desktop --test suite" -p superapp-desktop --test suite --features test-harness
 
   run_step "Static gate: cargo clippy (production non-test-harness default)" \
-    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-accounts -p superapp-mail -p superapp-notes -p superapp-calendar -p superapp-custom-panels -p superapp-agents -p superapp-terminal -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
+    "$CARGO" "$CARGO_TOOLCHAIN" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-accounts -p superapp-rich-html -p superapp-mail -p superapp-notes -p superapp-calendar -p superapp-rss -p superapp-custom-panels -p superapp-agents -p superapp-terminal -p superapp-desktop -p superapp-android-jni --lib --bins --offline --locked -- -D warnings
 
   run_step "Static gate: cargo clippy (all targets + test-harness + test-support)" \
     bash -c '
       set -euo pipefail
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-core -p superapp-storage -p superapp-sync -p superapp-notes -p superapp-agents -p superapp-terminal -p mail-test-support -p calendar-test-support --all-targets --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-accounts --all-targets --features test-harness --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-rich-html --all-targets --features test-harness --offline --locked -- -D warnings
+      "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-rss --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-custom-panels --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-mail --all-targets --features test-harness --offline --locked -- -D warnings
       "'"$CARGO"'" "'"$CARGO_TOOLCHAIN"'" clippy -p superapp-calendar --all-targets --features test-harness --offline --locked -- -D warnings

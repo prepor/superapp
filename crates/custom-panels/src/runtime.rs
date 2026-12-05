@@ -274,7 +274,7 @@ struct SharedEngine {
     /// Out-of-band shutdown flag checked at the top of every worker iteration AND inside
     /// QuickJS's bytecode interrupt handler so `shutdown()` / `Cmd+Q` never stalls behind queues.
     shutdown: Arc<AtomicBool>,
-    /// Shared hook invoked synchronously right before every `superapp.sql(...)` query.
+    /// Shared hooks invoked synchronously right before every `superapp.sql(...)` query.
     before_sql_hook: BeforeSqlHook,
 }
 
@@ -365,7 +365,16 @@ impl CustomPanelEngine {
     /// Registers a hook invoked right before every `superapp.sql(...)` query (e.g. flushing
     /// debounced `NotesEngine` edits to SQLite WAL so Custom Panels always read fresh notes).
     pub fn set_before_sql_hook(&self, hook: Arc<dyn Fn() -> Result<(), String> + Send + Sync>) {
-        self.shared.before_sql_hook.set(hook);
+        self.shared.before_sql_hook.push(hook);
+    }
+
+    /// Registers an infallible FIFO write fence invoked before every `superapp.sql(...)` query
+    /// (e.g. `RssEngine::after_local_writes_blocking`).
+    pub fn set_before_sql_read_fence(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.shared.before_sql_hook.push(Arc::new(move || {
+            hook();
+            Ok(())
+        }));
     }
 
     pub fn drain_events(&self) -> Vec<CustomPanelEvent> {

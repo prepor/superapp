@@ -230,6 +230,7 @@ impl SuperappShell {
             .as_ref()
             .map(|e| e.db_path().to_path_buf())
             .or_else(|| self.mail_engine.as_ref().map(|e| e.db_path().to_path_buf()))
+            .or_else(|| self.rss_engine.as_ref().map(|e| e.db_path().to_path_buf()))
     }
 
     /// Loads the unified `superapp.db` SQL Explorer snapshot off the UI thread (coalesced so
@@ -241,8 +242,12 @@ impl SuperappShell {
         let Some(path) = self.sql_db_path() else {
             return;
         };
+        let rss_fence = self.rss_engine.clone();
         self.sql_refresh_in_flight = true;
         let bg = cx.background_executor().spawn(async move {
+            if let Some(rss) = rss_fence {
+                rss.after_local_writes_blocking();
+            }
             superapp_storage::load_sql_explorer_snapshot(&path, superapp_core::default_registry())
         });
         self._sql_refresh_task = Some(cx.spawn(async move |this, cx| {
@@ -300,6 +305,7 @@ impl SuperappShell {
         let req_fallback_filter = req.filter_text.clone();
         let req_fallback_pid = req.panel_id;
 
+        let rss_fence = self.rss_engine.clone();
         let task = cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor()
@@ -309,9 +315,12 @@ impl SuperappShell {
                     return;
                 }
             }
-            let bg = cx
-                .background_executor()
-                .spawn(async move { superapp_storage::load_sql_table_page(&path, &req) });
+            let bg = cx.background_executor().spawn(async move {
+                if let Some(rss) = rss_fence {
+                    rss.after_local_writes_blocking();
+                }
+                superapp_storage::load_sql_table_page(&path, &req)
+            });
             let res = bg.await;
             let _ = this.update(cx, |shell, cx| {
                 if shell
@@ -377,9 +386,13 @@ impl SuperappShell {
         let fallback_row_key = req.row_key.clone();
         let fallback_loc = req.locator.clone();
 
-        let bg = cx
-            .background_executor()
-            .spawn(async move { superapp_storage::load_sql_row_detail(&path, &req) });
+        let rss_fence = self.rss_engine.clone();
+        let bg = cx.background_executor().spawn(async move {
+            if let Some(rss) = rss_fence {
+                rss.after_local_writes_blocking();
+            }
+            superapp_storage::load_sql_row_detail(&path, &req)
+        });
         let task = cx.spawn(async move |this, cx| {
             let res = bg.await;
             let _ = this.update(cx, |shell, cx| {

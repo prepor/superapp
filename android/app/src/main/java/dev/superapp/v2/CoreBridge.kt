@@ -37,6 +37,8 @@ object CoreBridge {
     ): String?
     external fun nativeMailWakeSeq(): Long
     external fun nativeDispatch(commandJson: String): String?
+    external fun nativePrepareMediaProxyUrl(rawUrl: String): String?
+    external fun nativeRevokeMediaProxyUrl(proxyUrl: String)
 }
 
 // =============================================================================
@@ -823,6 +825,25 @@ sealed interface DocBlockDto {
         val fg: Long? = null,
         val align: String = "left",
         val fullWidth: Boolean = false,
+    ) : DocBlockDto
+
+    @Immutable
+    @Serializable
+    @SerialName("media")
+    data class Media(
+        val mediaId: String,
+        val kind: String,
+        val srcUrl: String,
+        val mimeType: String? = null,
+        val posterHash: String? = null,
+        val posterUrl: String? = null,
+        val posterLocalPath: String? = null,
+        val width: Int? = null,
+        val height: Int? = null,
+        val autoplay: Boolean = false,
+        val muted: Boolean = false,
+        val looping: Boolean = false,
+        val fallbackLabel: String = "Open media ↗",
     ) : DocBlockDto
 }
 
@@ -1670,6 +1691,19 @@ class CoreStore(
     private val credsBridge = AndroidCredentialBridge(appContext)
     private var lastMailWakeSeq: Long = -1L
     private var nextTimerAtElapsedMs: Long? = null
+    val mediaCoordinator: MediaPlaybackCoordinator = MediaPlaybackCoordinator(appContext = appContext)
+
+    fun setMediaForeground(foreground: Boolean) {
+        mediaCoordinator.setForeground(foreground)
+    }
+
+    fun pauseMedia() {
+        mediaCoordinator.pauseAll()
+    }
+
+    fun releaseMedia() {
+        mediaCoordinator.releaseAll()
+    }
 
     private val _windowActive = mutableStateOf(true)
     val windowActiveState: State<Boolean> = _windowActive
@@ -1695,6 +1729,7 @@ class CoreStore(
         nextTimerAtElapsedMs = next.nextTimerDelayMs?.let { delayMs ->
             SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(0L)
         }
+        mediaCoordinator.reconcileSnapshot(next)
         flushEffectsSafely(next.pendingEffects)
     }
 
@@ -1796,6 +1831,12 @@ class CoreStore(
                     "pickAttachment" -> if (eff.text != null) {
                         val pid = eff.label.toLongOrNull() ?: 0L
                         onPickAttachmentRequest(pid, eff.text)
+                    }
+                    "toggleMedia" -> {
+                        val pid = eff.label.toLongOrNull() ?: 0L
+                        if (pid != 0L) {
+                            mediaCoordinator.toggleForPanel(pid, _snapshot.value)
+                        }
                     }
                 }
             }

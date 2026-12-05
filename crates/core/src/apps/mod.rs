@@ -10,6 +10,7 @@ mod catalog;
 pub(crate) mod custom_panels;
 pub(crate) mod mail;
 pub(crate) mod notes;
+pub(crate) mod rss;
 mod sql;
 mod store;
 mod system;
@@ -236,6 +237,32 @@ pub enum PanelState {
         demo_lines: Vec<String>,
         demo_exited: bool,
     },
+    // --- RSS Reader Panels ---
+    RssArticles {
+        is_root_queue: bool,
+        list: ListState,
+    },
+    RssArticle {
+        article_id: String,
+        unavailable: bool,
+    },
+    RssFeeds {
+        list: ListState,
+    },
+    RssAddFeed {
+        url_input: String,
+        status: String,
+        error: String,
+        submitted: bool,
+        choices: Vec<crate::rss_model::RssDiscoveredFeed>,
+        choices_list: ListState,
+    },
+    RssImport {
+        input: String,
+        status: String,
+        error: String,
+        submitted: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -371,6 +398,9 @@ impl PanelInstance {
             | "calendar.draft"
             | "calendar.availability"
             | "calendar.sources" => calendar::from_key(&key, store),
+            "rss.articles" | "rss.article" | "rss.feeds" | "rss.add_feed" | "rss.import" => {
+                rss::from_key(&key, store)
+            }
             "sql.tables" | "sql.query" | "sql.row" => sql::from_key(&key, store),
             "agent.sessions" | "agent.session" | "agent.settings" => agents::from_key(&key, store),
             "system.effects" | "system.effect_detail" | "system.history" | "system.sync" => {
@@ -421,6 +451,11 @@ impl PanelInstance {
             | PanelState::CalendarDraft { .. }
             | PanelState::CalendarAvailability { .. }
             | PanelState::CalendarSources { .. } => calendar::panel_title(&self.state, store),
+            PanelState::RssArticles { .. }
+            | PanelState::RssArticle { .. }
+            | PanelState::RssFeeds { .. }
+            | PanelState::RssAddFeed { .. }
+            | PanelState::RssImport { .. } => rss::panel_title(&self.state, store),
             PanelState::SqlTables { .. } => "tables".into(),
             PanelState::SqlQueryView { table_name, .. } => {
                 if store.sql_tables.iter().any(|t| t.name == *table_name) {
@@ -473,11 +508,18 @@ impl PanelInstance {
             | PanelState::NotesList { list, .. }
             | PanelState::CalendarAgenda { list, .. }
             | PanelState::CalendarSources { list }
+            | PanelState::RssArticles { list, .. }
+            | PanelState::RssFeeds { list }
             | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
             | PanelState::NavHistoryLog { list }
             | PanelState::CustomPanelList { list } => Some(list),
+            PanelState::RssAddFeed {
+                choices,
+                choices_list,
+                ..
+            } if !choices.is_empty() => Some(choices_list),
             PanelState::SqlQueryView {
                 list, show_schema, ..
             } if !*show_schema => Some(list),
@@ -499,11 +541,18 @@ impl PanelInstance {
             | PanelState::NotesList { list, .. }
             | PanelState::CalendarAgenda { list, .. }
             | PanelState::CalendarSources { list }
+            | PanelState::RssArticles { list, .. }
+            | PanelState::RssFeeds { list }
             | PanelState::SqlTables { list, .. }
             | PanelState::AgentSessions { list }
             | PanelState::EffectsLog { list }
             | PanelState::NavHistoryLog { list }
             | PanelState::CustomPanelList { list } => Some(list),
+            PanelState::RssAddFeed {
+                choices,
+                choices_list,
+                ..
+            } if !choices.is_empty() => Some(choices_list),
             PanelState::SqlQueryView {
                 list, show_schema, ..
             } if !*show_schema => Some(list),
@@ -593,6 +642,13 @@ impl PanelInstance {
                 store,
             )),
             PanelState::CalendarSources { .. } => Some(calendar::sources_list_source(store)),
+            PanelState::RssArticles { list, .. } => {
+                Some(rss::articles_list_source(&list.filter_text, store))
+            }
+            PanelState::RssFeeds { .. } => Some(rss::feeds_list_source(store)),
+            PanelState::RssAddFeed { choices, .. } if !choices.is_empty() => {
+                Some(rss::discovery_choices_list_source(choices))
+            }
             PanelState::SqlTables {
                 show_internal,
                 sort,
@@ -813,6 +869,34 @@ impl PanelInstance {
             PanelState::CalendarDraft { .. } | PanelState::CalendarAvailability { .. } => {
                 calendar::set_form_field(&mut self.state, field_id, value)
             }
+            PanelState::RssAddFeed {
+                url_input,
+                error,
+                submitted,
+                ..
+            } => match field_id {
+                "url" => {
+                    *url_input = value;
+                    error.clear();
+                    *submitted = false;
+                    true
+                }
+                _ => false,
+            },
+            PanelState::RssImport {
+                input,
+                error,
+                submitted,
+                ..
+            } => match field_id {
+                "input" => {
+                    *input = value;
+                    error.clear();
+                    *submitted = false;
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -1239,6 +1323,11 @@ impl PanelInstance {
                 custom_panels::execute_action(self, action_id, store)
             }
             PanelState::Terminal { .. } => terminal::execute_action(self, action_id, store),
+            PanelState::RssArticles { .. }
+            | PanelState::RssArticle { .. }
+            | PanelState::RssFeeds { .. }
+            | PanelState::RssAddFeed { .. }
+            | PanelState::RssImport { .. } => rss::execute_action(self, action_id, store),
         }
     }
 
@@ -1293,6 +1382,11 @@ impl PanelInstance {
             | PanelState::CustomPanelDetail { .. }
             | PanelState::CustomPanel { .. } => custom_panels::render_view(self, store),
             PanelState::Terminal { .. } => terminal::render_view(self, store),
+            PanelState::RssArticles { .. }
+            | PanelState::RssArticle { .. }
+            | PanelState::RssFeeds { .. }
+            | PanelState::RssAddFeed { .. }
+            | PanelState::RssImport { .. } => rss::render_view(self, store),
         };
 
         // Ensure every ListView panel exposes `Clear (N)` (`Esc`) whenever live rows are marked

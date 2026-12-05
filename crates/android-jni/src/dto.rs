@@ -624,6 +624,22 @@ pub enum DocBlockDto {
         align: String,
         full_width: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    Media {
+        media_id: String,
+        kind: String,
+        src_url: String,
+        mime_type: Option<String>,
+        poster_hash: Option<String>,
+        poster_url: Option<String>,
+        poster_local_path: Option<String>,
+        width: Option<u16>,
+        height: Option<u16>,
+        autoplay: bool,
+        muted: bool,
+        looping: bool,
+        fallback_label: String,
+    },
 }
 
 #[derive(Serialize)]

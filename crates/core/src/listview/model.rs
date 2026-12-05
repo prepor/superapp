@@ -38,6 +38,8 @@ pub fn sanitize_single_line(s: &str) -> String {
 pub enum TagKind {
     Bool,
     Valued { suggestions: Vec<String> },
+    /// Date comparison tag supporting `=`, `:`, `>`, `>=`, `<`, `<=` with `YYYY-MM-DD`, `YYYY-MM`, `YYYY`, `today`, `yesterday`.
+    Date,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +68,14 @@ impl FilterTagDef {
             name: name.into(),
             description: description.into(),
             kind: TagKind::Valued { suggestions },
+        }
+    }
+
+    pub fn date(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            kind: TagKind::Date,
         }
     }
 }

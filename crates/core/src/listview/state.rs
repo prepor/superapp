@@ -635,7 +635,7 @@ impl ListState {
                 .iter()
                 .map(|t| match t.kind {
                     TagKind::Bool => format!("@{}", t.name),
-                    TagKind::Valued { .. } => format!("@{}:", t.name),
+                    TagKind::Valued { .. } | TagKind::Date => format!("@{}:", t.name),
                 })
                 .collect(),
         }

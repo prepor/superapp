@@ -63,6 +63,14 @@ const UNCONDITIONALLY_DENIED_TABLES: &[&str] = &[
     "sync_quarantine",
     "sync_local_dead_letter",
     "sync_rebase_buffer",
+    "rss_articles_fts",
+    "rss_articles_fts_map",
+    "rss_articles_fts_data",
+    "rss_articles_fts_idx",
+    "rss_articles_fts_content",
+    "rss_articles_fts_docsize",
+    "rss_articles_fts_config",
+    "rss_local_prefs",
 ];
 
 const GUARD_VIEW_PREFIX: &str = "__sa_ro_";

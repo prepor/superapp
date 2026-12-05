@@ -52,7 +52,7 @@ pub(super) fn compute_autocomplete_items(
             if def.name.to_lowercase().starts_with(&needle) {
                 let (display, insert_text) = match &def.kind {
                     TagKind::Bool => (format!("@not:{}", def.name), format!("@not:{} ", def.name)),
-                    TagKind::Valued { .. } => {
+                    TagKind::Valued { .. } | TagKind::Date => {
                         (format!("@not:{}:", def.name), format!("@not:{}:", def.name))
                     }
                 };
@@ -77,7 +77,9 @@ pub(super) fn compute_autocomplete_items(
         if needle.is_empty() || def.name.to_lowercase().starts_with(&needle) {
             let (display, insert) = match &def.kind {
                 TagKind::Bool => (format!("@{}", def.name), format!("@{} ", def.name)),
-                TagKind::Valued { .. } => (format!("@{}:", def.name), format!("@{}:", def.name)),
+                TagKind::Valued { .. } | TagKind::Date => {
+                    (format!("@{}:", def.name), format!("@{}:", def.name))
+                }
             };
             out.push(AutocompleteItem {
                 display,

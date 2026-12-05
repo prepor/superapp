@@ -154,6 +154,13 @@ impl SuperappShell {
                 if let Some(ref notes) = self.notes_engine {
                     notes.notify_external_db_change(touched_tables.iter().cloned().collect());
                 }
+                if touched_tables
+                    .iter()
+                    .any(|t| t == "rss_feeds" || t == "rss_seen")
+                    && let Some(ref rss) = self.rss_engine
+                {
+                    rss.notify_remote_sync();
+                }
                 if let Some(ref agent) = self.agent_engine {
                     agent.notify_external_db_change(touched_tables, touched_chat_ids);
                 }

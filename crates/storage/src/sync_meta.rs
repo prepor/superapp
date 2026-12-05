@@ -58,6 +58,8 @@ pub const REPLICATED_TABLE_ORDER: &[&str] = &[
     "sync_devices",
     "app_prefs",
     "notes",
+    "rss_feeds",
+    "rss_seen",
     "agent_chats",
     "agent_runs",
     "agent_turns",
@@ -3146,6 +3148,30 @@ fn post_apply_lww_projection(
                 tx.execute(
                     "INSERT INTO notes_local_state (note_id, fts_dirty) VALUES (?1, 1)
                      ON CONFLICT(note_id) DO UPDATE SET fts_dirty = 1",
+                    params![row_id],
+                )?;
+            }
+        }
+        "rss_seen" => {
+            if let Some((_, _, val)) = winners.get("seen")
+                && let Some(seen_val) = val.as_i64()
+                && table_exists_raw(tx, "rss_articles")?
+            {
+                tx.execute(
+                    "UPDATE rss_articles SET seen = ?1 WHERE id = ?2",
+                    params![if seen_val != 0 { 1 } else { 0 }, row_id],
+                )?;
+            }
+        }
+        "rss_feeds" => {
+            if let Some((_, _, val)) = winners.get("subscribed")
+                && val.as_i64() == Some(1)
+                && table_exists_raw(tx, "rss_feed_state")?
+            {
+                tx.execute(
+                    "INSERT INTO rss_feed_state (feed_id, requested_seq, completed_seq)
+                     VALUES (?1, 0, -1)
+                     ON CONFLICT(feed_id) DO UPDATE SET requested_seq = requested_seq + 1",
                     params![row_id],
                 )?;
             }

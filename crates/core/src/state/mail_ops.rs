@@ -261,6 +261,7 @@ impl ShellState {
     /// Records explicit user interaction and arms/updates the logical-clock 650ms preview dwell.
     /// Cold-boot hydration never triggers auto-read until this has been called at least once.
     pub fn note_user_interaction(&mut self, now_ms: u64) {
+        self.last_clock_ms = now_ms;
         self.has_user_interacted = true;
         if now_ms > self.logical_now_ms {
             self.logical_now_ms = now_ms;
@@ -268,10 +269,12 @@ impl ShellState {
         self.schedule_auto_read_dwell(now_ms);
     }
 
-    /// Re-evaluates the pending 650ms dwell timer against the current active unread thread.
+    /// Re-evaluates the pending 650ms dwell timer against the current active unread thread or RSS article.
     pub fn schedule_auto_read_dwell(&mut self, now_ms: u64) {
+        self.last_clock_ms = now_ms;
         if !self.has_user_interacted {
             self.pending_auto_read = None;
+            self.pending_rss_auto_read = None;
             return;
         }
         match self.active_unread_thread_id() {
@@ -288,41 +291,51 @@ impl ShellState {
                 self.pending_auto_read = None;
             }
         }
+        self.schedule_rss_auto_read_dwell(now_ms);
     }
 
     /// Cancels any armed dwell countdown (e.g. when the window loses OS focus).
     pub fn pause_auto_read_dwell(&mut self) {
         self.pending_auto_read = None;
+        self.pending_rss_auto_read = None;
     }
 
-    /// Returns the logical timestamp (`now_ms`) when the armed dwell timer matures, if any.
+    /// Returns the earliest logical timestamp (`now_ms`) when any armed dwell or RSS undo timer matures.
     pub fn next_auto_read_deadline_ms(&self) -> Option<u64> {
-        if !self.has_user_interacted {
-            return None;
-        }
-        self.pending_auto_read
-            .as_ref()
-            .map(|(_, started)| started.saturating_add(AUTO_READ_DWELL_MS))
+        let mail_dl = if self.has_user_interacted {
+            self.pending_auto_read
+                .as_ref()
+                .map(|(_, started)| started.saturating_add(AUTO_READ_DWELL_MS))
+        } else {
+            None
+        };
+        let rss_dl = self.next_rss_auto_read_deadline_ms();
+        let undo_dl = self.next_rss_undo_deadline_ms();
+        [mail_dl, rss_dl, undo_dl].into_iter().flatten().min()
     }
 
-    /// Advances the logical-clock dwell state machine. Marks the active unread thread read once
-    /// `now_ms - started_ms >= AUTO_READ_DWELL_MS` while the window is active and unobscured.
+    /// Advances logical-clock dwell & 10s RSS Undo timers.
     pub fn tick_auto_read(&mut self, now_ms: u64, window_active: bool) -> bool {
+        self.last_clock_ms = now_ms;
+        let mut changed = self.tick_rss_undo_alerts(now_ms);
+        if self.tick_rss_auto_read(now_ms, window_active) {
+            changed = true;
+        }
         if !self.has_user_interacted || !window_active {
-            return false;
+            return changed;
         }
         let Some((pending_tid, started_ms)) = self.pending_auto_read.clone() else {
-            return false;
+            return changed;
         };
         if self.active_unread_thread_id().as_deref() != Some(pending_tid.as_str()) {
             self.pending_auto_read = None;
-            return false;
+            return changed;
         }
         if now_ms.saturating_sub(started_ms) < AUTO_READ_DWELL_MS {
-            return false;
+            return changed;
         }
         self.pending_auto_read = None;
-        self.mark_thread_read(&pending_tid)
+        self.mark_thread_read(&pending_tid) || changed
     }
 
     pub fn is_thread_unread(&self, thread_id: &str) -> bool {
@@ -508,15 +521,45 @@ impl ShellState {
     }
 
     pub(super) fn mark_focused_thread_read_if_mail(&mut self) {
-        let tid = self.focused_panel_id().and_then(|pid| {
+        enum FocusedKind {
+            MailThread(String),
+            RssArticle(String),
+            RssArticlesFilter(String),
+        }
+        let kind = self.focused_panel_id().and_then(|pid| {
             match self.panels.get(&pid).map(|p| &p.state) {
-                Some(PanelState::MailThread { thread_id, .. }) => Some(thread_id.clone()),
+                Some(PanelState::MailThread { thread_id, .. }) => {
+                    Some(FocusedKind::MailThread(thread_id.clone()))
+                }
+                Some(PanelState::RssArticle { article_id, .. }) => {
+                    Some(FocusedKind::RssArticle(article_id.clone()))
+                }
+                Some(PanelState::RssArticles { list, .. })
+                    if self.store.rss_live_mode
+                        && list.filter_text != self.store.rss.active_filter =>
+                {
+                    Some(FocusedKind::RssArticlesFilter(list.filter_text.clone()))
+                }
                 _ => None,
             }
         });
-        if let Some(tid) = tid {
-            self.note_active_thread_changed(&tid);
-            self.mark_thread_read(&tid);
+        match kind {
+            Some(FocusedKind::MailThread(tid)) => {
+                self.note_active_thread_changed(&tid);
+                self.mark_thread_read(&tid);
+            }
+            Some(FocusedKind::RssArticle(aid)) => {
+                self.note_active_rss_article_changed(&aid);
+                self.mark_rss_article_seen(&aid);
+            }
+            Some(FocusedKind::RssArticlesFilter(filter)) => {
+                self.store.rss.active_filter = filter.clone();
+                self.effects.push_ephemeral(Effect::RssQueryArticles {
+                    filter,
+                    persist_filter: false,
+                });
+            }
+            None => {}
         }
     }
 

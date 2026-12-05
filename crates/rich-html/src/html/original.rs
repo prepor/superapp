@@ -8,13 +8,14 @@ use super::policy::{
     background_of, border_color_of, declarations, explicit_height_px, explicit_width_px,
     has_horizontal_border, is_bold_weight, is_hidden, is_mjml_or_inline_column,
     is_thin_divider_box, is_tracking_pixel, parse_css_color, parse_px_clamped, readable_on,
-    sanitize_href, source_space, split_bare_urls, style_prop, undrawn,
+    sanitize_href_with_base, source_space, split_bare_urls, style_prop, undrawn,
 };
 use super::reader::{
-    ImageResolver, PreparedDoc, ReaderCtx, align_of_node, build_reader_doc, collect_own_rows,
-    detect_cta_button, flatten_blocks_to_spans, inferred_heading_level, is_dropped_reader,
-    is_furniture_cell, is_grid_table, is_picture_row, is_quote_container, is_semantic_columns_row,
-    is_table_part, resolve_image_node, spans_char_len, spans_meaningful, trim_spans,
+    HtmlOptions, ImageResolver, PreparedDoc, ReaderCtx, align_of_node, build_reader_doc_with_options,
+    collect_own_rows, detect_cta_button, flatten_blocks_to_spans, inferred_heading_level,
+    is_dropped_reader, is_furniture_cell, is_grid_table, is_picture_row, is_quote_container,
+    is_semantic_columns_row, is_table_part, resolve_image_node, resolve_media_node, spans_char_len,
+    spans_meaningful, trim_spans,
 };
 use super::tree::{MAX_DEPTH, Node};
 
@@ -312,8 +313,15 @@ fn radius_of(styles: &[(String, String)]) -> u8 {
 }
 
 /// Detects a CTA link button (`<a role="button">`, painted `<a>`, BeeFree `<a><span>`, or painted cell).
-fn extract_cta_button(node: &Node, box_ctx: BoxContext) -> Option<DocBlock> {
-    detect_cta_button(node, true, box_ctx.bg, box_ctx.sender_fg, box_ctx.align)
+fn extract_cta_button(node: &Node, box_ctx: BoxContext, base_url: Option<&str>) -> Option<DocBlock> {
+    detect_cta_button(
+        node,
+        true,
+        box_ctx.bg,
+        box_ctx.sender_fg,
+        box_ctx.align,
+        base_url,
+    )
 }
 
 fn is_story_row(row: &Node) -> bool {
@@ -383,6 +391,24 @@ fn walk_original(
         return;
     }
     let name = node.name.as_str();
+    if ctx.allow_media && matches!(name, "video" | "audio") {
+        let styles = declarations(node.attr("style"));
+        if is_hidden(node, &styles) {
+            return;
+        }
+        if let Some(media_block) = resolve_media_node(node, ctx) {
+            out.flush_paragraph();
+            out.blocks.push(media_block);
+            return;
+        }
+        // No playable public media source: render fallback HTML children (e.g. `<a href>` link).
+        for child in &node.children {
+            if !matches!(child.name.as_str(), "source" | "track") {
+                walk_original(child, out, style, box_ctx, ctx, depth + 1);
+            }
+        }
+        return;
+    }
     if is_dropped_reader(name) {
         return;
     }
@@ -393,7 +419,7 @@ fn walk_original(
 
     // Check CTA button link or painted button box before general block handling.
     if style.link.is_none()
-        && let Some(btn) = extract_cta_button(node, box_ctx)
+        && let Some(btn) = extract_cta_button(node, box_ctx, ctx.base_url.as_deref())
     {
         out.flush_paragraph();
         out.blocks.push(btn);
@@ -440,7 +466,7 @@ fn walk_original(
         "a" => {
             let mut next = style.clone();
             if next.link.is_none()
-                && let Some(href) = sanitize_href(node.attr("href"))
+                && let Some(href) = sanitize_href_with_base(node.attr("href"), ctx.base_url.as_deref())
             {
                 next.link = Some(href);
             }
@@ -588,7 +614,9 @@ fn walk_original(
                 }
                 // Collapse compact inline link-bar rows (e.g. Amazon navbar `Your Orders | Your Account`)
                 // into a single clean horizontal paragraph of clickable links!
-                if let Some(link_para) = try_build_inline_link_row(&own_cells, next_ctx) {
+                if let Some(link_para) =
+                    try_build_inline_link_row(&own_cells, next_ctx, ctx.base_url.as_deref())
+                {
                     body_blocks.push(link_para);
                     continue;
                 }
@@ -604,7 +632,7 @@ fn walk_original(
                                 continue;
                             }
                             let c_ctx = derive_box_context(cell, &c_styles, next_ctx);
-                            let mut cb = if let Some(btn) = extract_cta_button(cell, next_ctx) {
+                            let mut cb = if let Some(btn) = extract_cta_button(cell, next_ctx, ctx.base_url.as_deref()) {
                                 vec![btn]
                             } else {
                                 build_orig_blocks(cell, c_ctx, ctx, depth + 2)
@@ -643,7 +671,7 @@ fn walk_original(
                         if has_horizontal_border(&c_styles, "border-top") {
                             body_blocks.push(DocBlock::Rule);
                         }
-                        let mut cb = if let Some(btn) = extract_cta_button(cell, next_ctx) {
+                        let mut cb = if let Some(btn) = extract_cta_button(cell, next_ctx, ctx.base_url.as_deref()) {
                             vec![btn]
                         } else {
                             let c_ctx = derive_box_context(cell, &c_styles, next_ctx);
@@ -882,7 +910,11 @@ fn parse_image_dim_raw(node: &Node) -> Option<u16> {
 }
 
 /// Collapses a horizontal navbar link row (`Your Orders | Your Account`) into one right/left aligned inline link paragraph.
-fn try_build_inline_link_row(cells: &[&Node], box_ctx: BoxContext) -> Option<DocBlock> {
+fn try_build_inline_link_row(
+    cells: &[&Node],
+    box_ctx: BoxContext,
+    base_url: Option<&str>,
+) -> Option<DocBlock> {
     if !(2..=5).contains(&cells.len()) {
         return None;
     }
@@ -907,7 +939,7 @@ fn try_build_inline_link_row(cells: &[&Node], box_ctx: BoxContext) -> Option<Doc
         if label.is_empty() || label.chars().count() > 28 {
             return None;
         }
-        let href = sanitize_href(a.attr("href"))?;
+        let href = sanitize_href_with_base(a.attr("href"), base_url)?;
         let a_st = declarations(a.attr("style"));
         let bold = is_bold_weight(&a_st, 600)
             || a.children.iter().any(|c| c.is_element() && matches!(c.name.as_str(), "b" | "strong"));
@@ -1244,17 +1276,26 @@ fn cleanup_rules(blocks: &mut Vec<DocBlock>) {
 /// Projects a parsed DOM into an Omamail-style native Original View `RichDoc`,
 /// automatically falling back to Reader View when markup exceeds complexity bounds.
 pub fn build_original_doc(root: &Node, resolver: &ImageResolver) -> PreparedDoc {
+    build_original_doc_with_options(root, resolver, &HtmlOptions::default())
+}
+
+/// Projects a parsed DOM into Original View with explicit [`HtmlOptions`] (`base_url`, `allow_media`).
+pub fn build_original_doc_with_options(
+    root: &Node,
+    resolver: &ImageResolver,
+    opts: &HtmlOptions,
+) -> PreparedDoc {
     if is_too_heavy(root) {
-        let mut fallback = build_reader_doc(root, resolver);
+        let mut fallback = build_reader_doc_with_options(root, resolver, opts);
         fallback.doc.fallback_note =
             Some("Simplified for speed · Press O to open in browser".into());
         return fallback;
     }
-    let mut ctx = ReaderCtx::new(resolver);
+    let mut ctx = ReaderCtx::new_with_options(resolver, opts);
     let mut blocks = build_orig_blocks(root, BoxContext::default(), &mut ctx, 0);
     cleanup_rules(&mut blocks);
     if blocks.is_empty() {
-        return build_reader_doc(root, resolver);
+        return build_reader_doc_with_options(root, resolver, opts);
     }
     PreparedDoc {
         doc: RichDoc {

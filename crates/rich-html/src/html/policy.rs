@@ -137,7 +137,8 @@ pub fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
     // Reject unspecified (::), loopback (::1), multicast (ff00::/8),
     // unique local (fc00::/7), link-local (fe80::/10), documentation (2001:db8::/32).
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
@@ -146,8 +147,32 @@ pub fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
         return false;
     }
-    if seg0 == 0x2001 && ip.segments()[1] == 0x0db8 {
+    if seg0 == 0x2001 && segs[1] == 0x0db8 {
         return false;
+    }
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, `::/96`)
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+        return is_public_ipv4(v4);
+    }
+    // NAT64 well-known prefix (`64:ff9b::/96`) & local-use NAT64 (`64:ff9b:1::/48`)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        if segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+            let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+            return is_public_ipv4(v4);
+        }
+        return false;
+    }
+    // 6to4 (`2002::/16`): embedded IPv4 in segments 1..2
+    if seg0 == 0x2002 {
+        let v4 = Ipv4Addr::from(((segs[1] as u32) << 16) | (segs[2] as u32));
+        return is_public_ipv4(v4);
+    }
+    // Teredo (`2001:0000::/32`): obfuscated IPv4 in segments 6..7 (inverted bits)
+    if seg0 == 0x2001 && segs[1] == 0x0000 {
+        let raw = (((segs[6] as u32) << 16) | (segs[7] as u32)) ^ 0xffff_ffff;
+        return is_public_ipv4(Ipv4Addr::from(raw));
     }
     true
 }
@@ -204,9 +229,49 @@ pub fn is_public_url(raw: &str) -> bool {
         && (once == twice || is_public_host(&extract_host(&once.replace(['\t', '\n', '\r'], ""))))
 }
 
+/// Resolves a relative URL against an optional `http://` or `https://` `base_url`.
+/// Explicit schemes (including unsafe ones like `javascript:` or `data:`) are NEVER resolved
+/// against `base_url`, preserving all downstream scheme allowlist checks.
+pub fn resolve_url_with_base(raw: &str, base_url: Option<&str>) -> String {
+    let norm = normalized_url(raw);
+    if norm.is_empty() {
+        return norm;
+    }
+    // Check if `norm` already has an explicit RFC 3986 scheme (`scheme:`).
+    if let Some(colon) = norm.find(':') {
+        let prefix = &norm[..colon];
+        if !prefix.is_empty()
+            && prefix.as_bytes()[0].is_ascii_alphabetic()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return norm;
+        }
+    }
+    let Some(base_str) = base_url.filter(|b| !b.trim().is_empty()) else {
+        return norm;
+    };
+    let Ok(base) = url::Url::parse(base_str.trim()) else {
+        return norm;
+    };
+    if !matches!(base.scheme(), "http" | "https") {
+        return norm;
+    }
+    base.join(&norm)
+        .map(String::from)
+        .unwrap_or(norm)
+}
+
 /// Only `http://`, `https://` at a public host, or clean `mailto:` survive as clickable links.
 pub fn sanitize_href(raw: &str) -> Option<String> {
-    let norm = normalized_url(raw);
+    sanitize_href_with_base(raw, None)
+}
+
+/// Like [`sanitize_href`], resolving relative links against `base_url` first when supplied.
+pub fn sanitize_href_with_base(raw: &str, base_url: Option<&str>) -> Option<String> {
+    let resolved = resolve_url_with_base(raw, base_url);
+    let norm = normalized_url(&resolved);
     if let Some(rest) = norm
         .get(..7)
         .filter(|p| p.eq_ignore_ascii_case("mailto:"))
@@ -232,11 +297,30 @@ pub fn sanitize_href(raw: &str) -> Option<String> {
     };
     if let Some(clean) = normalized_http
         && !clean.chars().any(|c| c <= ' ' || c == '\u{7f}' || c == '\\')
-        && is_public_url(raw)
+        && is_public_url(&clean)
+        && (base_url.is_some() || is_public_url(raw))
     {
         return Some(clean);
     }
     None
+}
+
+/// Validates and resolves a public `http://` or `https://` media stream URL (rejecting userinfo and private hosts).
+pub fn sanitize_media_url(raw: &str, base_url: Option<&str>) -> Option<String> {
+    let resolved = resolve_url_with_base(raw, base_url);
+    let norm = normalized_url(&resolved);
+    let parsed = url::Url::parse(&norm).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let clean = parsed.to_string();
+    if !is_public_url(&clean) {
+        return None;
+    }
+    Some(clean)
 }
 
 /// Returns true when a `data:image/...;base64,` URI starts with valid raster magic bytes (never SVG).
@@ -295,29 +379,42 @@ pub enum ImageSrcKind {
 }
 
 pub fn classify_image_src(raw: &str) -> ImageSrcKind {
-    let norm = normalized_url(raw);
+    classify_image_src_with_base(raw, None).0
+}
+
+/// Classifies an image `src` attribute, resolving relative paths against `base_url` when supplied.
+/// Returns `(kind, resolved_string)`.
+pub fn classify_image_src_with_base(raw: &str, base_url: Option<&str>) -> (ImageSrcKind, String) {
+    let resolved = resolve_url_with_base(raw, base_url);
+    let norm = normalized_url(&resolved);
     if norm.is_empty() {
-        return ImageSrcKind::None;
+        return (ImageSrcKind::None, String::new());
     }
     let lower = norm.to_ascii_lowercase();
     if lower.starts_with("cid:") {
-        return ImageSrcKind::Cid;
+        return (ImageSrcKind::Cid, norm);
     }
     if lower.starts_with("data:") {
         return if is_raster_data_image(&norm) {
-            ImageSrcKind::DataRaster
+            (ImageSrcKind::DataRaster, norm)
         } else {
-            ImageSrcKind::Unsafe
+            (ImageSrcKind::Unsafe, String::new())
         };
     }
     if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("//") {
-        return if is_public_url(raw) {
-            ImageSrcKind::Remote
+        let full = if norm.starts_with("//") {
+            format!("https:{norm}")
         } else {
-            ImageSrcKind::Unsafe
+            norm
+        };
+        let ok = is_public_url(&full) && (base_url.is_some() || is_public_url(raw));
+        return if ok {
+            (ImageSrcKind::Remote, full)
+        } else {
+            (ImageSrcKind::Unsafe, String::new())
         };
     }
-    ImageSrcKind::Unsafe
+    (ImageSrcKind::Unsafe, String::new())
 }
 
 /// Normalizes a `cid:` URI or `Content-ID` header (strips `cid:`, `<`, `>`, percent-decodes, lowercases).

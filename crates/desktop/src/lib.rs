@@ -6,6 +6,7 @@
 pub mod fonts;
 pub mod list_widget;
 pub mod macos;
+pub mod media_player;
 pub mod overlays;
 pub mod overview;
 pub mod render_agent;
@@ -29,7 +30,8 @@ pub use crate::render_rich::{ImageViewState, classify_image_view_state};
 pub use crate::shell::deps::RecordingOsHooks;
 pub use crate::shell::deps::{
     AgentRuntimeMode, AnimMode, CalendarRuntimeMode, CustomPanelRuntimeMode, MailRuntimeMode,
-    NotesRuntimeMode, OsHooks, ProductionOsHooks, ShellDeps, SyncRuntimeMode, TerminalRuntimeMode,
+    NotesRuntimeMode, OsHooks, ProductionOsHooks, RssRuntimeMode, ShellDeps, SyncRuntimeMode,
+    TerminalRuntimeMode,
 };
 pub use crate::shell::SuperappShell;
 #[cfg(feature = "test-harness")]

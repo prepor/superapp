@@ -280,6 +280,38 @@ fn convert_doc_block(b: DocBlock) -> DocBlockDto {
             align: align_str(align),
             full_width,
         },
+        DocBlock::Media {
+            media_id,
+            kind,
+            src_url,
+            mime_type,
+            poster_hash,
+            poster_url,
+            poster_local_path,
+            width,
+            height,
+            autoplay,
+            muted,
+            looping,
+            fallback_label,
+        } => DocBlockDto::Media {
+            media_id,
+            kind: match kind {
+                superapp_core::MediaKind::Video => "video".into(),
+                superapp_core::MediaKind::Audio => "audio".into(),
+            },
+            src_url,
+            mime_type,
+            poster_hash,
+            poster_url,
+            poster_local_path,
+            width,
+            height,
+            autoplay,
+            muted,
+            looping,
+            fallback_label,
+        },
     }
 }
 

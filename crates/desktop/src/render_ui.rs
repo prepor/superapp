@@ -195,6 +195,25 @@ pub enum BlockEvent {
     CalendarClearFilter {
         panel_id: PanelId,
     },
+    MediaTogglePlay {
+        panel_id: PanelId,
+        media_id: String,
+        kind: superapp_core::MediaKind,
+        src_url: String,
+        muted: bool,
+        looping: bool,
+        autoplay: bool,
+    },
+    MediaSeek {
+        panel_id: PanelId,
+        media_id: String,
+        fraction: f32,
+    },
+    MediaToggleMute {
+        panel_id: PanelId,
+        media_id: String,
+        default_muted: bool,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,6 +238,7 @@ pub fn render_document<F>(
     panel_scroll: Option<&ScrollHandle>,
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
     terminal_ctx: Option<&TerminalRenderCtx>,
+    media_snapshots: Option<&std::collections::HashMap<String, crate::media_player::MediaViewSnapshot>>,
     on_event: F,
 ) -> Vec<AnyElement>
 where
@@ -252,6 +272,7 @@ where
                 panel_scroll,
                 caret_scroll,
                 terminal_ctx,
+                media_snapshots,
                 on_event.clone(),
             )
         })
@@ -296,6 +317,7 @@ fn render_brick<F>(
     panel_scroll: Option<&ScrollHandle>,
     caret_scroll: Option<(u64, &Rc<Cell<u64>>)>,
     terminal_ctx: Option<&TerminalRenderCtx>,
+    media_snapshots: Option<&std::collections::HashMap<String, crate::media_player::MediaViewSnapshot>>,
     on_event: F,
 ) -> AnyElement
 where
@@ -1069,6 +1091,7 @@ where
                         allow_hover,
                         theme,
                         selection,
+                        media_snapshots,
                         on_event.clone(),
                     ));
                 } else {
@@ -1116,6 +1139,7 @@ where
             allow_hover,
             theme,
             selection,
+            media_snapshots,
             on_event,
         ),
 
