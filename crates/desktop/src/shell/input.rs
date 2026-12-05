@@ -86,6 +86,7 @@ impl SuperappShell {
         };
 
         if pan.abs() > 0.5 {
+            self.deferred_camera_pan = false;
             let next_cam = self.state.scroll_stage_by(pan, self.last_viewport_width);
             self.camera_spring.snap(next_cam);
             cx.notify();

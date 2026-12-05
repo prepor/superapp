@@ -555,28 +555,45 @@ fn parse_inline_into(
             continue;
         }
 
-        // 4. Bare autolink `https://...` or `http://...`
-        if b == b'h'
+        // 4. Bare autolink `https://...`, `http://...`, `superapp://panel/...`, or `panel://...`
+        let b_low = b.to_ascii_lowercase();
+        if matches!(b_low, b'h' | b's' | b'p')
             && link.is_none()
-            && (s[i..].starts_with("https://") || s[i..].starts_with("http://"))
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && !bytes[..i].ends_with(b"://")
         {
-            let mut end = i;
-            while end < bytes.len()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b'<' | b'>' | b'"' | b'\'')
-            {
-                end += 1;
-            }
-            let url = trim_trailing_url_punct(&s[i..end]);
-            if url.len() > 10 {
-                flush_plain(out, plain_start, i);
-                let mut link_style = style;
-                link_style.underline = true;
-                push_text(out, url, link_style, false, Some(url));
-                i += url.len();
-                plain_start = i;
-                continue;
+            let rest = &s[i..];
+            let starts_ci = |prefix: &str| {
+                rest.get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            };
+            let is_http = starts_ci("https://") || starts_ci("http://");
+            let is_panel = !is_http
+                && (i == 0 || bytes[i - 1] != b'/')
+                && (starts_ci("superapp://panel/") || starts_ci("panel://"));
+            if is_http || is_panel {
+                let mut end = i;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(bytes[end], b'<' | b'>' | b'"' | b'\'' | b'`')
+                {
+                    end += 1;
+                }
+                let url = trim_trailing_url_punct(&s[i..end]);
+                let valid = if is_http {
+                    url.len() > 10
+                } else {
+                    crate::panel::parse_superapp_panel_link(url).is_some()
+                };
+                if valid {
+                    flush_plain(out, plain_start, i);
+                    let mut link_style = style;
+                    link_style.underline = true;
+                    push_text(out, url, link_style, false, Some(url));
+                    i += url.len();
+                    plain_start = i;
+                    continue;
+                }
             }
         }
 
@@ -728,9 +745,15 @@ fn parse_markdown_link(s: &str, start: usize) -> Option<(&str, &str, usize)> {
         .and_then(|u| u.strip_suffix('>'))
         .unwrap_or(url);
     if url.is_empty()
-        || !(url.starts_with("https://")
-            || url.starts_with("http://")
-            || url.starts_with("mailto:")
+        || !(url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || url
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || url
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
             || crate::panel::parse_superapp_panel_link(url).is_some())
     {
         return None;
@@ -926,7 +949,8 @@ SELECT id, subject FROM threads LIMIT 5;
     fn parses_superapp_panel_links_and_rejects_unsafe_schemes() {
         let md = "Open [Inbox Dashboard](superapp://panel/custom.inbox-dashboard), \
                   [Billing Thread](superapp://panel/mail.thread/thr-101), \
-                  [Spend Chart](panel://custom.transient.spend-1), and ignore [XSS](javascript:alert(1)).";
+                  [Spend Chart](panel://custom.transient.spend-1), \
+                  [Upper Web](HTTPS://example.com/upper), and ignore [XSS](javascript:alert(1)).";
         let doc = parse_markdown_to_rich_doc(md);
         let DocBlock::Paragraph { spans, .. } = &doc.blocks[0] else {
             panic!("expected paragraph");
@@ -946,9 +970,58 @@ SELECT id, subject FROM threads LIMIT 5;
             InlineSpan::Text { text, link: Some(u), .. }
             if text == "Spend Chart" && u == "panel://custom.transient.spend-1"
         )));
+        assert!(spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, link: Some(u), .. }
+            if text == "Upper Web" && u == "HTTPS://example.com/upper"
+        )));
         assert!(!spans.iter().any(|s| matches!(
             s,
             InlineSpan::Text { link: Some(u), .. } if u.contains("javascript:")
+        )));
+    }
+
+    #[test]
+    fn parses_bare_superapp_panel_autolinks_while_leaving_code_and_invalid_plain() {
+        let md = "See superapp://panel/mail.inbox, panel://sql.query/threads, \
+                  Docs:https://example.com/docs, Link:superapp://panel/mail.accounts, \
+                  Open:panel://custom.panels, Superapp://panel/agent.sessions, PANEL://mail.draft/new. \
+                  Keep `superapp://panel/custom.panels` as code and ignore \
+                  superapp://panel/unknown.kind, foo/panel://mail.inbox, and superapp://panel://mail.inbox.";
+        let doc = parse_markdown_to_rich_doc(md);
+        let DocBlock::Paragraph { spans, .. } = &doc.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        for expected in [
+            "superapp://panel/mail.inbox",
+            "panel://sql.query/threads",
+            "https://example.com/docs",
+            "superapp://panel/mail.accounts",
+            "panel://custom.panels",
+            "Superapp://panel/agent.sessions",
+            "PANEL://mail.draft/new",
+        ] {
+            assert!(
+                spans.iter().any(|s| matches!(
+                    s,
+                    InlineSpan::Text { text, link: Some(u), code: false, .. }
+                    if text == expected && u == expected
+                )),
+                "expected bare autolink {expected} in spans={spans:?}"
+            );
+        }
+        assert!(spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { text, link: None, code: true, .. }
+            if text == "superapp://panel/custom.panels"
+        )));
+        assert!(!spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { link: Some(u), .. } if u.contains("unknown.kind")
+        )));
+        assert!(!spans.iter().any(|s| matches!(
+            s,
+            InlineSpan::Text { link: Some(u), .. } if u == "panel://mail.inbox"
         )));
     }
 }

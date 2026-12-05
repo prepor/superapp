@@ -116,6 +116,9 @@ pub struct SuperappShell {
     pub(super) sidebar_depth_spring: Spring,
     pub(super) sidebar_tab_spring: Spring,
     pub(super) camera_spring: Spring,
+    /// True when a focus/camera pan was deferred (or an in-flight camera glide was paused) while
+    /// a link press/drag was active so the link never slides out from under the pointer.
+    pub(super) deferred_camera_pan: bool,
     pub(super) last_active_locus_id: LocusId,
     pub(super) last_sidebar_hierarchy_id: Option<HierarchyId>,
     pub(super) last_focus_context: (LocusId, Option<PanelId>, OverlayMode, bool),
@@ -301,6 +304,7 @@ impl SuperappShell {
             sidebar_depth_spring: Spring::critically_damped(initial_sb_depth, 760.0, 0.002),
             sidebar_tab_spring: Spring::critically_damped(initial_sb_tab, 760.0, 0.002),
             camera_spring: Spring::critically_damped(cam, 780.0, 0.4),
+            deferred_camera_pan: false,
             last_active_locus_id: initial_locus_id,
             last_sidebar_hierarchy_id: initial_sb_hid,
             last_focus_context: (
@@ -568,7 +572,19 @@ impl SuperappShell {
 
         let cur_ctx = (cur_locus_id, cur_focused, cur_overlay, cur_overview);
         if cur_ctx != self.last_focus_context {
-            self.selection.borrow_mut().clear();
+            let keep_new_panel_selection = cur_overlay == OverlayMode::None
+                && !cur_overview
+                && cur_focused.is_some_and(|fid| {
+                    let prefix = format!("p{}-", fid.0);
+                    self.selection
+                        .borrow()
+                        .active_block
+                        .as_deref()
+                        .is_some_and(|b| b.starts_with(&prefix))
+                });
+            if !keep_new_panel_selection {
+                self.selection.borrow_mut().clear();
+            }
             self.last_focus_context = cur_ctx;
         }
 
@@ -723,10 +739,21 @@ impl SuperappShell {
         }
     }
 
+    fn is_holding_camera_for_link_press(&self) -> bool {
+        let sel = self.selection.borrow();
+        sel.dragging && (sel.pressed_link.is_some() || self.deferred_camera_pan)
+    }
+
     pub(super) fn animate_camera_to_focus(&mut self) {
         if self.state.is_fullscreen() {
+            self.deferred_camera_pan = false;
             return;
         }
+        if self.is_holding_camera_for_link_press() {
+            self.deferred_camera_pan = true;
+            return;
+        }
+        self.deferred_camera_pan = false;
         let target = self.state.ensure_focus_visible(self.last_viewport_width);
         if self.anim_mode == AnimMode::Instant {
             self.camera_spring.snap(target);
@@ -738,6 +765,7 @@ impl SuperappShell {
     /// Restores the exact pre-fullscreen horizontal camera offset (clamped only to live `max_scroll`
     /// without recentering away from a user's manual pan).
     pub(super) fn restore_camera_after_fullscreen_exit(&mut self) {
+        self.deferred_camera_pan = false;
         let layout = self.state.compute_layout(self.last_viewport_width, false);
         let clamped = self
             .state
@@ -994,6 +1022,7 @@ impl SuperappShell {
     }
 
     pub(super) fn snap_camera_to_active_locus(&mut self) {
+        self.deferred_camera_pan = false;
         let target = self.state.ensure_focus_visible(self.last_viewport_width);
         self.camera_spring.snap(target);
     }
@@ -1147,6 +1176,10 @@ impl Render for SuperappShell {
             1.0 / 120.0
         };
 
+        let hold_camera = self.is_holding_camera_for_link_press();
+        if !hold_camera && self.deferred_camera_pan {
+            self.animate_camera_to_focus();
+        }
         let (ov_moving, sb_moving, sb_depth_moving, sb_tab_moving, cam_moving) =
             if self.anim_mode == AnimMode::Instant {
                 self.overview_spring.snap(self.overview_spring.target);
@@ -1154,15 +1187,31 @@ impl Render for SuperappShell {
                 self.sidebar_depth_spring
                     .snap(self.sidebar_depth_spring.target);
                 self.sidebar_tab_spring.snap(self.sidebar_tab_spring.target);
-                self.camera_spring.snap(self.camera_spring.target);
+                if hold_camera {
+                    if !self.camera_spring.is_settled() {
+                        self.camera_spring.velocity = 0.0;
+                        self.deferred_camera_pan = true;
+                    }
+                } else {
+                    self.camera_spring.snap(self.camera_spring.target);
+                }
                 (false, false, false, false, false)
             } else {
+                let cam_moving = if hold_camera {
+                    if !self.camera_spring.is_settled() {
+                        self.camera_spring.velocity = 0.0;
+                        self.deferred_camera_pan = true;
+                    }
+                    false
+                } else {
+                    self.camera_spring.step(dt)
+                };
                 (
                     self.overview_spring.step(dt),
                     self.sidebar_spring.step(dt),
                     self.sidebar_depth_spring.step(dt),
                     self.sidebar_tab_spring.step(dt),
-                    self.camera_spring.step(dt),
+                    cam_moving,
                 )
             };
         self.was_animating =

@@ -147,6 +147,19 @@ impl TestWindow {
         self.0.lock().request_frame_callback = Some(callback);
     }
 
+    pub(crate) fn simulate_frame_if_dirty(&self) {
+        let mut lock = self.0.lock();
+        let Some(mut callback) = lock.request_frame_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback(RequestFrameOptions {
+            require_presentation: false,
+            force_render: false,
+        });
+        self.0.lock().request_frame_callback = Some(callback);
+    }
+
     pub(crate) fn last_scene_images(&self) -> Vec<PaintedImageSprite> {
         self.0.lock().last_scene_images.clone()
     }

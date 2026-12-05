@@ -957,6 +957,7 @@ fn email_inline_links_register_pointer_cursor_hitboxes_and_open_on_click(cx: &mu
 
     let (_shell, vcx) =
         cx.add_window_view(|window, cx| SuperappShell::new_with_deps(window, cx, deps));
+    vcx.activate_window();
     vcx.simulate_frame();
 
     let snap = probe.snapshot();
@@ -1002,11 +1003,13 @@ fn email_inline_links_register_pointer_cursor_hitboxes_and_open_on_click(cx: &mu
         inline_segs[0].bounds
     );
 
-    // 1. Clicking inside plain text BEFORE the inline link must NOT open any link.
+    // 1. Hovering & clicking inside plain text BEFORE the inline link shows IBeam and must NOT open any link.
     let plain_pt = point(
         inline_segs[0].bounds.origin.x - px(12.0),
         inline_segs[0].bounds.center().y,
     );
+    vcx.simulate_mouse_move(plain_pt, None, Modifiers::none());
+    assert_eq!(vcx.active_cursor_style(), gpui::CursorStyle::IBeam);
     vcx.simulate_click(plain_pt, Modifiers::none());
     vcx.simulate_frame();
     assert!(
@@ -1014,7 +1017,9 @@ fn email_inline_links_register_pointer_cursor_hitboxes_and_open_on_click(cx: &mu
         "clicking plain text beside link must not open a URL"
     );
 
-    // 2. Clicking inside the inline link hitbox opens the exact URL.
+    // 2. Hovering inside the inline link hitbox switches platform cursor to PointingHand and clicking opens the exact URL.
+    vcx.simulate_mouse_move(inline_segs[0].bounds.center(), None, Modifiers::none());
+    assert_eq!(vcx.active_cursor_style(), gpui::CursorStyle::PointingHand);
     vcx.simulate_click(inline_segs[0].bounds.center(), Modifiers::none());
     vcx.simulate_frame();
     assert_eq!(
